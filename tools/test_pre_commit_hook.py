@@ -45,7 +45,9 @@ index, and these tests pin it:
      commit is refused. While the hook
      removes its worktree it is paused (an rm on PATH waits for the test): Ctrl-C to the whole
      commit then leaves nothing behind, and a signal to the hook alone (INT, TERM, HUP) still
-     refuses the commit after the removal finishes;
+     refuses the commit after the removal finishes. Ctrl-C as the removal starts, before its
+     subshell ignores signals, leaves nothing behind either (a DEBUG trap given through
+     BASH_ENV stalls the hook there: break test of b4d4afe, H1 (a));
   7. content staged while the gate runs, or while the hook removes its worktree, refuses the
      commit: a plain `git commit` does not hold the index lock while its hooks run, and would
      commit it ungated. An intent-to-add entry, which the commit does not record, does not;
@@ -236,6 +238,31 @@ if mode == "lock-entry":
 sys.exit(1 if mode in ("fail", "scratch-config fail") or any(MARKER in t for t in contents.values())
          else 0)
 '''
+
+
+# A DEBUG trap given to the hook's bash through BASH_ENV: it stalls the hook once in its
+# cleanup, until the test's go file exists. "removal": in the removal's subshell, before its
+# first command (its `trap ''`) has run; "start": as cleanup itself starts in the hook's shell.
+# functrace hands the trap on to functions and subshells. Nothing else changes: no signal's
+# disposition, and no command the hook runs.
+STALL_SHIM = r"""set -o functrace
+__hook_stall() {
+  local __hook_stall_i=0
+  [ "${FUNCNAME[1]:-}" = cleanup ] || return 0
+  [ ! -e "$HOOK_STALL_MARK" ] || return 0
+  case "$HOOK_STALL_WHERE" in
+    removal) [ "$BASH_SUBSHELL" -gt 0 ] || return 0 ;;
+    start) [ "$BASH_SUBSHELL" -eq 0 ] || return 0 ;;
+  esac
+  : > "$HOOK_STALL_MARK"
+  while [ ! -e "$HOOK_STALL_GO" ] && [ "$__hook_stall_i" -lt 1200 ]; do
+    sleep 0.1
+    __hook_stall_i=$((__hook_stall_i + 1))
+  done
+  return 0
+}
+trap __hook_stall DEBUG
+"""
 
 
 def processes() -> list:
@@ -557,6 +584,41 @@ class HookCase(unittest.TestCase):
             while not mark.exists():
                 if time.monotonic() > deadline:
                     self.fail("the hook never started removing its temporary directory")
+                time.sleep(0.05)
+            if during is not None:
+                during(proc)
+            go.touch()
+            output, _ = proc.communicate(timeout=120)
+            finished = True
+            return proc.returncode, output
+        finally:
+            go.touch()
+            if not finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate(timeout=60)
+
+    def run_stalled_in_cleanup(self, s: Scratch, args, where: str, during=None):
+        """Run `git <args>` in a new session, with the hook stalled once in its cleanup (STALL_SHIM:
+        `where` is "removal" or "start"). The test calls during(proc) while it is stalled, then
+        lets it go on. Returns (git's exit status, its output); fails if the hook never stalled.
+        On any failure, everything started here is killed."""
+        mark, go, shim = s.root / "stalled", s.root / "stall-go", s.root / "stall.bash"
+        shim.write_text(STALL_SHIM, encoding="utf-8", newline="")
+        env = dict(s.env, BASH_ENV=str(shim), HOOK_STALL_WHERE=where,
+                   HOOK_STALL_MARK=str(mark), HOOK_STALL_GO=str(go))
+        if s.record.exists():
+            s.record.unlink()
+        proc = subprocess.Popen(["git", *args], cwd=s.repo, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True)
+        finished = False
+        try:
+            deadline = time.monotonic() + 120
+            while not mark.exists():
+                if time.monotonic() > deadline:
+                    self.fail(f"the hook never stalled in its cleanup ({where})")
                 time.sleep(0.05)
             if during is not None:
                 during(proc)
@@ -1916,6 +1978,33 @@ class FailClosed(HookCase):
                 self.assertEqual(s.out("diff", "--cached", "--name-only"), "f.txt", "the index is kept")
                 self.assert_no_leftovers(s)
 
+
+    @POSIX_SIGNALS
+    def test_a_signal_as_the_removal_starts_leaves_nothing_behind(self):
+        """Break test of b4d4afe, H1 (a): the removal runs in a `( )` subshell, and bash starts it
+        with HUP, INT and TERM back at their defaults until its first command, `trap ''`, has run.
+        Ctrl-C in that window ended it before it had removed anything: the worktree was left, and
+        a passing commit was refused for it. The subshell is run again for that now, and Ctrl-C
+        still refuses the commit. The control stalls there and sends nothing."""
+        for case in ("Ctrl-C to the whole commit", "no signal (control)"):
+            with self.subTest(case=case):
+                s = self.scratch()
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+                interrupt = None
+                if case.startswith("Ctrl-C"):
+                    def interrupt(proc):
+                        os.killpg(proc.pid, signal.SIGINT)
+
+                code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "removal", interrupt)
+                self.assertTrue(s.record.exists(), "the gate ran and passed before the removal")
+                self.assert_no_leftovers(s)
+                if interrupt is None:
+                    self.assertEqual(code, 0, output)
+                else:
+                    self.assertNotEqual(code, 0, output)
+                    self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""

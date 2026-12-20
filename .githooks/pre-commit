@@ -305,22 +305,35 @@ cleanup() {
   trap 'SIGNALLED=129' HUP
   trap 'SIGNALLED=130' INT
   trap 'SIGNALLED=143' TERM
-  REMOVE_EXIT=0
-  (
-    trap '' HUP INT TERM
-    failed=0
-    if [ -n "$WT" ]; then
-      # Before ADMIN is known, `git worktree add` has not finished: git removes
-      # what it made when it fails, and the worktree may never have existed.
-      git worktree remove --force "$WT" >/dev/null 2>&1 \
-        || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; } \
-        || [ -z "$ADMIN" ] || failed=1
-    fi
-    if [ -n "$PARENT" ]; then rm -rf "$PARENT" || failed=1; fi
-    exit "$failed"
-  ) || REMOVE_EXIT=$?
+  # bash starts a `( )` subshell with the signals the shell traps back at their
+  # defaults, until the subshell's own `trap ''` has run: HUP, INT or TERM in that
+  # window ends it before it has removed anything, and it is run again (break test
+  # of b4d4afe, H1 (a)). It exits 0 or 1 itself, never 129, 130 or 143.
+  TRIES=0
+  while :; do
+    REMOVE_EXIT=0
+    (
+      trap '' HUP INT TERM
+      failed=0
+      if [ -n "$WT" ]; then
+        # Before ADMIN is known, `git worktree add` has not finished: git removes
+        # what it made when it fails, and the worktree may never have existed.
+        git worktree remove --force "$WT" >/dev/null 2>&1 \
+          || { rm -rf "$WT"; git worktree remove --force "$WT" >/dev/null 2>&1; } \
+          || [ -z "$ADMIN" ] || failed=1
+      fi
+      if [ -n "$PARENT" ]; then rm -rf "$PARENT" || failed=1; fi
+      exit "$failed"
+    ) || REMOVE_EXIT=$?
+    case "$REMOVE_EXIT" in
+      129 | 130 | 143) ;;
+      *) break ;;
+    esac
+    TRIES=$((TRIES + 1))
+    [ "$TRIES" -lt 5 ] || break
+  done
   CLEANUP_FAILED=""
-  if [ "$REMOVE_EXIT" -ne 0 ] || { [ -n "$PARENT" ] && [ -e "$PARENT" ]; }; then
+  if [ -n "$PARENT" ] && { [ "$REMOVE_EXIT" -ne 0 ] || [ -e "$PARENT" ]; }; then
     CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
   fi
   # The worktree's entry is in the repository's git directory, which can be in the
