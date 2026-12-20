@@ -21,8 +21,12 @@ Pinned contracts:
     heads, accepts only the run whose id the POST returned (on that head,
     completed, success), and fails with the same message when it never shows;
   * every wait is bounded: poll_timeout and poll_interval must be finite and
-    positive (refused before any call; the CLI exits 2), and no sleep runs past
-    the deadline;
+    positive (refused before any call; the CLI exits 2), and no poll sleep runs
+    past the deadline (a read's retry delays are not poll sleeps: a read being
+    retried at the deadline finishes its tries, and nothing is polled after it);
+  * a read answering 5xx or nothing is retried (4 tries, 2/5/10 s apart); one
+    that never answers exits 3 as "GitHub unavailable", unless cleanup failed
+    too (then exit 1); writes and the merge attempt are never retried;
   * the new branch ref is seen at its base before the marker is written on it
     (the write is never retried), and seen to name the marker commit before
     the compare, which names that commit; malformed listing entries never raise;
@@ -660,13 +664,13 @@ def wait_reads(api: FakeApi) -> int:
     return count
 
 
-def run_probe_clocked(api: FakeApi) -> tuple[sc.StrictCanary, int, SleepClock]:
+def run_probe_clocked(api: FakeApi, poll_timeout: float = 6.0) -> tuple[sc.StrictCanary, int, SleepClock]:
     clock = SleepClock()
     canary = sc.StrictCanary(
         api,
         REPO,
         run_id="test-run",
-        poll_timeout=6.0,
+        poll_timeout=poll_timeout,
         poll_interval=1.0,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
@@ -736,17 +740,18 @@ class CheckRunReadBack(unittest.TestCase):
         self.assertEqual((readback_gets(api, HEAD1), readback_gets(api, HEAD2)), (1, 1))
 
     def test_non_200_read_back_still_fails_at_once(self):
+        # A 4xx is an answer and fails at once; a 5xx is retried (ReadRetry).
         class FailingList(FakeApi):
             def call(self, method, path, body=None):
                 if method == "GET" and path.split("?")[0].endswith(f"/commits/{HEAD1}/check-runs"):
                     self.calls.append((method, path, body))
-                    return 502, {}
+                    return 422, {}
                 return super().call(method, path, body)
 
         api = FailingList()
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 502", canary.failure)
+        self.assertIn(f"GET commits/{HEAD1[:7]}/check-runs -> HTTP 422", canary.failure)
         self.assertEqual(len(api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")), 1)
         self.assertEqual(clock.sleeps, [])
 
@@ -830,8 +835,9 @@ class ReviewRound1(unittest.TestCase):
         import os
         from unittest import mock
 
-        # 127.0.0.1:9 refuses connections, so a probe that did start would end in
-        # a transport error (exit 1), never touch a real API, and never hang.
+        # 127.0.0.1:9 refuses connections, so a probe that did start would end,
+        # after its read retries, as GitHub unavailable (exit 3), never touch a
+        # real API, and never hang.
         for args in (["--timeout", "inf"], ["--timeout", "nan"], ["--timeout", "0"],
                      ["--poll-interval", "nan"], ["--poll-interval", "-1"]):
             with self.subTest(args=args):
@@ -883,12 +889,14 @@ class ReviewRound1(unittest.TestCase):
         self.assertTrue(canary.cleanup_failed)
 
     def test_f3_branch_ref_error_other_than_404_fails_at_once(self):
-        api = FakeApi(ref_lag=None, ref_lag_status=500)
+        api = FakeApi(ref_lag=None, ref_lag_status=422)
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
+        # 422, not a 5xx: a 5xx is retried (ReadRetry); any other non-200,
+        # non-404 answer still fails at once, with no wait.
         self.assertTrue(canary.failure.startswith(
-            "GET git/ref/heads/canary/strict-probe-test-run -> HTTP 500"), canary.failure)
-        self.assertEqual(clock.sleeps, [], "no retry in the probe, and cleanup's read stops at once on a 500")
+            "GET git/ref/heads/canary/strict-probe-test-run -> HTTP 422"), canary.failure)
+        self.assertEqual(clock.sleeps, [], "no retry on a 422, and cleanup's read stops at once on it")
         self.assertEqual(api.calls_matching("GET", "/compare/"), [])
 
     def test_f3_compare_names_the_marker_commit_not_the_branch(self):
@@ -970,13 +978,13 @@ class ReviewRound2(unittest.TestCase):
             def call(self, method, path, body=None):
                 if method == "GET" and "/git/ref/heads/" in path and self.ref_sha is not None:
                     self.calls.append((method, path, body))
-                    return 502, {}
+                    return 422, {}
                 return super().call(method, path, body)
 
         api = Broken()
         canary, code, clock = run_probe_clocked(api)
         self.assertEqual(code, 1)
-        self.assertIn("HTTP 502", canary.failure)
+        self.assertIn("HTTP 422", canary.failure)
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(api.calls_matching("POST", "/pulls"), [])
 
@@ -1968,6 +1976,1664 @@ class CannotProbeIsItsOwnVerdict(unittest.TestCase):
         run_probe(api)
         self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1,
                          "a blocked probe must not leave its throwaway branch behind")
+
+
+class FlakyReads(FakeApi):
+    """FakeApi whose GETs matching `needle` fail `failures` times first: with a
+    5xx status, or with TransportError when `failure` is "transport". None
+    means they never stop failing. With after_create, GETs before the branch
+    create (POST git/refs) pass untouched and are not counted: since #202 the
+    probe reads the branch ref once before writing anything (the name must be
+    free), and a test of the reads after the create must not hit that one."""
+
+    def __init__(self, needle: str, failures: int | None, failure="transport", *,
+                 after_create: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.needle = needle
+        self.failures = failures
+        self.failure = failure
+        self.after_create = after_create
+        self.flaky_gets = 0
+
+    def call(self, method, path, body=None):
+        created = any(c[0] == "POST" and c[1].endswith("/git/refs") for c in self.calls)
+        if method == "GET" and self.needle in path and (created or not self.after_create):
+            self.flaky_gets += 1
+            if self.failures is None or self.flaky_gets <= self.failures:
+                self.calls.append((method, path, body))
+                if self.failure == "transport":
+                    raise sc.TransportError(f"GET {path}: RemoteDisconnected: closed")
+                return self.failure, {"message": "Server Error"}
+        return super().call(method, path, body)
+
+
+class ReadRetry(unittest.TestCase):
+    """Run 48322412573 (2026-12-09, attempt 1) ended with exit 1 on one
+    `GET commits/<sha>/check-runs -> HTTP 500`: a GitHub blip read as a
+    protection failure. Every read is now retried on a 5xx or a transport
+    failure, READ_ATTEMPTS tries in all with READ_RETRY_DELAYS between them,
+    and a read that never succeeds exits 3 (cannot probe). Writes, and the
+    merge attempt above all, are never retried."""
+
+    READS = (
+        ("commits/main", "/commits/main"),
+        ("history", "/commits?sha=main"),
+        ("branch ref", "/git/ref/heads/"),
+        ("base commit", "/git/commits/"),  # since #202: read before the marker tree
+        ("compare", "/compare/"),
+        ("check-runs read-back", f"/commits/{HEAD1}/check-runs"),
+        ("pull request state", "/pulls/99"),
+    )
+
+    def test_each_read_survives_transient_failures(self):
+        for label, needle in self.READS:
+            for failure in ("transport", 500, 502, 503):
+                with self.subTest(read=label, failure=failure):
+                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure)
+                    # Retry delays are time spent waiting: a timeout above their
+                    # sum leaves the poll room to go on after the read succeeds.
+                    canary, code, clock = run_probe_clocked(
+                        api, poll_timeout=sum(sc.READ_RETRY_DELAYS) + 6.0)
+                    self.assertEqual(code, 0, canary.failure)
+                    self.assertGreaterEqual(api.flaky_gets, sc.READ_ATTEMPTS)
+                    self.assertEqual(
+                        [s for s in clock.sleeps if s in sc.READ_RETRY_DELAYS][:sc.READ_ATTEMPTS - 1],
+                        list(sc.READ_RETRY_DELAYS),
+                    )
+
+    def test_each_read_that_never_succeeds_exits_three(self):
+        for label, needle in self.READS:
+            for failure in ("transport", 500):
+                with self.subTest(read=label, failure=failure):
+                    api = FlakyReads(needle, None, failure)
+                    canary, code = run_probe(api)
+                    self.assertEqual(code, 3, canary.failure)
+                    self.assertTrue(canary.blocked)
+                    self.assertTrue(canary.unavailable)
+                    self.assertIn("GitHub unavailable", canary.failure)
+                    self.assertIn(f"all {sc.READ_ATTEMPTS} tries", canary.failure)
+                    self.assertEqual(api.flaky_gets, sc.READ_ATTEMPTS, "bounded: no more tries")
+                    self.assertEqual(api.calls_matching("PUT", "/merge"), [])
+
+    def test_the_run_48322412573_failure_now_exits_three(self):
+        # Exactly the observed case: the pre-merge read-back answering HTTP 500.
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", None, 500)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3)
+        self.assertIn("last: HTTP 500", canary.failure)
+        report = sc.render(canary)
+        self.assertIn("CANNOT PROBE (exit 3)", report)
+        self.assertIn("answers from GitHub", report)
+        self.assertNotIn("strict-canary: FAIL", report)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1, "cleanup still runs")
+
+    def test_a_single_500_on_the_read_back_passes(self):
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", 1, 500)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(clock.sleeps[0], sc.READ_RETRY_DELAYS[0])
+
+    def test_a_4xx_read_is_not_retried(self):
+        api = FlakyReads("/compare/", None, 404)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.flaky_gets, 1)
+        self.assertIn("HTTP 404", canary.failure)
+
+    def test_the_merge_attempt_is_never_retried(self):
+        for status in (500, 502, 503):
+            with self.subTest(status=status):
+                api = FakeApi(merge_status=status)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.blocked)
+                self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+                self.assertIn(f"HTTP {status}", canary.failure)
+                self.assertIn(str(sc.MERGE_REFUSED_STATUS), canary.failure)
+
+        class MergeLost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: timed out")
+                return super().call(method, path, body)
+
+        api = MergeLost()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, "a merge with no answer is not 'cannot probe'")
+        self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+
+    def test_an_accepted_merge_still_fails_after_a_retried_read(self):
+        api = FlakyReads("/pulls/99", 2, 502, merge_status=200)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+    def test_writes_are_not_retried(self):
+        api = FakeApi(check_runs_status=502)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 1)
+        self.assertEqual(len(api.calls_matching("POST", "/git/commits")), 1)
+        self.assertEqual(len(api.calls_matching("POST", "/git/refs")), 1)
+
+    def test_lost_create_lookup_retries_its_read(self):
+        api = FlakyReads("/pulls?", 2, 502, lose_response={"pulls": "transport"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        # Three tries of the lookup, then the open-PR listing the branch
+        # delete reads first (since #202).
+        self.assertEqual(api.flaky_gets, 4)
+        self.assertEqual(len(api.calls_matching("PATCH", "/pulls/99")), 1)
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_lost_create_lookup_that_never_answers_is_a_cleanup_failure(self):
+        api = FlakyReads("/pulls?", None, "transport", lose_response={"pulls": "transport"})
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.flaky_gets, sc.READ_ATTEMPTS)
+        self.assertTrue(canary.cleanup_failed)
+
+    def test_pending_work_lookup_failure_keeps_the_verdict(self):
+        # The positive control failed (refresh stays blocked); the diagnostic
+        # check-runs listing then fails too. That must stay a FAIL (exit 1),
+        # not turn into "GitHub unavailable".
+        class Diag(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/commits/{HEAD2}/check-runs":
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("GET check-runs: timed out")
+                return super().call(method, path, body)
+
+        api = Diag(refreshed_state="blocked")
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.blocked)
+        self.assertIn("check-runs lookup failed", canary.failure)
+        diagnostic = [c for c in api.calls if c[1] == f"/repos/{REPO}/commits/{HEAD2}/check-runs"]
+        self.assertEqual(len(diagnostic), sc.READ_ATTEMPTS)
+
+    def test_retry_schedule_is_pinned(self):
+        # The exact schedule, not one derived from the constants (GPT review of
+        # ca4c0df, F4): changing it is a decision, and the changelog states it.
+        self.assertEqual(sc.READ_ATTEMPTS, 4)
+        self.assertEqual(sc.READ_RETRY_DELAYS, (2.0, 5.0, 10.0))
+
+    def test_exhausted_read_sleeps_exactly_the_schedule(self):
+        api = FlakyReads("/commits/main", None, 503)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 3)
+        self.assertEqual(api.flaky_gets, 4)
+        self.assertEqual(clock.sleeps, [2.0, 5.0, 10.0])
+
+    def test_retries_crossing_the_deadline_start_no_further_poll(self):
+        # The read-back's first page fails three times (17 s of retry delay,
+        # past the 6 s poll_timeout), then answers without the run. The poll
+        # must end there: no poll sleep, no second listing.
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", 3, 502, check_runs_lag={HEAD1: None})
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        self.assertIn("no green", canary.failure)
+        self.assertEqual(clock.sleeps, [2.0, 5.0, 10.0])
+        self.assertEqual(api.check_runs_gets[HEAD1], 1, "one answered listing, then stop")
+
+    def test_retries_crossing_the_deadline_ask_for_no_later_page(self):
+        # Page 1 is full of other runs, so the probe's run would be on page 2;
+        # page 1's retries pass the deadline, so page 2 is never asked for.
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", 3, 502, listing_filler=sc.CHECK_RUN_PAGE_SIZE)
+        canary, code, clock = run_probe_clocked(api)
+        self.assertEqual(code, 1)
+        pages = [c[1] for c in api.calls_matching("GET", f"/commits/{HEAD1}/check-runs")]
+        self.assertFalse(any("page=2" in p for p in pages), pages)
+        self.assertEqual(clock.sleeps, [2.0, 5.0, 10.0])
+
+
+class AfterRefreshFlaky(FakeApi):
+    """GET pulls/99 fails `failures` times (None: forever) once `ok_before`
+    reads of it have succeeded since update-branch was called: 0 targets the
+    refreshed-head wait's first read, and with refresh_delay=0 (the head moves
+    at once) 1 targets the post-refresh mergeable_state wait."""
+
+    def __init__(self, ok_before: int, failures: int | None, failure=500, **kwargs):
+        super().__init__(**kwargs)
+        self.ok_before = ok_before
+        self.failures = failures
+        self.failure = failure
+        self.updated = False
+        self.ok_after_update = 0
+        self.failed = 0
+
+    def call(self, method, path, body=None):
+        if method == "PUT" and path.endswith("/update-branch"):
+            self.updated = True
+        if method == "GET" and path == f"/repos/{REPO}/pulls/99" and self.updated:
+            if self.ok_after_update == self.ok_before and (
+                    self.failures is None or self.failed < self.failures):
+                self.failed += 1
+                self.calls.append((method, path, body))
+                if self.failure == "transport":
+                    raise sc.TransportError("GET pulls/99: RemoteDisconnected")
+                return self.failure, {"message": "Server Error"}
+            self.ok_after_update += 1
+        return super().call(method, path, body)
+
+
+class ReviewRoundCa4c0df(unittest.TestCase):
+    """GPT review of #237 at ca4c0df."""
+
+    # F1: an outage must not hide a cleanup failure.
+    def test_f1_outage_plus_failed_cleanup_exits_one(self):
+        api = FlakyReads(f"/commits/{HEAD1}/check-runs", None, 500, delete_status=403)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.blocked and canary.cleanup_failed)
+        self.assertFalse(canary.cannot_probe)
+        self.assertIn("GitHub unavailable", canary.failure)
+        self.assertIn("cleanup failed", canary.failure)
+        report = sc.render(canary)
+        self.assertIn("strict-canary: FAIL", report)
+        self.assertNotIn("CANNOT PROBE", report)
+
+    def test_f1_config_block_plus_failed_cleanup_exits_one(self):
+        api = FakeApi(pulls_status=403, delete_status=500)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("cleanup failed", canary.failure)
+
+    # F2: a failed positive control is not replaced by exit 3.
+    def test_f2_positive_control_failure_needs_no_further_read(self):
+        api = FakeApi(refreshed_state="blocked")
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("after refresh", canary.failure)
+
+    def test_f2_outage_after_a_failed_positive_control_keeps_exit_one(self):
+        # Refreshed head stays blocked until the deadline; every read after
+        # that point (only the diagnostic listing now) answers 500.
+        class Late(FakeApi):
+            def call(self, method, path, body=None):
+                if (method == "GET" and self.refreshed and path.endswith(f"/commits/{HEAD2}/check-runs")):
+                    self.calls.append((method, path, body))
+                    return 500, {}
+                return super().call(method, path, body)
+
+        api = Late(refreshed_state="blocked")
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.blocked)
+        self.assertIn("check-runs lookup -> HTTP 500", canary.failure)
+
+    def test_f2_no_pull_request_read_after_the_wait_gives_up(self):
+        # GPT's scenario: the refreshed head stays blocked to the deadline, and
+        # every pull request read after the wait's last one answers 500. With
+        # run_probe's clock the wait makes 5 reads after update-branch (one by
+        # the refreshed-head wait, four by the state wait); a sixth read would
+        # exhaust its retries and turn this FAIL into exit 3.
+        api = AfterRefreshFlaky(5, None, 500, refreshed_state="blocked")
+        canary, code = run_probe(api)
+        self.assertEqual(api.ok_after_update, 5)
+        self.assertEqual(api.failed, 0, "no pull request read after the wait")
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.blocked)
+        self.assertIn("after refresh", canary.failure)
+
+    def test_f2_diagnostic_is_not_read_on_success(self):
+        api = FakeApi()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        bare = [c for c in api.calls if c[1] == f"/repos/{REPO}/commits/{HEAD2}/check-runs"]
+        self.assertEqual(bare, [])
+
+    def test_f2_mergeable_false_on_the_last_poll_fails(self):
+        api = FakeApi(mergeable=False)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("mergeable=False", canary.failure)
+
+    # F3: phase-specific faults at the later read sites.
+    def test_f3_refreshed_head_wait_retries_and_exhausts(self):
+        for failure in (502, "transport"):
+            with self.subTest(failure=failure):
+                api = AfterRefreshFlaky(0, 3, failure, refresh_delay=2)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                self.assertEqual(api.failed, 3)
+                api = AfterRefreshFlaky(0, None, failure, refresh_delay=2)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertEqual(api.failed, 4)
+                self.assertIn("GET pulls/99", canary.failure)
+                self.assertEqual(api.calls_matching("POST", "/check-runs")[1:], [],
+                                 "no post-refresh check: the refreshed head was never seen")
+
+    def test_f3_post_refresh_state_wait_retries_and_exhausts(self):
+        for failure in (502, "transport"):
+            with self.subTest(failure=failure):
+                api = AfterRefreshFlaky(1, 3, failure)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                self.assertEqual(api.failed, 3)
+                self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 2,
+                                 "the failures fell after the post-refresh check")
+                api = AfterRefreshFlaky(1, None, failure)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertEqual(api.failed, 4)
+                self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 2)
+
+    def test_f3_lost_branch_create_lookup_retries_its_read(self):
+        api = FlakyReads("/git/ref/heads/", 2, 502, lose_response={"refs": "transport"},
+                         after_create=True)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        # Three tries of the lookup, then the fresh read the branch delete
+        # needs (since #202).
+        self.assertEqual(api.flaky_gets, 4)
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_f3_lost_branch_create_lookup_that_never_answers(self):
+        for failure in (502, "transport"):
+            with self.subTest(failure=failure):
+                api = FlakyReads("/git/ref/heads/", None, failure, lose_response={"refs": "transport"},
+                                 after_create=True)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(api.flaky_gets, 4)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+
+class BreakTestA0e2a0b(unittest.TestCase):
+    """Break test of #237 at a0e2a0b: contract probes from a fresh reader."""
+
+    def test_h1_outage_during_a_state_wait_keeps_what_the_wait_saw(self):
+        # Strict mode off looks like a head that reports `clean`, never
+        # `behind`. An outage in the middle of that wait must not drop it.
+        class StrictOffThenOutage(FakeApi):
+            def __init__(self):
+                super().__init__(states=("clean",) * 3)
+                self.reads = 0
+
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                    self.reads += 1
+                    if self.reads > 3:
+                        self.calls.append((method, path, body))
+                        return 500, {}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(StrictOffThenOutage())
+        self.assertEqual(code, 3)
+        self.assertIn("seen before that: clean, clean, clean", canary.failure)
+        self.assertIn("report behind", canary.failure)
+
+    def test_h5_a_misconfiguration_is_not_told_to_wait_for_github(self):
+        # A name that does not resolve or a certificate the runner rejects
+        # fails every run the same way; "run again once GitHub answers" would
+        # send the operator to wait for nothing.
+        import socket
+        import ssl
+
+        for reason in (socket.gaierror(-2, "Name or service not known"),
+                       ssl.SSLCertVerificationError(1, "certificate verify failed")):
+            with self.subTest(reason=type(reason).__name__):
+                def opener(_request, timeout=None, _reason=reason):
+                    raise urllib.error.URLError(_reason)
+
+                sleeps = []
+                canary = sc.StrictCanary(sc.GitHub("tok", api_root="https://api.example.invalid",
+                                                   opener=opener),
+                                         REPO, run_id="test-run", sleep=sleeps.append)
+                code = canary.run()
+                self.assertEqual(code, 3)
+                self.assertEqual(sleeps, [2.0, 5.0, 10.0])
+                self.assertIn("check --api-root and the runner's network", canary.failure)
+                self.assertNotIn("once GitHub answers", canary.failure)
+
+    def test_h6_cleanup_message_claims_a_green_check_only_once_one_was_posted(self):
+        # The compare (after the branch is made, before any check) never
+        # answers; cleanup can still read the branch, and its delete fails.
+        api = FlakyReads("/compare/", None, 503, delete_status=503)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertEqual(api.calls_matching("POST", "/check-runs"), [])
+        self.assertNotIn("green check must not", canary.failure)
+        self.assertIn("no green check was placed yet", canary.failure)
+
+        api = FakeApi(merge_status=422, delete_status=503)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
+    def test_h3_a_merge_with_no_clear_answer_warns_it_may_have_merged(self):
+        # The server can apply the merge and lose the answer. Exit 1 as before,
+        # never retried, never "refused": the report says to look for the marker.
+        class AppliedThenLost(FakeApi):
+            def __init__(self, mode):
+                super().__init__()
+                self.mode = mode
+
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    if self.mode == "transport":
+                        raise sc.TransportError("PUT merge: TimeoutError: timed out")
+                    return self.mode, {"message": "Server Error"}
+                return super().call(method, path, body)
+
+        for mode in (500, 502, "transport"):
+            with self.subTest(mode=mode):
+                api = AppliedThenLost(mode)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.blocked)
+                self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1, "never retried")
+                self.assertTrue(canary.merge_unknown)
+                self.assertIn("may have been applied", canary.failure)
+                self.assertNotIn("refused with", canary.failure)
+                report = sc.render(canary)
+                self.assertIn(f"check main for {sc.MARKER_PATH}", report)
+                self.assertIn("strict-canary: FAIL", report)
+
+    def test_h3_a_definite_refusal_carries_no_merge_warning(self):
+        for status in (405, 422):
+            with self.subTest(status=status):
+                canary, _ = run_probe(FakeApi(merge_status=status))
+                self.assertFalse(canary.merge_unknown)
+                self.assertNotIn("may have been applied", sc.render(canary))
+
+    def test_gpt_p3_positive_control_uses_the_same_payload(self):
+        # GPT review of a0e2a0b, P3: the state poll that answers `clean` with
+        # mergeable=False decides. Any later read would see mergeable=True, or
+        # a 500 that would exhaust into exit 3; neither may happen.
+        class FlipsAfterVerdict(FakeApi):
+            def __init__(self):
+                super().__init__(mergeable=False)
+                self.decided = False
+                self.reads_after = 0
+
+            def call(self, method, path, body=None):
+                # Armed once the post-refresh check is posted: from then on,
+                # pull request reads are the mergeable_state wait's.
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99" and HEAD2 in self.check_run_heads:
+                    if self.decided:
+                        self.reads_after += 1
+                        self.calls.append((method, path, body))
+                        return 500, {}
+                    status, payload = super().call(method, path, body)
+                    if payload.get("mergeable_state") == "clean":
+                        self.decided = True
+                        self.mergeable = True  # what a separate read would see
+                    return status, payload
+                return super().call(method, path, body)
+
+        api = FlipsAfterVerdict()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertIn("mergeable=False", canary.failure)
+        self.assertEqual(api.reads_after, 0, "no pull request read after the deciding poll")
+
+
+class ReviewRound247cada(unittest.TestCase):
+    """GPT review of #237 at 247cada."""
+
+    def test_f1_malformed_state_then_outage_still_exits_three(self):
+        # A non-string mergeable_state followed by an exhausted read raised
+        # TypeError while the outage message was built, skipping the verdict.
+        for raw in (123, [1], {"x": 1}, True):
+            with self.subTest(raw=raw):
+                class Malformed(FakeApi):
+                    def __init__(self):
+                        super().__init__()
+                        self.reads = 0
+
+                    def call(self, method, path, body=None):
+                        if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                            self.reads += 1
+                            self.calls.append((method, path, body))
+                            if self.reads == 1:
+                                return 200, {"number": 99, "mergeable_state": raw, "head": {"sha": HEAD1}}
+                            return 503, {}
+                        return super().call(method, path, body)
+
+                canary, code = run_probe(Malformed())
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn(f"seen before that: {raw!r}", canary.failure)
+                self.assertIn("CANNOT PROBE", sc.render(canary))
+
+    def test_f1_malformed_state_to_the_deadline_is_a_verdict(self):
+        # An unhashable state used to raise TypeError in the `in accept`
+        # lookup (also on #202's head); it now reads as a state that never
+        # became `behind`.
+        class Unhashable(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99":
+                    self.calls.append((method, path, body))
+                    return 200, {"number": 99, "mergeable_state": [1], "head": {"sha": HEAD1}}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(Unhashable())
+        self.assertEqual(code, 1)
+        self.assertIn("never reported 'behind' (last state '[1]')", canary.failure)
+
+    def test_f2_lost_check_run_answer_still_counts_as_a_placed_check(self):
+        # The server creates the check and the answer is lost: the flag must
+        # already be set, so a failed cleanup warns about a green check.
+        for mode in ("transport", 503):
+            with self.subTest(mode=mode):
+                class CreatedThenLost(FakeApi):
+                    def call(self, method, path, body=None):
+                        if method == "POST" and path == f"/repos/{REPO}/check-runs":
+                            super().call(method, path, body)  # the run is created
+                            if mode == "transport":
+                                raise sc.TransportError("POST check-runs: timed out")
+                            return 503, {"message": "Service Unavailable"}
+                        return super().call(method, path, body)
+
+                api = CreatedThenLost(delete_status=503)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(api.calls_matching("POST", "/check-runs")), 1)
+                self.assertEqual(len(api.created_runs), 1)
+                self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
+
+class BreakTestDa022c2(unittest.TestCase):
+    """Break test of #237 at da022c2: contract probes from a fresh reader."""
+
+    def test_h1_a_deeply_nested_body_decodes_as_empty(self):
+        self.assertEqual(sc._decode(b"[" * 100000), {})
+
+    def test_h1_a_merge_2xx_with_a_deeply_nested_body_is_still_a_regression(self):
+        class DeepMergeBody(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    return 200, sc._decode(b"[" * 100000)
+                return super().call(method, path, body)
+
+        canary, code = run_probe(DeepMergeBody())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+    def test_h3_a_non_string_sha_fails_the_probe_with_a_verdict(self):
+        class TipNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path == f"/repos/{REPO}/commits/main":
+                    self.calls.append((method, path, body))
+                    return 200, {"sha": 12345}
+                return super().call(method, path, body)
+
+        class MarkerShaNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/git/commits"):
+                    super().call(method, path, body)
+                    return 201, {"sha": {"a": 1}}
+                return super().call(method, path, body)
+
+        class BaseShaNotText(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "GET" and path.startswith(f"/repos/{REPO}/commits?sha=main"):
+                    self.calls.append((method, path, body))
+                    return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": ["b"]}]
+                return super().call(method, path, body)
+
+        for api, text in ((TipNotText(), "commits/main returned no commit id"),
+                          (MarkerShaNotText(), "marker commit carried no commit id"),
+                          (BaseShaNotText(), "history entry carried no commit id")):
+            with self.subTest(api=type(api).__name__):
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIn(text, canary.failure)
+                self.assertIn("strict-canary: FAIL", sc.render(canary))
+
+    def test_h3_a_non_string_refreshed_head_after_the_refusal_is_a_verdict(self):
+        # After the 405 the refreshed-head wait reads head.sha; a non-string
+        # one used to raise TypeError on [:7], losing the verdict.
+        class RefreshedHeadNotText(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "GET" and path == f"/repos/{REPO}/pulls/99" and self.refreshed:
+                    payload = dict(payload)
+                    payload["head"] = {"sha": 7}
+                return status, payload
+
+        canary, code = run_probe(RefreshedHeadNotText())
+        self.assertEqual(code, 1)
+        self.assertIn("merge-refused", " ".join(canary.steps))
+        self.assertIn("the head is not a commit id", canary.failure)
+
+    def test_h2_h5_a_bad_target_exits_two_before_any_call(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        cases = (
+            (["--repo", REPO, "--api-root", "api.github.com"], "--api-root"),
+            (["--repo", REPO, "--api-root", "ftp://example.invalid"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://api.github.com/a b"], "--api-root"),
+            # GPT review of 3711471, F1 and F2:
+            (["--repo", REPO, "--api-root", "https://[broken"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:bad/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:65536/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3?x=1"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3?"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3#fragment"], "--api-root"),
+            # GPT review of c021136:
+            (["--repo", REPO, "--api-root", "https://example.invalid/café"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://user:pw@example.invalid/api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host:0/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://ho%73t/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://bücher.example/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://-bad-.example/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://[::g]/x"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/a b"], "--api-root"),
+            # GPT review of afc87aa: legacy numeric IPv4 forms, dot and empty
+            # path segments, a trailing-dot host, an over-long host name.
+            (["--repo", REPO, "--api-root", "https://1.2.3/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://012.1.1.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://123/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://999.1.1.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://0x7f.1/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://0x7f000001/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://api.github.com./"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://" + ".".join(["a" * 63] * 4) + "/"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/../v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/%2E%2e/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/./api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host//api/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "https://host/api/v3//"], "--api-root"),
+            # GPT review of ef14203: an escaped separator makes a new segment
+            # once a server decodes the path.
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%2f.."], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%2F..%2Fv3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/prefix%5c.."], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/%252e%252e/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/api%00/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/api%0a/v3"], "--api-root"),
+            (["--repo", REPO, "--api-root", "http://127.0.0.1:9/caf%C3/v3"], "--api-root"),
+            (["--repo", "owner/my repo", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner/name/extra", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "owner/..", "--api-root", "http://127.0.0.1:9"], "--repo"),
+            (["--repo", "o\nx/r", "--api-root", "http://127.0.0.1:9"], "--repo"),
+        )
+        for args, flag in cases:
+            with self.subTest(args=args):
+                err = io.StringIO()
+                opened = []
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                        mock.patch.object(sc, "_open", side_effect=opened.append), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = sc.main(["--run-id", "1", *args])
+                self.assertEqual(code, 2)
+                self.assertIn(flag, err.getvalue())
+                self.assertEqual(opened, [], "nothing is called")
+
+    def test_h2_h5_good_targets_pass(self):
+        for repo, root in (("StepenkoAnatoli/Holdshort", "https://api.github.com"),
+                           ("o-1/r.name_x-y", "http://127.0.0.1:9"),
+                           ("o/r", "https://ghe.example.com/api/v3"),
+                           ("o/r", "https://ghe.example.com:8443/api/v3/"),
+                           ("o/r", "http://[::1]:9"),
+                           # GPT review of 3711471, F3: an Enterprise Managed User owner.
+                           ("alice_contoso/project", "https://api.github.com"),
+                           ("o/r", "https://xn--bcher-kva.example/api/v3"),
+                           ("o/r", "https://10.0.0.1:65535/caf%C3%A9/"),
+                           ("o/r", "http://[2001:db8::1]/api/v3"),
+                           # GPT review of afc87aa: schemes are case-insensitive.
+                           ("o/r", "HTTPS://api.github.com"),
+                           ("o/r", "Http://127.0.0.1:9/"),
+                           ("o/r", "https://192.168.0.10/api/v3"),
+                           ("o/r", "https://1password.example/api/v3"),
+                           ("o/r", "https://host.example/a.b/..c/v3"),
+                           ("o/r", "https://host.example/caf%C3%A9/%7Eteam/v3"),
+                           ("o/r", "https://" + ".".join(["a" * 63] * 3 + ["a" * 61]))):
+            with self.subTest(repo=repo, root=root):
+                self.assertIsNone(sc.target_error(repo, root))
+
+    def test_h4_a_definitely_refused_check_is_not_reported_as_left_behind(self):
+        for status in (403, 422):
+            with self.subTest(status=status):
+                canary, code = run_probe(FakeApi(check_runs_status=status, delete_status=500))
+                self.assertEqual(code, 1)
+                self.assertIn("cleanup failed", canary.failure)
+                self.assertNotIn("green check must not", canary.failure)
+                self.assertIn("no green check was placed yet", canary.failure)
+
+    def test_h4_a_refused_post_refresh_check_keeps_the_pre_merge_one(self):
+        # The pre-merge check is on a head; refusing the second POST must not
+        # make cleanup say no green check was placed.
+        class SecondCheckRefused(FakeApi):
+            def call(self, method, path, body=None):
+                if (method == "POST" and path == f"/repos/{REPO}/check-runs"
+                        and (body or {}).get("head_sha") == HEAD2):
+                    self.calls.append((method, path, body))
+                    return 422, {"message": "Unprocessable"}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(SecondCheckRefused(delete_status=500))
+        self.assertEqual(code, 1)
+        self.assertIn("a stale head with a green check must not be left behind", canary.failure)
+
+    def test_target_error_never_raises_and_does_not_echo_credentials(self):
+        class Hostile:
+            def __repr__(self):
+                raise RuntimeError("repr")
+
+        for repo, root in ((Hostile(), "https://h"), ("o/r", Hostile()),
+                           (10 ** 5000, "https://h"), ("o/r", None)):
+            with self.subTest(repo=type(repo).__name__, root=type(root).__name__):
+                self.assertIsInstance(sc.target_error(repo, root), str)
+
+    def test_a_rejected_value_is_never_echoed(self):
+        # GPT review of afc87aa, F2 and F4: a mistyped argument can hold a
+        # token, and a str subclass's repr can raise.
+        import contextlib
+        import os
+        from unittest import mock
+
+        class BadString(str):
+            def __repr__(self):
+                raise RuntimeError("repr")
+
+        for repo, root in (("o/r", "https://user:TEST_SECRET@example.invalid"),
+                           ("o/r", "https://example.invalid/api/v3?access_token=TEST_SECRET"),
+                           ("o/r", "https://example.invalid/api/v3#TEST_SECRET"),
+                           ("o/r", "TEST_SECRET"),
+                           ("ghp_TEST_SECRET", "https://api.github.com"),
+                           ("o/r TEST_SECRET", "https://api.github.com"),
+                           (BadString("TEST_SECRET"), "https://api.github.com"),
+                           ("o/r", BadString("TEST_SECRET"))):
+            with self.subTest(repo=str.__str__(repo), root=str.__str__(root)):
+                message = sc.target_error(repo, root)
+                self.assertIsInstance(message, str)
+                self.assertNotIn("TEST_SECRET", message)
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                        mock.patch.object(sc, "_open", side_effect=AssertionError), \
+                        contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = sc.main(["--run-id", "1", "--repo", str.__str__(repo), "--api-root", str.__str__(root)])
+                self.assertEqual(code, 2)
+                self.assertNotIn("TEST_SECRET", err.getvalue())
+
+    def test_every_accepted_root_builds_a_request(self):
+        # The contract the allowlist exists for: a root it accepts never makes
+        # urllib or http.client raise while the request is being built.
+        import http.client
+
+        for root in ("https://api.github.com", "https://ghe.example.com:8443/api/v3/",
+                     "http://[::1]:9", "https://xn--bcher-kva.example/api/v3",
+                     "https://10.0.0.1:65535/caf%C3%A9/", "HTTPS://api.github.com"):
+            with self.subTest(root=root):
+                self.assertIsNone(sc.target_error(REPO, root))
+                request = urllib.request.Request(root.rstrip("/") + "/repos/o/r/commits/main")
+                conn = http.client.HTTPConnection(request.host)
+                conn.putrequest("GET", request.selector)
+
+
+class BreakTest0c0dccb(unittest.TestCase):
+    """Break test of 0c0dccb: contract probes from a fresh reader. Each is red
+    on 0c0dccb."""
+
+    def _main(self, argv, env=None):
+        import contextlib
+        import os
+        from unittest import mock
+
+        opened, err = [], io.StringIO()
+        values = {"GH_TOKEN": "dummy", "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", **(env or {})}
+        with mock.patch.dict(os.environ, values), \
+                mock.patch.object(sc, "_open", side_effect=lambda req, *a, **k: opened.append(req)), \
+                mock.patch.object(sc.time, "sleep", side_effect=AssertionError("no wait before exit 2")), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = sc.main(argv)
+        return code, opened, err.getvalue()
+
+    def test_h1_a_unicode_case_fold_of_the_scheme_is_exit_two(self):
+        # 'ſ' (U+017F) folds to 's' under re.IGNORECASE: httpſ:// matched the
+        # scheme, urllib then refused it as an unknown url type, and that was
+        # retried for 17 s and reported as GitHub unavailable (exit 3).
+        for root in ("httpſ://api.github.com", "HTTPſ://api.github.com"):
+            with self.subTest(root=root):
+                self.assertIsNotNone(sc.target_error(REPO, root))
+                code, opened, _err = self._main(["--run-id", "1", "--api-root", root])
+                self.assertEqual((code, opened), (2, []))
+
+    def test_h2_h3_h4_a_bad_run_id_is_exit_two_before_any_call(self):
+        # A non-ASCII id raised UnicodeEncodeError after the branch was made;
+        # '#' and '%2F' made reads and the cleanup DELETE name another branch;
+        # an empty id skipped the GITHUB_RUN_ATTEMPT check and raised.
+        for run_id in ("é", "1#x", "1%2Fx", "", "-x", ".x", "a..b", "x.lock", "a b", "test.",
+                       "a/b", "a" * 65, "SECRET\n"):
+            with self.subTest(run_id=run_id):
+                code, opened, err = self._main([f"--run-id={run_id}"], {"GITHUB_RUN_ATTEMPT": "x"})
+                self.assertEqual((code, opened), (2, []))
+                self.assertIn("--run-id", err)
+                if run_id:
+                    self.assertNotIn(run_id.strip(), err.replace("--run-id", ""))
+
+    def test_good_run_ids_pass_including_both_default_forms(self):
+        for run_id in ("1", "test-run", "5-1", "abc_1.2", "a" * 64,
+                       sc.default_run_id({}), sc.default_run_id({"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"})):
+            with self.subTest(run_id=run_id):
+                self.assertIsNone(sc.run_id_error(run_id))
+
+    def test_h7_a_malformed_head_sha_fails_the_probe_without_entering_a_path(self):
+        # A non-hex head sha after the refresh went into request paths, where
+        # a space is a transport error: retried, then exit 3.
+        for bad in ("ab cd", "é" * 40, "g" * 40, "3" * 39):
+            with self.subTest(sha=bad):
+                self.assertFalse(sc.is_commit_id(bad))
+
+                class BadHead(FakeApi):
+                    def call(self, method, path, body=None):
+                        if " " in path or not path.isascii():
+                            raise sc.TransportError("InvalidURL: bad path")
+                        status, payload = super().call(method, path, body)
+                        if self.refreshed and path.endswith("/pulls/99"):
+                            payload = {**payload, "head": {"sha": bad}}
+                        return status, payload
+
+                api = BadHead()
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertFalse(any(bad in call[1] for call in api.calls))
+        self.assertTrue(sc.is_commit_id("a" * 64))
+
+
+class ReviewRoundF1cf6b2(unittest.TestCase):
+    """GPT review of f1cf6b2. Each test is red on f1cf6b2."""
+
+    def test_f1_a_run_id_ending_in_a_dot_is_refused(self):
+        # git check-ref-format refuses canary/strict-probe-test.
+        for run_id in ("test.", "a.", "1-2."):
+            with self.subTest(run_id=run_id):
+                self.assertIsNotNone(sc.run_id_error(run_id))
+        self.assertIsNone(sc.run_id_error("a.b"))
+
+    def test_f2_a_bad_pr_number_is_reconciled_not_put_in_a_path(self):
+        # A 2xx create answer whose number is not a positive int: before, a
+        # truthy "é" went into the merge and close paths (UnicodeEncodeError,
+        # no verdict); now the PR is found by head, base and title in
+        # cleanup, closed by its real number, and the branch is deleted.
+        for bad in ("é", "99", "1/../2", True, 0, -1, 1.5, None, [99]):
+            with self.subTest(number=bad):
+                class BadNumber(FakeApi):
+                    def call(self, method, path, body=None):
+                        if not path.isascii() or " " in path:
+                            raise UnicodeEncodeError("ascii", path, 0, 1, "not ASCII")
+                        status, payload = super().call(method, path, body)
+                        if method == "POST" and path.endswith("/pulls"):
+                            payload = {**payload, "number": bad}
+                        return status, payload
+
+                api = BadNumber()
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIn("carried no number", canary.failure)
+                paths = [call[1] for call in api.calls]
+                self.assertTrue(any(p.endswith("/pulls/99") for p in paths if "pulls/" in p),
+                                "the real PR is closed by the number the lookup found")
+                self.assertFalse(any(p.rsplit("/", 1)[-1] == str(bad) for p in paths if "/pulls/" in p
+                                     and str(bad) != "99"))
+                self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+                self.assertFalse(canary.cleanup_failed)
+
+    def test_f2_the_cleanup_lookup_never_takes_a_bad_number(self):
+        # GPT review of fbe794d, F1: the lookup's own number check, through
+        # reconciliation. The create answer is lost, and the one matching pull
+        # request in the listing has a number that is not a positive int: it is
+        # not taken and no PATCH is sent. Since #202 (merged at c7f3951) that is
+        # an unresolved cleanup, so the branch is left in place as well.
+        for bad in (True, "99", 0, -1, 1.5, None, "é"):
+            with self.subTest(number=bad):
+                class BadListing(FakeApi):
+                    def call(self, method, path, body=None):
+                        if not path.isascii():
+                            raise UnicodeEncodeError("ascii", path, 0, 1, "not ASCII")
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and "/pulls?" in path and isinstance(payload, list):
+                            payload = [{**pull, "number": bad} for pull in payload]
+                        return status, payload
+
+                api = BadListing(lose_response={"pulls": "transport"})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertIsNone(canary.pr)
+                self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+                self.assertTrue(canary.cleanup_failed)
+                self.assertIn("no usable number", canary.failure)
+
+    def test_f2_an_unusable_cleanup_listing_is_a_cleanup_failure(self):
+        # GPT review of fbe794d, F2: a 200 that is not a list did not show
+        # whether the pull request exists, so it is not reported as absent
+        # (and, since #202, the branch is left in place).
+        for listing in ({}, None, "x"):
+            with self.subTest(listing=listing):
+                class OddListing(FakeApi):
+                    def call(self, method, path, body=None):
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and "/pulls?" in path:
+                            return 200, listing
+                        return status, payload
+
+                api = OddListing(lose_response={"pulls": "transport"})
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertIn("malformed", canary.failure)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_f2_a_lookup_number_that_is_a_bool_is_not_taken(self):
+        self.assertFalse(sc.positive_int(True))
+        self.assertFalse(sc.positive_int("1"))
+        self.assertTrue(sc.positive_int(1))
+
+
+def _isolate_from_ambient_proxies(test: unittest.TestCase) -> None:
+    """For a test that drives the default opener (sc._open, proxies from the
+    environment) against a loopback server: bypass every proxy, and set an
+    unreachable one, so an ambient proxy can neither carry the request nor go
+    unnoticed if the bypass ever stopped working."""
+    import os
+    from unittest import mock
+
+    patcher = mock.patch.dict(os.environ, {
+        "http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
+        "no_proxy": "*", "NO_PROXY": "*",
+    })
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+class BreakTest740fef3(unittest.TestCase):
+    """Break test of 740fef3: contract probes from a fresh reader. Each is red
+    on 740fef3."""
+
+    def test_h1_a_token_that_cannot_be_a_header_is_exit_two_and_not_shown(self):
+        import contextlib
+        import os
+        from unittest import mock
+
+        for token in ("FAKETOKEN123\n", "FAKETOKEN123\r\n", "FAKE…TOKEN123", "FAKE TOKEN123", " FAKETOKEN123",
+                      "FAKE\udce2\udc80\udca6TOKEN123"):  # "…" as an ASCII locale delivers it
+            with self.subTest(token=token):
+                opened, out = [], io.StringIO()
+                # A plain mapping in place of os.environ: under an ASCII locale
+                # with UTF-8 mode off, os.environ cannot hold "…" (it would
+                # arrive from the system as surrogate escapes), and setting it
+                # raised before the tool ran.
+                with mock.patch.object(os, "environ", {**os.environ, "GH_TOKEN": token, "GITHUB_RUN_ID": "5"}), \
+                        mock.patch.object(sc, "_open", side_effect=lambda req, *a, **k: opened.append(req)), \
+                        contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+                    code = sc.main(["--run-id", "1", "--api-root", "http://127.0.0.1:9"])
+                self.assertEqual((code, opened), (2, []))
+                self.assertNotIn("TOKEN123", out.getvalue())
+
+    def test_h2_a_redirected_write_is_its_own_status_and_a_read_still_follows(self):
+        # urllib re-sent a POST that got a 301 as a GET, and the GET's 200 was
+        # taken as the create's. Real urllib against a loopback server.
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                seen.append((self.command, self.path))
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                if not self.path.startswith("/moved"):
+                    self.send_response(301)
+                    self.send_header("Location", "/moved" + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"[]"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _answer
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        _isolate_from_ambient_proxies(self)
+        api = sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}")
+        for method in ("POST", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                seen.clear()
+                status, _payload = api.call(method, "/repos/o/r/git/refs", {"x": 1} if method != "DELETE" else None)
+                self.assertEqual(status, 301)
+                self.assertEqual(seen, [(method, "/repos/o/r/git/refs")], "the write is not re-sent")
+        seen.clear()
+        self.assertEqual(api.call("GET", "/repos/o/r/pulls"), (200, []))
+        self.assertEqual(seen, [("GET", "/repos/o/r/pulls"), ("GET", "/moved/repos/o/r/pulls")])
+
+    def test_h3_a_created_but_unnumbered_pr_not_found_is_a_cleanup_failure(self):
+        class Unnumbered(FakeApi):
+            def call(self, method, path, body=None):
+                status, payload = super().call(method, path, body)
+                if method == "POST" and path.endswith("/pulls"):
+                    payload = {**payload, "number": "99"}
+                if method == "GET" and "/pulls?" in path:
+                    payload = []
+                return status, payload
+
+        api = Unnumbered()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("created (2xx) but no open or closed pull request", canary.failure)
+        # Since #202 an unresolved cleanup leaves the branch in place.
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        # A lost create that finds nothing is still not a failure.
+        canary, code = run_probe(FakeApi(lose_response={"pulls": "before"}))
+        self.assertFalse(canary.cleanup_failed)
+
+
+class ReviewRound2f2b813(unittest.TestCase):
+    """GPT review of 2f2b813. Each test is red on 2f2b813."""
+
+    def _redirect_server(self, location: str, code: int):
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self):
+                seen.append((self.command, self.path))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(code)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _answer
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        _isolate_from_ambient_proxies(self)
+        return sc.GitHub("dummy", api_root=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def test_f2_a_write_redirect_to_a_malformed_location_is_its_own_status(self):
+        # urllib parsed the Location before asking whether to follow, and a
+        # malformed one raised ValueError out of cleanup: no verdict, no DELETE.
+        for code in (301, 302, 303, 307, 308):
+            api, seen = self._redirect_server("http://[broken/x", code)
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(code=code, method=method):
+                    seen.clear()
+                    status, _payload = api.call(method, "/repos/o/r/pulls/1", {"x": 1} if method != "DELETE" else None)
+                    self.assertEqual(status, code)
+                    self.assertEqual(len(seen), 1)
+
+    def test_f2_a_read_redirect_to_a_malformed_location_is_a_transport_error(self):
+        api, _seen = self._redirect_server("http://[broken/x", 301)
+        with self.assertRaises(sc.TransportError):
+            api.call("GET", "/repos/o/r/pulls")
+
+    def test_f1_a_body_lost_after_a_2xx_keeps_the_status(self):
+        import http.client
+
+        class Cut(io.BytesIO):
+            status = 201
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"{", 10)
+
+        api = sc.GitHub("dummy", opener=lambda request, timeout=None: Cut())
+        with self.assertRaises(sc.TransportError) as caught:
+            api.call("POST", "/repos/o/r/pulls", {"x": 1})
+        self.assertEqual(caught.exception.status, 201)
+
+    def _created_then_cut(self, open_listing, closed_listing):
+        class CreatedThenCut(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("POST pulls: HTTP 201, then IncompleteRead", status=201)
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    listing = closed_listing if "state=closed" in path else open_listing
+                    ref = path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]
+                    # Since #202 this run's pull request is matched by its head
+                    # commit as well: the marker commit the fake created.
+                    return 200, [dict(pull, title=self.pr_title, head={"ref": ref, "sha": HEAD1})
+                                 for pull in listing] if listing else []
+                return super().call(method, path, body)
+
+        api = CreatedThenCut()
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    def test_f1_a_2xx_create_whose_body_was_lost_and_not_found_is_a_cleanup_failure(self):
+        api, canary, code = self._created_then_cut([], [])
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertIn("created (2xx) but no open or closed pull request", canary.failure)
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_r14_f1_contradictory_closed_evidence_stays_a_cleanup_failure(self):
+        # GPT review of bbcac96, F1: two open matches are ambiguous, and a
+        # "closed" listing entry that says it is open is not proof of closing.
+        two_open = [{"number": 98, "state": "open", "base": {"ref": "main"}},
+                    {"number": 97, "state": "open", "base": {"ref": "main"}}]
+        closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
+        says_open = [{"number": 99, "state": "open", "base": {"ref": "main"}}]
+        no_state = [{"number": 99, "base": {"ref": "main"}}]
+        mixed = closed + says_open  # GPT review of 9e01930: one closed, one open, same PR
+        # GPT review of a17c7ee: an incomplete entry (no base) for the same
+        # number, open, in either listing.
+        open_no_base = [{"number": 99, "state": "open"}]
+        for open_listing, closed_listing in ((two_open, closed), ([], says_open), ([], no_state), ([], mixed),
+                                             (open_no_base, closed), ([], closed + open_no_base)):
+            with self.subTest(open=len(open_listing), closed=[pull.get("state") for pull in closed_listing]):
+                api, canary, code = self._created_then_cut(open_listing, closed_listing)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed, canary.cleanup)
+                self.assertNotIn("already closed", " ".join(canary.cleanup))
+                # Since #202 an unresolved cleanup leaves the branch in place.
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_r14_f2_a_merge_accepted_before_its_body_was_lost_is_a_regression(self):
+        # GPT review of bbcac96, F2: a 2xx status line on the merge, then the
+        # body lost, is a known acceptance, never "inconclusive". Not retried.
+        class AcceptedThenCut(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: HTTP 200, then IncompleteRead", status=200)
+                return super().call(method, path, body)
+
+        api = AcceptedThenCut()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertFalse(canary.merge_unknown)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertEqual(len(api.calls_matching("PUT", "/merge")), 1)
+        # A status that is not 2xx before the loss stays inconclusive.
+        class RefusedThenCut(AcceptedThenCut):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("PUT merge: HTTP 502, then IncompleteRead", status=502)
+                return super().call(method, path, body)
+
+        canary, code = run_probe(RefusedThenCut())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merge_unknown)
+        self.assertFalse(canary.merged)
+
+    def test_f3_a_created_pr_found_closed_is_not_a_cleanup_failure(self):
+        closed = [{"number": 99, "state": "closed", "base": {"ref": "main"}}]
+        api, canary, code = self._created_then_cut([], closed)
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.cleanup_failed, canary.cleanup)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/"))
+
+
+class BreakTestE54771b(unittest.TestCase):
+    """Break test of e54771b. Each test is red on e54771b."""
+
+    def test_f1_a_merged_pr_in_the_closed_listing_is_a_regression_not_already_closed(self):
+        # GitHub's state=closed listing holds merged pull requests too, with
+        # "state": "closed" and merged_at set. After a 2xx create whose body
+        # was lost, such an entry was logged as "already closed": no alarm.
+        merged = [{"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
+                   "base": {"ref": "main"}}]
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], merged)
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertNotIn("already closed", " ".join(canary.cleanup))
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+        # Control: the same entry without merged_at is still "already closed".
+        closed = [{"number": 99, "state": "closed", "merged_at": None, "base": {"ref": "main"}}]
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], closed)
+        self.assertFalse(canary.merged)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
+    def test_f2_the_report_prints_on_an_ascii_console_and_keeps_the_exit_code(self):
+        # LC_ALL=C with PYTHONUTF8=0 gives an ASCII stdout; the report's em
+        # dash raised UnicodeEncodeError out of print(): exit 1 and a
+        # traceback in place of the run's own code and report.
+        import contextlib
+        import os
+        from unittest import mock
+
+        class NameTaken(FakeApi):
+            # The branch name is already taken: CANNOT PROBE (exit 3) at once.
+            def call(self, method, path, body=None):
+                if method == "GET" and "/git/ref/heads/" in path:
+                    self.calls.append((method, path, body))
+                    return 200, {"object": {"sha": "f" * 40}}
+                return super().call(method, path, body)
+
+        for api, expected in ((FakeApi(), 0), (NameTaken(), 3)):
+            with self.subTest(expected=expected):
+                raw = io.BytesIO()
+                out = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+                with mock.patch.dict(os.environ, {"GH_TOKEN": "tok"}), \
+                        mock.patch.object(sc, "GitHub", lambda *a, **k: api), \
+                        contextlib.redirect_stdout(out):
+                    code = sc.main(["--repo", REPO, "--run-id", "test-run",
+                                    "--timeout", "60", "--poll-interval", "0.01"])
+                out.flush()
+                self.assertEqual(code, expected)
+                text = raw.getvalue().decode("ascii")
+                self.assertIn("strict-canary: ", text)
+                self.assertIn("\\u2014", text)
+
+
+class BreakTest8c00d58(unittest.TestCase):
+    """Break test of 8c00d58. The G1 and G2 tests are red on 8c00d58; the G1
+    control is not."""
+
+    MERGED = {"number": 99, "state": "closed", "merged_at": "2026-12-16T00:00:00Z",
+              "base": {"ref": "main"}}
+
+    def _lost_without_status(self, closed_listing):
+        class LostWithoutStatus(FakeApi):
+            # The create gets no answer at all (no status), yet the pull
+            # request exists; it is not in the open listing.
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    raise sc.TransportError("POST pulls: TimeoutError: timed out")
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path:
+                        return 200, []
+                    ref = path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]
+                    return 200, [dict(pull, title=self.pr_title, head={"ref": ref, "sha": HEAD1})
+                                 for pull in closed_listing]
+                return super().call(method, path, body)
+
+        api = LostWithoutStatus()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
+    def test_g1_a_merge_this_run_never_sent_is_not_reported_as_an_accepted_stale_merge(self):
+        # On F1's path the run made no merge request: someone else merged its
+        # pull request. The report said "a stale merge was accepted" as fact.
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], [self.MERGED])
+        self.assertTrue(canary.merged)
+        self.assertEqual(api.calls_matching("PUT", "/merge"), [])
+        report = sc.render(canary)
+        self.assertNotIn("a stale merge was accepted", report)
+        self.assertIn("was merged, though this run sent no merge", report)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", report)
+
+    def test_g1_control_a_merge_this_run_sent_still_reads_as_accepted(self):
+        class Accepts(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "PUT" and path.endswith("/merge"):
+                    self.calls.append((method, path, body))
+                    return 200, {"merged": True, "sha": "c" * 40}
+                return super().call(method, path, body)
+
+        canary, code = run_probe(Accepts())
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("a stale merge was accepted", sc.render(canary))
+
+    def test_g2_a_create_with_no_answer_whose_pr_was_merged_is_a_regression(self):
+        # F1's merged check ran only after a 2xx create with a lost body. With
+        # no answer at all the closed listing was never read: merged=False,
+        # no alarm, no revert instruction.
+        api, canary, code = self._lost_without_status([self.MERGED])
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+        self.assertTrue(api.calls_matching("GET", "state=closed"))
+
+    def test_g2_controls_closed_is_already_closed_and_none_is_absence_not_proven(self):
+        closed = dict(self.MERGED, merged_at=None)
+        api, canary, code = self._lost_without_status([closed])
+        self.assertFalse(canary.merged)
+        self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+        api, canary, code = self._lost_without_status([])
+        self.assertFalse(canary.merged)
+        self.assertTrue(any("absence not proven" in entry for entry in canary.cleanup))
+
+
+
+class BreakTest2109f16(unittest.TestCase):
+    """Break test of 2109f16. Each test is red on 2109f16."""
+
+    MERGED = BreakTest8c00d58.MERGED
+    SECOND = {"number": 100, "state": "closed", "merged_at": None, "base": {"ref": "main"}}
+
+    def test_j1_a_merged_entry_in_an_unsettled_closed_listing_still_raises_the_alarm(self):
+        # The create got no answer; the closed listing holds a merged entry of
+        # this run that _closed_pr_found rejected before looking at merged_at
+        # (a second match, or no usable number): "absence not proven", the
+        # branch deleted, merged=False and no revert instruction.
+        for listing in ([self.MERGED, self.SECOND], [dict(self.MERGED, number=None)]):
+            with self.subTest(listing=listing):
+                api, canary, code = BreakTest8c00d58._lost_without_status(self, listing)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.merged)
+                self.assertIn("PROTECTION REGRESSED", canary.failure)
+                self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+                self.assertFalse(any("absence not proven" in entry for entry in canary.cleanup))
+        # The same after a 2xx create whose body was lost.
+        api, canary, code = ReviewRound2f2b813._created_then_cut(self, [], [self.MERGED, self.SECOND])
+        self.assertTrue(canary.merged)
+        self.assertIn("PROTECTION REGRESSED", canary.failure)
+
+    def test_j1_an_unsettled_closed_listing_after_no_answer_is_unresolved_not_absent(self):
+        # Two closed matches of this run, neither merged: found, not settled.
+        # The branch stays, and cleanup is a failure, as after a 2xx create.
+        api, canary, code = BreakTest8c00d58._lost_without_status(
+            self, [dict(self.MERGED, merged_at=None), self.SECOND])
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.merged)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertFalse(any("absence not proven" in entry for entry in canary.cleanup))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+
+
+class ReviewRound071af82(unittest.TestCase):
+    """GPT review of 071af82. Each test is red on 071af82."""
+
+    MERGED_AT = "2026-12-16T00:00:00Z"
+
+    def _lost(self, closed_listing, with_status):
+        """A lost PR create (a 2xx whose body was lost, or no answer at
+        all), an empty open listing, and a closed listing whose entries are
+        this run's full matches unless marked raw (incomplete records,
+        passed as they are)."""
+        class Lost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    self.calls.append((method, path, body))
+                    if with_status:
+                        raise sc.TransportError("POST pulls: HTTP 201, then IncompleteRead", status=201)
+                    raise sc.TransportError("POST pulls: TimeoutError: timed out")
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path:
+                        return 200, []
+                    ref = path.split("%3A", 1)[-1].split(":", 1)[-1].split("&")[0]
+                    out = []
+                    for pull in closed_listing:
+                        pull = dict(pull)
+                        if not pull.pop("raw", False):
+                            pull.update(title=self.pr_title, head={"ref": ref, "sha": HEAD1},
+                                        base={"ref": "main"})
+                        out.append(pull)
+                    return 200, out
+                return super().call(method, path, body)
+
+        api = Lost()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
+    def _assert_unresolved(self, api, canary, code):
+        self.assertEqual(code, 1)
+        self.assertFalse(canary.merged)
+        self.assertTrue(canary.cleanup_failed)
+        self.assertNotIn("already closed", " ".join(canary.cleanup))
+        self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+        self.assertEqual(api.calls_matching("PATCH", "/pulls/"), [])
+
+    def test_f1_same_number_merged_evidence_wins_over_the_candidates_state(self):
+        # The one full match (#99) says "open"; an incomplete record of #99
+        # says closed and merged. The state gate returned "unsettled" before
+        # the merged evidence was read: unresolved, no alarm.
+        listing = [{"number": 99, "state": "open", "merged_at": None},
+                   {"raw": True, "number": 99, "state": "closed", "merged_at": self.MERGED_AT}]
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                api, canary, code = self._lost(listing, with_status)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.merged)
+                self.assertIn("PROTECTION REGRESSED: pull request #99", canary.failure)
+                self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+
+    def test_f2_a_malformed_number_is_no_merge_evidence_and_settles_nothing(self):
+        # 99.0 == 99 in Python. A record numbered 99.0 is not evidence about
+        # pull request #99: no alarm, and the listing is not settled either.
+        full = {"number": 99, "state": "closed", "merged_at": None}
+        for odd in ({"raw": True, "number": 99.0, "state": "open", "merged_at": self.MERGED_AT},
+                    {"raw": True, "number": 99.0, "state": "closed", "merged_at": None}):
+            for with_status in (True, False):
+                with self.subTest(odd=odd, with_status=with_status):
+                    api, canary, code = self._lost([full, odd], with_status)
+                    self._assert_unresolved(api, canary, code)
+
+    def test_f2_control_a_well_formed_closed_listing_still_settles(self):
+        full = {"number": 99, "state": "closed", "merged_at": None}
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                api, canary, code = self._lost(
+                    [full, {"raw": True, "number": 99, "state": "closed", "merged_at": None}], with_status)
+                self.assertFalse(canary.merged)
+                self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
+    def test_f3_the_2xx_path_says_found_but_unsettled_not_none_found(self):
+        two = [{"number": 99, "state": "closed", "merged_at": None},
+               {"number": 100, "state": "closed", "merged_at": None}]
+        api, canary, code = self._lost(two, True)
+        self._assert_unresolved(api, canary, code)
+        self.assertNotIn("no open or closed pull request", canary.failure)
+        self.assertIn("the closed listing shows one it does not settle", canary.failure)
+        # Nothing of this run in the closed listing keeps the old wording.
+        api, canary, code = self._lost([], True)
+        self.assertIn("no open or closed pull request", canary.failure)
+
+    def test_f4_the_break_test_class_docstring_matches_the_changelog(self):
+        self.assertNotIn("Each test is red on 8c00d58", BreakTest8c00d58.__doc__)
+
+
+class ReviewRound9afd91f(unittest.TestCase):
+    """GPT review of 9afd91f. Each test is red on 9afd91f, except those named
+    control_, which pin behaviour that must not change."""
+
+    MERGED_AT = ReviewRound071af82.MERGED_AT
+
+    def _lost(self, listing, with_status):
+        return ReviewRound071af82._lost(self, listing, with_status)
+
+    def _both(self, listing, check):
+        """Run `check(api, canary, code)` on both lost-create paths."""
+        for with_status in (True, False):
+            with self.subTest(with_status=with_status):
+                check(*self._lost(listing, with_status))
+
+    def _assert_alarm(self, canary, code, number):
+        self.assertEqual(code, 1)
+        self.assertTrue(canary.merged)
+        self.assertIn(f"PROTECTION REGRESSED: pull request #{number} of this run", canary.failure)
+        self.assertIn(f"revert the canary merge; marker: {sc.MARKER_PATH}", sc.render(canary))
+
+    def _assert_unresolved(self, api, canary, code):
+        ReviewRound071af82._assert_unresolved(self, api, canary, code)
+
+    def _closed(self, number):
+        return {"number": number, "state": "closed", "merged_at": None}
+
+    def _raw_merged(self, number):
+        return {"raw": True, "number": number, "state": "closed", "merged_at": self.MERGED_AT}
+
+    # How the full matches of this run can identify the number, and what
+    # merged evidence under that number does in each case.
+
+    def test_f1_duplicate_full_matches_of_one_number_still_read_its_merged_evidence(self):
+        # GPT's case: two identical full matches of #99, closed and
+        # unmerged, and an incomplete #99 that is merged.
+        listing = [self._closed(99), self._closed(99), self._raw_merged(99)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+    def test_f1_full_matches_that_disagree_on_the_number_read_evidence_for_each(self):
+        # #99 and #100 are both this run's (head commit with its nonce);
+        # merged evidence under either is evidence about this run's PR.
+        for evidence in (100, 99):
+            listing = [self._closed(99), self._closed(100), self._raw_merged(evidence)]
+            self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, evidence))
+
+    def test_f1_a_full_match_without_a_usable_number_does_not_hide_one_that_has_it(self):
+        listing = [self._closed(None), self._closed(99), self._raw_merged(99)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+    def test_control_no_usable_number_in_any_full_match_means_no_companion_evidence(self):
+        # With no number to tie it to, a merged companion row is about no
+        # known pull request of this run: unresolved, no alarm.
+        listing = [self._closed(None), self._raw_merged(99)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_evidence_under_another_number_is_not_this_runs(self):
+        listing = [self._closed(99), self._closed(99), self._raw_merged(101)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_a_malformed_companion_number_is_still_no_evidence(self):
+        listing = [self._closed(99), self._closed(99), self._raw_merged(99.0)]
+        self._both(listing, self._assert_unresolved)
+
+    def test_control_duplicates_without_merged_evidence_never_settle_as_already_closed(self):
+        for listing in ([self._closed(99), self._closed(99)],
+                        [self._closed(99), self._closed(100)]):
+            self._both(listing, self._assert_unresolved)
+
+    def test_control_a_merged_full_match_still_raises_the_alarm_directly(self):
+        listing = [self._closed(99), dict(self._closed(99), merged_at=self.MERGED_AT)]
+        self._both(listing, lambda api, canary, code: self._assert_alarm(canary, code, 99))
+
+    def test_f2_the_docstrings_say_the_closed_lookup_needs_an_empty_open_listing(self):
+        for doc in (sc.__doc__, sc.StrictCanary._reconcile_lost_creates.__doc__):
+            text = " ".join(doc.split())
+            self.assertTrue("only when the open listing is read and is empty" in text)
+
+
+class BreakTest230c274(unittest.TestCase):
+    """Break test of 230c274. Each test is red on 230c274, except those named
+    control_, which pin behaviour that must not change."""
+
+    MERGED_AT = ReviewRound071af82.MERGED_AT
+
+    def _both(self, listing, check):
+        ReviewRound9afd91f._both(self, listing, check)
+
+    def _lost(self, listing, with_status):
+        return ReviewRound071af82._lost(self, listing, with_status)
+
+    def _assert_unresolved(self, api, canary, code):
+        ReviewRound071af82._assert_unresolved(self, api, canary, code)
+
+    def _closed(self, number, merged_at=None):
+        return {"number": number, "state": "closed", "merged_at": merged_at}
+
+    def test_k1_any_malformed_number_blocks_settling_already_closed(self):
+        # A string "99" passed both the merged-evidence rule (not a positive
+        # int) and the same-number guard ("99" != 99): the listing settled
+        # as "already closed", the branch was deleted, no alarm.
+        for bad in ("99", 99.0, None, True, -99):
+            for merged_at in (None, self.MERGED_AT):
+                listing = [self._closed(99),
+                           dict(self._closed(bad, merged_at), raw=True)]
+                with self.subTest(number=bad, merged_at=merged_at):
+                    self._both(listing, self._assert_unresolved)
+
+    def test_control_a_clean_listing_still_settles_as_already_closed(self):
+        listing = [self._closed(99), dict(self._closed(99), raw=True)]
+
+        def check(api, canary, code):
+            self.assertFalse(canary.merged)
+            self.assertIn("PR #99 was created and is already closed", canary.cleanup)
+
+        self._both(listing, check)
+
+    def test_k2_the_alarm_names_a_readable_number_when_one_merged_match_has_it(self):
+        listing = [self._closed(None, self.MERGED_AT), self._closed(99, self.MERGED_AT)]
+
+        def check(api, canary, code):
+            self.assertTrue(canary.merged)
+            self.assertIn("PROTECTION REGRESSED: pull request #99 of this run", canary.failure)
+
+        self._both(listing, check)
+
+    def test_control_k2_other_order_and_no_readable_number(self):
+        def named(expected):
+            def check(api, canary, code):
+                self.assertTrue(canary.merged)
+                self.assertIn(f"PROTECTION REGRESSED: pull request {expected} of this run",
+                              canary.failure)
+            return check
+
+        self._both([self._closed(99, self.MERGED_AT), self._closed(None, self.MERGED_AT)],
+                   named("#99"))
+        self._both([self._closed(None, self.MERGED_AT)], named("(number not readable)"))
+
+
+class MergeOf202(unittest.TestCase):
+    """The read retries layered on #202's final code (merged at c7f3951). The
+    reads that only gather evidence of update-branch's provenance are retried
+    like every read, and one that never answers leaves ownership unresolved:
+    a cleanup failure (exit 1, branch left in place), never exit 3."""
+
+    def test_a_provenance_read_survives_transient_failures(self):
+        for failure in ("transport", 502):
+            with self.subTest(failure=failure):
+                api = FlakyReads(f"/git/commits/{HEAD2}", 2, failure)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                self.assertEqual(api.flaky_gets, 3)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_provenance_read_that_never_answers_is_a_cleanup_failure_not_exit_three(self):
+        for failure in ("transport", 502):
+            with self.subTest(failure=failure):
+                api = FlakyReads(f"/git/commits/{HEAD2}", None, failure)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertFalse(canary.blocked)
+                self.assertEqual(api.flaky_gets, sc.READ_ATTEMPTS)
+                self.assertIn("not shown to be this run's update-branch", canary.failure)
+                self.assertIn("refreshed-state", " ".join(canary.steps), "the verdict still ran")
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_a_taken_branch_name_that_cannot_be_read_writes_nothing(self):
+        api = FlakyReads("/git/ref/heads/", None, 502)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertTrue(canary.unavailable)
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [])
 
 
 class _Response(io.BytesIO):
