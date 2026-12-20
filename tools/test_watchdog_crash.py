@@ -976,6 +976,21 @@ def own_pid_view(why: str | None = None) -> None:
         raise unittest.SkipTest(f"this test reads pids in /proc: {why}")
 
 
+def fd_links_problem() -> str | None:
+    """Why this runner's /proc cannot show the file a descriptor names (/proc/self/fd), or None where it can: what
+    hide_from_proc reads a descriptor's file, and a name's, by. The "hidden" row asks only this, not own_pid_view(),
+    since it reads no pid (the break test of 5768d51, H3: with another PID namespace's /proc it skipped, and it works
+    there)."""
+    fd = os.open("/", os.O_RDONLY)
+    try:
+        seen = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as e:
+        return f"/proc/self/fd cannot show a descriptor's file ({e!r})"
+    finally:
+        os.close(fd)
+    return None if seen == "/" else f"/proc/self/fd shows {seen!r} for a descriptor of /"
+
+
 STAT_STATES = "RSDZTtWXxKPI"  # proc(5): every state a kernel has shown in /proc/<pid>/stat
 
 
@@ -9421,13 +9436,15 @@ class GroupIdReuse(unittest.TestCase):
         then hid all of /proc, the sweeper's own view included: the break test of 5b74ae4, H1 and H2); and from a PID
         namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left, each
         as the owner wrote it (the break test of e40e7c2, H4: only their existence was asked, so a sweep that rewrote
-        them passed every row). The hidden rows rest on this runner's /proc: the stand-in reads a descriptor's file
-        there (/proc/self/fd), and outside the PID view hides the owner's pid there; so each asks first that /proc is
-        this runner's own PID view (own_pid_view), as each test that reads its pids there does (the same break test,
-        H3: with no /proc the outside row failed without a cause, and with another view's it hid another process and
-        passed). Once the owner has ended (killed:
-        this test's own unreaped child), a sweep removes them all, and only them: another .pth and a .pth without a lock
-        are left. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
+        them passed every row), and so must the files it does not own (the break test of 5768d51, H5: they were
+        empty, and asked only to exist). The hidden rows rest on this runner's /proc. Outside the PID view, the
+        stand-in hides the owner's pid there, so that row asks first that /proc is this runner's own PID view
+        (own_pid_view), as each test that reads its pids there does (the break test of e40e7c2, H3: with no /proc it
+        failed without a cause, and with another view's it hid another process and passed). The stand-in reads a
+        descriptor's file there (/proc/self/fd), so the "hidden" row asks only that /proc/self/fd shows one
+        (fd_links_problem; the break test of 5768d51, H3: it asked own_pid_view too, and skipped with another
+        namespace's /proc, where it works). Once the owner has ended (killed: this test's own unreaped child), a sweep
+        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
         (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
         while the owner runs, and removed once it has ended."""
         import shutil as _shutil
@@ -9435,8 +9452,12 @@ class GroupIdReuse(unittest.TestCase):
         site_dir.mkdir()
         others = ("zzzz_another.pth", "zzzz_holdshort_record_123_456_00.pth")
         dead_claim = PART_NAME.format(token="1" * 16)
+        theirs = {name: f"# {name}, not the owner's\n".encode() for name in others}
+
+        def left_alone() -> dict:  # each file the owner does not own, as it is now (None: gone)
+            return {name: (site_dir / name).read_bytes() if (site_dir / name).exists() else None for name in others}
         for name in (*others, dead_claim):
-            (site_dir / name).write_text("")
+            (site_dir / name).write_bytes(theirs.get(name, b""))
         load = ("import importlib.util, json, sys\n"
                 "sys.path.insert(0, sys.argv[1])\n"
                 "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
@@ -9485,12 +9506,19 @@ class GroupIdReuse(unittest.TestCase):
                         # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
                         # review, F4: any exit but 0 of `unshare ... true` skipped this row)
                         self.need_namespace(prefix, self.no_pid_namespace)
-                    if how.startswith("hidden"):  # the stand-in reads this runner's /proc (hide_from_proc)
+                    if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
                         own_pid_view()
+                    elif how == "hidden":  # the stand-in reads a descriptor's file in this runner's /proc/self/fd
+                        why = fd_links_problem()
+                        if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                        if why:
+                            self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
                     # the dead claim's temporary file removed by the first sweep (the first row), nothing else
                     self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
                     self.assertEqual(as_written(), written,
                                      f"a live owner's hook was removed or changed by a sweep {how}: {os.listdir(site_dir)}")
+                    self.assertEqual(left_alone(), theirs, f"a sweep {how} changed a file the owner does not own")
             if not _shutil.which("unshare"):
                 with self.subTest(sweeper="in a PID namespace of its own"):
                     self.no_pid_namespace("unshare is missing")
@@ -9502,6 +9530,7 @@ class GroupIdReuse(unittest.TestCase):
             removed, failed = sweep("as it is")
             self.assertEqual((removed, failed), ([os.path.basename(files["part"]), os.path.basename(files["lock"])], {}))
             self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
+            self.assertEqual(left_alone(), theirs, "a sweep changed a file the owner does not own")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_hook_probe_and_the_hook_owner_are_waited_for_only_within_their_bounds(self):
