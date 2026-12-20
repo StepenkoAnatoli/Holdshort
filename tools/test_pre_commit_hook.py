@@ -1753,9 +1753,19 @@ class FailClosed(HookCase):
         self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left behind")
         self.assertNotIn(str(s.repo), output, "the refusal names no path in the checkout")
         self.assertIn(f"its entry worktrees/{entries[0]} in the repository's git directory", output)
+        # GPT's review of 586bd52, R53-F3: `git worktree prune` prunes every stale entry, another
+        # worktree's moved away among them, so the refusal suggests its dry run first, and no
+        # prune before it.
+        own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+        self.assertIn("git worktree prune --dry-run --verbose", own)
+        self.assertEqual(re.findall(r"git worktree prune(?! --dry-run --verbose)", own), [],
+                         "the refusal suggests no prune before git's dry run is read")
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         for left in os.listdir(s.tmpdir):
             shutil.rmtree(s.tmpdir / left)
+        dry = s.git("worktree", "prune", "--dry-run", "--verbose")  # it writes to stderr
+        self.assertIn(f"worktrees/{entries[0]}", dry.stdout + dry.stderr,
+                      "with the directory removed, the dry run lists the hook's entry")
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
 

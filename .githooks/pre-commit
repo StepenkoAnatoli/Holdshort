@@ -306,14 +306,19 @@ cleanup() {
     CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
   fi
   # The worktree's entry is in the repository's git directory, which can be in the
-  # checkout: it is named by its name, not its path (see the header).
+  # checkout: it is named by its name, not its path (see the header). The cleanup
+  # suggested reads git's dry run first: `git worktree prune` prunes every stale
+  # entry, another worktree's moved away among them (GPT's review of 586bd52,
+  # R53-F3).
   if [ -n "$ADMIN" ] && [ -e "$ADMIN" ]; then
     CLEANUP_FAILED="$CLEANUP_FAILED${CLEANUP_FAILED:+,} its entry worktrees/${ADMIN##*/}"
     CLEANUP_FAILED="$CLEANUP_FAILED in the repository's git directory"
   fi
   if [ -n "$CLEANUP_FAILED" ]; then
     echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
-         "(remove what is left, then run: git worktree prune)" >&2
+         "(remove the directory; then \`git worktree prune --dry-run --verbose\` lists the" \
+         "entries git would prune: run it without --dry-run only if it lists none you mean" \
+         "to keep)" >&2
   fi
   PARENT=""; WT=""; ADMIN=""
   trap 'exit 129' HUP
