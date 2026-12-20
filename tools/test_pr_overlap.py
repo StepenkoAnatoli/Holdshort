@@ -451,8 +451,9 @@ class PrOverlapTests(unittest.TestCase):
         """RAW_NAME_TESTS lists every test that writes a raw-byte name, so none is left
         out of the Latin-1 rerun. A test counts as a writer if its source refers to
         ._write_bytes_name at all, called directly or through an alias; the skip-policy
-        test, which only mocks the write, is the one known exception. A writer reached by
-        getattr with a string, or from a helper method, is not seen."""
+        test, which only mocks the write, is the one known exception. Not seen: a writer
+        reached by getattr with a string or from a helper method, and a test that writes a
+        raw-byte name without the helper at all; write raw names through it."""
         def refers_to_writer(method) -> bool:
             tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
             return any(isinstance(node, ast.Attribute) and node.attr == "_write_bytes_name"
@@ -501,6 +502,30 @@ class PrOverlapTests(unittest.TestCase):
         "sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)\n")
 
     @needs_merge_tree
+    def test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir(self):
+        """The Latin-1 rerun gives the same outcome when its caller has PYTHONIOENCODING
+        set to a BOM-writing, non-ASCII encoding and runs from a directory holding a
+        module that shadows the standard library: both once made it fail with nothing
+        wrong. Compared with a plain run, so it holds whether Latin-1 is available or not."""
+        if not sys.platform.startswith("linux"):
+            self.skipTest("the Latin-1 rerun runs only on Linux")
+        hostile = Path(self._tmp.name) / "caller"
+        hostile.mkdir()
+        (hostile / "random.py").write_text("raise SystemExit('shadowed random')\n")
+        test = "PrOverlapTests.test_raw_byte_names_hold_under_a_latin1_locale"
+
+        def outcome(cwd: Path, encoding: str, **env: str) -> str:
+            run = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), test],
+                                 stdin=subprocess.DEVNULL, capture_output=True, cwd=cwd,
+                                 env=dict(os.environ, **env), timeout=900)
+            lines = run.stderr.decode(encoding, "replace").strip().splitlines()
+            return f"exit {run.returncode}: {lines[-1] if lines else ''}"
+
+        plain = outcome(Path(self._tmp.name), "utf-8", PYTHONIOENCODING="utf-8")
+        self.assertIn(plain, ("exit 0: OK", "exit 0: OK (skipped=1)"), plain)
+        self.assertEqual(outcome(hostile, "utf-16", PYTHONIOENCODING="utf-16"), plain)
+
+    @needs_merge_tree
     def test_raw_byte_names_hold_under_a_latin1_locale(self):
         """The raw-name tests again, in a child whose locale is Latin-1. A locale whose
         encoding is neither UTF-8 nor ASCII, such as Latin-1, makes
@@ -531,8 +556,10 @@ class PrOverlapTests(unittest.TestCase):
         workdir = self._tmp.name
         probe = subprocess.run([sys.executable, "-c",
                                 "import sys; print(sys.getfilesystemencoding())"],
-                               capture_output=True, env=env, cwd=workdir, timeout=120)
-        encoding = probe.stdout.decode("ascii", "replace").strip()
+                               stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                               cwd=workdir, timeout=120)
+        answer = probe.stdout.decode("ascii", "replace").strip().splitlines()
+        encoding = answer[-1] if answer else ""  # the last line: a site hook may print first
         if encoding != "iso8859-1":
             # A locale glibc cannot load falls back to C, an ASCII run.
             self._no_latin1(f"a Latin-1 locale gave file system encoding {encoding!r}; "
@@ -540,8 +567,9 @@ class PrOverlapTests(unittest.TestCase):
                             f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
         child = subprocess.run([sys.executable, "-c", self._LATIN1_CHILD,
                                 str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
-                               capture_output=True, env=env, cwd=workdir, timeout=900)
-        log = child.stderr.decode("latin-1")
+                               stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                               cwd=workdir, timeout=900)
+        log = child.stderr.decode("utf-8", "replace")  # PYTHONIOENCODING above
         sentinel = "LATIN1-CHILD-REPORT "
         reports = [line[len(sentinel):] for line in
                    child.stdout.decode("ascii", "replace").splitlines()
