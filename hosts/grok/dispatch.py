@@ -484,6 +484,14 @@ def _names_locked(path: Path, st) -> bool:
     return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
+def _incomplete_pair_problem(paths, missing, held) -> str:
+    """The refusal for a pair with a file missing beside one that holds records: _flocked's under the locks, and the
+    real preflight's by stat before any network call (the break test of 2f5da00 on #187, H2), in one wording."""
+    return (f"ledger files {', '.join(map(str, paths))} are not a complete pair: {', '.join(map(str, missing))} does "
+            f"not exist beside {', '.join(map(str, held))}, which holds records (the two files are created, kept and "
+            "moved aside together); nothing created; refusing")
+
+
 class _MissingLedgerFile(OSError):
     """_flocked(create=False) found a ledger file missing: an OSError (every caller refuses it as one) that
     _pair_mode_preflight can tell from the rest (the break test of 2f5da00 on #187, H1)."""
@@ -553,10 +561,7 @@ def _flocked(*paths: Path, create: bool = True):
                         locked.clear()
                         _release(fcntl, snapshot, snapshot_locked)
                         continue
-                    raise OSError(f"ledger files {', '.join(map(str, paths))} are not a complete pair: "
-                                  f"{', '.join(map(str, missing))} does not exist beside "
-                                  f"{', '.join(str(path) for path, _ in held_records)}, which holds records (the two "
-                                  "files are created, kept and moved aside together); nothing created; refusing")
+                    raise OSError(_incomplete_pair_problem(paths, missing, [path for path, _ in held_records]))
                 for i, path in enumerate(paths):
                     if slots[i] is None:
                         slots[i] = os.open(path, flags | os.O_CREAT, 0o600)
@@ -1000,11 +1005,23 @@ def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
 def _pair_mode_preflight(path: Path, real: bool):
     """Why _reserve would refuse this mode on the pair as it is now, read before any network call (the live price
     fetch included), or None (the break test of 60e2917 on #187, R2: a real dispatch on a mock pair fetched the live
-    prices before its reservation refused). Read-only: it never creates a name, and a pair with a file missing, or an
-    empty pair, is left to _reserve, which decides under both locks. The check under the locks in every writer stays the
+    prices before its reservation refused). Read-only: it never creates a name. A file missing beside one that holds
+    records is refused by stat, in _reserve's words (break test of 2f5da00, H2); a missing pair, an empty file beside a
+    missing one, an empty pair, and a pair moved aside while it is read (H1) are left to _reserve, which decides under
+    both locks. The check under the locks in every writer stays the
     guarantee; this only moves a refusal it would make ahead of the network."""
     auth_path = _auth_ledger(path)
-    if not (os.path.lexists(path) and os.path.lexists(auth_path)):
+    present = [p for p in (path, auth_path) if os.path.lexists(p)]
+    if len(present) == 1:  # a half pair: _reserve always refuses it when the file it has holds records (H2)
+        try:
+            held = os.lstat(present[0]).st_size
+        except FileNotFoundError:  # moved aside since: _reserve decides
+            return None
+        if not held:  # an empty file beside a missing one: _reserve makes the pair
+            return None
+        return _incomplete_pair_problem((path, auth_path), [p for p in (path, auth_path) if p not in present],
+                                        present)
+    if not present:
         return None
     try:
         with _flocked(path, auth_path, create=False) as (ledger_fd, auth_fd):

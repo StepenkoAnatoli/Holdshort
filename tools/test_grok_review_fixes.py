@@ -6561,7 +6561,8 @@ class BT29_BreakTestOf60e2917(Base):
 
 class BT30_BreakTestOf2f5da00(Base):
     """The break test of 2f5da00 on #187 (and GPT round 30's P3s): the real preflight refused a pair moved aside
-    between its existence check and its open with a read-only report's wording (H1)."""
+    between its existence check and its open with a read-only report's wording (H1); a half pair holding records
+    reached the live price fetch before _reserve refused it (H2)."""
 
     fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
 
@@ -6593,6 +6594,40 @@ class BT30_BreakTestOf2f5da00(Base):
                 else:  # a half pair: _reserve refuses it, as without the preflight
                     with self.assertRaisesRegex(OSError, "not a complete pair"):
                         D._reserve(L, "b" * 64, "task-b", real=True)
+
+
+    def test_h2_a_half_pair_with_records_is_refused_before_any_network_call(self):
+        # one file holds records and its partner is missing: _reserve always refuses it ("not a complete pair"), so the
+        # preflight refuses it first, by stat alone, and no request of any kind is made (prices included)
+        for half in ("auth", "ledger"):
+            with self.subTest(missing=half):
+                self.fresh()
+                self.used.parent.mkdir(parents=True, exist_ok=True)
+                load("dispatch.py")._reserve(self.used, "a" * 64, "t", real=True)
+                auth = self.used.with_name(self.used.name + ".auth")
+                kept, gone = (self.used, auth) if half == "auth" else (auth, self.used)
+                gone.unlink()
+                before = kept.read_bytes()
+                fetched = []
+                bp, pp, dp, dec = self.decided()
+                snapshot = json.loads(pp.read_text())["prices"]
+                rec = Recorder(payload=reply())
+                rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                            live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+                self.assertEqual((rc, rec.calls), (D.REFUSED, []), self.out)
+                self.assertEqual(fetched, [], "the live prices were fetched before the half-pair refusal")
+                self.assertIn("are not a complete pair", self.out)
+                self.assertIn("No request sent; no process started.", self.out)
+                self.assertEqual((kept.read_bytes(), gone.exists()), (before, False))
+        # the control: a fresh pair fetches the live prices once and sends
+        self.fresh()
+        fetched = []
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
+                                    live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
+        self.assertEqual((rc, len(rec.calls), len(fetched)), (0, 1, 1), self.out)
 
 
 if __name__ == "__main__":
