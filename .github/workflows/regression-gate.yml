@@ -133,7 +133,9 @@ jobs:
   # Git has no http(s) transport; the gate reaches only local remotes (paths,
   # and the setup proof's file:// URL).
   # Tests that need a newer Git skip here: tools/test_pr_overlap.py's real
-  # merges (2.38+) and every calibration-kit grade (grade.sh needs 2.41+).
+  # merges (2.38+), every calibration-kit grade (grade.sh needs 2.41+) and
+  # tools/test_model_comparison.py's "home\r" work-tree case (this Git drops
+  # a carriage return that ends core.worktree).
   # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
   # (pr_overlap's merge-tree UNKNOWN fallback, grade.sh's refusal with exit 2)
   # fail instead of skip if a newer Git is found.
