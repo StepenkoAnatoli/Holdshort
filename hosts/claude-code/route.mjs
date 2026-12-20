@@ -2633,8 +2633,11 @@ function decisionOf(records, disp, byTask = null) {
 // Brief against the dispatch's alone, so it recorded an Outcome for a dispatch whose decision-seq named no decision,
 // which no reference to it could then resolve (GPT review of #193, round 49: R49-5). `where` names the ledger
 // a task's decision records in ledger order, from `byTask` (decisionsByTask) when given, else from the ledger; none for a
-// task id that is not a string, by either (R56-F2)
-const decisionsOfTask = (records, task, byTask = null) => (typeof task !== 'string' ? [] : byTask ? byTask.get(task)?.list ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task));
+// task id that is not a string, by either (R56-F2), and only those whose seq is a positive integer, as the ledger reader
+// requires: a decision file is found by its ledger seq as a key of the category map's tables, so in records
+// computeDecision is given a decision whose seq was "1" or [1] read decision 1's file, and its outcomes counted there
+// (the class of R58-F1)
+const decisionsOfTask = (records, task, byTask = null) => (typeof task !== 'string' ? [] : byTask ? byTask.get(task)?.list ?? [] : records.filter((r) => r.kind === 'decision' && r['task-id'] === task && isInt(r.seq, 1)));
 // every task's decision records, read once: in ledger order (`list`), by seq (`bySeq`, the first at each), and whether
 // their seqs rise (`rising`). learn found the decision behind each outcome by reading the whole ledger, so it grew with
 // the square of the ledger, and so did decide, the dispatch recheck and rate (24000 records took 1.2 to 2 s in
@@ -2645,10 +2648,12 @@ function decisionsByTask(records) {
   const byTask = new Map();
   for (const r of records) {
     if (r.kind !== 'decision') continue;
+    const seq = r.seq;
+    // a decision whose seq is not a positive integer is none (decisionsOfTask)
+    if (!isInt(seq, 1)) continue;
     const task = r['task-id'];
     let t = byTask.get(task);
     if (!t) byTask.set(task, (t = { list: [], bySeq: new Map(), rising: true, last: 0, unfiled: null, hand: null }));
-    const seq = r.seq;
     t.list.push(r);
     if (!t.bySeq.has(seq)) t.bySeq.set(seq, r);
     if (t.rising && Number.isSafeInteger(seq) && seq > t.last) t.last = seq; else t.rising = false;

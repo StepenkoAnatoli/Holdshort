@@ -13780,7 +13780,7 @@ test('GPT review of #193, round 58 (R58-F2): each dispatch of the H7 ledgers fin
     assert.ok(start >= 0, name);
     return src.slice(start + 1, src.indexOf('\n', start + 1));
   };
-  const { decisionOf, decisionsByTask } = new Function(`${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsByTask };`)();
+  const { decisionOf, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsByTask };`)();
   const read = [];
   for (const n of [5, 100, 400]) {
     for (const shape of ['tasks', 'one task', 'one task, legacy']) {
@@ -13921,6 +13921,81 @@ test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is no
   ]);
 });
 
+// the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
+// tables (Object.hasOwn(entry.declared, seq), entry.categories[seq]), which reads the seq as text, so in records
+// computeDecision is given a decision whose seq was "1", with dispatches whose decision-seq was "1", or [1] or "1" with
+// dispatches written before decision-seq, read decision 1's file, and its two failures proposed a demotion. A decision
+// record now counts only when its seq is a positive integer, as the ledger reader requires, through the decision index
+// and the ledger scan alike (decisionsByTask, decisionsOfTask); one whose seq is not is none, so its outcomes are unknown
+test('GPT review of #193, round 58 (the class of R58-F1): a decision whose seq is not a positive integer is none, through the decision index as through the ledger scan', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  // the H2 fixture: a decision of task r562 at seq `ds`, filed as a fix at ledger seq 1, and dispatches 2 and 4 made under
+  // it, by decision-seq `dseq` or (`legacy`) written before decision-seq, each answered verification-failed
+  const fixture = ({ ds = 1, dseq = 1, legacy = false } = {}) => {
+    const link = legacy ? {} : { 'decision-seq': dseq };
+    return [
+      { 'task-id': 'r562', seq: ds, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', ...link },
+      { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': 2 },
+      { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', ...link },
+      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
+    ];
+  };
+  const proposed = (label, opts) => {
+    const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), fixture(opts), catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map((p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`).join('; ') || 'no proposal'}`;
+  };
+  assert.deepEqual([
+    proposed('decision seq "1", decision-seq "1"', { ds: '1', dseq: '1' }),
+    proposed('decision seq "1", dispatches written before decision-seq', { ds: '1', legacy: true }),
+    proposed('decision seq [1], dispatches written before decision-seq', { ds: [1], legacy: true }),
+    // controls: a positive integer, as the ledger reader requires
+    proposed('decision seq 1, decision-seq 1', {}),
+    proposed('decision seq 1, dispatches written before decision-seq', { legacy: true })
+  ], [
+    'decision seq "1", decision-seq "1": cc-opus-high, no proposal',
+    'decision seq "1", dispatches written before decision-seq: cc-opus-high, no proposal',
+    'decision seq [1], dispatches written before decision-seq: cc-opus-high, no proposal',
+    'decision seq 1, decision-seq 1: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'decision seq 1, dispatches written before decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
+  ]);
+  // and without the index, which learn always passes: decisionOf, decisionsOfTask and decisionsByTask taken from
+  // route.mjs's text, as in the round-57 test below
+  const src = readFileSync(ROUTE, 'utf8');
+  const fn = (name) => {
+    const start = src.indexOf(`\nfunction ${name}(`);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n}\n', start) + 2);
+  };
+  const line = (name) => {
+    const start = src.indexOf(`\nconst ${name} = `);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n', start + 1));
+  };
+  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
+  const read = [];
+  for (const [label, opts] of [['"1", decision-seq "1"', { ds: '1', dseq: '1' }], ['"1", legacy', { ds: '1', legacy: true }], ['[1], legacy', { ds: [1], legacy: true }], ['1, decision-seq 1', {}], ['1, legacy', { legacy: true }]]) {
+    const records = fixture(opts);
+    for (const [how, byTask] of [['without the index', null], ['with the index', decisionsByTask(records)]]) {
+      read.push(`decision seq ${label}, ${how}: decisions ${decisionsOfTask(records, 'r562', byTask).length}; dispatch 2's decision ${decisionOf(records, records[1], byTask) ? 'found' : 'none'}`);
+    }
+  }
+  assert.deepEqual(read, [
+    'decision seq "1", decision-seq "1", without the index: decisions 0; dispatch 2\'s decision none',
+    'decision seq "1", decision-seq "1", with the index: decisions 0; dispatch 2\'s decision none',
+    'decision seq "1", legacy, without the index: decisions 0; dispatch 2\'s decision none',
+    'decision seq "1", legacy, with the index: decisions 0; dispatch 2\'s decision none',
+    'decision seq [1], legacy, without the index: decisions 0; dispatch 2\'s decision none',
+    'decision seq [1], legacy, with the index: decisions 0; dispatch 2\'s decision none',
+    // controls
+    'decision seq 1, decision-seq 1, without the index: decisions 1; dispatch 2\'s decision found',
+    'decision seq 1, decision-seq 1, with the index: decisions 1; dispatch 2\'s decision found',
+    'decision seq 1, legacy, without the index: decisions 1; dispatch 2\'s decision found',
+    'decision seq 1, legacy, with the index: decisions 1; dispatch 2\'s decision found'
+  ]);
+});
+
 // R56-F1's store with the Brief each decision records set as given (null for none): decision 1 at T2, dispatch 2 written
 // before decision-seq, accepted 3; decision 4 at T3, dispatch 5 written before decision-seq, accepted 6; each decision's
 // file at its ledger seq (decision 4's with the ledger-before route.mjs would have written, last seq 3, unless
@@ -14037,7 +14112,7 @@ test('GPT review of #193, round 57 (R56-F2\'s test): a task id that is not a str
     assert.ok(start >= 0, name);
     return src.slice(start + 1, src.indexOf('\n', start + 1));
   };
-  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
+  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
   const read = [];
   for (const [label, task] of [['NaN', NaN], ['an object', {}], ['a string', 'r57']]) {
     // a decision, then a dispatch made under it by decision-seq and one written before decision-seq
