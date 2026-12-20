@@ -440,7 +440,8 @@ pair no decision had, and a reference to it loaded as a review and was refused a
 that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written
 before `decision-seq`, the task's hand-walked file when that decision is the task's first decision and its one decision
 with no file at its ledger seq (fourteenth break test of #193: H1; GPT review of #193, round 55: R55-F1), and the file
-names that decision's Brief and no other decision file's (GPT review of #193, round 56: R56-F1); a file at the
+names that decision's Brief and no other decision file's or ledger decision's (GPT review of #193, round 56: R56-F1 and
+its class); a file at the
 decision's ledger seq tells it only when it names the Brief that decision records, as the reference check requires
 (R48-2; GPT review of #193, round 56, the class of R56-F1: learn read such a file at its tier, so the outcome counted at a
 tier no citation of it could name). An outcome no such file
@@ -682,10 +683,12 @@ which files are there, not which decision the hand-walked file is, and with the 
 alike, a later decision whose file went missing was read at the first decision's tier, counted and cited at T2 and
 refused at its own T3 (GPT review of #193, round 55: R55-F1). A hand-walked file names no ledger seq, so the Brief it
 names is what ties it to a decision: it stands for the first decision only when it names the Brief that decision records
-and no other decision file of the task names it. A copy of a later decision's file, with the first decision's file gone,
+and no other decision file of the task names it, nor another of its decision records in the ledger. A copy of a later decision's file, with the first decision's file gone,
 was read at the later decision's tier, counted and cited at T3 and refused at the first decision's own T2, since the
 Brief was read for the duplicate check and then dropped; it is now refused, and a copy whose Brief a later decision's file
-names too is refused as not telling which decision it is (GPT review of #193, round 56: R56-F1). A hand-walked file that
+names too is refused as not telling which decision it is (GPT review of #193, round 56: R56-F1), as is one whose Brief a
+later decision's ledger record names, though that decision's file was edited to another since (the same copy, read at
+the later decision's T3 before: GPT review of #193, round 56, the class of R56-F1). A hand-walked file that
 names no Brief, as the committed three do, stands only for a first decision recorded without one: route.mjs dispatches
 only under a decision that records its Brief, so that is never a decision route.mjs made. That such a file is its task's
 first decision's, and not a later one's, is a trust assumption, the hand walks' own record, not a proof: nothing in the
@@ -2422,7 +2425,8 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
    names the Brief the decision records (the class of R56-F1); for a dispatch
    recorded without one, the task's decision before it, and the task's one hand-walked file only when that decision
    is the task's first decision and its one decision with no file at its ledger seq, and the file names its Brief and
-   no other decision file's (the hand-walked records; R49-3; fourteenth break test of #193: H1; R55-F1; R56-F1); an
+   no other decision file's or ledger decision's (the hand-walked records; R49-3; fourteenth break test of #193: H1;
+   R55-F1; R56-F1 and its class); an
    outcome no file
    tells counts as `unknown` (thirteenth break test of #193: F9; before, at the task's latest tier). Pinned
    by a test; the lead may revert to the per-task reading.

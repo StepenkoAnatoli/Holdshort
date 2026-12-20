@@ -13509,7 +13509,7 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
   const A = 'a'.repeat(64);
   const B = 'b'.repeat(64);
   const read = [];
-  const arrange = (label, { briefs = 'distinct', handOf, noBrief = false, gone = null }) => {
+  const arrange = (label, { briefs = 'distinct', handOf, noBrief = false, gone = null, edited = null }) => {
     const store = tmp();
     const trace = join(store, 'trace');
     const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
@@ -13532,6 +13532,8 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
     const { 'ledger-seq': _seq, ...hand } = files[handOf];
     if (noBrief) delete hand['brief-fingerprint'];
     writeFileSync(join(dir, 'hand-legacy.json'), JSON.stringify(hand));
+    // the later decision's file edited to another Brief after the copy was made, its ledger record left as it was
+    if (edited) writeFileSync(join(dir, 'legacy-4.json'), JSON.stringify({ ...files[4], 'brief-fingerprint': edited }));
     const firstOutcome = JSON.parse(readFileSync(join(trace, 'outcomes', 'legacy-3.json'), 'utf8'));
     writeFileSync(join(trace, 'outcomes', 'legacy-3.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fa }));
     writeFileSync(join(trace, 'outcomes', 'legacy-6.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fb }));
@@ -13556,10 +13558,14 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
   // ...but not where the later decision's file names that Brief as well: the copy then does not tell which decision it is,
   // so it tells neither
   arrange('one Brief for both decisions, the first decision\'s copy, legacy-1.json gone', { briefs: 'the same', handOf: 1, gone: 1 });
+  // and where the ledger records that Brief for the later decision too, though its file was edited to another since the
+  // copy was made: the copy names a Brief two decisions record, so it does not tell which it is, whatever the files say
+  arrange('one Brief for both decisions in the ledger, the later decision\'s copy, its file edited to another, legacy-1.json gone', { briefs: 'the same', handOf: 4, gone: 1, edited: 'c'.repeat(64) });
   const made = 'trace/outcomes/legacy-3.json\'s dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions';
   const another = `exit 2 invalid policy: ${made}; the task's hand-walked file names another Brief than its first decision, seq 1, records in <store>/trace/ledger.jsonl, so it is not that decision's file`;
   const none = `exit 2 invalid policy: ${made}; the task's hand-walked file names no Brief, and its first decision, seq 1, records one in <store>/trace/ledger.jsonl: a hand-walked file that names none stands only for a decision recorded without one, as the hand walks were`;
   const both = `exit 2 invalid policy: ${made}; the task's hand-walked file names the Brief of its decision file at ledger seq 4 as well, so it does not tell which decision it is`;
+  const twice = `exit 2 invalid policy: ${made}; the task's hand-walked file names the Brief its decision seq 4 records as well in <store>/trace/ledger.jsonl, so it does not tell which decision it is`;
   assert.deepEqual(read, [
     'GPT\'s store: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
     'GPT\'s store, outcome 3 cited at T2: loads host-policy-5',
@@ -13578,7 +13584,10 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
     'the first decision\'s copy, legacy-1.json gone, outcome 3 cited at T3: exit 2 invalid policy: legacy was decided at T2, not T3',
     'one Brief for both decisions, the first decision\'s copy, legacy-1.json gone: rate counts unknown accepted 1, fix@T3 accepted 1',
     `one Brief for both decisions, the first decision's copy, legacy-1.json gone, outcome 3 cited at T2: ${both}`,
-    `one Brief for both decisions, the first decision's copy, legacy-1.json gone, outcome 3 cited at T3: ${both}`
+    `one Brief for both decisions, the first decision's copy, legacy-1.json gone, outcome 3 cited at T3: ${both}`,
+    'one Brief for both decisions in the ledger, the later decision\'s copy, its file edited to another, legacy-1.json gone: rate counts unknown accepted 2',
+    `one Brief for both decisions in the ledger, the later decision's copy, its file edited to another, legacy-1.json gone, outcome 3 cited at T2: ${twice}`,
+    `one Brief for both decisions in the ledger, the later decision's copy, its file edited to another, legacy-1.json gone, outcome 3 cited at T3: ${twice}`
   ]);
 });
 

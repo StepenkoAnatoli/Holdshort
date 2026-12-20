@@ -2701,7 +2701,7 @@ const namesItsBrief = (f) => f.brief === (f.dec['brief-fingerprint'] ?? null);
 // no ledger seq, so the Brief it names is what ties it to a decision, as a filed one's is checked against its ledger
 // decision's (R48-2). The first decision must have no file at its ledger seq and be the task's one decision without one
 // (H1, R55-F1); the hand-walked file must name the Brief that decision records, and no other decision file of the task
-// name it too. learn and the reference check read the hand-walked file's category and tier and not its Brief, so with a
+// name it too, nor any other decision record of the task in the ledger. learn and the reference check read the hand-walked file's category and tier and not its Brief, so with a
 // later decision filed and hand-walked alike, and the first decision's file gone, the first decision's outcome took the
 // later decision's tier: it counted, and was cited, at T3 and was refused at its own T2 (GPT review of #193, round 56:
 // R56-F1). A hand-walked file that names no Brief stands only for a first decision recorded without one: route.mjs
@@ -2723,6 +2723,10 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     if (brief !== recorded) return `the task's hand-walked file names another Brief than its first decision, seq ${first.seq}, records${where}, so it is not that decision's file`;
     const also = brief === null ? undefined : Object.keys(entry.briefs ?? {}).find((s) => entry.briefs[s] === brief);
     if (also !== undefined) return `the task's hand-walked file names the Brief of its decision file at ledger seq ${also} as well, so it does not tell which decision it is`;
+    // nor another decision record of the task: a later decision's file edited to another Brief after the copy was made
+    // left the copy naming a Brief only the first decision's file could, and it was read at the later decision's tier
+    const twin = brief === null ? undefined : decisionsOfTask(records, task, byTask).find((r) => r !== first && (r['brief-fingerprint'] ?? null) === brief);
+    if (twin) return `the task's hand-walked file names the Brief its decision seq ${twin.seq} records as well${where}, so it does not tell which decision it is`;
     return null;
   };
   const t = byTask?.get(task);
