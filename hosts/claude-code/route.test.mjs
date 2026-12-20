@@ -13833,6 +13833,53 @@ test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose t
   ]);
 });
 
+// learn found an outcome's dispatch by a key made from its dispatch-seq as text, so in records computeDecision is given,
+// which nothing checks, an outcome whose dispatch-seq is a list or a string whose text is a dispatch's seq answered that
+// dispatch, though the outcome key reads such a record as answering none: two failures with dispatch-seq [2] proposed a
+// demotion, and an acceptance with dispatch-seq [2] between the task's two failures superseded neither yet counted at
+// dispatch 2, so the failures were not consecutive and proposed none. A dispatch whose seq is not a positive integer was
+// found the same way. An outcome now answers a
+// dispatch only when its dispatch-seq is a positive integer, and only a dispatch whose seq is one, as the ledger reader
+// requires (GPT review of #193, round 58: R58-F1)
+test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is not a positive integer answers no dispatch', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  // the H2 fixture with string task ids: a decision of task r562 filed as a fix, dispatches `s2` and `s4` made under it,
+  // each answered verification-failed by an outcome whose dispatch-seq is `o2` and `o4`, and the outcomes in `between`
+  // recorded between the two failures
+  const proposed = (label, { s2 = 2, s4 = 4, o2 = 2, o4 = 4, between = [] } = {}) => {
+    const records = [
+      { 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': 'r562', seq: s2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': o2 },
+      ...between,
+      { 'task-id': 'r562', seq: s4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: `outcome verification-failed (dispatch seq ${o4 === 4 ? 4 : 2})`, 'dispatch-seq': o4 }
+    ];
+    const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
+  };
+  const accepted2 = (seq) => [{ 'task-id': 'r562', seq: 6, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', 'dispatch-seq': seq }];
+  assert.deepEqual([
+    // GPT's counterexample: both failures name dispatch 2 with dispatch-seq [2]
+    proposed('both failures with dispatch-seq [2]', { o2: [2], o4: [2] }),
+    proposed('both failures with dispatch-seq "2"', { o2: '2', o4: '2' }),
+    proposed('the failures of dispatches 2 and 4, with an acceptance with dispatch-seq [2] between them', { between: accepted2([2]) }),
+    proposed('the failures of dispatches whose seqs are "2" and "4"', { s2: '2', s4: '4' }),
+    // controls: positive integers, as the ledger reader requires
+    proposed('the failures of dispatches 2 and 4'),
+    proposed('the failures of dispatches 2 and 4, with an acceptance of dispatch 2 between them', { between: accepted2(2) })
+  ], [
+    'both failures with dispatch-seq [2]: cc-opus-high, no proposal',
+    'both failures with dispatch-seq "2": cc-opus-high, no proposal',
+    'the failures of dispatches 2 and 4, with an acceptance with dispatch-seq [2] between them: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the failures of dispatches whose seqs are "2" and "4": cc-opus-high, no proposal',
+    'the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the failures of dispatches 2 and 4, with an acceptance of dispatch 2 between them: cc-opus-high, no proposal'
+  ]);
+});
+
 // R56-F1's store with the Brief each decision records set as given (null for none): decision 1 at T2, dispatch 2 written
 // before decision-seq, accepted 3; decision 4 at T3, dispatch 5 written before decision-seq, accepted 6; each decision's
 // file at its ledger seq (decision 4's with the ledger-before route.mjs would have written, last seq 3, unless

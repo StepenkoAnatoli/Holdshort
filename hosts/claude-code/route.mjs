@@ -2913,8 +2913,11 @@ function learn(policy, records, catMap, reference = () => null) {
   // that is a string, as the ledger reader requires: in records computeDecision is given, an outcome whose task id is a
   // list or an object whose text is a string task's id counted at that task's decision, though a dispatch whose task id
   // is not a string has none (R56-F2). Such an outcome now answers no dispatch: it is unknown (fifteenth break test of
-  // #193: H2, the class of R56-F2)
-  const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch' && typeof r['task-id'] === 'string').map((r) => [`${r['task-id']}#${r.seq}`, r]));
+  // #193: H2, the class of R56-F2). The key is made from a seq as text too, so only for a seq that is a positive integer,
+  // as the ledger reader requires, the dispatch's and the outcome's dispatch-seq alike: an outcome whose dispatch-seq was
+  // [2] or "2", which the outcome key reads as answering no dispatch, so it superseded no outcome, counted at dispatch 2,
+  // and so did any outcome of a dispatch whose seq was "2" (GPT review of #193, round 58: R58-F1)
+  const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch' && typeof r['task-id'] === 'string' && isInt(r.seq, 1)).map((r) => [`${r['task-id']}#${r.seq}`, r]));
   // each task's decisions, read once (H7)
   const byTask = decisionsByTask(records);
   for (const r of latestOutcomes(records)) {
@@ -2925,7 +2928,7 @@ function learn(policy, records, catMap, reference = () => null) {
     // members are no task's (H1)
     const own = typeof r['task-id'] === 'string';
     const m = own && Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
-    const d = own ? dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`) : undefined;
+    const d = own && isInt(r['dispatch-seq'], 1) ? dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`) : undefined;
     // the decision the dispatch was made under (the one its decision-seq names, or, for a dispatch recorded without
     // decision-seq, the task's decision before it, not the task's latest: GPT review of #193, round 49: R49-3), read from
     // its file: its category (the task's latest category counted a fix's outcome as a review when the task was decided
