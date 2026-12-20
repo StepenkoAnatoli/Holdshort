@@ -66,6 +66,18 @@ spec.loader.exec_module(po)
 LINES = "".join(f"line {i}\n" for i in range(1, 21))
 
 
+def on_disk(name: str) -> str:
+    """The name a path or branch written here as text has on this file system: its UTF-8
+    bytes, held as Python holds a name it reads. Under an ASCII locale (`LC_ALL=C` with
+    `PYTHONUTF8=0`, where the gate's checks must pass too) Python holds those bytes as
+    surrogate escapes, and a plain "caf\u00e9" cannot be encoded as a name at all. Where
+    names are read as UTF-8 (a UTF-8 locale, macOS) it is the name itself; Windows takes
+    names as text, so it is left as it is there."""
+    if os.name == "nt":
+        return name
+    return os.fsdecode(name.encode("utf-8", "surrogateescape"))
+
+
 def _merge_tree_works() -> bool:
     """True when this git can simulate a merge (`git merge-tree --write-tree`, git
     2.38+). Older git is supported: the tool then reports every merge as UNKNOWN."""
@@ -101,14 +113,14 @@ class Repo:
         self.commit("base")
 
     def git(self, *args: str) -> str:
-        proc = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
-                              text=True, encoding="utf-8")
+        proc = subprocess.run(["git", "-C", str(self.root), *map(on_disk, args)],
+                              capture_output=True, text=True, encoding="utf-8")
         if proc.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
         return proc.stdout
 
     def write(self, path: str, text: str) -> None:
-        target = self.root / path
+        target = self.root / on_disk(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="\n")
 
@@ -121,7 +133,7 @@ class Repo:
         self.git("switch", "-q", "-c", name, start)
 
     def edit_line(self, path: str, number: int, text: str) -> None:
-        lines = (self.root / path).read_text(encoding="utf-8").splitlines(keepends=True)
+        lines = (self.root / on_disk(path)).read_text(encoding="utf-8").splitlines(keepends=True)
         lines[number - 1] = text + "\n"
         self.write(path, "".join(lines))
 
@@ -402,7 +414,7 @@ class PrOverlapTests(unittest.TestCase):
 
         def tool(*argv: str) -> subprocess.CompletedProcess:
             return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
-                                   str(r.root), "--base", "main", *argv],
+                                   str(r.root), "--base", "main", *map(on_disk, argv)],
                                   capture_output=True, env=env)
 
         clean = tool("a", "b", "--fail-on-conflict")
