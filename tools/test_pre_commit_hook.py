@@ -1805,6 +1805,39 @@ class FailClosed(HookCase):
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
 
+    def test_the_cleanup_refusal_suggests_no_command_that_holds_a_path(self):
+        """GPT's review of 586bd52, R53-F4: the refusal suggested `git worktree remove --force $WT;
+        rm -rf $PARENT`, the paths unquoted, so under a TMPDIR whose name holds spaces a copied
+        `rm -rf` would take each word for a path of its own. Since R53-F1 it names the directory by
+        its name in $TMPDIR and suggests no command that holds a path; this pins it."""
+        self.skip_unless_permissions_bind()
+        s = self.scratch()
+        s.tmpdir = s.root / "my temporary files"
+        s.tmpdir.mkdir()
+        s.env["TMPDIR"] = str(s.tmpdir)
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate("lock-entry")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            for locked in s.tmpdir.glob("*/*/locked"):
+                locked.chmod(0o700)
+        output = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+        left = os.listdir(s.tmpdir)
+        self.assertEqual(len(left), 1, "precondition: the hook's directory was left in that TMPDIR")
+        own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+        self.assertNotIn("rm -rf", own, "no command that removes a path")
+        self.assertNotIn("git worktree remove", own, "no command that removes a path")
+        self.assertNotIn("my temporary files", own, "the refusal names no path")
+        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} in $TMPDIR,", own)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        shutil.rmtree(s.tmpdir / left[0])
+        s.git("worktree", "prune")
+        self.assert_no_leftovers(s)
+
     @POSIX_SIGNALS
     def test_interrupt_during_the_gate_leaves_nothing_behind(self):
         s = self.scratch()
