@@ -5500,7 +5500,7 @@ class Coord26_RealOutcomes(Base):
         rc, _, D, OR = self.dispatch(bp, pp, dp, rec=rec2)
         self.assertEqual((rc, rec2.calls), (D.REFUSED, []), self.out)
         self.assertIn("content-filtered", self.out)
-        self.assertIn("No request sent", self.out)
+        self.assertIn("No chat request sent", self.out)  # refused by _reserve, after the live price fetch
         if spent is not None:
             self.assertEqual(OR.spent_micro(self.spend), spent, "the refused dispatch reserved spend")
         a = self.used.with_name(self.used.name + ".auth")
@@ -6562,7 +6562,8 @@ class BT29_BreakTestOf60e2917(Base):
 class BT30_BreakTestOf2f5da00(Base):
     """The break test of 2f5da00 on #187 (and GPT round 30's P3s): the real preflight refused a pair moved aside
     between its existence check and its open with a read-only report's wording (H1); a half pair holding records
-    reached the live price fetch before _reserve refused it (H2)."""
+    reached the live price fetch before _reserve refused it (H2); a refusal after the live price fetch said "No
+    request sent" (GPT round 30, P3 1)."""
 
     fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
 
@@ -6628,6 +6629,33 @@ class BT30_BreakTestOf2f5da00(Base):
         rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec,
                                     live=lambda ids: fetched.append(ids) or {**snapshot, "fetched-at": now_iso()})
         self.assertEqual((rc, len(rec.calls), len(fetched)), (0, 1, 1), self.out)
+
+
+    def test_p3_1_a_pair_that_becomes_mock_after_the_preflight_says_no_chat_request_was_sent(self):
+        # GPT round 30, P3 1: the preflight is a snapshot. A mock dispatcher reserving after it and before the live
+        # price fetch gets the fetch through; _reserve then refuses under the locks, before any authorization. The
+        # refusal says what holds: no chat request sent (the live prices may have been fetched), never "No request
+        # sent". Nothing is issued or consumed and the mock reservation stays
+        self.fresh()
+        bp, pp, dp, dec = self.decided()
+        snapshot = json.loads(pp.read_text())["prices"]
+        fetched = []
+
+        def live(ids):
+            fetched.append(ids)
+            self.used.parent.mkdir(parents=True, exist_ok=True)
+            load("dispatch.py")._reserve(self.used, "c" * 64, "mock-task")  # the concurrent mock dispatcher
+            return {**snapshot, "fetched-at": now_iso()}
+        rec = Recorder(payload=reply())
+        rc, _, D, _ = self.dispatch(bp, pp, dp, rec=rec, live=live)
+        auth = self.used.with_name(self.used.name + ".auth").read_text()
+        self.assertEqual((rc, rec.calls, len(fetched)), (D.REFUSED, [], 1), self.out)
+        self.assertIn("was not written by this real mode", self.out)
+        self.assertIn("No chat request sent (the live prices may have been fetched); no process started.", self.out)
+        self.assertNotIn("No request sent", self.out)
+        self.assertEqual((auth.count("issued "), auth.count("consumed ")), (0, 0))
+        self.assertEqual(self.used.read_text().count("mock-task"), 1)
+        self.assertEqual(list((self.dir / "state").glob("dispatch-*")), [])
 
 
 if __name__ == "__main__":

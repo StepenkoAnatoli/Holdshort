@@ -142,7 +142,7 @@ def _mode_problem(pair, real: bool, path: Path):
                 "\"completed\" lines cannot be trusted to reset a task's repair count, or mock mode made it. Start a "
                 "fresh ledger pair for real mode: stop every dispatcher using this one, move both files aside together "
                 "and keep them as the record of its dispatches (spend stays in the spend ledger), and follow \"Real "
-                f"mode's ledger pairs\" in hosts/grok/README.md first; {_holds(pair)}; nothing sent; refusing")
+                f"mode's ledger pairs\" in hosts/grok/README.md first; {_holds(pair)}; no chat request sent; refusing")
     if not real and pair.real_format:
         return (f"ledger pair {path.name} and {_auth_ledger(path).name} is real mode's (it carries "
                 f"{REAL_FORMAT_RECORD!r}): mock dispatch never writes to it, since mixed-mode histories are not "
@@ -1003,13 +1003,17 @@ def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
 
 
 def _pair_mode_preflight(path: Path, real: bool):
-    """Why _reserve would refuse this mode on the pair as it is now, read before any network call (the live price
+    """Why _reserve would refuse this mode on the pair as observed now, read before any network call (the live price
     fetch included), or None (the break test of 60e2917 on #187, R2: a real dispatch on a mock pair fetched the live
     prices before its reservation refused). Read-only: it never creates a name. A file missing beside one that holds
     records is refused by stat, in _reserve's words (break test of 2f5da00, H2); a missing pair, an empty file beside a
     missing one, an empty pair, and a pair moved aside while it is read (H1) are left to _reserve, which decides under
-    both locks. The check under the locks in every writer stays the
-    guarantee; this only moves a refusal it would make ahead of the network."""
+    both locks.
+
+    A snapshot, not a claim (GPT round 30, P3 1): it keeps the price fetch from a pair observed to be the other mode
+    (or a half pair), not from one that becomes so after this read. That pair still gets the fetch, and _reserve
+    refuses it under the locks before any authorization; main then says only that no chat request was sent. No lock is
+    held across the network call. The check under the locks in every writer stays the guarantee."""
     auth_path = _auth_ledger(path)
     present = [p for p in (path, auth_path) if os.path.lexists(p)]
     if len(present) == 1:  # a half pair: _reserve always refuses it when the file it has holds records (H2)
@@ -2334,6 +2338,7 @@ def main(argv=None) -> int:
         print("No request sent; no process started.")
         return REFUSED
 
+    planned = False
     try:
         brief = dec = None
         if args.timeout is None:  # real mode's default, inside the refusal path: loading the transport can fail (an
@@ -2346,6 +2351,7 @@ def main(argv=None) -> int:
         if why is None and args.real_openrouter:  # before real_plan's live price fetch (break test of 60e2917, R2)
             why = _pair_mode_preflight(args.ledger, real=True)
         if why is None and args.real_openrouter:
+            planned = True  # the live prices may be fetched from here on (GPT round 30 on #187, P3 1)
             body, price, why = real_plan(args, brief, dec)
         elif why is None:
             try:  # before the reservation, as real_plan: a refused source never burns the decision (break test, H4)
@@ -2371,7 +2377,10 @@ def main(argv=None) -> int:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
         print(shown(f"REFUSED: {why}"))
-        print("No request sent; no process started.")
+        # what holds: after real_plan the live prices may have been fetched (a pair that became the other mode after
+        # the preflight, or any later refusal), so only the chat request is known unsent (GPT round 30, P3 1)
+        print("No chat request sent (the live prices may have been fetched); no process started." if planned
+              else "No request sent; no process started.")
         return REFUSED
 
     mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
