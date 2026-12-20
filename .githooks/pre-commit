@@ -314,9 +314,11 @@ EXITING=""
 # What is left is judged by what can show it. The directory, which holds the
 # worktree, by `rm -rf`'s exit status: rm exits 0 only when its path is gone. The
 # worktree's entry by its own path (below). `git worktree remove`'s status decides
-# neither: it exits 0 without deleting a worktree it cannot look up, taking it for
-# one already gone and dropping only its entry (break test of b4d4afe, H2), and it
-# fails when it cannot delete the worktree though it still drops the entry, as the
+# neither. It exits 0 without deleting a worktree it cannot look up, taking it for
+# one already gone and dropping only its entry (break test of b4d4afe, H2); given
+# a path through a link (a TMPDIR under macOS's /var), it cannot resolve that path
+# to the one it recorded, and fails with the entry kept (CI on 8637d81). It fails
+# when it cannot delete the worktree though it still drops the entry, as the
 # second call after rm then fails on an entry already gone (H3). `[ -e ]` alone
 # would not do: it is false for a path that exists where the hook may not look.
 cleanup() {

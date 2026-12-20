@@ -1870,11 +1870,14 @@ class FailClosed(HookCase):
             s.tmpdir.chmod(0o700)
             del s.env["GIT_TRACE2_EVENT"]
         output = done.stdout + done.stderr
-        # Break test of b4d4afe, H2: git cannot look the worktree up, takes it for one already
-        # gone, drops its entry and exits 0, as the hook's comment says; the refusal rests on
-        # rm's status, not git's.
-        self.assertEqual(self.trace2_exits(trace, "worktree", "remove")[:1], [0],
-                         "the hook's comment says `git worktree remove` exits 0 here")
+        # Break test of b4d4afe, H2: git cannot look the worktree up. Given the path it recorded,
+        # it takes it for one already gone, drops its entry and exits 0; given a path through a
+        # link, as macOS's TMPDIR is (CI on 8637d81), it cannot resolve it and exits 128, the
+        # entry kept. The hook's comment says both; the refusal rests on rm's status, not git's.
+        through_a_link = os.path.realpath(s.tmpdir) != str(s.tmpdir)
+        self.assertEqual(self.trace2_exits(trace, "worktree", "remove")[:1],
+                         [128 if through_a_link else 0],
+                         "the hook's comment says what `git worktree remove` exits with here")
         self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
         self.assertIn("could not remove the gate's temporary worktree", output)
         self.assertIn("was not removed — commit refused", output)
