@@ -2164,7 +2164,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
                                                     for name in ("proc", "entry", "pipe:[1]", "alias", "deep"))
     deep = [links]  # the directories down to one of 4094 characters (H3): with one more part, a name past PATH_MAX
 
-    def unlinked():  # at the sweeper's exit, however it exits (os.unlink and os.rmdir are not stood in for)
+    def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
+        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
         try:  # the link in the deepest directory, by a descriptor of it: its name is past PATH_MAX
             fd = real_open(deep[-1], by_path)
             try:
@@ -2179,19 +2180,22 @@ def hide_from_proc(mode: str, owner: int) -> None:
             except OSError:
                 pass
     atexit.register(unlinked)
-    for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
-                       (bracketed, "/proc"), (alias, "pipe:[1]")):
-        os.symlink(text, link)
-    while len(deep[-1]) < 4094:  # parts of 1 to 200 characters, never one of none
-        more = 4094 - len(deep[-1])
-        deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
-        os.mkdir(deep[-1])
-    os.symlink(deep[-1], to_deep)
-    fd = real_open(deep[-1], by_path)
-    try:
-        os.symlink("/proc", "p", dir_fd=fd)
-    finally:
-        os.close(fd)
+    try:  # a filesystem that refuses links is said (the break test of 15e763d, H5: it raised without a cause)
+        for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
+                           (bracketed, "/proc"), (alias, "pipe:[1]")):
+            os.symlink(text, link)
+        while len(deep[-1]) < 4094:  # parts of 1 to 200 characters, never one of none
+            more = 4094 - len(deep[-1])
+            deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
+            os.mkdir(deep[-1])
+        os.symlink(deep[-1], to_deep)
+        fd = real_open(deep[-1], by_path)
+        try:
+            os.symlink("/proc", "p", dir_fd=fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise SystemExit(f"hide_from_proc({mode!r}): the preflight's links could not be made in {links}: {e!r}")
 
     def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
         try:
@@ -9668,7 +9672,10 @@ class GroupIdReuse(unittest.TestCase):
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
                 done = run_bounded([*prefix, sys.executable, "-c", sweeper, *args, how, str(owner.pid)],
-                                   capture_output=True, text=True, timeout=60, check=False)
+                                   capture_output=True, text=True, timeout=60, check=False,
+                                   env={**os.environ, "TMPDIR": str(self.dir)})  # the stand-in's links in this
+                # test's own directory, which its teardown removes, however the sweeper ends (the break test of
+                # 15e763d, H5: one killed at its bound left them in the system's TMPDIR)
                 self.assertEqual(done.returncode, 0, (how, done.stderr))
                 removed, failed = json.loads(done.stdout.strip().splitlines()[-1])
                 return removed, failed
