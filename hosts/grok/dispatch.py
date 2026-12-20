@@ -152,11 +152,12 @@ def _mode_problem(pair, real: bool, path: Path):
 
 
 def _holds(pair) -> str:
-    """What a refused writer reports about the pair: that it appended nothing, and how many reservations the pair
-    already holds (the break test of 60e2917 on #187, F1: "nothing reserved" was printed beside a reservation)."""
+    """What a refused writer reports about the pair: how many reservations it held when this writer checked its mode,
+    and that this writer appended nothing (the break test of 60e2917 on #187, F1: "nothing reserved" was printed beside
+    a reservation). Scoped to that observation (GPT round 30, P3 2): another writer may append once the locks go."""
     n = len(pair.reserved)
-    held = "no reservation" if n == 0 else f"{n} reservation{'' if n == 1 else 's'}, unchanged"
-    return f"this writer appended nothing; the pair holds {held}"
+    held = "no reservation" if n == 0 else f"{n} reservation{'' if n == 1 else 's'}"
+    return f"at the mode check, the pair held {held}; this writer appended nothing"
 
 
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline

@@ -6524,8 +6524,9 @@ class BT29_BreakTestOf60e2917(Base):
                         write()
                     msg = str(cm.exception)
                     self.assertNotIn("nothing reserved", msg)
-                    self.assertIn("this writer appended nothing", msg)
-                    self.assertIn("the pair holds 1 reservation", msg)
+                    # scoped to the observation (GPT round 30, P3 2): another writer may append after the locks go
+                    self.assertIn("at the mode check, the pair held 1 reservation; this writer appended nothing", msg)
+                    self.assertNotIn("unchanged", msg)
                 # the generation records alone: nothing is reserved, and the message says so
                 M = self.dir / f"f1-empty-{real}" / "ledger.txt"
                 M.parent.mkdir()
@@ -6538,7 +6539,8 @@ class BT29_BreakTestOf60e2917(Base):
                     continue
                 with self.assertRaises(OSError) as cm:
                     D._reserve(M, "b" * 64, "task-b")
-                self.assertIn("the pair holds no reservation", str(cm.exception))
+                self.assertIn("at the mode check, the pair held no reservation; this writer appended nothing",
+                              str(cm.exception))
 
     def test_r4_a_torn_line_refusal_gives_the_fresh_pair_steps(self):
         # the interrupted write left "format r": every dispatch on the pair is refused, and the refusal says how to
