@@ -7,8 +7,9 @@ CHECKS = ("correctness", "coverage", "documentation", "verification", "independe
 
 
 def gaps(pin, live, rows):
-    if not re.fullmatch("[0-9a-f]{40}",pin):
-        raise ValueError("Supply the full lowercase SHA")
+    for sha in (pin,live):
+        if not re.fullmatch("[0-9a-f]{40}",sha):
+            raise ValueError("Supply the full lowercase SHA")
     if live!=pin:
         return ["SUPERSEDED"]
     by = {}
