@@ -372,9 +372,22 @@ cleanup() {
     TRIES=$((TRIES + 1))
     [ "$TRIES" -lt 5 ] || break
   done
+  left_behind "$REMOVE_EXIT"
+  if [ -n "$CLEANUP_FAILED" ]; then
+    echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED $PRUNE_HINT" >&2
+  fi
+  PARENT=""; WT=""; ADMIN=""
+  CLEANING=""
+  [ -z "$CLEANUP_FAILED" ]
+}
+# left_behind REMOVE_EXIT: what of the gate's worktree is not shown removed, in
+# CLEANUP_FAILED, and the cleanup to suggest for it, in PRUNE_HINT. The directory
+# is named also where the removal's status, REMOVE_EXIT, is not 0. It runs no
+# command but bash's own, so it needs no fork.
+left_behind() {
   CLEANUP_FAILED=""
   REMOVE_FIRST=""
-  if [ -n "$PARENT" ] && { [ "$REMOVE_EXIT" -ne 0 ] || ! gone "$PARENT"; }; then
+  if [ -n "$PARENT" ] && { [ "$1" -ne 0 ] || ! gone "$PARENT"; }; then
     CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
     REMOVE_FIRST="remove the directory; then "
   fi
@@ -389,15 +402,9 @@ cleanup() {
     CLEANUP_FAILED="$CLEANUP_FAILED${CLEANUP_FAILED:+,} its entry worktrees/${ADMIN##*/}"
     CLEANUP_FAILED="$CLEANUP_FAILED in the repository's common git directory"
   fi
-  if [ -n "$CLEANUP_FAILED" ]; then
-    echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
-         "(${REMOVE_FIRST}\`git worktree prune --dry-run --verbose\` lists the" \
-         "entries git would prune: run it without --dry-run only if it lists none you mean" \
-         "to keep)" >&2
-  fi
-  PARENT=""; WT=""; ADMIN=""
-  CLEANING=""
-  [ -z "$CLEANUP_FAILED" ]
+  PRUNE_HINT="(${REMOVE_FIRST}\`git worktree prune --dry-run --verbose\` lists the"
+  PRUNE_HINT="$PRUNE_HINT entries git would prune: run it without --dry-run only if it"
+  PRUNE_HINT="$PRUNE_HINT lists none you mean to keep)"
 }
 # A signal is recorded, and the hook exits for one only where none of its own is
 # being removed: not while cleanup runs, and not once the hook has begun to exit,
@@ -427,10 +434,31 @@ on_signal() {
 # hook is exiting for a signal already: a refusal that a signal then met during
 # this cleanup exited 1, the signal not said (GPT's review of cf4614c, R55-F1).
 # The `exit` sets the status the EXIT trap ends the hook with. EXITING is set in
-# the trap's first command, with the status read.
+# the trap's first command, with the status read, and what EXITING and CLEANING
+# were.
+#
+# Where the exit did not pass through leave(), or came while cleanup ran, bash
+# ended the hook itself: a fork that failed after bash's retries, a fault's
+# signal. A fork that fails as the removal starts its subshell has bash give
+# cleanup up, and the cleanup here fails the same way: nothing was removed, and
+# nothing named (break test of cf4614c, H2). So the hook names what may be left
+# first, as left_behind() does with no fork, then tries the removal again, and
+# says so if that removes it.
 on_exit() {
-  EXIT_STATUS=$? EXITING=1
-  cleanup
+  EXIT_STATUS=$? EXIT_SEEN="$EXITING/$CLEANING" EXITING=1
+  NAMED_FIRST=""
+  if [ "$EXIT_SEEN" != 1/ ]; then
+    left_behind 0
+    if [ -n "$CLEANUP_FAILED" ]; then
+      NAMED_FIRST=1
+      echo "pre-commit: bash ended the hook (exit $EXIT_STATUS) before it had removed the" \
+           "gate's temporary worktree:$CLEANUP_FAILED $PRUNE_HINT; the hook tries once more," \
+           "and says so if that removes it" >&2
+    fi
+  fi
+  if cleanup && [ -n "$NAMED_FIRST" ]; then
+    echo "pre-commit: the gate's temporary worktree was removed after all" >&2
+  fi
   case "$SIGNAL_EXITS" in
     *" $EXIT_STATUS "*) return 0 ;;
   esac
