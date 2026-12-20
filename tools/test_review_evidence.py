@@ -16,3 +16,7 @@ class Record(unittest.TestCase):
             gaps(pin,pin,rows+rows)
         for k,v in [("passed",1),("sha","b"*40),("reviewer","independent"),("evidence"," ")]:
             self.assertTrue(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
