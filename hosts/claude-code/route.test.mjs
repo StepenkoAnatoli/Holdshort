@@ -11077,14 +11077,31 @@ test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or d
   }
   // a dispatch recorded without decision-seq (records written before it was added) still reads, at the task's tier
   assert.deepEqual(rate({ traceDir: edited('dispatch', 'decision-seq', undefined).t, policyPath: TIERED_PATH, now: LATE }).proposals.map(proposalLine), want);
-  // records a caller gives computeDecision unread: the tier is the decision's own entry, else the task's (here T1)
+  // records a caller gives computeDecision unread: a decision-seq named like an inherited member names no decision of the
+  // task, so the outcome is unknown, with the decision files' entry and a bare category alike, and no inherited member is
+  // read as its tier. A bare category counted such an outcome at T1, the task's tier, until the seventeenth break test of
+  // #193 (H1, by the owner's ruling of 2026-12-20): a bare category now needs the decision the dispatch was made under, as
+  // a file's entry does. Each entry, given the dispatches as recorded, demotes the route
   const pol = loadPolicy(TIERED_PATH);
-  for (const bad of ['__proto__', 'constructor', 'toString']) {
-    const records = readLedger(trace).map((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': bad } : r));
-    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'r41-next', difficultyTier: 'T1', now: LATE }), pol, records, { 'r41-a': 'fix', 'r41-b': 'fix' });
-    assert.equal(d.profile, 'cc-haiku-high', bad);
-    const pending = d.uncertainty.filter((u) => u.startsWith('pending proposal (not applied): '));
-    assert.deepEqual(pending, [`pending proposal (not applied): ${want[0]}`], `${bad}: ${pending.join(' | ')}`);
+  const ledger = readLedger(trace);
+  const fileEntry = (task) => {
+    const dec = ledger.find((r) => r.kind === 'decision' && r['task-id'] === task);
+    const s = dec.seq;
+    return { categories: { [s]: 'fix' }, tiers: { [s]: 'T1' }, declared: { [s]: 'T1' }, briefs: { [s]: dec['brief-fingerprint'] ?? null }, hand: null };
+  };
+  const maps = { 'the decision files\' entry': { 'r41-a': fileEntry('r41-a'), 'r41-b': fileEntry('r41-b') }, 'a bare category': { 'r41-a': 'fix', 'r41-b': 'fix' } };
+  const pendingOf = (records, catMap) => {
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'r41-next', difficultyTier: 'T1', now: LATE }), pol, records, catMap);
+    assert.equal(d.profile, 'cc-haiku-high');
+    return d.uncertainty.filter((u) => u.startsWith('pending proposal (not applied): '));
+  };
+  for (const [label, catMap] of Object.entries(maps)) {
+    assert.deepEqual(pendingOf(ledger, catMap), [`pending proposal (not applied): ${want[0]}`], `${label}, as recorded`);
+    for (const bad of ['__proto__', 'constructor', 'toString']) {
+      const records = ledger.map((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': bad } : r));
+      const pending = pendingOf(records, catMap);
+      assert.deepEqual(pending, [], `${label}, ${bad}: ${pending.join(' | ')}`);
+    }
   }
 });
 
@@ -13974,8 +13991,9 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // dispatch-seq was [2], which answer no dispatch and are unknown with the decision files' entry, proposed demoting the
 // route with a bare one. A bare category now counts an outcome only when it answers a dispatch, as a file's does. A
 // file's entry also needs the decision the dispatch was made under, and a bare category, the task's and no decision's,
-// does not: the rows for dispatches made under no decision in the records show that limit (seventeenth break test of
-// #193: H1; round 41's test, R41-1, counts such outcomes at a bare category too)
+// did not: two failures of dispatches made under no decision in the records (a decision-seq that names none, or no
+// decision of the task before them) proposed demoting the route with a bare category and nothing with the decision
+// files' entry. It now needs that decision too (seventeenth break test of #193: H1, by the owner's ruling of 2026-12-20)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
@@ -14005,7 +14023,7 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     proposed('the decision files\' entry, both failures with dispatch-seq [2]', entry, [2], [2]),
     proposed('a bare category, the failures of dispatches 2 and 4', { r562: 'fix' }, 2, 4),
     proposed('the decision files\' entry, the failures of dispatches 2 and 4', entry, 2, 4),
-    // the limit: dispatches made under no decision in the records (H1)
+    // dispatches made under no decision in the records: unknown with either entry (H1)
     proposed('a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision', { r562: 'fix' }, 2, 4, { under: 9 }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision', entry, 2, 4, { under: 9 }),
     proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: undefined, decision: false }),
@@ -14017,9 +14035,9 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     'the decision files\' entry, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'the decision files\' entry, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
-    'a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
     'the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
-    'a bare category, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'a bare category, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
     'the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal'
   ]);
 });
