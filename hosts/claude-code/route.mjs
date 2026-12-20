@@ -2882,8 +2882,11 @@ function latestOutcomes(records) {
     if (r.kind !== 'outcome') continue;
     // and one whose task id is not a string, which the ledger reader refuses, stands alone too: its key is made from the
     // id as text, so in records computeDecision is given an outcome of task ["r562"] superseded task r562's own outcome
-    // of that dispatch (fifteenth break test of #193: H2, the class of R56-F2)
-    const key = typeof r['task-id'] === 'string' ? outcomeKey(r) : r;
+    // of that dispatch (fifteenth break test of #193: H2, the class of R56-F2). So does one whose dispatch-seq is not a
+    // positive integer: its key was made from its seq as text, `<task>#record-<seq>`, so in records computeDecision is
+    // given an outcome of task r562 whose seq was "x#2" had the key of task "r562#record-x"'s outcome of dispatch 2 and
+    // superseded it (GPT review of #193, round 59: R59-F1)
+    const key = typeof r['task-id'] === 'string' && isInt(r['dispatch-seq'], 1) ? outcomeKey(r) : r;
     latest.delete(key); // re-inserted at the superseding record's place in ledger order
     latest.set(key, r);
   }

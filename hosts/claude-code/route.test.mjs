@@ -13922,6 +13922,47 @@ test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is no
   ]);
 });
 
+// GPT review of #193, round 59 (R59-F1): latestOutcomes keyed an outcome by `<task>#<dispatch-seq>`, and one whose
+// dispatch-seq was not a positive integer by `<task>#record-<seq>`, so in records computeDecision is given an outcome of
+// task r562 whose seq was "x#2" (with dispatch-seq [2], or none) had the key of task "r562#record-x"'s outcome of
+// dispatch 2 and superseded it: one of that task's two failures was left, and no demotion was proposed. An outcome whose
+// dispatch-seq is not a positive integer now stands alone, as one whose task id is not a string does
+test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is not a positive integer supersedes no other outcome', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  const task = 'r562#record-x';
+  // R58-F1's fixture for task r562#record-x: its decision filed as a fix, dispatches 2 and 4 under it, each answered
+  // verification-failed, and the outcomes in `between` recorded between the two failures
+  const proposed = (label, between = []) => {
+    const records = [
+      { 'task-id': task, seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': task, seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': task, seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': 2 },
+      ...between,
+      { 'task-id': task, seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': task, seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
+    ];
+    const catMap = { [task]: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
+  };
+  const accepted = (seq, ds) => [{ 'task-id': 'r562', seq, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', ...(ds === undefined ? {} : { 'dispatch-seq': ds }) }];
+  const demote = 'cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562#record-x, r562#record-x)';
+  assert.deepEqual([
+    // GPT's counterexample, and the same outcome with no dispatch-seq
+    proposed('an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between', accepted('x#2', [2])),
+    proposed('an acceptance of task r562 with seq "x#2" and no dispatch-seq between', accepted('x#2')),
+    // controls
+    proposed('no acceptance between'),
+    proposed('an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between', accepted('y#2', [2]))
+  ], [
+    `an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between: ${demote}`,
+    `an acceptance of task r562 with seq "x#2" and no dispatch-seq between: ${demote}`,
+    `no acceptance between: ${demote}`,
+    `an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between: ${demote}`
+  ]);
+});
+
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
 // tables (Object.hasOwn(entry.declared, seq), entry.categories[seq]), which reads the seq as text, so in records
 // computeDecision is given a decision whose seq was "1", with dispatches whose decision-seq was "1", or [1] or "1" with
