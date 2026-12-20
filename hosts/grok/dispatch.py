@@ -484,6 +484,11 @@ def _names_locked(path: Path, st) -> bool:
     return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
+class _MissingLedgerFile(OSError):
+    """_flocked(create=False) found a ledger file missing: an OSError (every caller refuses it as one) that
+    _pair_mode_preflight can tell from the rest (the break test of 2f5da00 on #187, H1)."""
+
+
 @contextlib.contextmanager
 def _flocked(*paths: Path, create: bool = True):
     """Lock each ledger file and yield its verified descriptor (one path: the descriptor; several: a tuple in the order
@@ -527,7 +532,7 @@ def _flocked(*paths: Path, create: bool = True):
                 if prob:
                     raise OSError(prob)
             if missing and not create:
-                raise OSError(f"ledger files {', '.join(map(str, missing))} do not exist; the read-only snapshot creates "
+                raise _MissingLedgerFile(f"ledger files {', '.join(map(str, missing))} do not exist; the read-only snapshot creates "
                               "nothing; refusing")
             if missing:
                 held_records = [(path, fd) for path, fd in zip(paths, slots)
@@ -1001,8 +1006,11 @@ def _pair_mode_preflight(path: Path, real: bool):
     auth_path = _auth_ledger(path)
     if not (os.path.lexists(path) and os.path.lexists(auth_path)):
         return None
-    with _flocked(path, auth_path, create=False) as (ledger_fd, auth_fd):
-        pair = _read_pair(path, ledger_fd, auth_fd)
+    try:
+        with _flocked(path, auth_path, create=False) as (ledger_fd, auth_fd):
+            pair = _read_pair(path, ledger_fd, auth_fd)
+    except _MissingLedgerFile:  # moved aside since the lexists check (break test of 2f5da00, H1): _reserve decides
+        return None
     if pair is None or (real and not pair.reserved and not pair.real_format):  # _reserve marks such a pair real
         return None
     return _mode_problem(pair, real, path)

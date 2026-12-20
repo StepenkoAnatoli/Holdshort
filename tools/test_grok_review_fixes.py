@@ -6559,5 +6559,41 @@ class BT29_BreakTestOf60e2917(Base):
         self.assertIn("keep them as the record of its dispatches", self.out)
         self.assertIn("hosts/grok/README.md", self.out)
 
+class BT30_BreakTestOf2f5da00(Base):
+    """The break test of 2f5da00 on #187 (and GPT round 30's P3s): the real preflight refused a pair moved aside
+    between its existence check and its open with a read-only report's wording (H1)."""
+
+    fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
+
+    def test_h1_a_pair_moved_aside_during_the_preflight_is_left_to_the_reservation(self):
+        # both files exist when the preflight looks; an operator moves them aside before it opens them. The preflight
+        # decides nothing then (None); _reserve decides under its own locks, as it would have without the preflight
+        D = load("dispatch.py")
+        for moved in ("both", "auth"):
+            with self.subTest(moved=moved):
+                L = self.dir / f"h1-{moved}" / "ledger.txt"
+                L.parent.mkdir()
+                D._reserve(L, "a" * 64, "t")  # a mock pair: without the move the preflight refuses it for its mode
+                A = L.with_name(L.name + ".auth")
+                real_flocked, gone = D._flocked, (L, A) if moved == "both" else (A,)
+
+                def flocked(*paths, **kw):
+                    for f in gone:
+                        f.rename(f.with_name(f.name + ".aside"))
+                    return real_flocked(*paths, **kw)
+                D._flocked = flocked
+                try:
+                    pre = D._pair_mode_preflight(L, real=True)
+                finally:
+                    D._flocked = real_flocked
+                self.assertIsNone(pre)
+                self.assertEqual([f.exists() for f in gone], [False] * len(gone), "the files were not moved aside")
+                if moved == "both":  # a fresh pair now: _reserve makes it
+                    self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+                else:  # a half pair: _reserve refuses it, as without the preflight
+                    with self.assertRaisesRegex(OSError, "not a complete pair"):
+                        D._reserve(L, "b" * 64, "task-b", real=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
