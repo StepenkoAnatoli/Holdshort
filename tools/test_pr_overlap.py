@@ -33,7 +33,9 @@ commits, so the stacking, diff and merge answers are git's own:
   * long file lists are capped in the text report, never in --json;
   * --glob picks up refs by pattern, and --json prints the same answers;
   * an unknown ref, a non-repository and fewer than two branches exit 3;
-  * the run moves no ref and leaves the index and worktree as they were.
+  * the run moves no ref and leaves the index and worktree as they were;
+  * on git older than 2.38 the tests that need a real merge result are skipped,
+    and every merge is checked to come back UNKNOWN (exit 2), never clean.
 """
 from __future__ import annotations
 
@@ -62,6 +64,26 @@ sys.modules["pr_overlap"] = po
 spec.loader.exec_module(po)
 
 LINES = "".join(f"line {i}\n" for i in range(1, 21))
+
+
+def _merge_tree_works() -> bool:
+    """True when this git can simulate a merge (`git merge-tree --write-tree`, git
+    2.38+). Older git is supported: the tool then reports every merge as UNKNOWN."""
+    with tempfile.TemporaryDirectory() as tmp:
+        def git(*args: str) -> int:
+            return subprocess.run(["git", "-C", tmp, *args], capture_output=True).returncode
+        if git("init", "-q") != 0:
+            return False
+        git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid",
+            "commit", "-q", "--allow-empty", "-m", "probe")
+        return git("merge-tree", "--write-tree", "HEAD", "HEAD") == 0
+
+
+HAS_MERGE_TREE = _merge_tree_works()
+# Tests that check a real merge result need git 2.38+. On older git they are skipped,
+# and the test that runs only there checks the UNKNOWN fallback instead.
+needs_merge_tree = unittest.skipUnless(
+    HAS_MERGE_TREE, "git merge-tree --write-tree needs git 2.38 or later")
 
 
 class Repo:
@@ -125,6 +147,7 @@ class PrOverlapTests(unittest.TestCase):
     def report(self, *refs: str, merge=po.simulate_merge) -> dict:
         return po.analyse(self.repo.root, "main", list(refs), merge=merge)
 
+    @needs_merge_tree
     def test_disjoint_branches_do_not_overlap(self):
         r = self.repo
         r.branch("a"); r.write("a.txt", "a\n"); r.commit("a")
@@ -133,6 +156,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("No two independent branches change the same file or conflict.", out)
 
+    @needs_merge_tree
     def test_same_line_is_a_conflict(self):
         r = self.repo
         r.branch("a"); r.edit_line("shared.txt", 5, "from a"); r.commit("a")
@@ -148,6 +172,7 @@ class PrOverlapTests(unittest.TestCase):
         # Without --fail-on-conflict the report is informational.
         self.assertEqual(run(r.root, "a", "b")[0], 0)
 
+    @needs_merge_tree
     def test_same_file_different_regions_merges_cleanly(self):
         r = self.repo
         r.branch("a"); r.edit_line("shared.txt", 2, "from a"); r.commit("a")
@@ -158,6 +183,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("merges cleanly", out)
 
+    @needs_merge_tree
     def test_a_conflict_with_newer_base_is_marked_but_still_counts_for_the_pair(self):
         r = self.repo
         r.branch("old"); r.edit_line("shared.txt", 5, "old"); r.write("both.txt", "1\n2\n3\n4\n5\n")
@@ -181,6 +207,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertIn("CONFLICT in both.txt, shared.txt (also conflicts with the base on "
                       "its own: shared.txt)", out)
 
+    @needs_merge_tree
     def test_a_pair_is_never_called_clean_when_git_reports_a_conflict(self):
         # The only conflicting path comes from base drift; the pair stays a conflict.
         r = self.repo
@@ -194,6 +221,7 @@ class PrOverlapTests(unittest.TestCase):
                          (po.CONFLICT, ["shared.txt"], ["shared.txt"]))
         self.assertEqual(po.exit_code(report, fail_on_conflict=True), po.EXIT_CONFLICT)
 
+    @needs_merge_tree
     def test_a_file_and_a_directory_of_one_name_conflict_without_a_shared_path(self):
         r = self.repo
         r.branch("a"); r.write("d", "a file\n"); r.commit("a")
@@ -207,6 +235,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, po.EXIT_CONFLICT)
         self.assertIn("a + b: 0 shared files - CONFLICT in", out)
 
+    @needs_merge_tree
     def test_a_rename_on_both_sides_reports_the_new_paths_too(self):
         r = self.repo
         r.branch("a"); r.git("mv", "shared.txt", "moved-a.txt"); r.commit("a")
@@ -239,6 +268,7 @@ class PrOverlapTests(unittest.TestCase):
         three = next(b for b in report["branches"] if b["name"] == "three")
         self.assertEqual((three["stacked_on"], three["files"]), ("two", ["three.txt"]))
 
+    @needs_merge_tree
     def test_stacked_branch_overlaps_an_independent_branch_through_its_own_files(self):
         r = self.repo
         r.branch("low"); r.write("low.txt", "l\n"); r.commit("low")
@@ -248,6 +278,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual([(p["a"], p["b"], p["merge"]) for p in pairs],
                          [("high", "side", po.CONFLICT)])
 
+    @needs_merge_tree
     def test_a_stack_whose_lower_branch_moved_on_is_diverged_not_double_counted(self):
         r = self.repo
         r.branch("low"); r.edit_line("shared.txt", 5, "low"); r.commit("low 1")
@@ -265,6 +296,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertIsNone(high["stacked_on"])
         self.assertIn("low and high", run(r.root, "low", "high", "side")[1])
 
+    @needs_merge_tree
     def test_a_commit_two_branches_only_carry_is_not_a_hot_spot(self):
         r = self.repo
         r.branch("trunk"); r.write("carried.txt", "c\n"); r.commit("carried")
@@ -310,6 +342,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(fresh["files"], ["f.txt"])
         self.assertIn("merged: no changes of its own", run(r.root, "merged", "fresh")[1])
 
+    @needs_merge_tree
     def test_path_with_spaces_and_non_ascii_letters_arrives_intact(self):
         r = self.repo
         name = "docs/מסמך with space.md"
@@ -326,6 +359,7 @@ class PrOverlapTests(unittest.TestCase):
             self.skipTest(f"this filesystem cannot hold {raw!r}: {exc}")
         return name
 
+    @needs_merge_tree
     def test_a_carriage_return_in_a_name_keeps_its_identity(self):
         r = self.repo
         r.branch("a"); name = self._write_bytes_name(b"cr\rname.txt", "a\n"); r.commit("a")
@@ -335,6 +369,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
         self.assertIn("CONFLICT in cr\\rname.txt", po.render(report, 3))
 
+    @needs_merge_tree
     def test_distinct_non_utf8_names_stay_distinct(self):
         r = self.repo
         r.branch("a"); self._write_bytes_name(b"caf\xe9.txt", "a\n"); r.commit("a")
@@ -343,6 +378,7 @@ class PrOverlapTests(unittest.TestCase):
         # With lossy decoding both would read as one name and overlap.
         self.assertEqual(self.report("a", "b")["pairs"], [])
 
+    @needs_merge_tree
     def test_one_non_utf8_name_on_both_sides_is_one_shared_path(self):
         r = self.repo
         r.branch("a"); name = self._write_bytes_name(b"caf\xe9.txt", "a\n"); r.commit("a")
@@ -354,6 +390,7 @@ class PrOverlapTests(unittest.TestCase):
         code, out, _ = run(r.root, "a", "b", "--json")
         self.assertEqual(json.loads(out)["pairs"][0]["shared"], [name])
 
+    @needs_merge_tree
     def test_an_ascii_console_gets_escaped_names_and_the_right_exit_code(self):
         r = self.repo
         name = "caf\u00e9.txt"
@@ -386,6 +423,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(as_json.returncode, po.EXIT_OK, as_json.stderr)
         self.assertEqual(json.loads(as_json.stdout)["pairs"][0]["conflicted"], [name])
 
+    @needs_merge_tree
     def test_a_non_ascii_branch_found_by_glob_works_on_an_ascii_locale(self):
         r = self.repo
         r.branch("caf\u00e9"); r.edit_line("shared.txt", 5, "from cafe"); r.commit("cafe")
@@ -434,6 +472,18 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, po.EXIT_USAGE)
         self.assertIn("cannot count commits", err)
 
+    @unittest.skipIf(HAS_MERGE_TREE, "this git can merge; the fallback is not used")
+    def test_without_merge_tree_every_merge_is_unknown_and_fails_the_check(self):
+        r = self.repo
+        r.branch("a"); r.write("a.txt", "a\n"); r.commit("a")
+        r.branch("b", "main"); r.write("b.txt", "b\n"); r.commit("b"); r.done()
+        report = self.report("a", "b")
+        self.assertEqual([b["base_merge"] for b in report["branches"]], [po.UNKNOWN, po.UNKNOWN])
+        self.assertEqual([p["merge"] for p in report["pairs"]], [po.UNKNOWN])
+        code, out, _ = run(r.root, "a", "b", "--fail-on-conflict")
+        self.assertEqual(code, po.EXIT_UNKNOWN)
+        self.assertIn("merge result UNKNOWN", out)
+
     def test_an_unanswerable_merge_is_unknown_never_clean(self):
         r = self.repo
         r.branch("a"); r.edit_line("shared.txt", 2, "a"); r.commit("a")
@@ -466,6 +516,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertIn("Files changed by 3 or more branches:\n  shared.txt: a, b, c",
                       po.render(report, 3))
 
+    @needs_merge_tree
     def test_long_file_lists_are_capped_in_text_but_whole_in_json(self):
         r = self.repo
         r.branch("a")
@@ -487,6 +538,7 @@ class PrOverlapTests(unittest.TestCase):
         hot = po.render(self.report("a", "b", "c"), 3, max_lines=1)
         self.assertIn("Files changed by 3 or more branches:\n  f4.txt: a, b, c", hot)
 
+    @needs_merge_tree
     def test_glob_and_json(self):
         r = self.repo
         r.branch("pr/1"); r.edit_line("shared.txt", 5, "1"); r.commit("1")
@@ -513,6 +565,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, po.EXIT_USAGE)
         self.assertIn("not a git repository", err)
 
+    @needs_merge_tree
     def test_the_run_moves_no_ref_and_leaves_worktree_and_index_alone(self):
         r = self.repo
         r.branch("a"); r.edit_line("shared.txt", 5, "a"); r.commit("a")
