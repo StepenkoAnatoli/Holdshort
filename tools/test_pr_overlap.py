@@ -23,7 +23,8 @@ commits, so the stacking, diff and merge answers are git's own:
   * a rename counts as both paths;
   * a branch already merged into the base has no changes of its own;
   * a path with spaces and non-ASCII letters arrives intact, a carriage return or
-    non-UTF-8 bytes in a name keep its identity, and the text report escapes them;
+    non-UTF-8 bytes in a name keep its identity, and the text report escapes them,
+    under a Latin-1 locale too;
   * a failed git rev-list is a usage error, never a depth of 0;
   * on an ASCII console a non-ASCII name is escaped and the exit code still holds,
     and a non-ASCII branch found by --glob is passed back to git intact;
@@ -40,10 +41,12 @@ commits, so the stacking, diff and merge answers are git's own:
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -368,9 +371,69 @@ class PrOverlapTests(unittest.TestCase):
         file is written under the locale's form and the report's form is returned."""
         try:
             (self.repo.root / os.fsdecode(raw)).write_text(text, encoding="utf-8")
-        except (OSError, UnicodeError) as exc:  # e.g. macOS or Windows reject the name
+        except UnicodeError as exc:  # Windows: the name is not UTF-8, so no str names it
+            self.skipTest(f"this platform cannot name {raw!r}: {exc}")
+        except OSError as exc:
+            # A file system that refuses the name answers EILSEQ (macOS APFS, ZFS with
+            # utf8only) or EINVAL (Windows, vfat, a strict case-folding directory). Any
+            # other error, such as a full disk or a denied write, fails the test: a skip
+            # for it would let all three raw-name tests pass without running.
+            if exc.errno not in (errno.EILSEQ, errno.EINVAL):
+                raise
             self.skipTest(f"this filesystem cannot hold {raw!r}: {exc}")
         return raw.decode("utf-8", "surrogateescape")
+
+    RAW_NAME_TESTS = ("test_a_carriage_return_in_a_name_keeps_its_identity",
+                      "test_distinct_non_utf8_names_stay_distinct",
+                      "test_one_non_utf8_name_on_both_sides_is_one_shared_path")
+
+    def _no_latin1(self, why: str) -> None:
+        if os.environ.get("HOLDSHORT_REQUIRE_LATIN1") == "1":
+            self.fail(f"HOLDSHORT_REQUIRE_LATIN1=1, but {why}")
+        self.skipTest(why)
+
+    @needs_merge_tree
+    def test_raw_byte_names_hold_under_a_latin1_locale(self):
+        """The raw-name tests again, in a child whose locale is Latin-1. Only a single-byte
+        locale makes os.fsdecode(b"caf\\xe9.txt") differ from the name the tool reports
+        ("café.txt", not "caf\\udce9.txt"); under UTF-8 and ASCII the two agree, so a run
+        in either cannot catch a test that expects the locale's form. The locale is built
+        with localedef into a temp dir. Linux only: macOS and Windows file names do not
+        follow the locale. Skips where it cannot be built, unless HOLDSHORT_REQUIRE_LATIN1=1
+        (CI's Linux gate jobs), where it fails instead."""
+        if not sys.platform.startswith("linux"):
+            self.skipTest("file names follow the locale only on Linux here")
+        loc = Path(self._tmp.name) / "locale"
+        loc.mkdir()  # localedef writes the locale's directory but not its parent
+        locale_name = "en_US.ISO-8859-1"
+        try:
+            # localedef can exit 1 for warnings and still write the locale, so its result
+            # is judged below by the encoding a child gets, not by its exit code.
+            built = subprocess.run(["localedef", "-i", "en_US", "-f", "ISO-8859-1",
+                                    str(loc / locale_name)], capture_output=True)
+        except OSError as exc:
+            self._no_latin1(f"localedef cannot run: {exc}")
+        env = dict(os.environ, LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
+                   PYTHONCOERCECLOCALE="0")
+        probe = subprocess.run([sys.executable, "-c",
+                                "import sys; print(sys.getfilesystemencoding())"],
+                               capture_output=True, env=env)
+        encoding = probe.stdout.decode("ascii", "replace").strip()
+        if encoding != "iso8859-1":
+            # A locale glibc cannot load falls back to C, an ASCII run.
+            self._no_latin1(f"a Latin-1 locale gave file system encoding {encoding!r}; "
+                            f"localedef exited {built.returncode}: "
+                            f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        child = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), "-v",
+                                *(f"PrOverlapTests.{n}" for n in self.RAW_NAME_TESTS)],
+                               capture_output=True, env=env)
+        log = child.stderr.decode("latin-1")
+        self.assertEqual(child.returncode, 0, log)
+        refused = re.search(r"(?m)^test_\S+ (?:\(.*\) )?\.\.\. skipped (.*)$", log)
+        if refused:  # the file system refused the names, as it would outside this child
+            self._no_latin1(f"the raw-name tests skipped under Latin-1: {refused.group(1)}")
+        for test in self.RAW_NAME_TESTS:  # ran and passed, not skipped
+            self.assertRegex(log, rf"(?m)^{test} \(.*\) \.\.\. ok$")
 
     @needs_merge_tree
     def test_a_carriage_return_in_a_name_keeps_its_identity(self):

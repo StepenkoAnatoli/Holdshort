@@ -105,6 +105,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run the full regression gate (mirror of the pre-commit hook)
+        # HOLDSHORT_REQUIRE_LATIN1: tools/test_pr_overlap.py reruns its raw-byte file name
+        # tests under a Latin-1 locale it builds with localedef, and fails here rather than
+        # skipping if it cannot; no UTF-8 or ASCII run catches a test expecting the locale's form.
+        env:
+          HOLDSHORT_REQUIRE_LATIN1: "1"
         run: python tools/run_regression.py
       - name: Onboarding proof — clone, wire hooks, prove clean-pass + leak-refusal
         if: github.event_name != 'push'
@@ -131,6 +136,8 @@ jobs:
         with:
           python-version: "3.10"
       - name: Full regression gate on Git 2.34 / Python 3.10
+        env:
+          HOLDSHORT_REQUIRE_LATIN1: "1"  # as in the gate job above
         run: python tools/run_regression.py
 
   watcher-once:
