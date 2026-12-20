@@ -108,6 +108,7 @@ jobs:
         # HOLDSHORT_REQUIRE_LATIN1: tools/test_pr_overlap.py reruns its raw-byte file name
         # tests under a Latin-1 locale it builds with localedef, and fails here rather than
         # skipping if it cannot; no UTF-8 or ASCII run catches a test expecting the locale's form.
+        # Like those tests it needs git 2.38+ (merge-tree), and skips on older git regardless.
         env:
           HOLDSHORT_REQUIRE_LATIN1: "1"
         run: python tools/run_regression.py
