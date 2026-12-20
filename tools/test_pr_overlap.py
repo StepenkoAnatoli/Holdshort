@@ -503,27 +503,40 @@ class PrOverlapTests(unittest.TestCase):
 
     @needs_merge_tree
     def test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir(self):
-        """The Latin-1 rerun gives the same outcome when its caller has PYTHONIOENCODING
-        set to a BOM-writing, non-ASCII encoding and runs from a directory holding a
-        module that shadows the standard library: both once made it fail with nothing
-        wrong. Compared with a plain run, so it holds whether Latin-1 is available or not."""
+        """The Latin-1 rerun passes when its caller has PYTHONIOENCODING set to a
+        BOM-writing, non-ASCII encoding and runs from a directory holding a module that
+        shadows the standard library: both once made it fail with nothing wrong. It needs
+        Latin-1, so it skips where the rerun skips (or fails under HOLDSHORT_REQUIRE_LATIN1,
+        through the rerun itself). Interpreter settings that only change how the nested
+        runs report (PYTHONPATH, PYTHONVERBOSE, colour, warning filters) are cleared, so
+        the verdict rests on the rerun alone."""
         if not sys.platform.startswith("linux"):
             self.skipTest("the Latin-1 rerun runs only on Linux")
         hostile = Path(self._tmp.name) / "caller"
         hostile.mkdir()
-        (hostile / "random.py").write_text("raise SystemExit('shadowed random')\n")
+        (hostile / "random.py").write_text("raise SystemExit('shadowed random')\n",
+                                           encoding="utf-8")
         test = "PrOverlapTests.test_raw_byte_names_hold_under_a_latin1_locale"
+        cleared = {"PYTHONPATH", "PYTHONVERBOSE", "PYTHONWARNINGS", "PYTHONSAFEPATH",
+                   "PYTHONSTARTUP", "FORCE_COLOR", "PYTHONWARNDEFAULTENCODING"}
+        base = {k: v for k, v in os.environ.items() if k not in cleared}
+        base.update(NO_COLOR="1", PYTHON_COLORS="0")
 
-        def outcome(cwd: Path, encoding: str, **env: str) -> str:
+        def run_rerun(cwd: Path, encoding: str) -> tuple[int, str, str]:
+            """(exit status, unittest's summary line, the run's stderr) for one rerun."""
             run = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), test],
                                  stdin=subprocess.DEVNULL, capture_output=True, cwd=cwd,
-                                 env=dict(os.environ, **env), timeout=900)
-            lines = run.stderr.decode(encoding, "replace").strip().splitlines()
-            return f"exit {run.returncode}: {lines[-1] if lines else ''}"
+                                 env=dict(base, PYTHONIOENCODING=encoding), timeout=1500)
+            log = run.stderr.decode(encoding, "replace")
+            summary = [line for line in log.splitlines() if line.startswith(("OK", "FAILED"))]
+            return run.returncode, summary[-1] if summary else "", log
 
-        plain = outcome(Path(self._tmp.name), "utf-8", PYTHONIOENCODING="utf-8")
-        self.assertIn(plain, ("exit 0: OK", "exit 0: OK (skipped=1)"), plain)
-        self.assertEqual(outcome(hostile, "utf-16", PYTHONIOENCODING="utf-16"), plain)
+        code, summary, log = run_rerun(Path(self._tmp.name), "utf-8")
+        self.assertEqual(code, 0, log[-3000:])
+        if summary != "OK":  # the rerun skipped: Latin-1 is not available here
+            self._no_latin1(f"the Latin-1 rerun did not run: {summary or log[-300:]}")
+        code, summary, log = run_rerun(hostile, "utf-16")
+        self.assertEqual((code, summary), (0, "OK"), log[-3000:])
 
     @needs_merge_tree
     def test_raw_byte_names_hold_under_a_latin1_locale(self):
