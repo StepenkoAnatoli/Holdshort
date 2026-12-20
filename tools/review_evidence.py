@@ -3,9 +3,19 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 CHECKS = ("correctness", "coverage", "documentation", "verification", "independent")
 USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
+
+
+def who(row):
+    """The row's reviewer as one identity for the reuse rule: case, spacing and Unicode compatibility forms ignored.
+    Matching two spellings only adds a gap; failing to match them would let a reused reviewer read clean."""
+    v = row.get("reviewer")
+    if not isinstance(v,str):
+        return v
+    return " ".join(unicodedata.normalize("NFKC",unicodedata.normalize("NFKC",v).casefold()).split())
 
 
 def gaps(pin, live, rows):
@@ -30,8 +40,8 @@ def gaps(pin, live, rows):
                 issues.append(name+" missing "+key)
     issues.extend("missing "+k for k in CHECKS if k not in by)
     if "independent" in by:
-        same = by["independent"].get("reviewer")
-        if any(r.get("reviewer")==same for k,r in by.items() if k!="independent"):
+        same = who(by["independent"])
+        if any(who(r)==same for k,r in by.items() if k!="independent"):
             issues.append("independent reviewer reused")
     # Last, so refused input is refused whatever LIVE says.
     return ["SUPERSEDED"] if live!=pin else issues

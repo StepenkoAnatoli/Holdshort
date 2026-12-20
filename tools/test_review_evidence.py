@@ -96,6 +96,21 @@ class Record(unittest.TestCase):
         rows = with_row(with_row(good_rows(),"documentation",reviewer="independent"),"coverage",passed=False)
         self.assertEqual(gaps(PIN,PIN,rows),["coverage failed or stale","independent reviewer reused"])
 
+    def test_reviewer_spelled_otherwise_is_the_same_reviewer(self):
+        # Case, spacing and Unicode compatibility or composed forms do not make a second reviewer; another name does.
+        rows=[dict(r,reviewer="rev "+r["check"]) for r in good_rows()]
+        def pair(other,same):
+            return [dict(r,reviewer=other) if r["check"]=="coverage" else dict(r,reviewer=same)
+                    if r["check"]=="independent" else r for r in rows]
+        for other,same in [("rev correctness","REV Correctness"),("rev correctness"," rev correctness\t"),
+                           ("rev correctness","rev  correctness"),("rev correctness","\uff52\uff45\uff56 correctness"),
+                           ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE")]:
+            with self.subTest(other=other,same=same):
+                self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
+        for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2")]:
+            with self.subTest(other=other,same=same):
+                self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
+
     def test_input_that_is_not_an_array_of_check_objects_is_refused(self):
         for rows in ({},"",None,5,{"check":"coverage"},["correctness"],[None],[{}],[{"reviewer":"x"}]):
             with self.subTest(rows=rows):
