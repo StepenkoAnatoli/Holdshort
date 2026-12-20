@@ -1366,7 +1366,7 @@ class RunnerReview(Temp):
         for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
             subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
         # Git 2.34.1 writes a value that ends in a carriage return unquoted and reads it back without it ("home\r" reads
-        # as "home"; so do builds of 2.40.1 and 2.41.0, while Ubuntu's 2.43.0 quotes it and keeps it: it follows whether
+        # as "home"; so do builds of 2.40.1 and 2.41.0, while Ubuntu's 1:2.43.0-1ubuntu7.4 quotes it and keeps it: it follows whether
         # a git has the change that quotes such a value, not the version number), so its work tree is another directory
         # and there is nothing to refuse: such a git cannot build this.
         # Only that answer skips; any other read-back that differs fails, so the cases cannot skip on a git that keeps
