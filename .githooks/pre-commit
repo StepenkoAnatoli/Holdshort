@@ -293,11 +293,13 @@ elif [ "$FOUND_COMMON_DIR" != "$OWN_COMMON_DIR" ]; then
 else
   WHY=""
 fi
+# A failed lookup does not show why: the refusal says the cause it guards against
+# may be the one, and points at git's message (GPT's review of b4d4afe, R54-F1).
 [ -z "$WHY" ] \
   || refuse "the checkout does not lead git to the repository this commit uses ($WHY):" \
-       "its git directory or common git directory is named from outside the checkout" \
-       "(GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree); commit with git finding" \
-       "it from the checkout's own .git"
+       "its git directory or common git directory may be named from outside the checkout" \
+       "(GIT_DIR, GIT_COMMON_DIR, --git-dir or core.worktree; git's message above, if any," \
+       "says what git met); commit with git finding it from the checkout's own .git"
 
 PARENT=""
 WT=""

@@ -1764,6 +1764,49 @@ class FailClosed(HookCase):
                 self.assertFalse((gitdir / "worktrees").exists())
                 self.assertEqual(os.listdir(s.tmpdir), [])
 
+    def test_a_lookup_that_fails_is_not_said_to_be_named_from_outside(self):
+        """GPT's review of b4d4afe, R54-F1: where git's lookup from the checkout fails (no
+        repository there, or one git cannot read), the refusal said the git directory "is named
+        from outside the checkout", which a read error does not show. It says it may be, and
+        points at git's own message above it. git cannot be made to fail that lookup alone
+        through `git commit`, so the hook runs as git runs it, from the checkout, with a git
+        first on PATH that fails the hook's second `rev-parse --absolute-git-dir` (its lookup
+        once git's variables are cleared) and is the real git for every other command."""
+        if sys.platform == "win32":
+            self.skipTest("a POSIX shell script stands in for git")
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        real_git = shutil.which("git", path=s.env["PATH"])
+        self.assertIsNotNone(real_git, "precondition: git is installed")
+        bin_dir, counter = s.root / "bin", s.root / "lookups"
+        bin_dir.mkdir()
+        (bin_dir / "git").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1 $2" = "rev-parse --absolute-git-dir" ]; then\n'
+            f"  n=$(cat {shlex.quote(str(counter))} 2>/dev/null || echo 0); n=$((n + 1))\n"
+            f"  echo \"$n\" > {shlex.quote(str(counter))}\n"
+            '  if [ "$n" -eq 2 ]; then echo "fatal: the stand-in cannot read it" >&2; exit 128; fi\n'
+            "fi\n"
+            f'exec {shlex.quote(real_git)} "$@"\n', encoding="utf-8", newline="")
+        (bin_dir / "git").chmod(0o755)
+        env = dict(s.env, PATH=str(bin_dir) + os.pathsep + s.env["PATH"])
+        done = subprocess.run(["bash", str(s.repo / ".githooks" / "pre-commit")], cwd=s.repo, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+        output = done.stdout + done.stderr
+        self.assertEqual(counter.read_text(encoding="utf-8").strip(), "2",
+                         "precondition: the stand-in failed the hook's second lookup")
+        self.assertEqual(done.returncode, 1, output)
+        self.assertIn("fatal: the stand-in cannot read it", output, "git's message reaches the terminal")
+        own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+        self.assertIn("does not lead git to the repository this commit uses (from the checkout git "
+                      "cannot determine the repository)", own)
+        self.assertIn("may be named from outside the checkout", own)
+        self.assertNotIn("is named from outside the checkout", own)
+        self.assertIn("git's message above", own)
+        self.assertFalse(s.record.exists(), "the gate must not run")
+        self.assertEqual(os.listdir(s.tmpdir), [])
+
     def test_broken_gate_worktree_is_still_removed(self):
         s = self.scratch()
         s.write("f.txt", "1\n2-x\n3\n")
