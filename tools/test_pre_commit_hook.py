@@ -2325,13 +2325,23 @@ class FailClosed(HookCase):
         its EXIT trap runs cleanup, and the hook's traps for HUP, INT and TERM ran `exit` until
         cleanup set its own. A second signal as cleanup started ended the shell part-way through
         the EXIT trap: the worktree was left, and nothing said so. A signal then is recorded, not
-        obeyed, now. The control stalls there and sends nothing."""
+        obeyed, now. The control stalls there and sends nothing.
+
+        Break test of cf4614c, H4: the refusals were the gate's missing alone, an exit of its own
+        through leave(), so a refuse() that had gone back to `exit 1` passed every case. A refusal
+        through refuse() is a case too: an entry whose name is longer than a file name may be,
+        which the gate's checkout cannot hold. A refusal is the hook's own exit, and no line says
+        that bash ended the hook."""
         for case in ("after a refusal, TERM to the hook", "after an interrupt during the gate, Ctrl-C again",
+                     "after a refusal through refuse(), TERM to the hook",
                      "after a refusal, no signal (control)"):
             with self.subTest(case=case):
                 s = self.scratch()
                 head = s.out("rev-parse", "HEAD")
-                if case.startswith("after a refusal"):
+                if case.startswith("after a refusal through refuse()"):
+                    blob = s.git_input("", "hash-object", "-w", "--stdin")
+                    s.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{'n' * 300}")
+                elif case.startswith("after a refusal"):
                     s.git("rm", "-q", "--cached", "tools/run_regression.py")  # gate missing
                 else:
                     s.write("f.txt", "1\n2-x\n3\n")
@@ -2347,8 +2357,12 @@ class FailClosed(HookCase):
                     os.killpg(proc.pid, signal.SIGINT)
 
                 during = {"after a refusal, TERM to the hook": term_to_the_hook,
-                          "after an interrupt during the gate, Ctrl-C again": interrupt}.get(case)
+                          "after an interrupt during the gate, Ctrl-C again": interrupt,
+                          "after a refusal through refuse(), TERM to the hook": term_to_the_hook}.get(case)
                 code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "start", during)
+                if "refuse()" in case:
+                    self.assertIn("cannot check out the content being committed — commit refused", output)
+                self.assertNotIn("bash ended the hook", output)
                 self.assertNotEqual(code, 0, output)
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
