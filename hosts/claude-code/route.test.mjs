@@ -13963,6 +13963,47 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
   ]);
 });
 
+// GPT review of #193, round 59 (R59-F2): learn gave an outcome whose map entry is a bare category (a caller's own map)
+// that category before looking for the dispatch it answers, so in records computeDecision is given two failures whose
+// dispatch-seq was [2], which answer no dispatch and are unknown with the decision files' entry, proposed demoting the
+// route with a bare one. A bare category now counts an outcome only when it answers a dispatch, as a file's does
+test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+  // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
+  // whose dispatch-seq is `o2` and `o4` (none when undefined)
+  const proposed = (label, catMap, o2, o4) => {
+    const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
+    const records = [
+      { 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', ...ds(o2) },
+      { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', ...ds(o4) }
+    ];
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
+  };
+  assert.deepEqual([
+    // GPT's counterexample, and failures that name a dispatch the records lack, or none
+    proposed('a bare category, both failures with dispatch-seq [2]', { r562: 'fix' }, [2], [2]),
+    proposed('a bare category, failures with dispatch-seq 6 and 7, which no dispatch has', { r562: 'fix' }, 6, 7),
+    proposed('a bare category, failures with no dispatch-seq', { r562: 'fix' }, undefined, undefined),
+    // controls
+    proposed('the decision files\' entry, both failures with dispatch-seq [2]', entry, [2], [2]),
+    proposed('a bare category, the failures of dispatches 2 and 4', { r562: 'fix' }, 2, 4),
+    proposed('the decision files\' entry, the failures of dispatches 2 and 4', entry, 2, 4)
+  ], [
+    'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
+    'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
+    'a bare category, failures with no dispatch-seq: cc-opus-high, no proposal',
+    'the decision files\' entry, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
+    'a bare category, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the decision files\' entry, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
+  ]);
+});
+
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
 // tables (Object.hasOwn(entry.declared, seq), entry.categories[seq]), which reads the seq as text, so in records
 // computeDecision is given a decision whose seq was "1", with dispatches whose decision-seq was "1", or [1] or "1" with
