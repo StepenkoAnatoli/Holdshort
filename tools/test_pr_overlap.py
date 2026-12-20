@@ -66,6 +66,16 @@ spec.loader.exec_module(po)
 LINES = "".join(f"line {i}\n" for i in range(1, 21))
 
 
+def _fs(name: str) -> str:
+    """`name` as this process's file system and argv take it: its UTF-8 bytes, decoded as
+    os.fsdecode decodes them. Under a UTF-8 locale that is `name` itself. Under an ASCII one
+    (the regression gate's LC_ALL=C LANG=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0) a non-ASCII
+    letter becomes surrogate escapes, which Python passes on as the same UTF-8 bytes, so the
+    fixtures below can write such a name and hand it to git or to the tool. The names the
+    tests expect in a report stay as written: the tool decodes git's bytes as UTF-8."""
+    return os.fsdecode(name.encode("utf-8", "surrogateescape"))
+
+
 def _merge_tree_works() -> bool:
     """True when this git can simulate a merge (`git merge-tree --write-tree`, git
     2.38+). Older git is supported: the tool then reports every merge as UNKNOWN."""
@@ -101,14 +111,14 @@ class Repo:
         self.commit("base")
 
     def git(self, *args: str) -> str:
-        proc = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
-                              text=True, encoding="utf-8")
+        proc = subprocess.run(["git", "-C", str(self.root), *map(_fs, args)],
+                              capture_output=True, text=True, encoding="utf-8")
         if proc.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
         return proc.stdout
 
     def write(self, path: str, text: str) -> None:
-        target = self.root / path
+        target = self.root / _fs(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="\n")
 
@@ -121,7 +131,7 @@ class Repo:
         self.git("switch", "-q", "-c", name, start)
 
     def edit_line(self, path: str, number: int, text: str) -> None:
-        lines = (self.root / path).read_text(encoding="utf-8").splitlines(keepends=True)
+        lines = (self.root / _fs(path)).read_text(encoding="utf-8").splitlines(keepends=True)
         lines[number - 1] = text + "\n"
         self.write(path, "".join(lines))
 
@@ -402,7 +412,7 @@ class PrOverlapTests(unittest.TestCase):
 
         def tool(*argv: str) -> subprocess.CompletedProcess:
             return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
-                                   str(r.root), "--base", "main", *argv],
+                                   str(r.root), "--base", "main", *map(_fs, argv)],
                                   capture_output=True, env=env)
 
         clean = tool("a", "b", "--fail-on-conflict")
@@ -433,7 +443,7 @@ class PrOverlapTests(unittest.TestCase):
         def tool(*argv: str) -> subprocess.CompletedProcess:
             return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
                                    str(r.root), "--base", "main", "--glob", "refs/heads/*",
-                                   *argv], capture_output=True, env=env)
+                                   *map(_fs, argv)], capture_output=True, env=env)
 
         as_json = tool("--json", "--fail-on-conflict")
         # A traceback also exits 1, so the empty stderr is what proves it ran through.
