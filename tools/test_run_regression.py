@@ -742,6 +742,30 @@ class LocalState(unittest.TestCase):
                 stream.flush()
                 self.assertEqual(raw.getvalue(), written)
 
+    def test_say_escapes_a_byte_before_what_its_codec_cannot_read(self):
+        """GPT review of 6d82ef5, R50-F1: to see whether the codec reads a byte apart from what follows it, _say()
+        decoded the bytes after it, and an iso2022 codec reads no ESC `$` X, under surrogateescape too: for
+        `x\\udcc3` and ESC `$` X, as a checkout's name can be in main's raw `== name ==` line, _say() raised
+        UnicodeDecodeError and the line was never written. Such a byte is escaped now and the line completed, in each
+        iso2022 codec. Controls: a byte between two Japanese characters, or before a space, which the codec reads
+        apart, is written back as before and reads as the line."""
+        cases = [(encoding, "x\udcc3\x1b$X", b"x\\udcc3\x1b$X\n", None)
+                 for encoding in ("iso2022_jp", "iso2022_jp_1", "iso2022_jp_2", "iso2022_jp_2004", "iso2022_jp_3",
+                                  "iso2022_jp_ext", "iso2022_kr")]
+        cases += [("iso2022_jp", "\u3042\udcc3\u3044", b'\x1b$B$"\xc3$$\x1b(B\n', "\u3042\udcc3\u3044\n"),
+                  ("iso2022_kr", "\u3042\udcc3\u3044", b'\x1b$)C\x0e*"\xc3*$\x0f\n', "\u3042\udcc3\u3044\n"),
+                  ("iso2022_jp", "x\udcc3 y", b"x\xc3 y\n", "x\udcc3 y\n")]
+        for encoding, said, written, read in cases:
+            with self.subTest(stream=f"{encoding}:surrogateescape", said=said):
+                raw = io.BytesIO()
+                stream = io.TextIOWrapper(raw, encoding=encoding, errors="surrogateescape", newline="\n")
+                with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
+                    gate._say(said, file=stream)
+                stream.flush()
+                self.assertEqual(raw.getvalue(), written)
+                if read is not None:
+                    self.assertEqual(raw.getvalue().decode(encoding, "surrogateescape"), read)
+
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
     def test_a_refusal_names_the_gate_s_checkout_by_its_bytes_under_the_ascii_locale(self):

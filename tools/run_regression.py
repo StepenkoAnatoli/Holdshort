@@ -527,7 +527,11 @@ def _say(text: str = "", **kw) -> None:
     neither the byte nor an escape, as print() writes it (break test of 0e2efff, H4). A byte is written back only where
     the stream's codec reads it apart from what follows it: in one whose lead byte takes the byte after it as a pair
     (gb18030, big5), a byte written back before a backslash escape (repr()'s or this one's) was read as one character
-    with the backslash, `'x` C3 `\\n'` as `'x\\u80bbn'`, and such a byte is escaped (break test of 0e2efff, H4)."""
+    with the backslash, `'x` C3 `\\n'` as `'x\\u80bbn'`, and such a byte is escaped (break test of 0e2efff, H4). So is
+    one before bytes the codec cannot read at all: iso2022_jp reads no ESC `$` X, under surrogateescape too, and the
+    decoding that looked for the byte apart raised UnicodeDecodeError out of _say() for `x\\udcc3` and ESC `$` X, the
+    line unwritten (GPT review of 6d82ef5, R50-F1). A stateful codec (iso2022_*) is read there from its initial state,
+    not from the state the line before the byte leaves it in."""
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -558,9 +562,13 @@ def _say(text: str = "", **kw) -> None:
             text = "".join(shown) + rest
             if byte:
                 def apart(m: re.Match) -> str:     # bytes written back where the codec reads them apart, else escaped
-                    run, after = (part.encode(encoding, back) for part in (m[0], m.string[m.end():]))
-                    if (run + after).decode(encoding, back) == "".join(b.decode(encoding, back) for b in (run, after)):
-                        return m[0]
+                    try:    # what the codec cannot read at all shows nothing apart (iso2022_jp: ESC $ X)
+                        run, after = (part.encode(encoding, back) for part in (m[0], m.string[m.end():]))
+                        read = (run + after).decode(encoding, back)
+                        if read == "".join(b.decode(encoding, back) for b in (run, after)):
+                            return m[0]
+                    except UnicodeError:
+                        pass
                     return m[0].encode(encoding, "backslashreplace").decode(encoding)
 
                 text = re.sub("[\udc80-\udcff]+", apart, text)
