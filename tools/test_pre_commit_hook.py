@@ -226,6 +226,19 @@ if mode == "lock-parent":
 if mode == "lock-tmpdir":
     # The TMPDIR the hook made its temporary directory in; the gate inherits it.
     pathlib.Path(os.environ["TMPDIR"]).chmod(0)
+if mode == "deep-worktree":
+    # A tree deeper than the system's path limit in the gate's checkout, made by relative names:
+    # git cannot delete it (it builds each path whole), rm can.
+    here = os.open(".", os.O_RDONLY)
+    for _ in range(20):
+        os.mkdir("d" * 250)
+        os.chdir("d" * 250)
+    os.fchdir(here)
+    os.close(here)
+if mode.startswith("lock-worktrees "):
+    # The directory that holds every worktree's entry, in the repository's common git directory.
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    pathlib.Path(common, "worktrees").chmod(int(mode.split()[1], 8))
 if mode == "lock-entry":
     # The worktree is no longer one (break-gitfile), and a directory in it cannot be emptied: git
     # cannot remove it, nor can rm, so its entry in the repository's git directory stays.
@@ -1933,6 +1946,64 @@ class FailClosed(HookCase):
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
+
+    @unittest.skipIf(sys.platform == "win32", "a tree deeper than the path limit: Windows' limits are others")
+    def test_the_cleanup_refusal_names_only_what_is_left(self):
+        """Break test of b4d4afe, H3: the cleanup took any failure of its second `git worktree
+        remove` for the directory left behind, and named the entry only where `[ -e ]` saw it.
+        That second call, after rm, fails on an entry git has already dropped. A passing commit
+        was refused, naming a directory already removed, where git could not delete the worktree
+        and rm could (a tree deeper than the path limit); and where the directory that holds the
+        entries could not be searched, the refusal named the removed directory and not the entry
+        left. The directory is judged by rm's status now, and the entry by its own path, or named
+        where its directory cannot be searched."""
+        for mode in ("deep-worktree", "lock-worktrees 500", "lock-worktrees 600"):
+            with self.subTest(mode=mode):
+                if mode.startswith("lock-"):
+                    self.skip_unless_permissions_bind()
+                s = self.scratch()
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+                s.set_gate(mode)
+                trace = s.root / "trace2.json"
+                s.env["GIT_TRACE2_EVENT"] = str(trace)
+                holder = s.repo / ".git" / "worktrees"
+                try:
+                    done = s.through_hook("commit", "-m", "x")
+                finally:
+                    del s.env["GIT_TRACE2_EVENT"]
+                    if holder.exists():
+                        holder.chmod(0o755)
+                output = done.stdout + done.stderr
+                own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+                left = sorted(os.listdir(s.tmpdir))
+                entries = sorted(os.listdir(holder)) if holder.exists() else []
+                if mode == "deep-worktree":
+                    self.assertNotEqual(self.trace2_exits(trace, "worktree", "remove")[:1], [0],
+                                        "precondition: git cannot delete the worktree")
+                else:
+                    self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left")
+                if left:
+                    self.assertIn(f"{left[0]} in $TMPDIR", own, "what is left is named:\n" + output)
+                    self.assertIn("(remove the directory; then", own)
+                else:
+                    self.assertNotIn(" in $TMPDIR", own, "the directory is gone, and not named:\n" + output)
+                    self.assertNotIn("remove the directory", own, "no directory to remove:\n" + output)
+                if entries:
+                    self.assertIn(f"its entry worktrees/{entries[0]}", own, "what is left is named:\n" + output)
+                else:
+                    self.assertNotIn("its entry", own, "the entry is gone, and not named:\n" + output)
+                if left or entries:
+                    self.assertNotEqual(done.returncode, 0, output)
+                    self.assertIn("was not removed — commit refused", own)
+                    self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                else:
+                    self.assertEqual(done.returncode, 0, "a passing gate commits:\n" + output)
+                for name in left:
+                    shutil.rmtree(s.tmpdir / name)
+                s.git("worktree", "prune")
+                self.assert_no_leftovers(s)
 
     @POSIX_SIGNALS
     def test_interrupt_during_the_gate_leaves_nothing_behind(self):
