@@ -49,7 +49,6 @@ import inspect
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -403,11 +402,16 @@ class PrOverlapTests(unittest.TestCase):
         raw-name tests pass without running."""
         write = self._write_bytes_name  # not a raw-name test: see RAW_NAME_TESTS below
 
-        def attempt(error: BaseException) -> None:
-            # An ASCII name, so the error comes from the patched write on every platform:
+        def attempt(error: BaseException, where: tuple = (Path, "write_text")) -> None:
+            # An ASCII name, so the error comes from what is patched on every platform:
             # on Windows os.fsdecode itself refuses b"\xe9" before any write is tried.
-            with mock.patch.object(Path, "write_text", side_effect=error):
+            with mock.patch.object(*where, side_effect=error):
                 write(b"cafe.txt", "x\n")
+
+        # Windows: os.fsdecode refuses a name that is not UTF-8. That is a skip too, so
+        # the decode has to stay inside the try that turns a refused name into one.
+        with self.subTest(refused="os.fsdecode"), self.assertRaises(unittest.SkipTest):
+            attempt(UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid"), (os, "fsdecode"))
 
         for refused in (OSError(errno.EILSEQ, "Illegal byte sequence"),
                         OSError(errno.EINVAL, "Invalid argument"),
@@ -415,7 +419,10 @@ class PrOverlapTests(unittest.TestCase):
             with self.subTest(refused=refused), self.assertRaises(unittest.SkipTest):
                 attempt(refused)
         for failure in (OSError(errno.ENOSPC, "No space left on device"),
-                        PermissionError(errno.EACCES, "Permission denied")):
+                        PermissionError(errno.EACCES, "Permission denied"),
+                        PermissionError(errno.EPERM, "Operation not permitted"),
+                        OSError(errno.EROFS, "Read-only file system"),
+                        OSError(errno.EIO, "Input/output error")):
             with self.subTest(failure=failure):
                 try:
                     attempt(failure)
@@ -441,14 +448,28 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
 
     # The child asserts its own file system encoding before it runs anything: the probe
-    # runs in another process, and a child that drifted to UTF-8 or ASCII would pass.
+    # runs in another process, and a child that drifted to UTF-8 or ASCII would pass. It
+    # reports each test's outcome as one JSON line on stdout, so the verdict does not rest
+    # on unittest's verbose log, whose lines colour (FORCE_COLOR on Python 3.14+), a
+    # warning or a docstring can change.
     _LATIN1_CHILD = (
-        "import runpy, sys\n"
+        "import json, runpy, sys, unittest\n"
         "enc = sys.getfilesystemencoding()\n"
         "if enc != 'iso8859-1':\n"
         "    sys.exit(f'child file system encoding is {enc!r}, not iso8859-1')\n"
-        "sys.argv = sys.argv[1:]\n"
-        "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        "path, names = sys.argv[1], sys.argv[2:]\n"
+        "tests = runpy.run_path(path, run_name='latin1_child')['PrOverlapTests']\n"
+        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(\n"
+        "    unittest.TestSuite(tests(name) for name in names))\n"
+        "def name(test):\n"
+        "    return getattr(test, 'test_case', test)._testMethodName  # a subTest's own test\n"
+        "print(json.dumps({\n"
+        "    'run': result.testsRun,\n"
+        "    'failed': sorted({name(t) for t, _ in result.failures + result.errors}),\n"
+        "    'skipped': {name(t): str(why) for t, why in result.skipped},\n"
+        "    'other': sorted({name(t) for t, _ in result.expectedFailures}\n"
+        "                    | {name(t) for t in result.unexpectedSuccesses})}))\n"
+        "sys.exit(0 if result.wasSuccessful() else 1)\n")
 
     @needs_merge_tree
     def test_raw_byte_names_hold_under_a_latin1_locale(self):
@@ -485,16 +506,19 @@ class PrOverlapTests(unittest.TestCase):
                             f"localedef exited {built.returncode}: "
                             f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
         child = subprocess.run([sys.executable, "-c", self._LATIN1_CHILD,
-                                str(TOOLS / "test_pr_overlap.py"), "-v",
-                                *(f"PrOverlapTests.{n}" for n in self.RAW_NAME_TESTS)],
+                                str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
                                capture_output=True, env=env)
         log = child.stderr.decode("latin-1")
-        self.assertEqual(child.returncode, 0, log)
-        refused = re.search(r"(?m)^test_\S+ (?:\(.*\) )?\.\.\. skipped (.*)$", log)
-        if refused:  # the file system refused the names, as it would outside this child
-            self._no_latin1(f"the raw-name tests skipped under Latin-1: {refused.group(1)}")
-        for test in self.RAW_NAME_TESTS:  # ran and passed, not skipped
-            self.assertRegex(log, rf"(?m)^{test} \(.*\) \.\.\. ok$")
+        lines = child.stdout.decode("ascii", "replace").strip().splitlines()
+        try:
+            report = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            self.fail(f"the Latin-1 child gave no report (exit {child.returncode}): {log[-3000:]}")
+        self.assertEqual((report["run"], report["failed"], report["other"]),
+                         (len(self.RAW_NAME_TESTS), [], []), log[-3000:])
+        if report["skipped"]:  # the file system refused the names, as it would elsewhere
+            self._no_latin1(f"the raw-name tests skipped under Latin-1: {report['skipped']}")
+        self.assertEqual(child.returncode, 0, log[-3000:])
 
     @needs_merge_tree
     def test_a_carriage_return_in_a_name_keeps_its_identity(self):
