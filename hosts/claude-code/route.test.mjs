@@ -13591,41 +13591,46 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
 // reads of the ledger's own indices did not see. Decisions are now indexed by task and seq: a dispatch's decision-seq is
 // looked up, a legacy dispatch's decision before it is found by bisection, and a task's count of decisions without a
 // file is counted once per task
-test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each ledger record, and each record\'s fields, a bounded number of times, however many outcomes the ledger or one task holds', () => {
+// a ledger of `n` cycles (a decision, a dispatch, an accepted outcome answering it) for computeDecision, with its
+// category map, shaped as `shape` says:
+// - 'tasks': n tasks, each decided, dispatched (with decision-seq) and accepted once;
+// - 'one task': one task decided, dispatched and accepted n times;
+// - 'one task, legacy': one task whose first decision is hand-walked (no file at its seq) and dispatched n times
+//   before decision-seq, then decided n more times, each dispatched before decision-seq
+// with `filed`, each decision but a hand-walked one has its file in the category map, in `category` (H7, R55-F2)
+const h7Ledger = (shape, n, filed, category = 'fix') => {
   const tuple = '(cc-opus-high, claude-code-workflow-subagent, anthropic, claude-opus-5-5, high, workflow-subagent/structured-output@1)';
   const at = (m) => `2026-12-01T00:${String(m % 60).padStart(2, '0')}:00Z`;
-  // a ledger of `n` cycles (a decision, a dispatch, an accepted outcome answering it), shaped as `shape` says:
-  // - 'tasks': n tasks, each decided, dispatched (with decision-seq) and accepted once;
-  // - 'one task': one task decided, dispatched and accepted n times;
-  // - 'one task, legacy': one task whose first decision is hand-walked (no file at its seq) and dispatched n times
-  //   before decision-seq, then decided n more times, each dispatched before decision-seq
-  // with `filed`, each decision but a hand-walked one has its file in the category map. Returns the reads per record of
-  // the ledger's indices and of the records' fields
+  const records = [];
+  const catMap = {};
+  const seqs = new Map();
+  const next = (task) => { const s = (seqs.get(task) ?? 0) + 1; seqs.set(task, s); return s; };
+  const entry = (task) => (catMap[task] ??= { categories: {}, tiers: {}, declared: {}, briefs: {}, hand: null });
+  const decision = (task, hand = false) => {
+    const ds = next(task);
+    records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: at(records.length), profile: tuple, detail: 'route delegate' });
+    if (hand) entry(task).hand = { category, tier: 'T1', declared: null };
+    else if (filed) Object.assign(entry(task), { categories: { ...entry(task).categories, [ds]: category }, tiers: { ...entry(task).tiers, [ds]: 'T1' }, declared: { ...entry(task).declared, [ds]: null }, briefs: { ...entry(task).briefs, [ds]: null } });
+    return ds;
+  };
+  const dispatched = (task, ds) => {
+    const sp = next(task);
+    records.push({ 'task-id': task, seq: sp, kind: 'dispatch', ts: at(records.length), profile: tuple, detail: 'dispatch', ...(ds === null ? {} : { 'decision-seq': ds }) });
+    records.push({ 'task-id': task, seq: next(task), kind: 'outcome', ts: at(records.length), profile: tuple, detail: `outcome accepted (dispatch seq ${sp})`, 'dispatch-seq': sp });
+  };
+  if (shape === 'tasks') for (let i = 0; i < n; i += 1) dispatched(`h7-${i}`, decision(`h7-${i}`));
+  if (shape === 'one task') for (let i = 0; i < n; i += 1) dispatched('h7-one', decision('h7-one'));
+  if (shape === 'one task, legacy') {
+    decision('h7-legacy', true);
+    for (let i = 0; i < n; i += 1) dispatched('h7-legacy', null);
+    for (let i = 0; i < n; i += 1) { decision('h7-legacy'); dispatched('h7-legacy', null); }
+  }
+  return { records, catMap };
+};
+test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each ledger record, and each record\'s fields, a bounded number of times, however many outcomes the ledger or one task holds', () => {
+  // the reads per record of the ledger's indices and of the records' fields, for an h7Ledger
   const reads = (shape, n, filed) => {
-    const records = [];
-    const catMap = {};
-    const seqs = new Map();
-    const next = (task) => { const s = (seqs.get(task) ?? 0) + 1; seqs.set(task, s); return s; };
-    const entry = (task) => (catMap[task] ??= { categories: {}, tiers: {}, declared: {}, briefs: {}, hand: null });
-    const decision = (task, hand = false) => {
-      const ds = next(task);
-      records.push({ 'task-id': task, seq: ds, kind: 'decision', ts: at(records.length), profile: tuple, detail: 'route delegate' });
-      if (hand) entry(task).hand = { category: 'fix', tier: 'T1', declared: null };
-      else if (filed) Object.assign(entry(task), { categories: { ...entry(task).categories, [ds]: 'fix' }, tiers: { ...entry(task).tiers, [ds]: 'T1' }, declared: { ...entry(task).declared, [ds]: null }, briefs: { ...entry(task).briefs, [ds]: null } });
-      return ds;
-    };
-    const dispatched = (task, ds) => {
-      const sp = next(task);
-      records.push({ 'task-id': task, seq: sp, kind: 'dispatch', ts: at(records.length), profile: tuple, detail: 'dispatch', ...(ds === null ? {} : { 'decision-seq': ds }) });
-      records.push({ 'task-id': task, seq: next(task), kind: 'outcome', ts: at(records.length), profile: tuple, detail: `outcome accepted (dispatch seq ${sp})`, 'dispatch-seq': sp });
-    };
-    if (shape === 'tasks') for (let i = 0; i < n; i += 1) dispatched(`h7-${i}`, decision(`h7-${i}`));
-    if (shape === 'one task') for (let i = 0; i < n; i += 1) dispatched('h7-one', decision('h7-one'));
-    if (shape === 'one task, legacy') {
-      decision('h7-legacy', true);
-      for (let i = 0; i < n; i += 1) dispatched('h7-legacy', null);
-      for (let i = 0; i < n; i += 1) { decision('h7-legacy'); dispatched('h7-legacy', null); }
-    }
+    const { records, catMap } = h7Ledger(shape, n, filed);
     let indices = 0;
     let fields = 0;
     const watched = records.map((r) => new Proxy(r, { get(target, key, receiver) { fields += 1; return Reflect.get(target, key, receiver); } }));
@@ -13647,6 +13652,31 @@ test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each led
     }
   }
   assert.deepEqual(grew, []);
+});
+
+// the H7 test counts reads, which learn skipped altogether would also keep bounded (GPT review of #193, round 56): what
+// learn makes of the same ledgers is pinned here. Their decisions filed in a category cc-opus-high does not hold
+// (docs-mechanical, under host-policy-1), every outcome accepted is a deviation, and the qualify proposal cc-opus-high's
+// decision carries names how many and whose; without decision files they are unknown and propose nothing. The legacy
+// task's dispatches before its second decision count at its hand-walked first decision (its one decision without a file,
+// neither naming a Brief), those after at the decision before each
+test('fourteenth break test of #193 (H7): what learn proposes from the ledgers the H7 test counts reads of', () => {
+  const read = [];
+  for (const shape of ['tasks', 'one task', 'one task, legacy']) {
+    for (const filed of [false, true]) {
+      const { records, catMap } = h7Ledger(shape, 3, filed, 'docs-mechanical');
+      const d = computeDecision(req({ taskId: 'h7-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+      read.push(`${shape}, ${filed ? 'with' : 'without'} decision files: ${d.profile}, ${d['pending-proposals'].map((p) => `${p.kind} ${p.profile} for ${p.category}: ${p.reason}`).join('; ') || 'no proposal'}`);
+    }
+  }
+  assert.deepEqual(read, [
+    'tasks, without decision files: cc-opus-high, no proposal',
+    'tasks, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 3 accepted while unqualified (host deviations: h7-0, h7-1, h7-2)',
+    'one task, without decision files: cc-opus-high, no proposal',
+    'one task, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 3 accepted while unqualified (host deviations: h7-one, h7-one, h7-one)',
+    'one task, legacy, without decision files: cc-opus-high, no proposal',
+    'one task, legacy, with decision files: cc-opus-high, qualify cc-opus-high for docs-mechanical: 6 accepted while unqualified (host deviations: h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy, h7-legacy)'
+  ]);
 });
 
 // R56-F2: the decision index (R55-F2) keys each task's decisions by its id in a Map, which matches NaN with NaN, where the
