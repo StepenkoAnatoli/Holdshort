@@ -1365,6 +1365,12 @@ class RunnerReview(Temp):
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=clean)
         for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
             subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
+        # Git 2.34 writes a value that ends in a carriage return unquoted and reads it back without it ("home\r" reads
+        # as "home"), so its work tree is another directory and there is nothing to refuse: such a git cannot build this
+        stored = subprocess.run(["git", "--git-dir", str(bare), "config", "core.worktree"], check=True, env=clean,
+                                capture_output=True).stdout
+        if stored != os.fsencode(str(home)) + b"\n":
+            self.skipTest(f"this git does not keep core.worktree {str(home)!r} as given (it reads back {stored!r})")
         rn._GIT_CHECKED.clear()
         return home, bare
 
