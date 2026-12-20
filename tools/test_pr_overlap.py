@@ -35,7 +35,9 @@ commits, so the stacking, diff and merge answers are git's own:
   * an unknown ref, a non-repository and fewer than two branches exit 3;
   * the run moves no ref and leaves the index and worktree as they were;
   * on git older than 2.38 the tests that need a real merge result are skipped,
-    and every merge is checked to come back UNKNOWN (exit 2), never clean.
+    and every merge is checked to come back UNKNOWN (exit 2), never clean. That
+    check skips on newer git, unless HOLDSHORT_REQUIRE_OLD_GIT=1 (CI's
+    gate-older-toolchain job, on Git 2.34) makes it fail there instead.
 """
 from __future__ import annotations
 
@@ -482,8 +484,12 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, po.EXIT_USAGE)
         self.assertIn("cannot count commits", err)
 
-    @unittest.skipIf(HAS_MERGE_TREE, "this git can merge; the fallback is not used")
     def test_without_merge_tree_every_merge_is_unknown_and_fails_the_check(self):
+        if HAS_MERGE_TREE:
+            if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
+                self.fail("HOLDSHORT_REQUIRE_OLD_GIT=1, but this git can run "
+                          "`git merge-tree --write-tree`, so the fallback is not tested")
+            self.skipTest("this git can merge; the fallback is not used")
         r = self.repo
         r.branch("a"); r.write("a.txt", "a\n"); r.commit("a")
         r.branch("b", "main"); r.write("b.txt", "b\n"); r.commit("b"); r.done()

@@ -87,7 +87,10 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
 - The conflict check needs git 2.38 or later. With an older git every merge is
   reported as unknown, so `--fail-on-conflict` exits 2. On such a git,
   `tools/test_pr_overlap.py` skips the tests that need a real merge result and
-  checks that fallback instead, so the regression gate still passes.
+  checks that fallback instead, so the regression gate still passes. CI's
+  `gate-older-toolchain` job runs the gate on Git 2.34.1 with
+  `HOLDSHORT_REQUIRE_OLD_GIT=1`, so that fallback check fails there rather
+  than skip if the job ever gets a newer git.
 - It is not part of the regression gate: whether open branches clash is a fact
   about the remote at one moment, not about the commit being tested.
   `tools/test_pr_overlap.py` tests the tool itself.

@@ -55,8 +55,9 @@ name: regression-gate
 # dispatch and schedule, so requiring it would block every pull request that
 # could never produce it.
 #
-# gate-older-toolchain runs the same gate on ubuntu-22.04 (Git 2.34, Python 3.10),
-# the toolchain a contributor may actually have; see the job's comment.
+# gate-older-toolchain runs the same gate on ubuntu-22.04 with Git 2.34.1, built in
+# the job and first on PATH, and Python 3.10: the toolchain a contributor may
+# actually have; see the job's comment.
 #
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
@@ -116,13 +117,24 @@ jobs:
           echo "setup proof: PASS (a fresh machine would be enforcing by default)"
 
   # Portability guard: the toolchain a contributor may actually have. Ubuntu
-  # 22.04 ships Git 2.34 and Python 3.10, which is where `git ls-tree
-  # --format=` and `git worktree list -z` (both Git 2.36+) broke the gate while
-  # ubuntu-24.04 stayed green. Not a required context: it exists so a
-  # newer-Git-only option fails on the PR instead of in a contributor's clone.
+  # 22.04's own git package is 2.34 and its Python is 3.10; Git 2.34 is where
+  # `git ls-tree --format=` and `git worktree list -z` (both Git 2.36+) broke
+  # the gate while ubuntu-24.04 stayed green. The runner image installs a much
+  # newer Git in /usr/bin (2.56.1 on 2026-12-20), so the job builds Git 2.34.1
+  # from kernel.org's tarball (sha256 pinned below), puts it first on PATH for
+  # every later step, and fails unless `git --version` says 2.34.1. The
+  # checkout step still uses the image's Git. The build has no curl, so this
+  # Git has no http(s) transport; the gate reaches remotes only as file://. HOLDSHORT_REQUIRE_OLD_GIT=1 makes
+  # the tests that run only on Git before 2.38 (the merge-tree UNKNOWN fallback
+  # in tools/test_pr_overlap.py) fail instead of skip if a newer Git is found.
+  # Not a required context: it exists so a newer-Git-only option fails on the
+  # PR instead of in a contributor's clone.
   gate-older-toolchain:
     name: gate-older-toolchain
     runs-on: ubuntu-22.04
+    env:
+      OLD_GIT_VERSION: "2.34.1"
+      OLD_GIT_SHA256: "3a0755dd1cfab71a24dd96df3498c29cd0acd13b04f3d08bf933e81286db802c"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,7 +142,31 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.10"
-      - name: Full regression gate on Git 2.34 / Python 3.10
+      - name: Build Git ${{ env.OLD_GIT_VERSION }} and put it first on PATH
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/git-src"
+          prefix="${RUNNER_TEMP}/git-${OLD_GIT_VERSION}"
+          mkdir -p "$src"
+          tarball="$src/git-${OLD_GIT_VERSION}.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors -o "$tarball" \
+            "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${OLD_GIT_VERSION}.tar.xz"
+          echo "${OLD_GIT_SHA256}  $tarball" | sha256sum -c -
+          tar -xJf "$tarball" -C "$src"
+          make -C "$src/git-${OLD_GIT_VERSION}" -j"$(nproc)" prefix="$prefix" \
+            NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 NO_CURL=1 \
+            install >/dev/null
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Assert Git ${{ env.OLD_GIT_VERSION }} is the git on PATH
+        run: |
+          set -euo pipefail
+          command -v git
+          git --version
+          test "$(git --version)" = "git version ${OLD_GIT_VERSION}"
+          test "$(command -v git)" = "${RUNNER_TEMP}/git-${OLD_GIT_VERSION}/bin/git"
+      - name: Full regression gate on Git ${{ env.OLD_GIT_VERSION }} / Python 3.10
+        env:
+          HOLDSHORT_REQUIRE_OLD_GIT: "1"
         run: python tools/run_regression.py
 
   watcher-once:
