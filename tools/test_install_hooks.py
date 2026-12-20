@@ -29,6 +29,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,21 @@ _git_env.isolate_git_config()
 
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
+
+
+def _remove_tree(path) -> None:
+    """Remove a temporary tree, read-only files included; any other error is ignored, as before.
+
+    shutil.rmtree(ignore_errors=True) silently left git's read-only object files (and so their directories) behind on
+    Windows, one clone per test; clearing the read-only bit and retrying removes them there.
+    On POSIX rmtree already removes them, so the retry is not reached."""
+    def retry(func, name, _error):
+        try:
+            os.chmod(name, stat.S_IWRITE)
+            func(name)
+        except OSError:
+            pass
+    shutil.rmtree(path, **({"onexc": retry} if sys.version_info >= (3, 12) else {"onerror": retry}))
 
 
 def _load_module():
@@ -79,7 +95,7 @@ class OnboardingPath(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        shutil.rmtree(cls.bare.parent, ignore_errors=True)
+        _remove_tree(cls.bare.parent)
 
     def test_sets_local_hooks_path_and_verifies_effective_value(self):
         ih = _load_module()
@@ -107,7 +123,7 @@ class OnboardingPath(unittest.TestCase):
             self.assertTrue(os.access(hook, os.X_OK) or sys.platform == "win32",
                             "hook must carry an executable bit (Linux gate skipped silently otherwise)")
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     def test_refuses_on_missing_hook_file(self):
         c = _fresh_clone(self.bare)
@@ -129,7 +145,7 @@ class OnboardingPath(unittest.TestCase):
             self.assertNotEqual(configured.stdout.strip().replace("\\", "/"), ".githooks",
                                 "refusal must not leave the repo claiming to be wired")
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     def test_refuses_on_unparseable_hook(self):
         c = _fresh_clone(self.bare)
@@ -146,7 +162,7 @@ class OnboardingPath(unittest.TestCase):
                 ih.REPO_ROOT = orig
             self.assertEqual(rc, 1, "a hook that fails bash -n must abort wiring (exit 1)")
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     def test_refuses_cleanly_when_bash_is_absent(self):
         c = _fresh_clone(self.bare)
@@ -175,7 +191,7 @@ class OnboardingPath(unittest.TestCase):
             self.assertIn("bash", err.getvalue(),
                           "the refusal must name the missing shell, not emit a traceback")
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): with a global core.hooksPath set, the
     # NOTE line's em dash raised UnicodeEncodeError out of print() after the hook was wired, so the wiring that had
@@ -202,7 +218,7 @@ class OnboardingPath(unittest.TestCase):
                           b"overrides it with .githooks (repo-local wins).\n", buf.getvalue())
             self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     # git writes a config value as raw bytes. install_hooks read `git config --global core.hooksPath` with the
     # locale codec and strict errors, so a machine whose global hooks path is not ASCII (LC_ALL=C with PYTHONUTF8=0)
@@ -230,7 +246,7 @@ class OnboardingPath(unittest.TestCase):
                           b"now overrides it with .githooks (repo-local wins).\n", buf.getvalue())
             self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     # `bash -n` names the hook by its path in a syntax error, and install_hooks read that stderr with the locale
     # codec and strict errors: in a clone whose path is not UTF-8 (b"r\xe9po"; any locale) the refusal of a broken
@@ -259,7 +275,7 @@ class OnboardingPath(unittest.TestCase):
             self.assertIn("install_hooks: hook script syntax check failed:", err.getvalue())
             self.assertIn(str(hook), err.getvalue(), "bash names the hook by the same path the tool holds")
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            _remove_tree(tmp)
 
     # git ends the value it prints with "\n" alone. install_hooks stripped the effective core.hooksPath, which also
     # removed the whitespace it ends in, after text mode had turned a "\r" in it into "\n": with ".githooks " in
@@ -286,7 +302,7 @@ class OnboardingPath(unittest.TestCase):
             finally:
                 ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
 
 class SetupMachineSafety(unittest.TestCase):
@@ -516,7 +532,7 @@ class HookInterpreter(unittest.TestCase):
             self.assertTrue((c["repo"] / "gate-ran").is_file(),
                             "the hook must run the gate where only python3 exists")
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
     def test_refuses_the_commit_without_any_interpreter(self):
         if sys.platform == "win32":
@@ -532,7 +548,7 @@ class HookInterpreter(unittest.TestCase):
             self.assertIn("no python3 on PATH", done.stdout + done.stderr)
             self.assertFalse((c["repo"] / "gate-ran").exists())
         finally:
-            shutil.rmtree(c["tmp"], ignore_errors=True)
+            _remove_tree(c["tmp"])
 
 
 if __name__ == "__main__":
