@@ -994,7 +994,8 @@ class PrivateStorage(Temp):
         self.assertEqual(rn.guard_private_dir(self.tmp / "outside"), (self.tmp / "outside").resolve())
 
     def test_the_default_under_a_repository_home_refuses(self):
-        with mock.patch.dict(os.environ, {"HOME": str(REPO)}):
+        # Windows reads the home directory from USERPROFILE, not HOME (ntpath.expanduser)
+        with mock.patch.dict(os.environ, {"HOME": str(REPO), "USERPROFILE": str(REPO)}):
             with self.assertRaises(rn.RunRefused):
                 rn.guard_private_dir(rn.default_private_dir({}))
         self.assertEqual(rn.default_private_dir({rn.PRIVATE_ENV: "/x/y"}), Path("/x/y"))
@@ -2907,7 +2908,8 @@ class InputGuards(Temp):
     def test_an_absolute_and_a_home_relative_private_dir_are_accepted(self):
         fx = arena_fx(self)
         self.assertEqual(self.runner_at(fx, self.tmp / "abs").private_root, (self.tmp / "abs").resolve())
-        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+        # Windows expands "~" from USERPROFILE, not HOME (ntpath.expanduser)
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp), "USERPROFILE": str(self.tmp)}):
             runner = self.runner_at(fx, Path("~/held"), run_id="mc-home")
         self.assertEqual(runner.private_root, (self.tmp / "held").resolve())
 

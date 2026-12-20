@@ -1335,7 +1335,7 @@ class OpenRouterRun(Temp):
                 fx, line = self.journal_with(self.nested_change(path, variant))
                 with mock.patch.object(rn, "_journal_record", lambda event: True), \
                         mock.patch.object(rn, "_check_score_shapes", lambda events: None):
-                    fx.evidence = fx.evidence.parent / f"evidence-{path}"
+                    fx.evidence = fx.evidence.parent / f"evidence-{path.replace('*', 'any')}"  # Windows refuses *
                     with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} "):
                         fx.runner(live=False).export()
                     self.assertFalse(fx.evidence.exists() and any(fx.evidence.iterdir()))
