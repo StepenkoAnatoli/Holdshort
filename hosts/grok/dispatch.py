@@ -1,67 +1,103 @@
 #!/usr/bin/env python3
-"""Bound dispatcher for the Grok host adapter: sends one request to a LOOPBACK MOCK only.
+"""Bound dispatcher for the Grok host adapter: one request to a LOOPBACK MOCK by default,
+or, only with --real-openrouter (see REAL mode below), one request to OpenRouter.
 
 It refuses, before any request leaves and before any process starts, unless:
-  * --base-url is plain http on 127.0.0.1 or [::1] (there is no default, and no real
-    xAI or OpenRouter URL is ever accepted);
+  * --base-url is plain http on 127.0.0.1 or [::1] (there is no default; without
+    --real-openrouter no real xAI or OpenRouter URL is accepted);
   * the brief and policy load (same bounds as route.py) and, decided again now, give a
     route other than blocked (gates.md binding item 3: recheck immediately before dispatch);
   * the decision file equals that fresh decision, including its decision-sha256 over
     brief + policy + decision (a changed brief, policy or decision is refused);
   * Gates 1-5 walked again at the real time (not the brief's "now") still pass and pick the
     same profile (a passed deadline or an expired fingerprint is refused);
-  * the decision hash is not already in --ledger (replay is refused; the hash is
-    recorded before the send, so a failed send still consumes it).
-
+  * the decision hash is not already in the replay ledger (replay is refused; the hash is
+    recorded before the send, so a failed send still consumes it). The mock takes the replay
+    ledger from --ledger; real mode uses one per user (see REAL mode).
 The send runs as a child under hosts/grok/route.py supervise() (tools/host_watchdog.py
---cleanup-on-exit) and ignores proxy settings. The child is an internal, single-use step,
-the same design as the real-mode dispatcher of #187: after reserving the decision hash, the
-parent writes the payload and an authorization (a random nonce, the decision hash, the
-hashes of the brief, policy and payload) into a fresh private directory (0700; files
-O_EXCL, 0600) and records it as issued in <ledger>.auth under a lock. The child accepts
-exactly `--send-child <auth.json>`, opens everything without following symlinks, checks
-ownership and modes, consumes the authorization atomically (single use, expiring), and
-then decides again itself at the real time (Gates 1-5, same profile, the decision already
-recorded as used), rebuilds the payload and requires it to equal the authorized one. Only
-then does it send. Replay protection therefore holds at the child boundary: a child
-started by hand, or a second child on the same authorization, sends nothing. What is left
-between the child's recheck and the POST is local work only (hash comparisons and the
-request object). Exit 0 sent, 3 refused, other non-zero the supervised send failed.
+--cleanup-on-exit) and ignores proxy settings. Exit 0 sent and verified, 3 refused (nothing sent), 4 reply unreadable or
+not MOCK, 5 not verified, 6 refused by the budget (nothing sent; recorded by the child, not a child refusal), 7
+INCOMPLETE, 8 no usable record, 9 a verified reply that could not be published (it stays in the private response.json;
+see the comment above NO_RECORD_RC and the README's exit-code list).
+
+The child (--send-child) trusts nothing it is handed. The parent writes the payload, the price
+and a dispatch authorization into a fresh private directory (0700; files O_EXCL, 0600) and
+issues the authorization in <ledger>.auth under a lock. The child accepts exactly
+`--send-child <auth.json>`, opens everything without following symlinks, checks ownership and
+modes, consumes the authorization once (single use, expiring), and then decides again itself,
+at the real time and immediately before the send (Gates 1-5, same profile):
+it reloads brief, policy and decision, re-verifies the binding, rebuilds the payload from them
+and requires it to equal the authorized payload (sha256), and takes the price and stop-at from
+the policy, never from an argument or a file it did not verify. A direct or replayed child
+invocation therefore sends nothing.
+
+REAL mode (off by default) needs --real-openrouter, the exact base URL
+https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
+openrouter AND xai, and OPENROUTER_API_KEY in the environment.
+Its spend ledger and replay ledger are this user's one pair, in hosts/grok/openrouter.py state_dir()
+(<home>/.local/state/holdshort/grok/spend.jsonl and decisions-used.txt; the directory 0700, files 0600), so the
+stop-at and the replay refusal hold per user, not per path (break test of #187, BT4). --spend-ledger and --ledger
+may be left out in real mode; when given they must name those same files, and a symlink (given, or in the
+directory) is refused, before any request or process, in the parent and again in the child. --request-log defaults
+to requests.jsonl there and may be any path (it carries no guarantee).
+It keeps every check above and adds the money check: max_tokens is set so the worst case
+(conservative prompt estimate x input price + max_tokens x output price, at the dearest xAI
+endpoint) stays within the decision's reservation, and the call is refused when that worst case
+plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
+STOP_AT_USD / HARD_CAP_USD). The price snapshot must be fresh and a live price fetched just
+before dispatch must not exceed it. A reply whose model or provider is not the requested one is
+not a successful dispatch. The transport is hosts/grok/openrouter.py (key from env only).
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
+import decimal
 import functools
 import hashlib
 import http.client
+import secrets
+import stat
 import importlib.util
 import inspect
 import ipaddress
 import json
+import math
 import os
 import re
-import secrets
-import stat
 import sys
+import time
 import types
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SOURCE_MAX_BYTES = 64 * 1024
+MIN_COMPLETION_TOKENS = 2000
+MOCK_TIMEOUT_S = 30
 REFUSED = 3
+PUBLISH_FAILED = 9  # a verified, settled reply whose bundle could not be published; the reply stays in response.json
 AUTH_SCHEMA = "holdshort-grok-dispatch-auth/1"
 AUTH_TTL_S = 600
+REPLAY_LEDGER_NAME = "decisions-used.txt"  # real mode: in openrouter.state_dir(), with .lock, .auth, .auth.lock
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+OUTPUT_CONTRACT = (
+    "Return every file you create in this exact form, one block per file:\n"
+    "=== FILE: <relative path> ===\n<full file content>\n=== END FILE ===\n"
+    "Use only these relative paths or directories: {effects}. Files outside them are discarded. "
+    "Standard library only; the code must not use the network or credentials. "
+    "After the blocks, add at most three lines of summary.")
+
+
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # Bounds on what dispatch reads back (GPT on 7e9564d): a ledger line is a 64-hex hash and its task id, or an
-# "issued"/"consumed"/"outcome"/"committed" record, each at most 327 bytes. 16 MiB holds about 28,800 dispatches: each
-# claims 582
-# bytes of the auth ledger (and at most 194 of the ledger). Past either bound the ledger is refused, never read on.
+# "issued"/"consumed"/"outcome"/"committed" record, each at most 471 bytes (an outcome with #187's request id and
+# cost). 16 MiB holds about 23,100 dispatches: each claims 726 bytes of the auth ledger (and at most 194 of the ledger).
+# Past either bound the ledger is refused, never read on.
 # The child records at most RESPONSE_MAX_BYTES of reply (send_child) and a refusal of at most REFUSAL_REASON_MAX
 # characters, so the parent reads both back within explicit limits.
 LEDGER_MAX_BYTES = 16 * 1024 * 1024
@@ -86,15 +122,75 @@ TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # brief_route.TASK_ID
 # under both locks. Files of two generations, or one file without its partner, are refused (nothing reserved, issued
 # or sent): a ledger is started afresh by moving both files aside together.
 GENERATION_LINE_BYTES = len("generation ") + 32 + 1
+# Real mode's format marker (GPT round 27 on #187, R27-F1): real mode writes this record in the ledger, right after its
+# generation record, when it creates a pair (or finds one holding nothing but its generation records), and uses no
+# pair without it. Pairs written before the "unsettled" class may record a verified reply whose settlement failed as
+# "completed" (cost "-"), which would reset a task's repair count, and no reader can tell that line from a settled
+# one: such a pair is refused in real mode, never reinterpreted (start a fresh pair). Mock mode neither writes nor
+# needs it; a mock pair without it is unchanged.
+REAL_FORMAT_RECORD = "format real-2"
+
+
+def _mode_problem(pair, real: bool, path: Path):
+    """Why a writer of this mode (real, or mock) may not write to this pair, or None (GPT round 28 on #187, R28-F1): the
+    two modes never share a pair. Mixed-mode histories are not supported: a mock "completed" settles nothing, yet it
+    would count as a completed dispatch in a real pair's job checks. Every writer checks it under both locks, before
+    anything is appended."""
+    if real and not pair.real_format:
+        return (f"ledger pair {path.name} and {_auth_ledger(path).name} was not written by this real mode (it has no "
+                f"{REAL_FORMAT_RECORD!r} record): it may predate the \"unsettled\" outcome class, whose earlier "
+                "\"completed\" lines cannot be trusted to reset a task's repair count, or mock mode made it. Start a "
+                "fresh ledger pair for real mode: stop every dispatcher using this one, move both files aside together "
+                "and keep them as the record of its dispatches (spend stays in the spend ledger), and follow \"Real "
+                f"mode's ledger pairs\" in hosts/grok/README.md first; {_holds(pair)}; no chat request sent; refusing")
+    if not real and pair.real_format:
+        return (f"ledger pair {path.name} and {_auth_ledger(path).name} is real mode's (it carries "
+                f"{REAL_FORMAT_RECORD!r}): mock dispatch never writes to it, since mixed-mode histories are not "
+                "supported (a mock completion settles nothing); use a separate ledger for mock dispatch (--ledger); "
+                f"{_holds(pair)}; refusing")
+    return None
+
+
+def _holds(pair) -> str:
+    """What a refused writer reports about the pair: how many reservations it held when this writer checked its mode,
+    and that this writer appended nothing (the break test of 60e2917 on #187, F1: "nothing reserved" was printed beside
+    a reservation). Scoped to that observation (GPT round 30, P3 2): another writer may append once the locks go."""
+    n = len(pair.reserved)
+    held = "no reservation" if n == 0 else f"{n} reservation{'' if n == 1 else 's'}"
+    return f"at the mode check, the pair held {held}; this writer appended nothing"
+
+
 ISSUED_LINE_BYTES = len("issued ") + 32 + 1 + 64 + 1 + 64 + 1  # nonce, decision hash, auth hash, newline
 CONSUMED_LINE_BYTES = len("consumed ") + 32 + 1
 RESPONSE_MAX_BYTES = 1024 * 1024
+# A real-mode record holds a reply of up to openrouter.MAX_REPLY_BYTES (16 MiB) re-encoded with ensure_ascii: a raw
+# non-ASCII character at most triples (UTF-8 2-4 bytes to a 6- or 12-byte escape) and a number such as 1e15 at most
+# grows 4.5 times ("1000000000000000.0"); 6 times plus 1 MiB of record fields holds any reply the transport keeps. The
+# child never writes more (_real_record_bytes) and the parent never reads more (the coordinator on 49553a3)
+REAL_RECORD_MAX_BYTES = 6 * 16 * 1024 * 1024 + 1024 * 1024
 # The terminal outcome of a dispatch: "outcome <nonce> <decision> <task id> <class> <http status> <response sha256>
 # <response length> <request id> <cost>", one per nonce, appended under both locks and never removed. In mock mode the
 # request id and cost are "-" (#187 adds them); a "closed" outcome has "-" for status, sha256 and length.
-OUTCOME_CLASSES = ("closed", "completed", "unverified", "length")
-OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + len("unverified") + 1 + 3 + 1 + 64 + 1
-                      + len(str(RESPONSE_MAX_BYTES)) + 1 + 1 + 1 + 1 + 1)
+# #187 (real mode, the coordinator on 31ce96a): "rejected" is an explicit provider rejection (one of
+# REJECTION_STATUSES, its whole error body an error object; openrouter._rejection), terminal like "unverified"; its
+# status is that 4xx. The request id is the reply's generation id or "-"; the cost is the settled microdollars when
+# complete usage proved it, else "-" (unknown: the spend ledger keeps the conservative settlement). Real records are
+# bounded by REAL_RECORD_MAX_BYTES, mock responses by RESPONSE_MAX_BYTES.
+# "content_filtered" (#187, the owner's decision of 2026-12-12): a complete, identity-verified 200 reply whose one choice
+# finishes "content_filter" (OpenRouter's normalised finish, which also carries a model's refusal, message.refusal).
+# It is final: the child exits REJECTED_FINAL (never repaired), and _job_problem refuses any further dispatch of its
+# task id, whatever repair allowance is left; a retry needs a new task id. Real mode only (#185's mock set leaves the
+# filter unresolved).
+# "unsettled" (#187, GPT round 26 on #187, F1): a reply that would be "completed" (200, whole, verified, finishing
+# "stop") whose local bookkeeping failed (bookkeeping_ok: not settled in the spend ledger, or an error noted in the
+# record). Its cost is always "-" (the reservation stays at its worst case); the child exits REJECTED_FINAL (resolved,
+# never repaired), and it never resets the repair count: only "completed" does. Real mode only.
+OUTCOME_CLASSES = ("closed", "completed", "unverified", "length", "rejected", "content_filtered", "unsettled")
+REJECTION_STATUSES = ("400", "401", "402", "403", "404", "413", "422", "429")  # openrouter.REJECTION_STATUSES
+REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+COST_DIGITS = 16
+OUTCOME_LINE_BYTES = (len("outcome ") + 32 + 1 + 64 + 1 + 128 + 1 + max(map(len, OUTCOME_CLASSES)) + 1 + 3 + 1 + 64 + 1
+                      + len(str(REAL_RECORD_MAX_BYTES)) + 1 + 128 + 1 + COST_DIGITS + 1)
 # An outcome counts only with its commit marker, "committed <nonce>", appended under the same locks after the outcome's
 # own flush succeeded (GPT on 31ce96a, F1): a line whose flush failed can stay visible, and a later flush that
 # succeeds proves nothing about it (on Linux a failed fsync can drop the dirty pages and report a later fsync clean:
@@ -110,7 +206,9 @@ REPAIR_ALLOWANCE = 1  # host_watchdog.REPAIR_ALLOWANCE_DEFAULT, the allowance ro
 # outcomes that resolve a dispatch, and release its task id: "closed" (the authorization closed for good before any
 # request: by the child that consumed it and refused, or by the parent for one no child consumed), "completed" (HTTP
 # 200, the whole body, a valid chat completion that passes local verification), "unverified" (the same, failing local
-# verification) and "length" (a valid completion cut at its token limit). Anything else leaves the dispatch unresolved
+# verification) and "length" (a valid completion cut at its token limit); in real mode also "rejected",
+# "content_filtered" (#187; final: its task id is never admitted again) and "unsettled" (a verified reply whose
+# settlement failed; never a new run). Anything else leaves the dispatch unresolved
 # and its task id blocked: a lost connection, a timeout, a kill, a truncated or malformed body, a 200 carrying an error,
 # any other status (502 and 504 included), an artifact that cannot be read, or a completion record that could not be
 # written. Repairs: after "closed", "unverified" or "length" one more dispatch of the task may follow (REPAIR_ALLOWANCE,
@@ -234,10 +332,70 @@ NEEDS = {
 }
 
 
+def _positive_number(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _finite_positive_margin(value) -> bool:
+    """An int, float or Decimal, finite and above zero: the margin feeds exact Fraction arithmetic, where infinity or
+    NaN is unusable (GPT round 25 on #187, F6). The finiteness test comes first, so a Decimal NaN never reaches the
+    comparison (which raises InvalidOperation)."""
+    if type(value) is decimal.Decimal:
+        return value.is_finite() and value > 0
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _str(value) -> bool:
+    return type(value) is str and value != ""
+
+
+# the transport: everything dispatch.py reads from it, in the shape it reads it. Without this entry a transport of
+# another version was loaded unchecked and cached, and a missing CHAT_TIMEOUT_S was an AttributeError outside the
+# refusal path (GPT round 24, F3)
+NEEDS["openrouter.py"] = {
+    "BudgetError": ("an Exception subclass", _exception_type),
+    "RecheckRefused": ("an Exception subclass", _exception_type),
+    "CHAT_TIMEOUT_S": ("a positive number", _positive_number),
+    "STOP_AT_USD": ("a positive number", _positive_number),
+    "MICRO": ("a positive int", _positive_int),
+    "PRICE_MARGIN": ("a finite positive number", _finite_positive_margin),
+    "EXPECTED_PROVIDER": ("a non-empty string", _str),
+    "KEY_ENV": ("a non-empty string", _str),
+    "OPENROUTER_BASE": ("a non-empty string", _str),
+    "REQUEST_LOG_NAME": ("a non-empty string", _str),
+    "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
+    "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
+             "recheck=)", _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None,
+                                   deadline_at=None, recheck=None)),
+    "choice_error": ("a synchronous function of (reply)", _accepts(None)),
+    "content_of": ("a synchronous function of (reply)", _accepts(None)),
+    "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
+    "has_key": ("a synchronous function of ()", _accepts()),
+    "ledger_files": ("a synchronous function of (ledger)", _accepts(None)),
+    "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
+    "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
+    "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
+    "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
+    "provider_error": ("a synchronous function of (reply)", _accepts(None)),
+    "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
+    "spend_ledger_problem": ("a synchronous function of (given)", _accepts(None)),
+    "spent_usd": ("a synchronous function of (ledger)", _accepts(None)),
+    "worst_case_micro": ("a synchronous function of (prompt_est, max_tokens, price)", _accepts(None, None, None)),
+}
+
+
+_MODULES: dict = {}
+
+
 def _load(name: str, file: str):
-    """Load a sibling module. Any failure (ImportError, SyntaxError, an error or SystemExit raised while it runs,
+    """Load a sibling module once per (name, path): real mode and its tests share one loaded module of each sibling
+    (#187: the transport's OPENER_FACTORY, a test's supervise), and a sibling at another path (#185's tests point HERE
+    at a modified copy) is loaded afresh and checked. Any failure (ImportError, SyntaxError, an error or SystemExit raised while it runs,
     a module without what NEEDS lists, or with it in another shape) is an OSError, so the parent and the child refuse through their existing
     OSError paths instead of a traceback or a silent exit. KeyboardInterrupt is not caught: an interrupt stays one."""
+    key = (name, str(HERE / file))
+    if key in _MODULES:
+        return _MODULES[key]
     try:
         spec = importlib.util.spec_from_file_location(name, HERE / file)
         module = importlib.util.module_from_spec(spec)
@@ -249,6 +407,7 @@ def _load(name: str, file: str):
         raise OSError(f"cannot load {file}: {type(exc).__name__}: {exc}") from exc
     if unusable:
         raise OSError(f"cannot load {file}: {'; '.join(unusable)} (a version this dispatcher cannot use)")
+    _MODULES[key] = module
     return module
 
 
@@ -326,6 +485,19 @@ def _names_locked(path: Path, st) -> bool:
     return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
+def _incomplete_pair_problem(paths, missing, held) -> str:
+    """The refusal for a pair with a file missing beside one that holds records: _flocked's under the locks, and the
+    real preflight's by stat before any network call (the break test of 2f5da00 on #187, H2), in one wording."""
+    return (f"ledger files {', '.join(map(str, paths))} are not a complete pair: {', '.join(map(str, missing))} does "
+            f"not exist beside {', '.join(map(str, held))}, which holds records (the two files are created, kept and "
+            "moved aside together); nothing created; refusing")
+
+
+class _MissingLedgerFile(OSError):
+    """_flocked(create=False) found a ledger file missing: an OSError (every caller refuses it as one) that
+    _pair_mode_preflight can tell from the rest (the break test of 2f5da00 on #187, H1)."""
+
+
 @contextlib.contextmanager
 def _flocked(*paths: Path, create: bool = True):
     """Lock each ledger file and yield its verified descriptor (one path: the descriptor; several: a tuple in the order
@@ -369,7 +541,7 @@ def _flocked(*paths: Path, create: bool = True):
                 if prob:
                     raise OSError(prob)
             if missing and not create:
-                raise OSError(f"ledger files {', '.join(map(str, missing))} do not exist; the read-only snapshot creates "
+                raise _MissingLedgerFile(f"ledger files {', '.join(map(str, missing))} do not exist; the read-only snapshot creates "
                               "nothing; refusing")
             if missing:
                 held_records = [(path, fd) for path, fd in zip(paths, slots)
@@ -390,10 +562,7 @@ def _flocked(*paths: Path, create: bool = True):
                         locked.clear()
                         _release(fcntl, snapshot, snapshot_locked)
                         continue
-                    raise OSError(f"ledger files {', '.join(map(str, paths))} are not a complete pair: "
-                                  f"{', '.join(map(str, missing))} does not exist beside "
-                                  f"{', '.join(str(path) for path, _ in held_records)}, which holds records (the two "
-                                  "files are created, kept and moved aside together); nothing created; refusing")
+                    raise OSError(_incomplete_pair_problem(paths, missing, [path for path, _ in held_records]))
                 for i, path in enumerate(paths):
                     if slots[i] is None:
                         slots[i] = os.open(path, flags | os.O_CREAT, 0o600)
@@ -472,6 +641,16 @@ def _ledger_entry(raw: bytes, path: Path) -> list[str]:
         raise OSError(f"ledger {path.name} is not valid UTF-8; refusing") from None
 
 
+def _torn_line_problem(path: Path) -> str:
+    """The refusal for a pair file whose last line has no newline: an interrupted write left it, and nothing is ever
+    appended after it, so the pair is started afresh. It gives the steps the mode refusal gives (the break test of
+    60e2917 on #187, R4: it said only "an interrupted write?")."""
+    return (f"ledger {path.name} ends without a newline (an interrupted write?), so its pair is never appended to "
+            "again. Start a fresh ledger pair: stop every dispatcher using this one, move both files aside together "
+            "and keep them as the record of its dispatches (in real mode, spend stays in the spend ledger), and "
+            "follow \"Real mode's ledger pairs\" in hosts/grok/README.md first; nothing appended; refusing")
+
+
 def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | None = None, exact: bool = False) -> int:
     """Read the whole ledger in chunks and call visit(parts) for each non-blank entry; return its size in bytes
     (0 if it does not exist). Nothing is kept per line, so memory is bounded by the chunk and LEDGER_LINE_MAX, not
@@ -522,7 +701,7 @@ def _ledger_scan(path: Path, visit=None, terminated: bool = False, fd: int | Non
             if len(pending) > LEDGER_LINE_MAX:  # a line still growing past the bound: stop reading
                 raise OSError(f"ledger {path.name} has a line longer than {LEDGER_LINE_MAX} bytes; refusing")
         if terminated and pending:
-            raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+            raise OSError(_torn_line_problem(path))
         if pending:  # the end of the file is not a line of its own
             entry(pending)
     finally:
@@ -551,7 +730,7 @@ def _append_line(path: Path, line: str, fd: int) -> None:
     if st.st_size + len(data) > LEDGER_MAX_BYTES:
         raise OSError(f"ledger {path.name} is full ({st.st_size} bytes; the bound is {LEDGER_MAX_BYTES}); refusing")
     if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
-        raise OSError(f"ledger {path.name} ends without a newline (an interrupted write?); refusing")
+        raise OSError(_torn_line_problem(path))
     view = memoryview(data)
     while view:  # O_APPEND: each write goes to the end of the locked file
         view = view[os.write(fd, view):]
@@ -599,8 +778,10 @@ def _sync_dir_chain(d: Path) -> None:
 
 def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     """Read the ledger pair through the descriptors _flocked() holds, strictly: None for a new pair (both files empty),
-    else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size). Both files must
-    begin with the same "generation <32 hex>" record (see Capacity); after it the ledger holds one reservation per line,
+    else a namespace (generation, reserved, jobs, issued, consumed, outcomes, ledger_size, auth_size, real_format).
+    Both files must begin with the same "generation <32 hex>" record (see Capacity); the ledger may then hold real
+    mode's REAL_FORMAT_RECORD, once, as its second record (real_format); after it the ledger holds one reservation per
+    line,
     "<64-hex decision hash> <task id>" (see Job identity), each decision reserved once, and the auth ledger only the
     records this dispatcher writes, in order: "issued <32 hex nonce> <64 hex decision> <64 hex auth.json sha256>" (a new
     nonce, a decision not issued before), "consumed <nonce>" (an issued nonce, neither consumed nor resolved) and
@@ -613,7 +794,7 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
     auth_path = _auth_ledger(path)
     issued, consumed, outcomes, issued_decisions, reserved, jobs, task_of = {}, set(), {}, set(), set(), {}, {}
     committed, previous = set(), []  # previous: the auth record read last
-    agen, lgen = [], []
+    agen, lgen, marked, ledger_records = [], [], [], []
 
     def generation(name, parts, box):
         if box:
@@ -638,7 +819,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
             consumed.add(parts[1])
         elif _outcome_ok(parts, issued, consumed, outcomes):
             outcomes[parts[1]] = types.SimpleNamespace(decision=parts[2], task=parts[3], cls=parts[4], status=parts[5],
-                                                       sha256=parts[6], length=parts[7])
+                                                       sha256=parts[6], length=parts[7], request_id=parts[8],
+                                                       cost=parts[9])
         elif (len(parts) == 2 and parts[0] == "committed" and parts[1] in outcomes and parts[1] not in committed
               and last is not None and last[:2] == ["outcome", parts[1]]):
             # the writer holds both locks across an outcome and its marker: a marker follows its own outcome at once,
@@ -650,7 +832,11 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
 
     def ledger_entry(parts):
         # one reservation per line, a decision hash and its task id, each decision reserved once (GPT on 26570ad, 7)
+        ledger_records.append(1)
         if generation(path.name, parts, lgen):
+            return
+        if " ".join(parts) == REAL_FORMAT_RECORD and len(ledger_records) == 2:  # right after the generation record
+            marked.append(True)
             return
         if len(parts) != 2 or not HEX64.fullmatch(parts[0]) or not TASK_ID.fullmatch(parts[1]) or parts[0] in reserved:
             raise OSError(f"ledger {path.name} has a record this dispatcher did not write (or wrote twice): "
@@ -685,7 +871,8 @@ def _read_pair(path: Path, ledger_fd: int, auth_fd: int):
         raise OSError(f"auth ledger {auth_path.name} records issues for decisions that are not reserved in {path.name} "
                       "(was the ledger replaced without its .auth?); refusing")
     return types.SimpleNamespace(generation=lgen[0], reserved=reserved, jobs=jobs, issued=issued, consumed=consumed,
-                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size)
+                                 outcomes=outcomes, committed=committed, ledger_size=ledger_size, auth_size=auth_size,
+                                 real_format=bool(marked))
 
 
 DECIMAL = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -697,6 +884,13 @@ MIN_RESPONSE_BODIES = {
     "length": {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
 }
 MIN_RESPONSE_BYTES = {cls: len(json.dumps(body, separators=(",", ":"))) for cls, body in MIN_RESPONSE_BODIES.items()}
+# real mode's own class (#187): the shortest reply classify_real() takes as "content_filtered" (a test pins it); kept
+# out of MIN_RESPONSE_BODIES, which #185 pins to the mock classify()
+MIN_RESPONSE_BYTES["content_filtered"] = len(json.dumps(
+    {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}, separators=(",", ":")))
+# and "unsettled": the shortest reply classify_real() takes as a verified "stop" (GPT round 26 on #187, F1)
+MIN_RESPONSE_BYTES["unsettled"] = len(json.dumps(
+    {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}, separators=(",", ":")))
 
 
 def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
@@ -707,17 +901,26 @@ def _outcome_ok(parts, issued, consumed, outcomes) -> bool:
     nonce, decision, task, cls, status, digest, length, request_id, cost = parts[1:]
     if nonce in outcomes or issued[nonce][0] != decision or not TASK_ID.fullmatch(task) or cls not in OUTCOME_CLASSES:
         return False
-    if (request_id, cost) != ("-", "-"):  # mock mode records neither (#187 adds them)
+    # mock mode records "- -"; real mode the generation id and the proven cost when it has them (#187)
+    if not (request_id == "-" or REQUEST_ID.fullmatch(request_id)):
+        return False
+    if not (cost == "-" or (DECIMAL.fullmatch(cost) and len(cost) <= COST_DIGITS)):
         return False
     if cls == "closed":
-        return (status, digest, length) == ("-", "-", "-")
-    return (nonce in consumed and status == "200" and HEX64.fullmatch(digest) is not None
-            and DECIMAL.fullmatch(length) is not None and MIN_RESPONSE_BYTES[cls] <= int(length) <= RESPONSE_MAX_BYTES)
+        return (status, digest, length, request_id, cost) == ("-", "-", "-", "-", "-")
+    if cls == "unsettled" and cost != "-":  # its settlement failed: never a proven cost (GPT round 26 on #187, F1)
+        return False
+    wanted = REJECTION_STATUSES if cls == "rejected" else ("200",)
+    # a mock body is at most RESPONSE_MAX_BYTES and a real record at most REAL_RECORD_MAX_BYTES (#187): the outcome
+    # line does not say which mode wrote it, so the larger bound holds both; a rejection's record has no minimum body
+    return (nonce in consumed and status in wanted and HEX64.fullmatch(digest) is not None
+            and DECIMAL.fullmatch(length) is not None
+            and MIN_RESPONSE_BYTES.get(cls, 0) <= int(length) <= REAL_RECORD_MAX_BYTES)
 
 
 def _outcome_line(nonce: str, decision: str, task: str, cls: str, status: str = "-", digest: str = "-",
-                  length: str = "-") -> str:
-    return f"outcome {nonce} {decision} {task} {cls} {status} {digest} {length} - -"
+                  length: str = "-", request_id: str = "-", cost: str = "-") -> str:
+    return f"outcome {nonce} {decision} {task} {cls} {status} {digest} {length} {request_id} {cost}"
 
 
 def _job_problem(pair, job: str, path: Path):
@@ -742,6 +945,14 @@ def _job_problem(pair, job: str, path: Path):
                     + (f" (nonce {n})" if n is not None else "") + f" is {state}; a task id has at most one unresolved "
                     "dispatch, and is admitted again only after a terminal outcome is recorded; there is no automatic "
                     'reconcile (see "Recovering an unresolved dispatch" in hosts/grok/README.md)')
+        if o.cls == "content_filtered":
+            # final (the owner's decision of 2026-12-12): never admitted again, whatever allowance is left; a filtered
+            # outcome never resets the repair count either
+            return (f"task {job} ended with a content-filtered reply in ledger {path.name} (decision {d}): a "
+                    "content-filtered outcome is final, and the task id is not dispatched again; a deliberate retry "
+                    "needs a new task id (see hosts/grok/README.md)")
+        # only a verified, settled success starts a new run: "unsettled" (its settlement failed) counts like any other
+        # outcome that ended without one (GPT round 26 on #187, F1)
         since_completed = 0 if o.cls == "completed" else since_completed + 1
     if since_completed > REPAIR_ALLOWANCE:
         return (f"task {job} has used its repair allowance in ledger {path.name}: {since_completed} dispatches since "
@@ -792,7 +1003,56 @@ def _legacy_pair(path: Path, ledger_fd: int, auth_fd: int) -> bool:
     return issued_decisions <= reserved
 
 
-def _reserve(path: Path, h: str, job: str):
+def _pair_mode_preflight(path: Path, real: bool):
+    """Why _reserve would refuse this mode on the pair as observed now, read before any network call (the live price
+    fetch included), or None (the break test of 60e2917 on #187, R2: a real dispatch on a mock pair fetched the live
+    prices before its reservation refused). Read-only: it never creates a name. A file missing beside one that holds
+    records is refused by stat, in _reserve's words (break test of 2f5da00, H2); a missing pair, an empty file beside a
+    missing one, an empty pair, and a pair moved aside while it is read (H1) are left to _reserve, which decides under
+    both locks.
+
+    A snapshot, not a claim (GPT round 30, P3 1): it keeps the price fetch from a pair observed to be the other mode
+    (or a half pair), not from one that becomes so after this read. That pair still gets the fetch, and _reserve
+    refuses it under the locks before any authorization; main then says only that no chat request was sent. No lock is
+    held across the network call. The check under the locks in every writer stays the guarantee."""
+    auth_path = _auth_ledger(path)
+    present = [p for p in (path, auth_path) if os.path.lexists(p)]
+    if len(present) == 1:  # a half pair: _reserve always refuses it when the file it has holds records (H2)
+        try:
+            held = os.lstat(present[0])
+        except FileNotFoundError:  # moved aside since: _reserve decides
+            return None
+        if not held.st_size:  # an empty file beside a missing one: _reserve makes the pair
+            return None
+        missing = [p for p in (path, auth_path) if p not in present]
+        # the two lexists() results were taken apart: a dispatcher may have created and filled the whole pair between
+        # them (Codex on 8a2da9c, P2). A writer creates both names before it writes a record, so a partner still
+        # missing after the records were seen is a real half pair; one that has appeared is read under the locks below.
+        if not any(os.path.lexists(p) for p in missing):
+            # the held file is rechecked last, by identity and size: moved aside, or swapped for another file (an empty
+            # one is a new pair to _reserve), since it was seen, the pair is left to _reserve (the break tests of
+            # 0c40bf0 and 0f1d29b). A lock-free snapshot: an operator's move after this last check still meets the
+            # refusal, which the README's steps (stop every dispatcher first) rule out, and nothing is sent either way
+            try:
+                again = os.lstat(present[0])
+            except FileNotFoundError:
+                return None
+            if (again.st_dev, again.st_ino) != (held.st_dev, held.st_ino) or not again.st_size:
+                return None
+            return _incomplete_pair_problem((path, auth_path), missing, present)
+    elif not present:
+        return None
+    try:
+        with _flocked(path, auth_path, create=False) as (ledger_fd, auth_fd):
+            pair = _read_pair(path, ledger_fd, auth_fd)
+    except _MissingLedgerFile:  # moved aside since the lexists check (break test of 2f5da00, H1): _reserve decides
+        return None
+    if pair is None or (real and not pair.reserved and not pair.real_format):  # _reserve marks such a pair real
+        return None
+    return _mode_problem(pair, real, path)
+
+
+def _reserve(path: Path, h: str, job: str, real: bool = False):
     """Atomically check and record the decision hash: the pair's generation (a str), or None when the decision was
     already used. Under both writer locks (taken together by _flocked, in (device, inode) order) it reads the pair
     (_read_pair; a new pair is created: both files begin with one new generation record, flushed with their
@@ -803,7 +1063,11 @@ def _reserve(path: Path, h: str, job: str):
     refuses (OSError) before recording anything when this dispatch would not fit: a full ledger refuses here, never
     after the hash is reserved or the child started. The generation returned is the one the issuance must find.
     job, the decision's task id, is reserved with the hash in one line; a task id with an earlier dispatch not known to
-    have stopped before its request is refused (OSError) before anything is recorded (see Job identity)."""
+    have stopped before its request is refused (OSError) before anything is recorded (see Job identity).
+    real (real mode): the pair must carry REAL_FORMAT_RECORD; a new pair, or one holding nothing but its generation
+    records, gets it here, and any other pair without it is refused (OSError) before anything is recorded (GPT round 27
+    on #187, R27-F1). Mock mode (real False, the default) refuses a pair that carries it (_mode_problem; GPT round 28
+    on #187, R28-F1)."""
     auth_path = _auth_ledger(path)
     with _flocked(path, auth_path) as (ledger_fd, auth_fd):
         pair = _read_pair(path, ledger_fd, auth_fd)
@@ -811,14 +1075,25 @@ def _reserve(path: Path, h: str, job: str):
             gen = secrets.token_hex(16)
             _append_line(auth_path, f"generation {gen}", auth_fd)  # each flushed as it is written
             _append_line(path, f"generation {gen}", ledger_fd)
+            if real:
+                _append_line(path, REAL_FORMAT_RECORD, ledger_fd)
             _sync_dir_chain(path.parent)  # the pair's names, and the directories on the way to them
             pair = types.SimpleNamespace(generation=gen, reserved=set(), jobs={}, issued={}, consumed=set(),
-                                         outcomes={}, committed=set(), ledger_size=GENERATION_LINE_BYTES,
-                                         auth_size=GENERATION_LINE_BYTES)
+                                         outcomes={}, committed=set(), auth_size=GENERATION_LINE_BYTES,
+                                         ledger_size=GENERATION_LINE_BYTES + (len(REAL_FORMAT_RECORD) + 1 if real
+                                                                              else 0),
+                                         real_format=real)
         elif not pair.reserved:  # only the generation records: their flush may have failed (GPT on c5e4566, F2)
+            if real and not pair.real_format:  # nothing recorded yet: real mode marks it as its own
+                _append_line(path, REAL_FORMAT_RECORD, ledger_fd)
+                pair.ledger_size += len(REAL_FORMAT_RECORD) + 1
+                pair.real_format = True
             os.fsync(auth_fd)
             os.fsync(ledger_fd)
             _sync_dir_chain(path.parent)
+        mode = _mode_problem(pair, real, path)
+        if mode:
+            raise OSError(mode)
         if h in pair.reserved:
             return None
         if not TASK_ID.fullmatch(job):
@@ -843,6 +1118,75 @@ def _reserve(path: Path, h: str, job: str):
                           f"{LEDGER_MAX_BYTES}): start a new ledger pair (move both files aside together)")
         _append_line(path, line, ledger_fd)
     return pair.generation
+
+
+def real_timeout_problem(args):
+    """A watchdog shorter than chat()'s own wait kills a paid call: its reply is lost and its reservation stays at the
+    worst case (break test of #187, BT5). Real mode therefore needs --timeout >= CHAT_TIMEOUT_S + 30."""
+    need = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
+    if args.timeout < need:
+        return f"real mode needs --timeout of at least {need} s (chat waits up to {need - 30} s)"
+    return None
+
+
+def _file_id(path):
+    """(device, inode) of an existing file, or None: two names with the same id are one file (a hard link)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def real_paths_problem(args):
+    """Point args at this user's one spend ledger and one replay ledger, or say why not (BT4).
+
+    A given --spend-ledger or --ledger must be that same file (resolved), not a symlink; the existing ledger files
+    must not be symlinks either. Without this, a second path was a second $4.50 and a second chance to send."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    spend, prob = OR.spend_ledger_problem(args.spend_ledger)
+    if prob:
+        return prob
+    used = spend.parent / REPLAY_LEDGER_NAME
+    prob = OR.fixed_path_problem(args.ledger, used, "replay ledger")
+    for f in (used, used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+              used.with_name(used.name + ".auth.lock")):
+        prob = prob or OR.own_file_problem(f)
+    if prob:
+        return prob
+    args.spend_ledger, args.ledger = spend, used
+    if args.request_log is None:
+        args.request_log = spend.parent / OR.REQUEST_LOG_NAME
+    # the request log is appended to after the reservation; a protected state file there corrupts the ledger after a
+    # paid call (GPT review of e0d53ff, M1). Compared resolved, so another spelling or a symlink is caught too, and by
+    # file identity (device, inode), so a hard link elsewhere is caught as well (GPT review of 166d941, P2).
+    protected = [spend, spend.with_name(spend.name + ".head"), spend.with_name(spend.name + ".lock"), used,
+                 used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+                 used.with_name(used.name + ".auth.lock")]
+    log_real, log_id = os.path.realpath(args.request_log), _file_id(args.request_log)
+    if any(log_real == os.path.realpath(f) or (log_id is not None and log_id == _file_id(f)) for f in protected):
+        return (f"the request log {args.request_log} is a protected state file (spend ledger, head, lock, replay or "
+                "authorization ledger); give it a separate file")
+    return OR.own_file_problem(Path(args.request_log))
+
+
+def real_policy_problem(policy: dict):
+    OR = _load("grok_openrouter", "openrouter.py")
+    if policy.get("FAKE") is not False:
+        return 'real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)'
+    auth = policy.get("authorization")
+    dests = auth.get("destinations") if isinstance(auth, dict) else None
+    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
+    missing = [d for d in ("openrouter", "xai") if d not in firsts]
+    if missing:
+        return f"real mode needs authorization destinations openrouter and xai; missing: {', '.join(missing)}"
+    al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
+    stop = al.get("stop-at-usd")
+    if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
+        return f"real mode needs allowances.stop-at-usd in (0, {OR.STOP_AT_USD}]"
+    if not OR.has_key():
+        return f"{OR.KEY_ENV} is not set"
+    return None
 
 
 WATCHDOG_STATE = "watchdog-state.json"
@@ -909,6 +1253,36 @@ def _ledger_clash(wd, state: Path, ledger: Path):
             return (f"the ledger file {led} is named like the supervisor's temporary files in {state.parent}; keep the "
                     "ledger apart from the --state-dir's supervisor files")
     return None
+
+
+def _real_files_clash(wd, state: Path, paths):
+    """Why one of real mode's own files (the spend ledger, its head and lock, the request log) is one of the
+    supervisor's files for this state, or None: the same comparison _ledger_clash makes for the replay ledger (#185,
+    GPT on a723774, F2), applied to the files real mode writes beside it (the coordinator on the merge of 26570ad: a
+    request log named watchdog-state.json was appended to where the watchdog keeps its state). The temporary names are
+    matched exactly as _ledger_clash matches them (wd.SIBLING_PREFIX, wd.SIBLING_HEX hex digits, wd.SIBLING_SUFFIX,
+    under _name_key; #185, GPT on 26570ad, 9): a name only resembling them is real mode's to use."""
+    sibling = re.compile(re.escape(_name_key(wd.SIBLING_PREFIX)) + f"[0-9a-f]{{{wd.SIBLING_HEX}}}"
+                         + re.escape(_name_key(wd.SIBLING_SUFFIX)))
+    for f in paths:
+        f = Path(f)
+        for own in wd.supervisor_paths(state):
+            if _one_place(f, own):
+                return (f"real mode's file {f} is the supervisor's {own.name} in {state.parent} (the same file or the "
+                        "same name); keep the spend ledger and the request log apart from the --state-dir's supervisor "
+                        "files")
+        if sibling.fullmatch(_name_key(f.name)) and _same_dir(f.parent, state.parent):
+            return (f"real mode's file {f} is named like the supervisor's temporary files in {state.parent}; keep the "
+                    "spend ledger and the request log apart from the --state-dir's supervisor files")
+    return None
+
+
+def real_supervisor_problem(args):
+    """_real_files_clash for this real dispatch's spend ledger files and request log, before the decision is used."""
+    wd = _load("host_watchdog", WATCHDOG_FILE)
+    OR = _load("grok_openrouter", "openrouter.py")
+    return _real_files_clash(wd, args.state_dir / WATCHDOG_STATE,
+                             [*OR.ledger_files(Path(args.spend_ledger)), Path(args.request_log)])
 
 
 def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | None = None):
@@ -1004,6 +1378,15 @@ def supervisor_problem(state_dir: Path, task_id: str, timeout, ledger: Path | No
         return (f"the supervisor lock in {state_dir} is held by another dispatch; wait for it or use another --state-dir"
                 if got == lock.BUSY else f"the supervisor lock in {state_dir} cannot be taken ({lock.error})")
     try:
+        # #187 (GPT on ee8183b): a regular temp file is only ever left by an interrupted save (the watchdog writes it
+        # under this lock and renames it): remove it, so a read-only leftover neither burns the decision nor stops the
+        # dispatch. Anything else there (a symlink, a FIFO) is left for state_write_problem to refuse
+        tmp = state_dir / (WATCHDOG_STATE + ".tmp")
+        if os.path.lexists(tmp) and stat.S_ISREG(os.lstat(tmp).st_mode):
+            try:
+                tmp.unlink()
+            except OSError as exc:
+                return f"{tmp} is left from an interrupted save and cannot be removed ({exc.strerror or exc})"
         state = wd.load_state(state_dir / WATCHDOG_STATE, f"grok-dispatch-{task_id}")
         cannot_save = wd.state_write_problem(state_dir / WATCHDOG_STATE)  # under the lock, as the watchdog saves
     except SystemExit as exc:
@@ -1030,12 +1413,27 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     the parent that issued its authorization) instead of being unused.
     """
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
-    prob = loopback_problem(args.base_url)
-    if prob:
-        return None, None, prob
-    policy, err = route.load_host_policy(args.policy)  # the one policy loader (route.py)
+    real = getattr(args, "real_openrouter", False)  # mock mode's callers (#185's tests) may not name it
+    if real:
+        OR = _load("grok_openrouter", "openrouter.py")
+        if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
+            return None, None, f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
+        prob = real_paths_problem(args)
+        if prob:
+            return None, None, prob
+    else:
+        prob = loopback_problem(args.base_url)
+        if prob:
+            return None, None, prob
+        if args.ledger is None:
+            return None, None, "the mock needs --ledger (the used decision hashes)"
+    policy, err = route.load_host_policy(args.policy)
     if policy is None:
         return None, None, err
+    if real:
+        prob = real_policy_problem(policy)
+        if prob:
+            return None, None, prob
     try:
         brief = br.load_brief(args.brief)
     except br.BriefError as exc:
@@ -1044,7 +1442,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         given = br.load_json_bounded(args.decision, "decision", br.DECISION_MAX_BYTES)
     except br.BriefError as exc:
         return None, None, f"no valid decision: {exc}"
-    fresh = br.decide(brief, policy)  # blocks at Gate 1 (never raises) on a policy that cannot be hashed
+    fresh = br.decide(brief, policy)
     if fresh["route"] == "blocked":
         f = fresh["first-failing-gate"]
         return None, None, f"the current brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
@@ -1056,7 +1454,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, (f"HumanGate {given['human-gate']} was requested by the user: a human must approve "
                             "before dispatch, and this dispatcher has no approval step")
     # the brief's "now" keeps the decision deterministic; freshness and the deadline are judged at the real time
-    real_now = datetime.now(timezone.utc)
+    real_now = datetime.datetime.now(datetime.timezone.utc)
     live = br.decide(brief, policy, now=real_now)
     stamp = real_now.strftime("%Y-%m-%dT%H:%M:%SZ")
     if live["route"] == "blocked":
@@ -1072,23 +1470,100 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, f"decision {given['decision-sha256']} was already used (replay refused)"
     if child and not used:
         return None, None, "decision was not recorded by an issuing parent"
+    args.policy_doc = policy
     return brief, given, None
 
 
-def payload_for(brief: dict, dec: dict) -> dict:
+def source_attachments(brief: dict) -> list[tuple[str, str]]:
+    """Text of each brief source that is a file inside the workspace (bounded, secret-scanned)."""
+    br = _load("grok_brief_route", "brief_route.py")
+    ws = Path(brief["workspace"]).resolve()
+    out = []
+    for s in brief["sources"]:
+        if br.path_problem(brief["workspace"], s):
+            continue
+        p = (ws / s).resolve()
+        if not (p.is_relative_to(ws) and p.is_file()) or p.stat().st_size > SOURCE_MAX_BYTES:
+            continue
+        text = p.read_text(encoding="utf-8", errors="strict")
+        found = br.secret_classes({"content": text})
+        if found:
+            raise ValueError(f"source {s} holds a secret-shaped value ({', '.join(found)}); not sent")
+        out.append((s, text))
+    return out
+
+
+def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None = None) -> dict:
     checks = "\n".join(f"- {c['command']}  => {c['expect']}" for c in brief["acceptanceChecks"])
-    return {
-        "model": dec["profile-model"],
-        "messages": [
-            {"role": "system", "content": f"Holdshort-routed task {dec['task-id']} (decision {dec['decision-sha256']}). "
-                                          "Work only inside the declared workspace."},
-            {"role": "user", "content": f"{brief['objective']}\n\nAcceptance checks:\n{checks}"},
-        ],
-        "metadata": {"holdshort-decision-sha256": dec["decision-sha256"], "task-id": dec["task-id"]},
-    }
+    user = f"{brief['objective']}\n\nAcceptance checks:\n{checks}"
+    if brief.get("nonGoals"):
+        user += "\n\nNon-goals:\n" + "\n".join(f"- {g}" for g in brief["nonGoals"])
+    for name, text in source_attachments(brief):
+        user += f"\n\nSource file {name}:\n```\n{text}\n```"
+    system = (f"Holdshort-routed task {dec['task-id']} (decision {dec['decision-sha256']}). "
+              "Work only inside the declared workspace.")
+    if real:
+        system += "\n" + OUTPUT_CONTRACT.format(effects=", ".join(brief["permittedEffects"]))
+    body = {"model": dec["profile-model"],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if real:
+        params = (profile or {}).get("request-params")
+        if isinstance(params, dict):
+            body.update({k: v for k, v in params.items() if k in ("reasoning", "temperature")})
+    else:
+        body["metadata"] = {"holdshort-decision-sha256": dec["decision-sha256"], "task-id": dec["task-id"]}
+    return body
 
 
-# ---- private, single-use hand-off between parent and child (as #187's real-mode dispatcher) ----
+def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
+    """(body, price, None) with max_tokens fitted to the reservation and the spend ledger, else (None, None, reason)."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    policy = args.policy_doc
+    model = dec["profile-model"]
+    profile = next((p for p in policy.get("profiles", []) if isinstance(p, dict) and p.get("id") == dec["profile"]), None)
+    prices = policy.get("prices")
+    price = prices.get(model) if isinstance(prices, dict) else None
+    if profile is None or not isinstance(price, dict):
+        return None, None, "no profile or price for the decided model"
+    prob = OR.snapshot_problem(prices, model)
+    if prob:
+        return None, None, prob
+    try:
+        body = payload_for(brief, dec, real=True, profile=profile)
+        est = OR.prompt_tokens_estimate(body)
+    except (OSError, ValueError) as exc:
+        return None, None, str(exc)
+    overhead = (policy.get("economics") or {}).get("delegate-overhead-usd", 0)
+    from decimal import ROUND_FLOOR, Decimal
+    reservation = int((Decimal(str(dec["all-in-bound-usd"])) - Decimal(str(overhead))).scaleb(6).to_integral_value(rounding=ROUND_FLOOR))
+    try:
+        body["max_tokens"] = OR.max_tokens_within(reservation, est, price)
+        if body["max_tokens"] < MIN_COMPLETION_TOKENS:
+            return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
+                                f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
+        worst = OR.worst_case_micro(est, body["max_tokens"], price)
+        rsn = body.get("reasoning")
+        rmt = rsn.get("max_tokens") if isinstance(rsn, dict) else None
+        if rmt is not None and (isinstance(rmt, bool) or not isinstance(rmt, int) or not 0 < rmt < body["max_tokens"]):
+            # the worst case covers max_tokens of output; a reasoning budget at or above it is not covered
+            return None, None, (f"request-params reasoning.max_tokens {rmt!r} must be a positive integer below "
+                                f"max_tokens {body['max_tokens']} (the worst case covers max_tokens only)")
+        prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
+    except OR.BudgetError as exc:
+        return None, None, str(exc)
+    if prob:
+        return None, None, prob
+    if live_check:
+        prob = OR.live_price_problem(model, price)
+        if prob:
+            return None, None, prob
+    args.plan_note = (f"max_tokens {body['max_tokens']} (prompt upper bound {est}); worst case ${worst / OR.MICRO:.6f} "
+                      f"(prices x{OR.PRICE_MARGIN}) within the reservation ${reservation / OR.MICRO:.6f}; spent so far "
+                      f"${OR.spent_usd(args.spend_ledger):.6f}")
+    return body, price, None
+
+
+# ---- private hand-off between parent and child ---------------------------------------------
 
 def _write_private(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
@@ -1129,7 +1604,7 @@ def _private_dir_problem(d: Path):
     return None
 
 
-def issue(args, dec: dict, body: dict, price=None, *, generation: str):
+def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation: str):
     """Create the private directory, the hashed hand-off files and an issued, single-use authorization.
     Called only after the decision hash was reserved in the ledger pair of this generation (_reserve's result).
     Returns the identity issued (auth: the auth.json path; ledger, generation, nonce, decision, auth_sha: exactly what
@@ -1143,17 +1618,24 @@ def issue(args, dec: dict, body: dict, price=None, *, generation: str):
     os.chmod(priv, 0o700)
     payload_bytes = _canon(body)
     _write_private(priv / "payload.json", payload_bytes)
-    doc = {"schema": AUTH_SCHEMA, "nonce": nonce, "mode": "mock",
-           "created-at": datetime.now(timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
+    doc = {"schema": AUTH_SCHEMA, "nonce": nonce, "mode": "real" if args.real_openrouter else "mock",
+           "created-at": datetime.datetime.now(datetime.timezone.utc).timestamp(), "ttl-s": AUTH_TTL_S,
            "base-url": args.base_url, "brief": str(args.brief.resolve()), "policy": str(args.policy.resolve()),
            "decision": str(args.decision.resolve()), "ledger": str(args.ledger.resolve()),
            "brief-file-sha256": brief_sha, "policy-file-sha256": policy_sha,
            "decision-sha256": dec["decision-sha256"], "payload-sha256": _sha(payload_bytes),
            "ledger-generation": generation}
+    if args.real_openrouter:
+        price_bytes = _canon(price)
+        _write_private(priv / "price.json", price_bytes)
+        doc.update({"price-sha256": _sha(price_bytes), "spend-ledger": str(args.spend_ledger.resolve()),
+                    "request-log": str(args.request_log.resolve()),
+                    "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
     try:
-        _record_issued(args.ledger, generation, nonce, dec["decision-sha256"], _sha(auth_bytes))
+        _record_issued(args.ledger, generation, nonce, dec["decision-sha256"], _sha(auth_bytes),
+                       real=args.real_openrouter)
     except OSError:  # nothing was issued: leave no authorization files behind
         for name in ("auth.json", "payload.json"):
             with contextlib.suppress(OSError):
@@ -1165,7 +1647,7 @@ def issue(args, dec: dict, body: dict, price=None, *, generation: str):
                                  decision=dec["decision-sha256"], auth_sha=_sha(auth_bytes))
 
 
-def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str) -> None:
+def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, real: bool = False) -> None:
     """Append the issued record under both locks, only if the pair still has the generation the decision was reserved
     under, the decision is reserved in it, and no authorization was issued for it yet: one issued authorization per
     decision and pair (GPT on 26570ad, 1; GPT on cf46401, 1 and 3: either file rotated between the reservation and
@@ -1176,6 +1658,9 @@ def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, aut
         if pair is None or pair.generation != generation:
             raise OSError(f"ledger pair {ledger.name} changed since decision {decision} was reserved (another "
                           "generation); nothing issued; refusing")
+        mode = _mode_problem(pair, real, ledger)  # real: this writer's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            raise OSError(mode)
         if decision not in pair.reserved:
             raise OSError(f"decision {decision} is not reserved in ledger {ledger.name}; nothing issued; refusing")
         if any(d == decision for d, _ in pair.issued.values()):
@@ -1184,7 +1669,7 @@ def _record_issued(ledger: Path, generation: str, nonce: str, decision: str, aut
 
 
 def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str,
-             appended: list | None = None):
+             appended: list | None = None, real: bool = False):
     """Record the authorization as consumed, under both locks, in the pair of the generation it was issued in: why the
     child must not send, or None. appended: receives True as soon as the consumed record is written and flushed, so a
     caller still knows it consumed when releasing the locks then raises (GPT on cf46401, 5)."""
@@ -1193,6 +1678,9 @@ def _consume(ledger: Path, generation: str, nonce: str, decision: str, auth_sha:
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation:
             return "the ledger pair changed since this authorization was issued (another generation)"
+        mode = _mode_problem(pair, real, ledger)  # real: the authorization's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            return mode
         if pair.issued.get(nonce) != (decision, auth_sha):
             return "authorization was not issued by a dispatching parent"
         if nonce in pair.consumed:
@@ -1245,7 +1733,8 @@ def _recorded_report(rc: int, task: str, what: str, exc: Exception, st) -> str |
 
 
 def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, auth_sha: str, cls: str,
-                    status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False) -> bool:
+                    status: str = "-", digest: str = "-", length: str = "-", consumed_here: bool = False,
+                    request_id: str = "-", cost: str = "-", real: bool = False) -> bool:
     """Append the dispatch's terminal outcome under both locks, flushed, then its commit marker once that flush
     succeeded (see Job identity and resolution, COMMITTED_LINE_BYTES): True when it is recorded and committed (now, or
     the same record before). An outcome found without its marker is never committed later: False. "closed" closes the
@@ -1259,30 +1748,35 @@ def _record_outcome(ledger: Path, generation: str, nonce: str, decision: str, au
         pair = _read_pair(ledger, ledger_fd, auth_fd)
         if pair is None or pair.generation != generation or pair.issued.get(nonce) != (decision, auth_sha):
             return False
+        mode = _mode_problem(pair, real, ledger)  # real: this writer's mode (GPT round 28 on #187, R28-F1)
+        if mode:
+            raise OSError(mode)
         if nonce in pair.outcomes:  # recorded before: it counts only if committed, and is never committed later
             o = pair.outcomes[nonce]
             return (nonce in pair.committed
-                    and (o.cls, o.status, o.sha256, o.length) == (cls, status, digest, length))
+                    and (o.cls, o.status, o.sha256, o.length, o.request_id, o.cost)
+                    == (cls, status, digest, length, request_id, cost))
         if cls == "closed" and nonce in pair.consumed and not consumed_here:
             return False  # a child consumed it and may have sent
         if cls != "closed" and nonce not in pair.consumed:
             return False  # a response needs its consumption
         task = next(t for t, ds in pair.jobs.items() if decision in ds)  # the task it was reserved for
-        _append_line(auth_path, _outcome_line(nonce, decision, task, cls, status, digest, length), auth_fd)
+        _append_line(auth_path, _outcome_line(nonce, decision, task, cls, status, digest, length, request_id, cost),
+                     auth_fd)
         # reached only when the outcome's own flush succeeded: its commit marker (see COMMITTED_LINE_BYTES)
         _append_line(auth_path, f"committed {nonce}", auth_fd)
     return True
 
 
 def child_verify(auth_path: Path):
-    """(args, brief, dec, body, None, consumed) when the child may send, else (None, None, None, None, reason,
-    consumed). consumed is the identity of the authorization this child consumed (ledger, generation, nonce, decision,
+    """(args, brief, dec, body, price, None, consumed) when the child may send, else (None, None, None, None, None,
+    reason, consumed) (#187: price, the price planned with the body). consumed is the identity of the authorization this child consumed (ledger, generation, nonce, decision,
     auth_sha: exactly what _consume recorded it under), or None when it consumed none. Only a child that did is the one
     that could have sent, so only its refusal may be reported as "no request sent" (break test of 46fa979: a second
     child refused at _consume wrote that record after the consuming child had sent), and every later step that names
     the authorization uses this identity, never a new read of auth.json (GPT on e7a606e, F1: a file replaced after the
     consumption named another dispatch's authorization, which the refusal then closed as its own)."""
-    none = (None,) * 4
+    none = (None,) * 5
     consumed = None
     priv = auth_path.parent
     prob = _private_dir_problem(priv)
@@ -1293,15 +1787,18 @@ def child_verify(auth_path: Path):
         auth = json.loads(auth_bytes)
         if not isinstance(auth, dict) or auth.get("schema") != AUTH_SCHEMA or priv.name != f"dispatch-{auth.get('nonce')}":
             return (*none, "not a dispatch authorization for this directory", consumed)
-        if auth.get("mode") != "mock":
-            return (*none, "this dispatcher sends to the loopback mock only", consumed)
+        if auth.get("mode") not in ("mock", "real"):
+            return (*none, "an authorization of an unknown mode", consumed)
         ledger = Path(auth["ledger"])
         identity = types.SimpleNamespace(ledger=ledger, generation=auth["ledger-generation"], nonce=auth["nonce"],
-                                         decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes))
+                                         decision=auth["decision-sha256"], auth_sha=_sha(auth_bytes),
+                                         # #187: real mode's recheck takes the lifetime from here, never a new read
+                                         created_at=auth.get("created-at"), ttl_s=auth.get("ttl-s"),
+                                         real=auth["mode"] == "real")
         appended = []
         try:
             prob = _consume(identity.ledger, identity.generation, identity.nonce, identity.decision, identity.auth_sha,
-                            appended)
+                            appended, real=identity.real)
         except OSError as exc:
             if not appended:  # before the consumption: not this child's to report
                 raise
@@ -1309,11 +1806,14 @@ def child_verify(auth_path: Path):
         consumed = identity if appended else None
         if prob:
             return (*none, prob, consumed)
-        age = datetime.now(timezone.utc).timestamp() - float(auth["created-at"])
+        age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(auth["created-at"])
         if not (0 <= age <= min(float(auth["ttl-s"]), AUTH_TTL_S)):
             return (*none, "authorization expired", consumed)
-        args = argparse.Namespace(base_url=auth["base-url"], brief=Path(auth["brief"]), policy=Path(auth["policy"]),
-                                  decision=Path(auth["decision"]), ledger=ledger)
+        real = auth["mode"] == "real"
+        args = argparse.Namespace(real_openrouter=real, base_url=auth["base-url"], brief=Path(auth["brief"]),
+                                  policy=Path(auth["policy"]), decision=Path(auth["decision"]), ledger=ledger,
+                                  spend_ledger=Path(auth["spend-ledger"]) if real else None,
+                                  request_log=Path(auth["request-log"]) if real else None)
         if _file_shas(args) != (auth["brief-file-sha256"], auth["policy-file-sha256"]):
             return (*none, "brief or policy changed after the parent verified them", consumed)
         # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
@@ -1325,15 +1825,100 @@ def child_verify(auth_path: Path):
         payload_bytes = _read_private(priv / "payload.json")
         if _sha(payload_bytes) != auth["payload-sha256"]:
             return (*none, "payload changed after authorization", consumed)
-        body = payload_for(brief, dec)
+        price = None
+        if real:
+            body, price, why = real_plan(args, brief, dec, live_check=False)
+            if why:
+                return (*none, why, consumed)
+            if body["max_tokens"] != auth["max-tokens"] or auth["stop-at-usd"] != args.policy_doc["allowances"]["stop-at-usd"]:
+                return (*none, "max_tokens or stop-at differ from what the policy gives now", consumed)
+            price_bytes = _read_private(priv / "price.json")
+            if _sha(price_bytes) != auth["price-sha256"] or json.loads(price_bytes) != price:
+                return (*none, "price file changed or differs from the policy price", consumed)
+        else:
+            body = payload_for(brief, dec)
         if _canon(body) != payload_bytes:
             return (*none, "payload differs from the one rebuilt from the verified brief, policy and decision", consumed)
-        return args, brief, dec, body, None, consumed
+        return args, brief, dec, body, price, None, consumed
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:  # nesting: GPT on 2a5f51f, 2
         return (*none, f"authorization unusable: {type(exc).__name__}: {exc}", consumed)
 
 
 REFUSAL_FILE = "child-refusal.json"
+# owner decision: a reply cut off at max_tokens (finish_reason "length") is not a success. Its cost is settled as
+# reported; it is INCOMPLETE: the child exits INCOMPLETE_RC, the content goes to INCOMPLETE_CONTENT, nothing applies it
+# (the same convention as #192's Claude transport)
+INCOMPLETE_RC = 7
+# The parent's exit codes, decided from the child's record, never taken from the watchdog: 0 sent and verified,
+# 3 refused, 4 reply unreadable or not marked MOCK, 5 not verified (wrong identity, unknown finish, HTTP or transport
+# error), 6 refused by the budget, 7 incomplete, 8 no usable record, 9 not published. The child itself exits 0
+# whenever it has recorded an outcome, so a reply's verdict never spends a watchdog repair (GPT on 14e2e7f).
+UNVERIFIED_RC = 5
+BUDGET_RC = 6
+NO_RECORD_RC = 8
+INCOMPLETE_CONTENT = "response-content.INCOMPLETE.txt"
+
+
+SUCCESS_FINISH = "stop"  # the only finish_reason that is a success; anything else is INCOMPLETE ("length") or UNVERIFIED
+
+
+def choice_content(reply):
+    """The string content of the reply's one choice's message object, whatever its finish_reason, or None."""
+    if finish_reason(reply) is None:
+        return None
+    message = reply["choices"][0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else None
+
+
+def success_content(reply):
+    """The content of a well-formed successful reply, or None: exactly one choice, finish_reason "stop", a message
+    object and string content (an empty string counts). Anything else is never a success (GPT on 7316871)."""
+    if finish_reason(reply) != SUCCESS_FINISH:
+        return None
+    message = reply["choices"][0].get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else None
+
+
+def finish_reason(reply):
+    """The finish_reason of the reply's one choice. None when the reply does not have exactly one choice, the choice
+    has none (missing, null or not a string), or the choice carries an error: such a reply is never a success."""
+    if choice_error(reply):
+        return None
+    try:
+        choices = reply["choices"]
+        if not isinstance(choices, list) or len(choices) != 1:
+            return None
+        f = choices[0]["finish_reason"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return f if isinstance(f, str) else None
+
+
+def _transport_or_none():
+    try:
+        return _load("grok_openrouter", "openrouter.py")
+    except OSError:
+        return None
+
+
+def choice_error(reply) -> bool:
+    """True when any choice of the reply carries an "error" that is not null, even an empty one: the transport's own
+    choice_error(), so this and the spend ledger's settlement read a reply the same way (GPT round 24, F1). Content
+    beside an error is never a success nor INCOMPLETE (the coordinator on 5ae13ae). A transport that cannot be loaded
+    makes every reply an error (fail closed)."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.choice_error(reply)
+
+
+def reply_error(reply) -> bool:
+    """True when the reply carries an error object at the top level or on a choice, even an empty one: the transport's
+    provider_error(), the predicate settlement() uses (GPT round 24, F1). Fail closed when it cannot be loaded."""
+    OR = _transport_or_none()
+    return True if OR is None else OR.provider_error(reply)
+
+
 # The child's exit when it consumed its authorization, refused before any request and closed the authorization for
 # good, under the pair lock: the only result that proves nothing was sent. The supervisor is opted in to it
 # (route.supervise repair_exit_code, host_watchdog --repair-exit-code): only it makes the attempt repairable, and any
@@ -1341,6 +1926,44 @@ REFUSAL_FILE = "child-refusal.json"
 CLOSED_BEFORE_SEND = 6
 RESPONSE_UNVERIFIED = 7  # a complete response that fails local verification, or one cut at its token limit
 SEND_UNRESOLVED = 5  # anything else after the consumption: the request may have reached the endpoint
+# #187 (real mode): an explicit provider rejection that a repair cannot fix. A repair resends the same request, so only
+# a rate limit (429, transient by definition) may succeed on it; a bad, unauthorized, unpaid, forbidden or flagged, not
+# found, too large or unprocessable request (400, 401, 402, 403, 404, 413, 422) would fail the same way, and a 400 or
+# 403 can charge again for a generation that had started. Resolved (the task id is released) but terminal at the
+# supervisor: not one of route.supervise's repair exits (the coordinator on the plan; a design choice for review)
+# The same exit also ends, unrepaired, a real reply the supervisor would otherwise repair (length, unverified) when its
+# settlement failed or its record notes an error: local bookkeeping never pays for a second send (GPT round 25 on
+# #187, F2). The outcome keeps the reply's class; only the repair is withheld.
+REJECTED_FINAL = 8
+REPAIRABLE_REJECTIONS = ("429",)
+
+
+def child_exit(cls, status: str = "-", repairable: bool = True) -> int:
+    """The child's exit for an outcome class (see Job identity): 0 completed; 7 unverified, length or a repairable
+    rejection (the supervisor's conditional repair); REJECTED_FINAL for any other rejection and for content_filtered
+    (final); 5 when unresolved.
+    repairable=False (a real reply whose settlement failed or whose record notes an error) turns the repair exit 7 into
+    REJECTED_FINAL: resolved, never repaired (GPT round 25 on #187, F2)."""
+    if cls == "completed":
+        return 0
+    if cls == "unsettled":
+        return REJECTED_FINAL  # a verified reply whose settlement failed: resolved, never repaired (GPT r26, F1)
+    if cls == "rejected":
+        rc = RESPONSE_UNVERIFIED if status in REPAIRABLE_REJECTIONS else REJECTED_FINAL
+    elif cls == "content_filtered":
+        rc = REJECTED_FINAL  # final (the owner's decision of 2026-12-12): released, never repaired
+    else:
+        rc = RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
+    return REJECTED_FINAL if rc == RESPONSE_UNVERIFIED and not repairable else rc
+
+
+def bookkeeping_ok(r) -> bool:
+    """Whether a real record's local bookkeeping completed: the call settled in the spend ledger and, for a 200 reply,
+    no error noted (a rejection's record always carries its HTTP error text, which is the rejection itself, not a
+    bookkeeping failure). Only then may a reply's class be repaired (child_exit's repairable; GPT round 25 on #187,
+    F2); a settlement that failed withholds the repair of a 429 as well."""
+    return (isinstance(r, dict) and r.get("settled") is True
+            and (r.get("status") != 200 or not r.get("error")))
 META_FILE = "response-meta.json"
 # The child's completion signal (GPT on 31ce96a, F2): written only after response.json, response-meta.json and their
 # directory were all flushed, holding both files' sha256; the parent records an outcome only when it is there and
@@ -1366,11 +1989,14 @@ def _strict_json(text: str):
     return json.loads(text, parse_constant=_strict_constant, object_pairs_hook=_strict_object)
 
 
-def classify(meta: dict, data: bytes):
+def classify(meta: dict, data: bytes, model: str | None = None):
     """(class, reason): the terminal outcome class of a response (see Job identity and resolution), or None and why it
     leaves the dispatch unresolved. Mock mode recognises only a 200 chat completion; #187 classifies provider replies.
     Shared by the child (its exit code) and the parent (the outcome record), so both read the same evidence the same
-    way."""
+    way. #187's mock guarantees kept on merging: a provider error anywhere in the reply (the top level, a choice, or
+    finish_reason "error": also reply_error, the transport's provider_error; the coordinator on 5ae13ae) is never a
+    terminal class, and a complete reply naming another model than the decision's (model) is "unverified", never
+    "completed"."""
     if meta.get("error") is not None:
         return None, f"no complete response: {meta['error']}"
     status, declared = meta.get("status"), meta.get("content-length")
@@ -1388,7 +2014,7 @@ def classify(meta: dict, data: bytes):
         reply = _strict_json(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):  # nesting past the decoder's limit is malformed too
         return None, "a malformed response body"
-    if not isinstance(reply, dict) or "error" in reply:
+    if not isinstance(reply, dict) or "error" in reply or reply_error(reply):
         return None, "a 200 response carrying an error (its execution is not known to have ended)"
     choices = reply.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:  # exactly one choice (the coordinator on 31ce96a)
@@ -1411,13 +2037,98 @@ def classify(meta: dict, data: bytes):
         return None, "not a chat completion"
     if finish == "error":
         return None, "a choice that ended in an error (finish_reason error)"
+    if finish not in ("stop", "length"):
+        return None, f"an unrecognised finish_reason {str(finish)[:40]!r}"
+    if model is not None and reply.get("model") != model:
+        return "unverified", "a complete response from another model than the decision's"
     if finish == "length":
         return "length", "a valid completion cut at its token limit"
-    if finish != "stop":
-        return None, f"an unrecognised finish_reason {str(finish)[:40]!r}"
     if reply.get("mock") is not True:
         return "unverified", "a complete response that fails local verification (not marked MOCK)"
     return "completed", "a complete response, marked MOCK"
+
+
+def classify_real(r: dict, dec: dict | None = None):
+    """(class, reason, status, request id, cost) for a real-mode record (#187; the coordinator on 31ce96a): the
+    terminal outcome class of a provider reply, or None and why it leaves the dispatch unresolved. Shared by the child
+    (its exit code) and the parent (the outcome record), and it mirrors report_real()'s verdict: "completed" exactly
+    when report_real() reports a success.
+    - completed: HTTP 200, the reply kept whole, no provider error (provider_error: top level, a choice, or
+      finish_reason "error"), one choice finishing "stop" with string content, the decision's model and provider,
+      settled in the spend ledger and no error in the record;
+    - length: the same, finishing "length";
+    - unverified: the same complete, error-free completion from another model or provider. A settlement that
+      failed, or an error noted in the record, keeps the class of a length, unverified or content_filtered reply,
+      with cost "-": local bookkeeping never makes a reply repairable;
+    - unsettled: what would be completed, but its local bookkeeping failed (bookkeeping_ok: not settled, or an error
+      noted in the record); its cost "-"; resolved, never repaired, and it never resets the repair count (GPT round 26
+      on #187, F1: it was "completed", which did);
+    - content_filtered: the same complete, error-free completion from the decision's model and provider, finishing
+      "content_filter": final (the owner's decision of 2026-12-12; #185's mock set leaves the filter unresolved);
+    - rejected: an explicit provider rejection, an HTTP status in openrouter.REJECTION_STATUSES whose whole error body
+      is an error object (the record's "rejection");
+    - None: anything else (a 200 carrying any provider error, 408, every 5xx, a truncated, malformed or dropped body, a
+      timeout, a lost connection, an unrecognised finish or shape): the request may have run, and its end is unknown.
+    The request id is the reply's generation id when it is a short plain token; the cost is the settled
+    microdollars only when complete usage proved it (record "cost-known"), else "-": the spend ledger keeps the
+    conservative settlement, and an error is never read as a cost of zero."""
+    if not isinstance(r, dict) or _record_problem(r) or "refused" in r:
+        return None, "the record is not a reply record", "-", "-", "-"
+    rid = r.get("generation-id")
+    rid = rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else "-"
+    micro = r.get("cost-micro")
+    cost = (str(micro) if r.get("cost-known") is True and type(micro) is int and 0 <= micro < 10 ** COST_DIGITS
+            else "-")
+    status, resp, rej = r.get("status"), r.get("response"), r.get("rejection")
+    if status != 200:
+        if (resp is None and isinstance(rej, dict) and rej.get("status") == status
+                and str(status) in REJECTION_STATUSES):
+            etype = rej.get("error-type")
+            return ("rejected", f"an explicit provider rejection (HTTP {status}"
+                    + (f", {etype}" if isinstance(etype, str) else "") + ")", str(status), "-", "-")
+        return None, f"HTTP {status}: not an explicit provider rejection with its whole error body", "-", "-", "-"
+    if not isinstance(resp, dict):
+        return None, f"no complete reply was kept ({r.get('error') or 'none recorded'})", "-", "-", "-"
+    if reply_error(resp):
+        return None, "a 200 reply carrying a provider error (its execution is not known to have ended)", "-", "-", "-"
+    finish = finish_reason(resp)
+    if finish not in (SUCCESS_FINISH, "length", "content_filter") or choice_content(resp) is None:
+        return (None, f"not a recognised completion (finish_reason {str(finish)[:40]!r}, or not exactly one choice "
+                "with a message of string content)", "-", "-", "-")
+    OR = _transport_or_none()
+    identity = r.get("identity-ok") is True and (dec is None or (
+        r.get("model-reported") == dec.get("profile-model")
+        and OR is not None and r.get("provider-reported") == OR.EXPECTED_PROVIDER))
+    if not identity:
+        return "unverified", "a complete reply from another model or provider", "200", rid, "-"
+    if not bookkeeping_ok(r):
+        # settlement is local bookkeeping after a complete, valid reply: its failure never makes the reply
+        # repairable (a repair would pay for a second send; the child's exit withholds it, child_exit's repairable).
+        # The class stays the reply's own, its cost unknown ("-"), and the reservation stays at its worst case;
+        # report_real reports the failure (the coordinator on the plan)
+        cost = "-"
+    if finish == "content_filter":
+        # final (the owner's decision of 2026-12-12; GPT's design answer, option A): a repair would resend the same
+        # request, likely filtered again and charged again
+        return "content_filtered", "a complete reply stopped by a content filter (final)", "200", rid, cost
+    if finish == "length":
+        return "length", "a valid completion cut at its token limit", "200", rid, cost
+    if not bookkeeping_ok(r):
+        return ("unsettled", "a complete, verified reply whose local settlement or record failed (its cost unknown)",
+                "200", rid, "-")
+    return "completed", "a complete, verified reply", "200", rid, cost
+
+
+def _close_consumed(consumed) -> bool:
+    """Close the authorization this child consumed (child_verify's identity) for good, before any request (see Job
+    identity): True when the "closed" outcome is recorded; False (the task id stays blocked) when it cannot be. Never a
+    new read of auth.json, which may since name another dispatch's authorization (#185's F1 on e7a606e, in real
+    mode)."""
+    with contextlib.suppress(OSError):
+        return _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
+                               consumed.auth_sha, "closed", consumed_here=True,
+                               real=getattr(consumed, "real", False))  # #185's tests build a mock identity without it
+    return False
 
 
 def _report_refusal(priv: Path, why: str, consumed) -> None:
@@ -1462,23 +2173,83 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def send_child(argv) -> int:
     if len(argv) != 2 or argv[0] != "--send-child":
-        print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent; "
-              "nothing sent", file=sys.stderr)
+        print("REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent", file=sys.stderr)
         return REFUSED
     auth_path = Path(argv[1])
-    args, brief, dec, body, why, consumed = child_verify(auth_path)
+    started = time.monotonic()  # the chat deadline runs from here, preparation included (GPT round 14, F2)
+    # child_verify() runs verify(child=True): Gates 1-5 again at the real time, same profile required, immediately
+    # before the send (gates.md binding item 3), so time spent after the parent's check cannot carry a passed deadline
+    # or an expired fingerprint through
+    args, brief, dec, body, price, why, consumed = child_verify(auth_path)
     if why:
         closed = False
         if consumed is not None:  # a child that did not consume this authorization cannot speak for the one that did
             # the authorization it consumed, as consumed: never a new read of auth.json, which may since name another
             # dispatch (GPT on e7a606e, F1 and F2)
-            with contextlib.suppress(OSError):  # unclosed: the task id stays blocked
-                closed = _record_outcome(consumed.ledger, consumed.generation, consumed.nonce, consumed.decision,
-                                         consumed.auth_sha, "closed", consumed_here=True)
+            closed = _close_consumed(consumed)  # unclosed: the task id stays blocked
             _report_refusal(auth_path.parent, why, consumed)  # first: the diagnostic below is best effort
         with contextlib.suppress(OSError, ValueError):  # a stderr that fails or is closed must not lose the record
             print(shown(f"REFUSED in child: {why}; nothing sent"), file=sys.stderr)
         return CLOSED_BEFORE_SEND if closed else REFUSED
+    response = auth_path.parent / "response.json"
+    if args.real_openrouter:
+        OR = _load("grok_openrouter", "openrouter.py")
+
+        def recheck():
+            """The time-sensitive checks again, after chat()'s blocking steps and just before the send: Gates 1-5
+            at the real time, the same decision, and the authorization's lifetime (GPT review round 14, F2)."""
+            _, d, why = verify(args, child=True)
+            if why:
+                return why
+            if d["decision-sha256"] != dec["decision-sha256"]:
+                return "decision differs from the authorized one"
+            # the consumed authorization's lifetime, as child_verify read it: never a new read of auth.json (#185's
+            # F1 on e7a606e, in real mode)
+            age = datetime.datetime.now(datetime.timezone.utc).timestamp() - float(consumed.created_at)
+            if not (0 <= age <= min(float(consumed.ttl_s), AUTH_TTL_S)):
+                return "authorization expired"
+            return None
+        try:
+            r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
+                        label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"],
+                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck)
+        except OR.RecheckRefused as exc:
+            # a gate, the decision, the authorization's lifetime or the deadline failed after chat()'s waits: the same
+            # child refusal as at child_verify, not a budget refusal (GPT round 15, N6). Nothing was sent: the
+            # authorization is closed for good (#185's job identity), and the refusal reported
+            closed = _close_consumed(consumed)
+            _report_refusal(auth_path.parent, str(exc), consumed)
+            with contextlib.suppress(OSError, ValueError):
+                print(shown(f"REFUSED in child: {exc}"), file=sys.stderr)
+            return CLOSED_BEFORE_SEND if closed else REFUSED
+        except OR.BudgetError as exc:
+            # refused before anything was reserved or sent: recorded for the parent, then closed for good
+            try:
+                _write_private(response, json.dumps({"refused": str(exc)}).encode())
+            except OSError:
+                pass
+            return CLOSED_BEFORE_SEND if _close_consumed(consumed) else REFUSED
+        # the evidence first, flushed with its directory, then its completion signal (the record's sha256), flushed
+        # again: the parent records the outcome only from a signalled record (#185's job identity, EVIDENCE_FILE)
+        record = _real_record_bytes(r)
+        try:
+            _write_private(response, record)
+            _sync_dir(response.parent)
+            _write_private(response.parent / EVIDENCE_FILE, json.dumps(_record_signal(record, consumed)).encode("utf-8"))
+            _sync_dir(response.parent)
+        except OSError:
+            pass  # the completion point below decides, as it does for the parent
+        # one completion point for the child and the parent, as in mock mode (#185 at ee48513, GPT on bd4bff0, F4): the
+        # signal is there and matches the record, both decoded strictly; a failure after that point does not undo it,
+        # and a failure before it, or a torn or ambiguous signal, never reaches it
+        try:
+            _, rec = _published_record(response.parent, consumed)
+            if _record_problem(rec):
+                return SEND_UNRESOLVED
+            cls, _, status, _, _ = classify_real(rec, dec)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return SEND_UNRESOLVED
+        return child_exit(cls, status, repairable=bookkeeping_ok(rec))
     req = urllib.request.Request(args.base_url.rstrip("/") + "/v1/chat/completions", data=_canon(body),
                                  headers={"Content-Type": "application/json"}, method="POST")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)  # never via a proxy
@@ -1499,7 +2270,7 @@ def send_child(argv) -> int:
     except (OSError, http.client.HTTPException) as exc:  # a lost connection, a timeout, a body cut short
         meta["error"] = f"{type(exc).__name__}: {exc}"[:REFUSAL_REASON_MAX]
     meta["received"], meta["sha256"] = len(data), _sha(data)
-    cls, _ = classify(meta, data)
+    cls, _ = classify(meta, data, dec["profile-model"])
     try:  # the evidence first, flushed with its directory, then its completion signal (Job identity, EVIDENCE_FILE)
         meta_bytes = json.dumps(meta).encode("utf-8")
         _write_private(auth_path.parent / "response.json", data)
@@ -1519,7 +2290,18 @@ def send_child(argv) -> int:
         cls, _ = classify(meta, data)
     except (OSError, ValueError, TypeError, RecursionError):
         return SEND_UNRESOLVED
-    return 0 if cls == "completed" else RESPONSE_UNVERIFIED if cls in ("unverified", "length") else SEND_UNRESOLVED
+    return child_exit(cls)
+
+
+def _real_record_bytes(r: dict) -> bytes:
+    """The child's real-mode record, within REAL_RECORD_MAX_BYTES: a record that would be larger keeps every field
+    but the reply, which is dropped whole (never cut) and named in the error, so the parent reports the settled call
+    as not a success instead of reading an unbounded file (the coordinator on 49553a3)."""
+    data = json.dumps(r).encode()
+    if len(data) <= REAL_RECORD_MAX_BYTES:
+        return data
+    note = f"the reply was too large to record ({len(data)} bytes over the {REAL_RECORD_MAX_BYTES}-byte bound)"
+    return json.dumps({**r, "response": None, "error": f"{r['error']}; {note}" if r.get("error") else note}).encode()
 
 
 def _console_safe() -> None:
@@ -1530,41 +2312,94 @@ def _console_safe() -> None:
             reconfigure(errors="backslashreplace")
 
 
+def _parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
+                                             "--real-openrouter, to OpenRouter.")
+    add = ap.add_argument
+    add("--brief", type=Path, required=True)
+    add("--policy", type=Path, required=True)
+    add("--decision", type=Path, required=True)
+    add("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
+    add("--ledger", type=Path,
+        help="used decision hashes, one per line (required for the mock; real mode uses this user's one "
+             "replay ledger, and a given path must be that file)")
+    add("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
+    add("--timeout", type=int, default=None,
+        help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
+             "openrouter.CHAT_TIMEOUT_S + 30)")
+    add("--real-openrouter", action="store_true",
+        help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
+    add("--spend-ledger", type=Path,
+        help="real mode: this user's one spend ledger (the default; a given path must be that file)")
+    add("--request-log", type=Path,
+        help="real mode: redacted request log (JSON lines; default requests.jsonl in the state directory)")
+    return ap
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     _console_safe()
     if argv[:1] == ["--send-child"]:
         return send_child(argv)
-    ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint.")
-    ap.add_argument("--brief", type=Path, required=True)
-    ap.add_argument("--policy", type=Path, required=True)
-    ap.add_argument("--decision", type=Path, required=True)
-    ap.add_argument("--base-url", required=True, help="http://127.0.0.1:<port> of hosts/grok/mock_xai.py (no default)")
-    ap.add_argument("--ledger", type=Path, required=True, help="used decision hashes, one per line")
-    ap.add_argument("--state-dir", type=Path, required=True, help="watchdog state and the private hand-off directories")
-    ap.add_argument("--timeout", type=int, default=30)
+    ap = _parser()
     args = ap.parse_args(argv)
+    if args.timeout is None and not args.real_openrouter:
+        args.timeout = MOCK_TIMEOUT_S
+    # an earlier success's files go before any check can refuse this attempt. They are hygiene, not the guarantee:
+    # apply_files.py applies a reply only under the decision its binding names (GPT review of ee8183b)
+    clear_problem = _clear_content(args.state_dir) if args.real_openrouter else None
+    if clear_problem:
+        print(shown(f"REFUSED: {clear_problem}"))
+        print("No request sent; no process started.")
+        return REFUSED
 
+    planned = False
     try:
-        brief, dec, why = verify(args)
+        brief = dec = None
+        if args.timeout is None:  # real mode's default, inside the refusal path: loading the transport can fail (an
+            # OSError, refused below), never a traceback (GPT round 24, F3)
+            args.timeout = _load("grok_openrouter", "openrouter.py").CHAT_TIMEOUT_S + 30
+        why = real_timeout_problem(args) if args.real_openrouter else None
+        if why is None:
+            brief, dec, why = verify(args)
+        body = price = None
+        if why is None and args.real_openrouter:  # before real_plan's live price fetch (break test of 60e2917, R2)
+            why = _pair_mode_preflight(args.ledger, real=True)
+        if why is None and args.real_openrouter:
+            planned = True  # the live prices may be fetched from here on (GPT round 30 on #187, P3 1)
+            body, price, why = real_plan(args, brief, dec)
+        elif why is None:
+            try:  # before the reservation, as real_plan: a refused source never burns the decision (break test, H4)
+                body = payload_for(brief, dec)
+            except ValueError as exc:  # a secret-shaped or non-UTF-8 source
+                why = str(exc)
         if why is None:
             why = supervisor_problem(args.state_dir, dec["task-id"], args.timeout, ledger=args.ledger)
+        if why is None and args.real_openrouter:  # real mode's own files too (the coordinator on the merge of 26570ad)
+            why = real_supervisor_problem(args)
         generation = None
         if why is None:
-            generation = _reserve(args.ledger, dec["decision-sha256"], dec["task-id"])
+            # real=True in real mode only: mock mode calls it as #185 did (its tests wrap _reserve with three arguments)
+            generation = (_reserve(args.ledger, dec["decision-sha256"], dec["task-id"], real=True)
+                          if args.real_openrouter else _reserve(args.ledger, dec["decision-sha256"], dec["task-id"]))
             if generation is None:
                 why = f"decision {dec['decision-sha256']} was already used (replay refused)"
         if why is None:  # after the reservation: a failure here refuses and the hash stays used
             route = _load("grok_route", "route.py")
-            issued = issue(args, dec, payload_for(brief, dec), generation=generation)
+            # the body and price planned before the reservation (real or mock), under the pair's generation
+            issued = issue(args, dec, body, price, generation=generation)
     except OSError as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why is not None:
         print(shown(f"REFUSED: {why}"))
-        print("No request sent; no process started.")
+        # what holds: after real_plan the live prices may have been fetched (a pair that became the other mode after
+        # the preflight, or any later refusal), so only the chat request is known unsent (GPT round 30, P3 1)
+        print("No chat request sent (the live prices may have been fetched); no process started." if planned
+              else "No request sent; no process started.")
         return REFUSED
 
-    print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} (MOCK only)"),
+    mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
+    print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(issued.auth)],
                          f"grok-dispatch-{dec['task-id']}", args.state_dir / WATCHDOG_STATE, args.timeout,
@@ -1596,6 +2431,31 @@ def _published_evidence(priv: Path, identity):
     if not isinstance(meta, dict) or meta.get("sha256") != _sha(data):
         raise ValueError("the response does not match its metadata")
     return data, meta
+
+
+def _record_signal(raw: bytes, identity) -> dict:
+    """Real mode's completion signal: the record's sha256 and the authorization it answers (its nonce and digest), as
+    #185's _evidence_signal binds mock mode's (GPT on 8a8320f, F1): another dispatch's genuine record never verifies
+    here."""
+    return {"response-sha256": _sha(raw), "nonce": identity.nonce, "authorization-sha256": identity.auth_sha}
+
+
+def _published_record(priv: Path, identity):
+    """(record bytes, record) when the real child's record reached its completion point for identity, else a
+    ValueError or OSError: response.json, and the completion signal holding its sha256 and naming identity, the
+    authorization the reader holds (the child's consumed one, the parent's issued one; EVIDENCE_FILE), both decoded
+    strictly. Real mode's _published_evidence(): the one check the child (its exit) and the parent (the outcome record)
+    both apply (#185's F4 and, on 8a8320f, F1, in #187's real mode)."""
+    raw = _read_private(priv / "response.json", REAL_RECORD_MAX_BYTES)
+    if not os.path.lexists(priv / EVIDENCE_FILE):
+        raise ValueError("the child did not finish publishing its record (no completion signal)")
+    signal = _strict_json(_read_private(priv / EVIDENCE_FILE, 64 * 1024).decode("utf-8"))
+    if signal != _record_signal(raw, identity):
+        raise ValueError("the record does not match the child's completion signal for this authorization")
+    r = _strict_json(raw.decode("utf-8"))
+    if not isinstance(r, dict):
+        raise ValueError("the record is not a JSON object")
+    return raw, r
 
 
 def _changed_since_issue(issued):
@@ -1661,7 +2521,7 @@ def _complete(args, dec: dict, issued, rc: int) -> int:
     if changed is not None:
         return _report_changed(rc, task, issued, changed)
     try:
-        closed = _record_outcome(ledger, generation, nonce, h, auth_sha, "closed")
+        closed = _record_outcome(ledger, generation, nonce, h, auth_sha, "closed", real=args.real_openrouter)
     except OSError as exc:
         # the closure failed partway (a write, a flush or the lock release): report what the ledger now holds, from
         # the same snapshot as the response path (GPT on ee48513, F1)
@@ -1683,6 +2543,10 @@ def _complete(args, dec: dict, issued, rc: int) -> int:
             "" if closed else f" The authorization could not be closed, so task {task} stays unresolved in this "
                               "ledger pair."))
         return REFUSED
+    if args.real_openrouter and (closed is False or os.path.lexists(auth.parent / "response.json")):
+        # a consuming child left a record (a reply, or a budget refusal it closed), or none: report_real records the
+        # outcome its record shows (#187), or reports an unknown one
+        return report_real(args, rc, auth.parent / "response.json", dec, outcome=(generation, nonce, h, auth_sha))
     if closed:
         # a closure is committed only before any request: by the parent for an unconsumed authorization, or by the
         # consuming child when it refused before sending. The consumption tells them apart, also when that child
@@ -1699,7 +2563,7 @@ def _complete(args, dec: dict, issued, rc: int) -> int:
         return rc or SEND_UNRESOLVED
     try:
         data, meta = _published_evidence(auth.parent, issued)
-        cls, why = classify(meta, data)
+        cls, why = classify(meta, data, dec["profile-model"])
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         cls, why = None, f"no readable response artifact ({exc})"
     if cls is not None:
@@ -1722,10 +2586,384 @@ def _complete(args, dec: dict, issued, rc: int) -> int:
         return rc or SEND_UNRESOLVED
     reply = _strict_json(data.decode("utf-8"))  # as classify() read it
     content = reply["choices"][0]["message"]["content"]
-    marked = "MOCK" if reply.get("mock") is True else "NOT marked MOCK"
-    cut = ", cut at its token limit (finish_reason length)" if cls == "length" else ""
-    print(f"Response ({marked}{cut}): {shown(content)}")
-    return 0 if cls == "completed" else 4
+    if cls != "completed":
+        # a terminal outcome that is not a success (#187: never shown as the MOCK response): unverified or cut short
+        print(shown(f"NOT a successful dispatch: {why}; outcome {cls!r} recorded, the task released "
+                    f"(content {len(content)} characters, never applied)"))
+        return 4
+    print(f"Response (MOCK): {shown(content)}")
+    return 0
+
+def _replace_private(out: Path, data: bytes) -> None:
+    """A new private file renamed over the name: never written through a symlink or hard link (break test of 4addb7d)."""
+    tmp = out.with_name(f".{out.name}.{secrets.token_hex(8)}")
+    _write_private(tmp, data)
+    try:
+        os.replace(tmp, out)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def _publish_bundle(priv: Path, dec: dict, data: bytes):
+    """Publish a verified reply as an immutable bundle in its attempt's private directory: reply.txt and
+    reply.txt.binding.json (decision hash, attempt nonce, brief hash, and the digest of exactly these bytes). Nothing
+    is bound under a shared name, so concurrent reports cannot cross (GPT review of 7d7e519, P1).
+
+    Both files are first written and synced under new private temporary names, then given their final names with
+    link(), which never replaces an existing name, the binding last: a reader that finds the binding finds both files
+    durable (GPT review of 11f931c, P1). Only names this call created are ever removed: a bundle already published
+    for the attempt is left as it is, and this call fails (P2). Returns (reply path, None), or (None, why)."""
+    reply, binding = priv / BUNDLE_REPLY, priv / (BUNDLE_REPLY + BINDING_SUFFIX)
+    prob = _private_dir_problem(priv)
+    if prob:
+        return None, prob
+    if os.path.lexists(reply) or os.path.lexists(binding):
+        return None, "a bundle is already published for this attempt"
+    doc = {"schema": BINDING_SCHEMA, "decision-sha256": dec["decision-sha256"],
+           "attempt": priv.name.removeprefix("dispatch-"), "brief-sha256": dec.get("brief-sha256"),
+           "content-sha256": hashlib.sha256(data).hexdigest()}
+    import fcntl
+    try:  # a lock that cannot be opened or taken is a publication failure like any other (GPT review of 9d61661, P2)
+        lock_fd = os.open(priv / PUBLISH_LOCK, os.O_RDWR | os.O_CREAT | O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        return None, f"{PUBLISH_LOCK} cannot be opened ({exc.strerror or exc})"
+    try:
+        # held from the first staged byte until the bundle is committed or withdrawn: apply_files.py takes this lock
+        # shared and refuses while it is held, so no reader sees a publication that is unfinished or later rolled back
+        # (GPT review of 10e5671, P1). The lock file is never removed or replaced. A publisher that dies releases it
+        # when every descriptor of it is closed (a forked child holding one delays that); what it left is applicable
+        # only if committed, see _publish_locked().
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            return None, f"{PUBLISH_LOCK} cannot be taken ({exc.strerror or exc})"
+        return _publish_locked(priv, reply, binding, doc, data)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError as exc:  # the outcome stands: a committed bundle stays committed, a failure keeps its exit-9
+            # report naming the retained response (GPT review of a8fffac, P2); the close error is only a note
+            _note(f"note: closing {priv / PUBLISH_LOCK} failed ({exc.strerror or exc})")
+
+
+def _note(text: str) -> None:
+    """A diagnostic that can never replace an outcome: one unbuffered write to fd 2, its failure ignored. Nothing is
+    left buffered to fail again at interpreter shutdown, which would change the exit status (GPT review of 4f4a10d)."""
+    try:
+        os.write(2, (shown(text) + "\n").encode("utf-8", "backslashreplace"))
+    except Exception:  # noqa: BLE001 - stderr closed, full, or anything else: the note is best effort
+        pass
+
+
+def _publish_locked(priv: Path, reply: Path, binding: Path, doc: dict, data: bytes):
+    """Stage, link and sync the bundle; commit it by removing the reply's staged name last (GPT review of 9d61661, P1).
+
+    Until that final unlink the reply has a second name, which apply_files.py refuses (it applies a single-linked
+    reply only): a failure, a failed rollback or the publisher's death at any earlier point leaves nothing applicable,
+    with no further filesystem change needed to keep it so. That unlink is the commit; nothing after it can turn the
+    publication into a failure (a later directory sync is best effort: if the unlink were lost in a crash, the second
+    name would come back and the bundle would be refused, never wrongly applied)."""
+    created, staged = [], []  # names this call created: the only ones it may remove
+    try:
+        for final, blob in ((reply, data), (binding, json.dumps(doc, sort_keys=True).encode())):
+            tmp = priv / f".{final.name}.{secrets.token_hex(8)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+            created.append(tmp)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(blob)
+                fh.flush()
+                os.fsync(fh.fileno())
+            staged.append((tmp, final))
+        for tmp, final in staged:  # reply first, then the binding
+            os.link(tmp, final)
+            created.append(final)
+        reply_tmp, binding_tmp = staged[0][0], staged[1][0]
+        os.unlink(binding_tmp)
+        created.remove(binding_tmp)
+        _fsync_dir(priv)  # both final names durable while the reply still has its staged second name
+        os.unlink(reply_tmp)  # the commit: the reply now has one name
+        created.remove(reply_tmp)
+    except OSError as exc:
+        why = f"{exc.strerror or exc}"
+        if binding in created:  # withdraw the binding first; if it cannot be, leave everything else as it is
+            try:
+                binding.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc2:
+                return None, (f"{why}; the bundle could not be withdrawn ({exc2.strerror or exc2}): {binding} and {reply} "
+                              f"are left, and the reply keeps its staged second name, so apply_files.py refuses it")
+            created.remove(binding)
+        for path in reversed(created):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        return None, why
+    with contextlib.suppress(OSError):  # after the commit: best effort, never a failure
+        _fsync_dir(priv)
+    return reply, None
+
+
+def _fsync_dir(d: Path) -> None:
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _content_file(out: Path, content: str):
+    """Write reply content to a new private file renamed over out; out, or None when it could not be written (the
+    content stays in the response record). A lone surrogate is replaced, never a crash (break test of bfc09fa)."""
+    try:
+        _replace_private(out, content.encode("utf-8", "replace"))
+    except OSError as exc:
+        print(shown(f"Response content not written ({exc.strerror or exc}); it is in the response file"))
+        return None
+    return out
+
+
+CONTENT_FILES = ("response-content.txt", INCOMPLETE_CONTENT, "response-content.UNVERIFIED.txt")
+BINDING_SUFFIX = ".binding.json"  # <reply>.binding.json: the decision, attempt, brief and digest of a success
+BINDING_SCHEMA = "holdshort.grok.reply-binding.v2"
+BUNDLE_REPLY = "reply.txt"  # in the attempt's private dispatch-<nonce>/ directory, beside the response record
+PUBLISH_LOCK = "publish.lock"  # held exclusively while a bundle is published or withdrawn; apply_files.py takes it shared
+
+
+def _clear_content(state_dir: Path):
+    """Remove the reply content files: they belong to the last real dispatch only (break test of 3d215f8, H8). Run
+    when a real dispatch starts, before its arguments are checked or anything can refuse it (GPT reviews of 2dcf97f
+    and f99624a), and again in report_real(). unlink() removes a symlink itself, never its target, and never a
+    directory (a directory is not content apply_files.py can read). Returns why a content file that is still there
+    could not be removed, or None: the dispatch is then refused, and the message names the file."""
+    stuck = []
+    for name in (CONTENT_FILES[0] + BINDING_SUFFIX, *CONTENT_FILES):  # the binding first: never a binding without its file
+        path = state_dir / name
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if os.path.lexists(path) and not path.is_dir():
+                stuck.append(f"{path} ({exc.strerror or exc})")
+    if stuck:
+        return (f"reply content from an earlier dispatch could not be removed: {'; '.join(stuck)}. It is not this "
+                "dispatch's reply: do not apply it; remove it, or use another --state-dir")
+    return None
+
+
+def _num(v) -> bool:
+    """A finite, non-negative number: json reads NaN and Infinity, and an int too large for a float overflows."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v) and v >= 0
+    except OverflowError:
+        return False
+
+
+def _int_or_none(v) -> bool:
+    return v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)
+
+
+def _str_or_none(v) -> bool:
+    return v is None or isinstance(v, str)
+
+
+RECORD_REQUIRED = {  # the fields report_real() indexes, of the type chat() writes
+    "status": _int_or_none, "cost-usd": _num, "cost-source": lambda v: isinstance(v, str),
+    "model-reported": _str_or_none, "provider-reported": _str_or_none, "prompt-tokens": _int_or_none,
+    "completion-tokens": _int_or_none, "reasoning-tokens": _int_or_none,
+    "settled": lambda v: isinstance(v, bool),  # chat() always writes it; absent is never taken as settled
+}
+RECORD_OPTIONAL = {  # read with .get(): absent is allowed (it never makes a success), a wrong type is not
+    "identity-ok": lambda v: isinstance(v, bool), "error": _str_or_none, "worst-case-usd": _num,
+    # #187's outcome fields (classify_real): absent is no rejection, no generation id, an unknown cost
+    "cost-known": lambda v: isinstance(v, bool), "generation-id": _str_or_none,
+    "rejection": lambda v: v is None or isinstance(v, dict),
+}
+
+
+def _record_problem(r: dict):
+    """Why a real response record cannot be reported, or None: a budget refusal {"refused": <text>}, or a record with
+    every field report_real() indexes, and every field it reads, of the type chat() writes (numbers finite)."""
+    if "refused" in r:
+        return None if isinstance(r["refused"], str) else "refused is not text"
+    for key, ok in RECORD_REQUIRED.items():
+        if key not in r:
+            return f"{key} missing"
+        if not ok(r[key]):
+            return f"{key} has the wrong type"
+    for key, ok in RECORD_OPTIONAL.items():
+        if key in r and not ok(r[key]):
+            return f"{key} has the wrong type"
+    return None
+
+
+def _unknown_outcome(dec: dict | None, why: str) -> None:
+    task = dec.get("task-id") if isinstance(dec, dict) else None
+    print(shown(f"The outcome is unknown ({why}): the request may have reached the endpoint. "
+                + (f"Task {task} stays unresolved in this ledger pair: no retry or repair is admitted until its outcome "
+                   "is resolved (see hosts/grok/README.md)" if task else "")))
+
+
+def _not_durable(dec: dict | None, why: str, reported: bool) -> None:
+    """Why a real dispatch is not reported as a success: its outcome is unknown, or (reported: why is
+    _recorded_report's) recording it failed partway and the ledger, read again, says what it holds."""
+    if reported:
+        print(shown(why))
+    else:
+        _unknown_outcome(dec, why)
+
+
+def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=None) -> int:
+    """Report a real dispatch from the child's record. With outcome (generation, nonce, decision, auth sha256), the
+    dispatch's terminal outcome is first recorded under the pair lock, from the persisted record and classify_real()
+    (#185's job identity; #187 classifies provider replies), before anything is published; a record that shows no
+    terminal outcome, or one that cannot be recorded, leaves the task unresolved and is reported as an unknown
+    outcome."""
+    # content files belong to the last real dispatch only: an earlier decision's response-content.txt must not sit
+    # beside this one's failure, where apply_files.py would take it (break test of 3d215f8, H8)
+    stuck = _clear_content(args.state_dir)  # already empty since the start of this dispatch; a new file is not ours
+    if stuck:
+        print(shown(stuck))
+    try:
+        # bounded, a private regular file only, never blocking: a record over the bound is no record, and the call it
+        # describes stays as the spend ledger settled it (the coordinator on 49553a3)
+        raw = _read_private(response, REAL_RECORD_MAX_BYTES)
+        r = json.loads(raw.decode("utf-8"))
+        if not isinstance(r, dict):
+            raise ValueError("response file is not a JSON object")
+    except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested too deep to decode
+        print(f"Supervised real send failed: rc={rc}; no response ({type(exc).__name__}); see the spend ledger")
+        if outcome is not None:
+            _unknown_outcome(dec, "the child left no readable record")
+        return NO_RECORD_RC
+    prob = _record_problem(r)
+    if not prob:
+        try:  # as the child read it (#185's F2): a member named twice is a malformed record, never the last one
+            _strict_json(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            prob = str(exc)
+    if prob:  # never a traceback after a paid call (GPT review of 2dcf97f, P2c)
+        print(shown(f"Supervised real send failed: the response record is malformed ({prob}); see the spend ledger"))
+        if outcome is not None:
+            _unknown_outcome(dec, "the record is malformed")
+        return NO_RECORD_RC
+    if "refused" in r:
+        print(shown(f"REFUSED in child (budget): {r['refused']}"))
+        return BUDGET_RC
+    unknown, reported, cls = None, False, None
+    if outcome is not None:
+        try:  # only a record at the child's completion point for this authorization is evidence (_published_record)
+            # the identity issued (#185's issue() identity, carried by _complete), never read back from auth.json
+            signalled, _ = _published_record(response.parent,
+                                             types.SimpleNamespace(nonce=outcome[1], auth_sha=outcome[3]))
+            if signalled != raw:
+                raise ValueError("the record changed after it was read")
+            cls, why, status, rid, cost = classify_real(r, dec)
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            cls, why = None, f"no signalled record ({exc})"
+        if cls is not None:
+            generation, nonce, h, auth_sha = outcome
+            try:
+                if not _record_outcome(args.ledger, generation, nonce, h, auth_sha, cls, status, _sha(raw),
+                                       str(len(raw)), request_id=rid, cost=cost, real=True):
+                    unknown = "the ledger holds another outcome for this authorization"
+            except OSError as exc:
+                # what the ledger now holds and what its job checks say, from one snapshot read again under its
+                # locks, never what it should hold: #185's _recorded_report (GPT on bd4bff0, F6; on ee48513, F2: a
+                # committed outcome does not by itself admit the task, the repair allowance may be spent)
+                task = dec.get("task-id") if isinstance(dec, dict) else None
+                report = _recorded_report(rc, task, "its outcome", exc,
+                                          _ledger_state(args.ledger, generation, nonce, task))
+                reported, unknown = report is not None, report or f"its outcome could not be recorded ({exc})"
+        else:
+            unknown = why
+    content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
+    content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
+    finish = finish_reason(r.get("response"))
+    settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
+    # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
+    # (GPT review of 7d7e519)
+    # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
+    # an error on a choice counts too (the coordinator on 5ae13ae)
+    errored = bool(r.get("error")) or reply_error(r.get("response"))
+    # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
+    identity = r.get("identity-ok") is True and (dec is None or (
+        r["model-reported"] == dec.get("profile-model")
+        and r["provider-reported"] == _load("grok_openrouter", "openrouter.py").EXPECTED_PROVIDER))
+    if (settled and not errored and r.get("status") == 200 and identity and finish == "length"
+            and choice_content(r.get("response")) is not None):  # a cut-off reply still has a message with text
+        out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
+        print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
+                    f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
+                    f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
+        if unknown is not None:
+            _not_durable(dec, unknown, reported)
+        return INCOMPLETE_RC
+    # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
+    # choices is UNVERIFIED, never response-content.txt
+    # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
+    # identity, and the call settled in the spend ledger
+    ok = (settled and not errored and r["status"] == 200 and identity
+          and success_content(r.get("response")) is not None)
+    # never a success, nor a bundle apply_files.py could take, without the dispatch's durable outcome record: the task
+    # stays blocked, and the reply stays in response.json for recovery by hand (#185's job identity)
+    verified = ok
+    ok = ok and unknown is None
+    bundle = None
+    if ok and dec is not None:
+        bundle, why = _publish_bundle(response.parent, dec, content.encode("utf-8", "replace"))
+        if why:  # never a success without a usable binding (GPT reviews of 7d7e519 and 849d164): its own code, 9
+            print(shown(f"Supervised real send failed: the verified reply could not be published ({why}); the call is "
+                        f"settled at ${r['cost-usd']:.6f} and the reply stays in {response}"))
+            if unknown is not None:
+                _not_durable(dec, unknown, reported)
+            return PUBLISH_FAILED
+    # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
+    out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
+    print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
+          f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
+          f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
+          f"content {len(content)} chars -> {out}"))
+    if bundle is not None:
+        print(shown(f"Apply with: apply_files.py --brief <brief> --decision <decision> --state-dir {args.state_dir} "
+                    f"--attempt {bundle.parent.name.removeprefix('dispatch-')}"))
+    if r.get("error"):
+        print(shown(f"Error: {r['error']}"))
+    if not ok:
+        if verified:
+            print("the reply is verified, but its outcome is not durably recorded: nothing is published")
+        elif errored:
+            print("the record or the reply carries an error")
+        elif r.get("identity-ok") is True and not identity:
+            print(shown(f"the reported model or provider is not this decision's ({r['model-reported']!r}, "
+                        f"{r['provider-reported']!r})"))
+        elif outcome is not None and cls == "content_filtered" and unknown is None:
+            # final (the owner's decision of 2026-12-12), said only of a reply classify_real takes as content_filtered
+            # whose outcome is durably recorded (GPT round 26 on #187, F4: the finish and identity alone were enough,
+            # so an unrecognised or unrecorded reply was called final, then unknown)
+            print("the reply was stopped by a content filter: that outcome is final, and this task id is not "
+                  "dispatched again (a deliberate retry needs a new task id)")
+        elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
+            print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
+        elif r.get("status") == 200 and r.get("identity-ok") is True:
+            print("the reply's choice has no message object with string content")
+        if not settled:
+            print(shown(f"NOT an authorized successful dispatch; the call went out but was NOT settled: its reservation "
+                        f"is kept at its worst case (${r.get('worst-case-usd', 0):.6f}); see the spend ledger."))
+        else:
+            # the ledger has settled the call (chat() settles every reply): say what it settled, and from what
+            print(shown(f"NOT an authorized successful dispatch; the call is settled at ${r['cost-usd']:.6f} "
+                        f"({r['cost-source']})."))
+        if unknown is not None:
+            _not_durable(dec, unknown, reported)
+        return UNVERIFIED_RC
+    if unknown is not None:  # a verified reply whose outcome could not be recorded: reported, the task stays blocked
+        _not_durable(dec, unknown, reported)
+    return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

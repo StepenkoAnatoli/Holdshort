@@ -175,7 +175,12 @@ CHECKS = [
     ("test_conform_spec", [sys.executable, "tools/test_conform_spec.py"]),
     ("test_watch_app_db_secrets", [sys.executable, "tools/test_watch_app_db_secrets.py"]),
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
+    # every test the grok and watchdog suites define is collected (none nested in a function, none collected nowhere)
+    ("check_test_collection", [sys.executable, "tools/check_test_collection.py"]),
+    ("test_check_test_collection", [sys.executable, "tools/test_check_test_collection.py"]),
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
+    ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
+    ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),
     ("test_fault_mutants", [sys.executable, "tools/test_fault_mutants.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
 ]
