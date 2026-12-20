@@ -978,10 +978,13 @@ def own_pid_view(why: str | None = None) -> None:
 
 def fd_links_problem() -> str | None:
     """Why this runner's /proc cannot show the file a descriptor names (/proc/self/fd), or None where it can: what
-    hide_from_proc reads a descriptor's file, and a name's, by. The "hidden" row asks only this, not own_pid_view(),
-    since it reads no pid (the break test of 5768d51, H3: with another PID namespace's /proc it skipped, and it works
-    there)."""
-    fd = os.open("/", os.O_RDONLY)
+    hide_from_proc reads a descriptor's file, and walks a name, by. Both hidden rows ask it; the "hidden" row asks
+    only this, not own_pid_view(), since it reads no pid (the break test of 5768d51, H3: with another PID namespace's
+    /proc it skipped, and it works there), and the outside row asks it too (the break test of 722941b, H7)."""
+    try:
+        fd = os.open("/", getattr(os, "O_PATH", os.O_RDONLY))
+    except OSError as e:
+        return f"/ cannot be opened to read its descriptor's file ({e!r})"
     try:
         seen = os.readlink(f"/proc/self/fd/{fd}")
     except OSError as e:
@@ -9494,16 +9497,18 @@ class GroupIdReuse(unittest.TestCase):
         namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left, each
         as the owner wrote it (the break test of e40e7c2, H4: only their existence was asked, so a sweep that rewrote
         them passed every row), and so must the files it does not own (the break test of 5768d51, H5: they were
-        empty, and asked only to exist). The hidden rows rest on this runner's /proc. Outside the PID view, the
-        stand-in hides the owner's pid there, so that row asks first that /proc is this runner's own PID view
-        (own_pid_view), as each test that reads its pids there does (the break test of e40e7c2, H3: with no /proc it
-        failed without a cause, and with another view's it hid another process and passed). The stand-in reads a
-        descriptor's file there (/proc/self/fd), so the "hidden" row asks only that /proc/self/fd shows one
-        (fd_links_problem; the break test of 5768d51, H3: it asked own_pid_view too, and skipped with another
-        namespace's /proc, where it works). Once the owner has ended (killed: this test's own unreaped child), a sweep
-        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
-        (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
-        while the owner runs, and removed once it has ended."""
+        empty, and asked only to exist). The hidden rows rest on this runner's /proc. The stand-in reads a
+        descriptor's file, and walks a name, there (/proc/self/fd and its links), so each hidden row asks first that
+        /proc/self/fd shows a descriptor's file (fd_links_problem; the break tests of 5768d51, H3, and of 722941b, H7:
+        the "hidden" row had asked own_pid_view, and skipped with another namespace's /proc, where it works; the
+        outside row had not asked it). Outside the PID view the stand-in also hides the owner's pid there, so that row
+        asks too that /proc is this runner's own PID view (own_pid_view), as each test that reads its pids there does
+        (the break test of e40e7c2, H3: with no /proc it failed without a cause, and with another view's it hid
+        another process and passed). Once the owner has ended (killed: this test's own unreaped child), a sweep
+        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written. A
+        claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds (a dead
+        claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep while
+        the owner runs, and removed once it has ended."""
         import shutil as _shutil
         site_dir = self.dir / "shared-site-packages"
         site_dir.mkdir()
@@ -9565,7 +9570,7 @@ class GroupIdReuse(unittest.TestCase):
                         self.need_namespace(prefix, self.no_pid_namespace)
                     if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
                         own_pid_view()
-                    elif how == "hidden":  # the stand-in reads a descriptor's file in this runner's /proc/self/fd
+                    if how.startswith("hidden"):  # the stand-in reads a descriptor's file, and walks a name, there
                         why = fd_links_problem()
                         if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
                             self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
