@@ -2242,7 +2242,10 @@ class FailClosed(HookCase):
     def test_a_signal_to_the_whole_commit_during_removal_leaves_nothing_behind(self):
         # The hook removes its worktree after a refusal, after an interrupt and after a passing
         # gate. Ctrl-C (SIGINT to the whole process group) during that removal must not stop it
-        # half-way. git itself dies of it, so nothing is committed.
+        # half-way. git itself dies of it, so nothing is committed. Break test of cf4614c, H5 (a):
+        # the hook runs a removal that a signal ended before its `trap ''` again, 5 times at most,
+        # and 3 SIGINTs passed with the `trap ''` gone, each try ended and the fourth finishing.
+        # Ctrl-C is sent 6 times now, each to the removal running then.
         for case in ("after a refusal", "after an interrupt during the gate", "after a passing gate"):
             with self.subTest(case=case):
                 s = self.scratch()
@@ -2255,11 +2258,24 @@ class FailClosed(HookCase):
                     if case == "after an interrupt during the gate":
                         s.set_gate("interrupt")
 
+                mark = s.root / "removing"
+
                 def interrupt(proc):
                     # The hook is waiting on the paused rm, so the group exists: a
-                    # ProcessLookupError here fails the test.
-                    for _ in range(3):
-                        os.killpg(proc.pid, signal.SIGINT)
+                    # ProcessLookupError at the first signal fails the test. A removal run again
+                    # pauses anew (its rm marks it); one that ignored the signal goes on pausing.
+                    for i in range(6):
+                        if i:
+                            mark.unlink(missing_ok=True)
+                            deadline = time.monotonic() + 1
+                            while not mark.exists() and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                        try:
+                            os.killpg(proc.pid, signal.SIGINT)
+                        except ProcessLookupError:
+                            if not i:
+                                raise
+                            break
                         time.sleep(0.1)
 
                 code, output = self.run_paused_in_removal(s, ["commit", "-m", "x"], interrupt)
@@ -2298,17 +2314,24 @@ class FailClosed(HookCase):
         with HUP, INT and TERM back at their defaults until its first command, `trap ''`, has run.
         Ctrl-C in that window ended it before it had removed anything: the worktree was left, and
         a passing commit was refused for it. The subshell is run again for that now, and Ctrl-C
-        still refuses the commit. The control stalls there and sends nothing."""
-        for case in ("Ctrl-C to the whole commit", "no signal (control)"):
+        still refuses the commit. The control stalls there and sends nothing.
+
+        Break test of cf4614c, H5 (b): Ctrl-C alone passed a retry narrowed to SIGINT's status.
+        TERM, HUP and USR1 (one of the signals bash would end the hook for itself, H1) to the whole
+        commit are cases too."""
+        for case in ("Ctrl-C to the whole commit", "TERM to the whole commit", "HUP to the whole commit",
+                     "USR1 to the whole commit", "no signal (control)"):
             with self.subTest(case=case):
                 s = self.scratch()
                 s.write("f.txt", "1\n2-x\n3\n")
                 s.git("add", "f.txt")
                 head = s.out("rev-parse", "HEAD")
                 interrupt = None
-                if case.startswith("Ctrl-C"):
-                    def interrupt(proc):
-                        os.killpg(proc.pid, signal.SIGINT)
+                sig = {"Ctrl-C": signal.SIGINT, "TERM": signal.SIGTERM, "HUP": signal.SIGHUP,
+                       "USR1": signal.SIGUSR1}.get(case.split()[0])
+                if sig is not None:
+                    def interrupt(proc, sig=sig):
+                        os.killpg(proc.pid, sig)
 
                 code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "removal", interrupt)
                 self.assertTrue(s.record.exists(), "the gate ran and passed before the removal")
