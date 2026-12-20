@@ -155,6 +155,22 @@
 # (break test of a324284, H1). Not by the directory's path: a relative TMPDIR is
 # taken from the working tree's root, so that path begins with the checkout's
 # (GPT's review of 586bd52, R53-F1).
+#
+# That holds for the hook's own lines, as the gate's escaping holds for the
+# gate's own, and for no other program's: what the commands the hook runs write
+# reaches the terminal as they write it. git's messages, from the hook's git
+# commands (git_path's among them), can name the checkout or the temporary
+# directory with its controls raw under any locale; so can those of mktemp, cp,
+# rm and bash's cd, where they do not quote a name themselves (GNU's rm and
+# mktemp, and bash, quote it shell-style under the ASCII locale; mktemp and
+# bash wrote it raw under a UTF-8 one). rm's complaint about a temporary
+# directory it could not remove names that directory's path (GPT's review of
+# 586bd52, R53-F2: a known limit, left so by the owner's ruling). Nor are the
+# lines the gate's checks print themselves escaped: the gate runs each check
+# with its output inherited (tools/run_regression.py), and under a UTF-8 locale
+# the credential check's summary names the checkout's .secrets/holdshort with
+# its controls raw (break test of a324284, H1: a known limit; escaping them in
+# the checks, before stream encoding, is a follow-up on main).
 set -u
 
 refuse() {

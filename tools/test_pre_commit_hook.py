@@ -1777,8 +1777,10 @@ class FailClosed(HookCase):
         directory by a path that began with the checkout's, and a checkout whose name holds
         E2 80 AE (U+202E, a bidi override) reached the terminal raw, though TMPDIR holds no
         control. They name the directory by its name in $TMPDIR now, as its entry is named. The
-        lines checked are the hook's own: `rm`'s own complaint about the directory it could not
-        remove names its path, as the utility writes it (a known limit of the hook's output)."""
+        lines checked are the hook's own. `rm`'s own complaint about the directory it could not
+        remove is passed on as the utility writes it, and names its path (R53-F2: a known limit,
+        left so by the owner's ruling): that it still reaches the terminal is checked too, so that
+        no change can hide a diagnostic while the documentation says it is passed on."""
         self.skip_unless_permissions_bind()
         s = self.scratch(name=os.fsdecode(b"a\xe2\x80\xaeb"))
         s.env["TMPDIR"] = os.path.join("..", "tmp")  # the scratch's tmp, seen from the checkout
@@ -1801,6 +1803,9 @@ class FailClosed(HookCase):
         self.assertNotIn("\u202e", own, "the refusals name no path in the checkout")
         self.assertNotIn(str(s.root), own, "the refusals name no path in the checkout")
         self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} in $TMPDIR,", own)
+        theirs = [line for line in output.splitlines()
+                  if line.startswith("rm: ") and left[0] in line]
+        self.assertTrue(theirs, "rm's own complaint, naming the directory, is passed on:\n" + output)
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
