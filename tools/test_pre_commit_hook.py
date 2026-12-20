@@ -115,7 +115,7 @@ MARKER = "FAIL-" + "THE-GATE"  # content that makes the stub gate fail, wherever
 # The stub gate. It records what it saw, then fails when the control file says so or when
 # any file it can see holds MARKER. Paths are filled in per scratch repository.
 STUB_GATE = r'''
-import json, os, pathlib, shutil, signal, subprocess, sys
+import json, os, pathlib, shutil, signal, subprocess, sys, time
 RECORD = pathlib.Path({record!r})
 CONTROL = pathlib.Path({control!r})
 MARKER = {marker_head!r} + {marker_tail!r}  # split, so this file does not hold it
@@ -213,6 +213,12 @@ if mode == "fsmonitor":
     (RECORD.parent / "fsmonitor-probe").write_text("ran", encoding="utf-8")
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
+if mode == "wait":
+    # Says it has started, then waits for the test's go file (60 s at most) and passes.
+    (RECORD.parent / "gate-started").write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.monotonic() + 60
+    while not (RECORD.parent / "gate-go").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 if mode == "break-gitfile":
     # Rewritten in place: Git for Windows makes a worktree's .git file hidden (core.hideDotFiles),
     # and Windows refuses to create a hidden file anew ([Errno 13], the Windows CI job).
@@ -2320,6 +2326,68 @@ class FailClosed(HookCase):
                 self.assertNotEqual(code, 0, output)
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
+
+    @POSIX_SIGNALS
+    def test_a_signal_bash_would_exit_for_itself_is_recorded_too(self):
+        """Break test of cf4614c, H1: once an EXIT trap is set, bash ends the shell itself for a
+        terminating signal it has no trap for, running that trap first. The hook trapped HUP, INT
+        and TERM alone, so USR1 or PIPE (a broken pipe on stderr) began an exit that had not
+        passed through leave(), and TERM as the EXIT trap's cleanup started then ran `exit` in it:
+        the worktree was left, and nothing said so. The hook traps those signals as it traps
+        HUP, INT and TERM now. The control sends USR1 alone."""
+        for first, then in ((signal.SIGUSR1, signal.SIGTERM), (signal.SIGPIPE, signal.SIGTERM),
+                            (signal.SIGUSR1, None)):
+            with self.subTest(first=first.name, then=then.name if then else "nothing (control)"):
+                s = self.scratch()
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+                s.set_gate("wait")
+                started, go = s.root / "gate-started", s.root / "gate-go"
+                mark, stall_go, shim = s.root / "stalled", s.root / "stall-go", s.root / "stall.bash"
+                shim.write_text(STALL_SHIM, encoding="utf-8", newline="")
+                env = dict(s.env, BASH_ENV=str(shim), HOOK_STALL_WHERE="start",
+                           HOOK_STALL_MARK=str(mark), HOOK_STALL_GO=str(stall_go))
+                proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                        encoding="utf-8", start_new_session=True)
+                finished = False
+                try:
+                    deadline = time.monotonic() + 120
+                    while not started.exists():
+                        self.assertLess(time.monotonic(), deadline, "the gate never started")
+                        time.sleep(0.05)
+                    hooks = hook_pids(proc.pid)
+                    self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+                    os.kill(hooks[0], first)
+                    # bash runs a trapped signal's trap once the gate it waits on has exited, and
+                    # ran its own exit at once: the gate is let go either way.
+                    go.touch()
+                    while not mark.exists():
+                        self.assertLess(time.monotonic(), deadline, "the hook never stalled in its cleanup")
+                        time.sleep(0.05)
+                    if then is not None:
+                        os.kill(hooks[0], then)
+                        time.sleep(0.3)
+                    stall_go.touch()
+                    output, _ = proc.communicate(timeout=120)
+                    finished = True
+                finally:
+                    go.touch()
+                    stall_go.touch()
+                    if not finished:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.communicate(timeout=60)
+                self.assertNotEqual(proc.returncode, 0, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                # The gate, let go, exits on its own; the hook no longer waits for it.
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
+                    time.sleep(0.1)
+                self.assert_no_leftovers(s)
 
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""
