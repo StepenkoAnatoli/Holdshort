@@ -1362,9 +1362,10 @@ class LocalState(unittest.TestCase):
         message reached 4095 bytes. Real git answers, from the data in a repository's config, then git answers at the
         gate's subprocess.run. Controls: a message that does not reach it, from real git and one byte short of it; the
         same bytes from a git that did not die (exit 1); and 4096 bytes before the end beginning `fatal: ` inside a
-        line, not at its start."""
+        line, not at its start. GPT review of 6d82ef5, R50-F3: the words say only that git's stderr is consistent
+        with that, as a message of exactly that length, which git did not cut, reads the same."""
         limit = 4095    # git's usage.c vreportf(): `char msg[4096]`, its NUL, then an LF in its place
-        note = f"git exited 128; the message it died with reached the {limit} bytes git writes of one"
+        note = f"git exited 128; its stderr is consistent with a fatal message reaching git's usual {limit}-byte limit"
         for case, length, cut in (("real git, a message git cut", 5000, True),
                                   ("real git, control: a message that does not reach it", 1100, False)):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:

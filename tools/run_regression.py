@@ -277,6 +277,8 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
     message, and then its LF (usage.c vreportf(); git 2.43 here wrote 4096 bytes for a longer one): where the message
     git died with reached that, git may have cut its end, and the key, file and reason with it, which nothing kept here
     gives back; the words then say so, where they ended in the message's data and did not (break test of 0e2efff, H3).
+    They say only that git's stderr is consistent with that: a message of exactly that length, which git did not cut,
+    reads the same (GPT review of 6d82ef5, R50-F3).
     Where data on both sides of it began one, git's own may still fall in the cut: git gives no other account of where
     its messages end that reaches this (trace2 reads its settings from the global config before it writes an event, and
     git can die on that config first). git runs with nothing traced, as the credential check asks git for its words
@@ -342,13 +344,14 @@ def _git_path(cwd: Path, *args: str, why: list[str] | None = None) -> Path | Non
                      f"messages began the others, so the last and the first of them come first" if died else
                      f" and wrote {len(fatal)} lines that begin `fatal:`, where it writes one at most; data in its "
                      f"messages began at least {len(fatal) - 1}, so the last and the first of them come first")
-        # the message git died with, written last, holds at most GIT_MESSAGE_MAX bytes and its LF: where it reached
-        # that, git may have cut its end, the key, file and reason with it (break test of 0e2efff, H3)
+        # the message git died with, written last, holds at most GIT_MESSAGE_MAX bytes and its LF: where its stderr is
+        # consistent with that message reaching it, git may have cut its end, the key, file and reason with it (break
+        # test of 0e2efff, H3), and the words say only that it is consistent (GPT review of 6d82ef5, R50-F3)
         at = len(done.stderr) - GIT_MESSAGE_MAX - 1
         if (died and at >= 0 and done.stderr.endswith(b"\n") and done.stderr.startswith(b"fatal: ", at)
                 and done.stderr[max(at - 1, 0):at] in (b"", b"\n")):
-            told += (f"; the message it died with reached the {GIT_MESSAGE_MAX} bytes git writes of one, so git may "
-                     f"have cut its end")
+            told += (f"; its stderr is consistent with a fatal message reaching git's usual {GIT_MESSAGE_MAX}-byte "
+                     f"limit, so git may have cut its end")
         # the line git wrote last ends the message it died with (die() writes that message last, and nothing is
         # traced), and holds the key, file and reason it died on: where that line does not begin `fatal:`, it comes
         # last, so that the end the cut keeps is its end (break test of 4171b61, H1)
