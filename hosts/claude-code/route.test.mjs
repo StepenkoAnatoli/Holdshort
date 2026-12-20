@@ -13929,6 +13929,52 @@ test('fifteenth break test of #193 (H3): a Brief-less hand-walked copy of a late
   ]);
 });
 
+// R56-F2's guard on the ledger scan (GPT review of #193, round 57, on its test): R56-F2's test reaches decisionOf through
+// computeDecision, whose learn always passes the decision index, so it does not exercise the scan that runs without it.
+// The callers that skip the index (outcome's link check and the reference check) are given records the ledger reader
+// has read, which refuses a task id that is not a string, so no export reaches the scan with one. decisionOf,
+// decisionsOfTask and decisionsByTask are therefore taken from route.mjs's text, as they stand, and run without the index
+// and with it: a task id that is NaN or an object has no decision and no decisions by either, a string one has its own.
+// Without the scan's guard an object id found its decisions by reference (decisionsOfTask); without decisionOf's, NaN
+// found its decision through the index, as R56-F2 found
+test('GPT review of #193, round 57 (R56-F2\'s test): a task id that is not a string has no decision through the ledger scan, without the index, as through the index', () => {
+  const src = readFileSync(ROUTE, 'utf8');
+  const fn = (name) => {
+    const start = src.indexOf(`\nfunction ${name}(`);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n}\n', start) + 2);
+  };
+  const line = (name) => {
+    const start = src.indexOf(`\nconst ${name} = `);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n', start + 1));
+  };
+  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
+  const read = [];
+  for (const [label, task] of [['NaN', NaN], ['an object', {}], ['a string', 'r57']]) {
+    // a decision, then a dispatch made under it by decision-seq and one written before decision-seq
+    const records = [
+      { 'task-id': task, seq: 1, kind: 'decision' },
+      { 'task-id': task, seq: 2, kind: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': task, seq: 3, kind: 'dispatch' }
+    ];
+    const seqs = (rs) => (rs.length ? rs.map((r) => r.seq).join(', ') : 'none');
+    const of = (disp, byTask) => decisionOf(records, disp, byTask)?.seq ?? 'none';
+    for (const [how, byTask] of [['without the index', null], ['with the index', decisionsByTask(records)]]) {
+      read.push(`task id ${label}, ${how}: decisions ${seqs(decisionsOfTask(records, task, byTask))}; dispatch 2's decision ${of(records[1], byTask)}, dispatch 3's ${of(records[2], byTask)}`);
+    }
+  }
+  assert.deepEqual(read, [
+    'task id NaN, without the index: decisions none; dispatch 2\'s decision none, dispatch 3\'s none',
+    'task id NaN, with the index: decisions none; dispatch 2\'s decision none, dispatch 3\'s none',
+    'task id an object, without the index: decisions none; dispatch 2\'s decision none, dispatch 3\'s none',
+    'task id an object, with the index: decisions none; dispatch 2\'s decision none, dispatch 3\'s none',
+    // control: a string id, as the ledger reader requires
+    'task id a string, without the index: decisions 1; dispatch 2\'s decision 1, dispatch 3\'s 1',
+    'task id a string, with the index: decisions 1; dispatch 2\'s decision 1, dispatch 3\'s 1'
+  ]);
+});
+
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
 // tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
 const tiePolicy = (lead, haiku, tokens, overhead) => {
