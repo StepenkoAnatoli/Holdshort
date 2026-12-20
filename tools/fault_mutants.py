@@ -5292,8 +5292,13 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     for name in SYNC_WRITES:  # the synchronous writes: their completion is their own (GPT on dd618a0, F3)
         setattr(pathlib.Path, name, _audit_sync(getattr(pathlib.Path, name), "Path." + name))
     pathlib.Path.open = _audit_sync_open(pathlib.Path.open)  # their file, by identity (GPT on ebcdba2, F4)
+    unwrapped_rmtree = shutil.rmtree
     for (module, name), k in OPS_CALLS.items():  # their completion (GPT on 7cc1cbf, F1)
         setattr(module, name, _audit_op(getattr(module, name), k))
+    import tempfile
+    if getattr(tempfile, "_rmtree", None) is unwrapped_rmtree:  # Debian's and Ubuntu's system Pythons bind
+        tempfile._rmtree = shutil.rmtree  # _rmtree = shutil.rmtree at import, and TemporaryDirectory's cleanup calls
+        # that: its removal must be the wrapped call too, or it has no completion (r44_f4 on Ubuntu's 3.11 and 3.12)
     builtins.open = io.open = _audit_opened(io.open)  # the file each open opened, by its descriptor (F4)
     os.open = _audit_opened(os.open)
     accessor = getattr(pathlib, "_NormalAccessor", None)  # Python 3.10: pathlib's own reference to io.open
