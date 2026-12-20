@@ -877,9 +877,11 @@ class LocalState(unittest.TestCase):
         override) or C2 9B (CSI) reached the terminal as those bytes, or as those characters. Each line that names the
         checkout now escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under the
         ASCII locale, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8). ESC is escaped too, under an iso2022_jp
-        console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). The gate refuses a checkout at
-        each name; then a driver runs it on one, with a home check that fails there. Controls: `caf\\xc3\\xa9` and
-        `lat\\xe9`, whose bytes read as printable characters, are written as their bytes, as before."""
+        console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). A lone 9B after the bytes of a
+        printable character is escaped and they are written back, under either locale (GPT review of a324284). The
+        gate refuses a checkout at each name; then a driver runs it on one, with a home check that fails there.
+        Controls: `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are written as their
+        bytes, as before."""
         drive = ("import importlib.util, sys\n"
                  "from pathlib import Path\n"
                  "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
@@ -896,6 +898,8 @@ class LocalState(unittest.TestCase):
                  ("UTF-8", utf8_locale, risky, b"a\\u202eb\\x9bc"),
                  ("ASCII, iso2022_jp", iso2022, risky, b"a\\udce2\\udc80\\udcaeb\\udcc2\\udc9bc"),
                  ("ASCII, iso2022_jp", iso2022, b"x\xc3\x1b$X", b"x\xc3\\x1b$X"),
+                 ("ASCII, mixed", ascii_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
+                 ("UTF-8, mixed", utf8_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
                  ("ASCII, control", ascii_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
                  ("UTF-8, control", utf8_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
                  ("ASCII, control", ascii_locale, b"lat\xe9", b"lat\xe9"),
