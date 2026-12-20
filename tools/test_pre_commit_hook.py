@@ -235,6 +235,16 @@ if mode == "deep-worktree":
         os.chdir("d" * 250)
     os.fchdir(here)
     os.close(here)
+if mode == "deep-entry":
+    # The same tree in the worktree's entry, in the repository's common git directory: git cannot
+    # delete the entry, and the hook does not try.
+    here = os.open(".", os.O_RDONLY)
+    os.chdir(git("rev-parse", "--absolute-git-dir"))
+    for _ in range(20):
+        os.mkdir("d" * 250)
+        os.chdir("d" * 250)
+    os.fchdir(here)
+    os.close(here)
 if mode.startswith("lock-worktrees "):
     # The directory that holds every worktree's entry, in the repository's common git directory.
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -1837,8 +1847,8 @@ class FailClosed(HookCase):
 
     def test_a_worktree_entry_left_behind_is_named_by_its_name(self):
         """Break test of a324284, H1 (a): the entry of a worktree the hook cannot remove is in the
-        repository's git directory, here in the checkout, and the refusal named it by its path,
-        the checkout's name and all. It names it by its name now."""
+        repository's common git directory, here in the checkout, and the refusal named it by its
+        path, the checkout's name and all. It names it by its name now."""
         self.skip_unless_permissions_bind()
         s = self.scratch()
         s.write("f.txt", "1\n2-x\n3\n")
@@ -1856,7 +1866,7 @@ class FailClosed(HookCase):
         entries = os.listdir(s.repo / ".git" / "worktrees")
         self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left behind")
         self.assertNotIn(str(s.repo), output, "the refusal names no path in the checkout")
-        self.assertIn(f"its entry worktrees/{entries[0]} in the repository's git directory", output)
+        self.assertIn(f"its entry worktrees/{entries[0]} in the repository's common git directory", output)
         # GPT's review of 586bd52, R53-F3: `git worktree prune` prunes every stale entry, another
         # worktree's moved away among them, so the refusal suggests its dry run first, and no
         # prune before it.
@@ -1872,6 +1882,41 @@ class FailClosed(HookCase):
                       "with the directory removed, the dry run lists the hook's entry")
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
+
+    @unittest.skipIf(sys.platform == "win32", "a tree deeper than the path limit: Windows' limits are others")
+    def test_an_entry_left_from_a_linked_worktree_is_placed_in_the_common_git_directory(self):
+        """Break test of b4d4afe, H4: every worktree's entry is in the repository's common git
+        directory, and the refusal placed a left entry in "the repository's git directory", which
+        from a linked worktree is that worktree's own (it has no worktrees/ at all). It says the
+        common git directory now, from the main checkout and from a linked worktree alike."""
+        for where in ("the main checkout", "a linked worktree"):
+            with self.subTest(where=where):
+                s = self.scratch()
+                cwd, worktrees = None, 1
+                if where == "a linked worktree":
+                    cwd, worktrees = s.root / "linked", 2
+                    s.git("worktree", "add", "-q", "-b", "side", str(cwd))
+                s.write("f.txt", "1\n2-x\n3\n", base=cwd)
+                s.git("add", "f.txt", cwd=cwd)
+                head = s.out("rev-parse", "HEAD", cwd=cwd)
+                own_git_dir = Path(s.out("rev-parse", "--absolute-git-dir", cwd=cwd))
+                s.set_gate("deep-entry")
+                done = s.through_hook("commit", "-m", "x", cwd=cwd)
+                output = done.stdout + done.stderr
+                own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+                holder = s.repo / ".git" / "worktrees"
+                entries = [e for e in os.listdir(holder) if e.startswith("holdshort-pre-commit.")]
+                self.assertEqual(len(entries), 1, "precondition: the hook's entry is left:\n" + output)
+                self.assertNotEqual(done.returncode, 0, output)
+                self.assertIn(f"its entry worktrees/{entries[0]} in the repository's common git directory",
+                              own)
+                self.assertEqual(s.out("rev-parse", "HEAD", cwd=cwd), head)
+                if where == "a linked worktree":
+                    self.assertFalse((own_git_dir / "worktrees").exists(),
+                                     "precondition: the linked worktree's git directory holds no entries")
+                shutil.rmtree(holder / entries[0])
+                s.git("worktree", "prune")
+                self.assert_no_leftovers(s, worktrees=worktrees)
 
     def test_a_relative_tmpdir_puts_no_path_of_the_checkout_in_the_cleanup_refusals(self):
         """GPT's review of 586bd52, R53-F1: a relative TMPDIR is taken from the working tree's root,

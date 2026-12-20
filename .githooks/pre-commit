@@ -151,8 +151,9 @@
 # override such as U+202E, CSI as C2 9B), and the escaping the gate gives such a
 # name is Python's (tools/run_regression.py, _shown()). Each refusal says which
 # condition failed instead; a temporary worktree left behind is named by its
-# directory's name in $TMPDIR, and its entry in the git directory by its name
-# (break test of a324284, H1). Not by the directory's path: a relative TMPDIR is
+# directory's name in $TMPDIR, and its entry in the common git directory by its
+# name (break test of a324284, H1; of b4d4afe, H4: from a linked worktree, the
+# git directory is that worktree's own). Not by the directory's path: a relative TMPDIR is
 # taken from the working tree's root, so that path begins with the checkout's
 # (GPT's review of 586bd52, R53-F1).
 #
@@ -342,8 +343,8 @@ cleanup() {
     CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
     REMOVE_FIRST="remove the directory; then "
   fi
-  # The worktree's entry is in the repository's git directory, which can be in the
-  # checkout: it is named by its name, not its path (see the header). The cleanup
+  # The worktree's entry is in the repository's common git directory, which can be
+  # in the checkout: it is named by its name, not its path (see the header). The cleanup
   # suggested reads git's dry run first: `git worktree prune` prunes every stale
   # entry, another worktree's moved away among them (GPT's review of 586bd52,
   # R53-F3). It is named where it is still there, or where the directory that
@@ -352,7 +353,7 @@ cleanup() {
   HOLDER="${ADMIN%/*}"
   if [ -n "$ADMIN" ] && { [ -e "$ADMIN" ] || { [ -e "$HOLDER" ] && ! [ -x "$HOLDER" ]; }; }; then
     CLEANUP_FAILED="$CLEANUP_FAILED${CLEANUP_FAILED:+,} its entry worktrees/${ADMIN##*/}"
-    CLEANUP_FAILED="$CLEANUP_FAILED in the repository's git directory"
+    CLEANUP_FAILED="$CLEANUP_FAILED in the repository's common git directory"
   fi
   if [ -n "$CLEANUP_FAILED" ]; then
     echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
