@@ -13805,6 +13805,68 @@ test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose t
   ]);
 });
 
+// R56-F1's store with the Brief each decision records set as given (null for none): decision 1 at T2, dispatch 2 written
+// before decision-seq, accepted 3; decision 4 at T3, dispatch 5 written before decision-seq, accepted 6; each decision's
+// file at its ledger seq (decision 4's with the ledger-before route.mjs would have written, last seq 3, unless
+// `laterBefore` is false), a hand-walked copy of decision `handOf`'s file, and decision `gone`'s file removed. Pushes to
+// `read` what rate counts and what a citation of outcome 3 at T2 and at T3 gives (fifteenth break test of #193: H3, H4)
+const briefCopyStore = (read, label, { fa, fb, handOf, gone = 1, laterBefore = true }) => {
+  const store = tmp();
+  const trace = join(store, 'trace');
+  const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+  const first = decide(reqFor(loadPolicy(HP5_OFF_PATH), 'fix', { taskId: 'legacy', difficultyTier: 'T2', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  dispatch('legacy', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+  recordOutcome(outcome({ 'task-id': 'legacy', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+  const ledger = join(trace, 'ledger.jsonl');
+  const recs = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(recs.map((r) => `${r['task-id']} ${r.seq} ${r.kind}`), ['legacy 1 decision', 'legacy 2 dispatch', 'legacy 3 outcome']);
+  const of = (kind) => recs.find((r) => r.kind === kind);
+  const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
+  const cycle = (s, fp) => [{ ...of('decision'), seq: s }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
+  writeFileSync(ledger, [...cycle(1, fa), ...cycle(4, fb)].map((r) => `${JSON.stringify(r)}\n`).join(''));
+  const dir = join(trace, 'decisions');
+  const firstFile = JSON.parse(readFileSync(join(dir, 'legacy-1.json'), 'utf8'));
+  const later = { ...firstFile, 'ledger-seq': 4, 'brief-fingerprint': fb, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } };
+  if (laterBefore) later['ledger-before'] = { ...firstFile['ledger-before'], 'last-seq': 3 };
+  const files = { 1: { ...firstFile, 'brief-fingerprint': fa }, 4: later };
+  for (const s of [1, 4]) writeFileSync(join(dir, `legacy-${s}.json`), JSON.stringify(files[s]));
+  const { 'ledger-seq': _seq, ...hand } = files[handOf];
+  writeFileSync(join(dir, 'hand-legacy.json'), JSON.stringify(hand));
+  const firstOutcome = JSON.parse(readFileSync(join(trace, 'outcomes', 'legacy-3.json'), 'utf8'));
+  writeFileSync(join(trace, 'outcomes', 'legacy-3.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fa ?? 'none' }));
+  writeFileSync(join(trace, 'outcomes', 'legacy-6.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fb ?? 'none' }));
+  if (gone) rmSync(join(dir, `legacy-${gone}.json`));
+  read.push(`${label}: rate counts ${Object.entries(rate(opts).stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+  for (const tier of ['T2', 'T3']) {
+    const line = `outcome: legacy fix@${tier} accepted 2026-10-18 (trace/outcomes/legacy-3.json)`;
+    try { read.push(`${label}, outcome 3 cited at ${tier}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}, outcome 3 cited at ${tier}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
+  }
+  return { ledger: recs, hand, store };
+};
+
+// H4 (fifteenth break test of #193): a hand-walked file naming a Brief where its task's first decision records none was
+// refused, rightly, as naming "another Brief than its first decision, seq 1, records", which says that decision records
+// one. The refusal now says it records none
+test('fifteenth break test of #193 (H4): a hand-walked file naming a Brief where the first decision records none is refused as such', () => {
+  const read = [];
+  const A = 'a'.repeat(64);
+  const B = 'b'.repeat(64);
+  briefCopyStore(read, 'decision 1 recording no Brief, the later decision\'s copy naming Brief b', { fa: null, fb: B, handOf: 4 });
+  // control: decision 1 recording Brief a
+  briefCopyStore(read, 'decision 1 recording Brief a, the later decision\'s copy naming Brief b', { fa: A, fb: B, handOf: 4 });
+  const made = 'exit 2 invalid policy: trace/outcomes/legacy-3.json\'s dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions';
+  const none = `${made}; the task's hand-walked file names a Brief, and its first decision, seq 1, records none in <store>/trace/ledger.jsonl, so it is not that decision's file`;
+  const another = `${made}; the task's hand-walked file names another Brief than its first decision, seq 1, records in <store>/trace/ledger.jsonl, so it is not that decision's file`;
+  assert.deepEqual(read, [
+    'decision 1 recording no Brief, the later decision\'s copy naming Brief b: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `decision 1 recording no Brief, the later decision's copy naming Brief b, outcome 3 cited at T2: ${none}`,
+    `decision 1 recording no Brief, the later decision's copy naming Brief b, outcome 3 cited at T3: ${none}`,
+    'decision 1 recording Brief a, the later decision\'s copy naming Brief b: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `decision 1 recording Brief a, the later decision's copy naming Brief b, outcome 3 cited at T2: ${another}`,
+    `decision 1 recording Brief a, the later decision's copy naming Brief b, outcome 3 cited at T3: ${another}`
+  ]);
+});
+
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
 // tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
 const tiePolicy = (lead, haiku, tokens, overhead) => {

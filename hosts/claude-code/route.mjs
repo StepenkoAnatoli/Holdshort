@@ -2720,6 +2720,9 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     const brief = entry.hand.brief ?? null;
     const recorded = first['brief-fingerprint'] ?? null;
     if (brief === null && recorded !== null) return `the task's hand-walked file names no Brief, and its first decision, seq ${first.seq}, records one${where}: a hand-walked file that names none stands only for a decision recorded without one, as the hand walks were`;
+    // and one that names a Brief where the first decision records none: "another Brief than ... records" said it records
+    // one (fifteenth break test of #193: H4)
+    if (brief !== recorded && recorded === null) return `the task's hand-walked file names a Brief, and its first decision, seq ${first.seq}, records none${where}, so it is not that decision's file`;
     if (brief !== recorded) return `the task's hand-walked file names another Brief than its first decision, seq ${first.seq}, records${where}, so it is not that decision's file`;
     const also = brief === null ? undefined : Object.keys(entry.briefs ?? {}).find((s) => entry.briefs[s] === brief);
     if (also !== undefined) return `the task's hand-walked file names the Brief of its decision file at ledger seq ${also} as well, so it does not tell which decision it is`;
