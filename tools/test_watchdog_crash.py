@@ -2120,11 +2120,14 @@ def hide_from_proc(mode: str, owner: int) -> None:
     leaves it (/proc/<pid>/.., /proc/self/root/proc/<pid>/cwd/.), while a link into /proc read as a link is not (the
     break tests of 5768d51, H4, and of 722941b, H1, H2 and H5: names were only normalised, then read only where they
     ended, with the last part followed for every call; Codex's eighty-seventh review: a last part before a trailing
-    slash, and a relative target holding "[", were not followed). A name longer than PATH_MAX once joined to its
-    directory's is read as written. The preflight reads through links it makes, which must be answered so: one to
-    /proc (followed, and passed through with ".."), one to the hidden entry (by os.lstat, os.readlink,
-    follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and "/.."), and a relative one
-    whose target, pipe:[1], is a link to /proc; and it reads the first two as links (os.lstat, os.readlink,
+    slash, and a relative target holding "[", were not followed). A walk that reaches a name too long to ask about
+    (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
+    hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
+    short name through a link to a directory that deep reached the owner). The preflight reads through links it
+    makes, which must be answered so: one to /proc (followed, and passed through with ".."), one to the hidden entry
+    (by os.lstat, os.readlink, follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and
+    "/.."), a relative one whose target, pipe:[1], is a link to /proc, and one to a directory of 4094 characters that
+    holds a link to /proc; and it reads the first two as links (os.lstat, os.readlink,
     follow_symlinks=False, O_NOFOLLOW), which must not be refused. Outside the PID view it reads two pids
     relative to a descriptor of /proc (the owner not found, this process found), and in the "hidden" row one relative
     to a descriptor of /proc that the real os.open opened must be refused, so a stand-in that read such a path from
@@ -2153,19 +2156,38 @@ def hide_from_proc(mode: str, owner: int) -> None:
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
-    to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
-                                           for name in ("proc", "entry", "pipe:[1]", "alias"))
+    to_proc, to_entry, bracketed, alias, to_deep = (os.path.join(links, name)
+                                                    for name in ("proc", "entry", "pipe:[1]", "alias", "deep"))
+    deep = [links]  # the directories down to one of 4094 characters (H3): with one more part, a name past PATH_MAX
 
     def unlinked():  # at the sweeper's exit, however it exits (os.unlink and os.rmdir are not stood in for)
-        for name in (to_proc, to_entry, bracketed, alias, links):
+        try:  # the link in the deepest directory, by a descriptor of it: its name is past PATH_MAX
+            fd = real_open(deep[-1], by_path)
             try:
-                (os.rmdir if name == links else os.unlink)(name)
+                os.unlink("p", dir_fd=fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        for name in (to_proc, to_entry, bracketed, alias, to_deep, *reversed(deep)):
+            try:
+                (os.rmdir if name in deep else os.unlink)(name)
             except OSError:
                 pass
     atexit.register(unlinked)
     for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
                        (bracketed, "/proc"), (alias, "pipe:[1]")):
         os.symlink(text, link)
+    while len(deep[-1]) < 4094:  # parts of 1 to 200 characters, never one of none
+        more = 4094 - len(deep[-1])
+        deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
+        os.mkdir(deep[-1])
+    os.symlink(deep[-1], to_deep)
+    fd = real_open(deep[-1], by_path)
+    try:
+        os.symlink("/proc", "p", dir_fd=fd)
+    finally:
+        os.close(fd)
 
     def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
         try:
@@ -2178,7 +2200,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
         read with the real os.lstat and os.readlink and its target followed as a name, whatever it holds (a target
         that /proc's own links give what is no file, pipe:[...], names nothing in /proc), the last part only where
         FOLLOW or where NAME ends in "/", which follows it for every call; 40 links end the walk (Codex's
-        eighty-seventh review)."""
+        eighty-seventh review), and so does a part too long to ask about (ENAMETOOLONG), the walk then taken to reach
+        the hidden entry (the break test of 15e763d, H3)."""
         follow = follow or name.endswith("/")
         todo, here, passed, hops = [part for part in name.split("/") if part], "/", {"/"}, 0
         while todo:
@@ -2194,7 +2217,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
             try:
                 link = (bool(todo) or follow) and stat.S_ISLNK(real_lstat(there).st_mode)
                 target = readlink(there) if link else ""
-            except OSError:  # absent, or not readable: walked on as written
+            except OSError as e:  # absent, or not readable: walked on as written; past PATH_MAX: the hidden entry
+                if e.errno == errno.ENAMETOOLONG:
+                    return passed | {f"/proc/{owner}"}, there
                 link, target = False, ""
             if link and hops < 40:
                 hops += 1
@@ -2356,7 +2381,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  lambda: os.close(os.open(f"{to_entry}/", by_path | os.O_NOFOLLOW)),
                  lambda: os.lstat(f"{to_entry}//"), lambda: os.lstat(f"{to_entry}/."),
                  lambda: os.lstat(f"{to_entry}/.."),
-                 lambda: os.stat(f"{alias}/{entry}")]  # through a relative link whose target holds "[" (its second)
+                 lambda: os.stat(f"{alias}/{entry}"),  # through a relative link whose target holds "[" (its second)
+                 lambda: os.stat(f"{to_deep}/p/{entry}")]  # a walk past PATH_MAX (the break test of 15e763d, H3)
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
