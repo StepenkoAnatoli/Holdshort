@@ -607,13 +607,25 @@ class PrOverlapTests(unittest.TestCase):
         def state() -> str:
             return subprocess.run(["git", "--git-dir", git_dir, "for-each-ref", "--format=%(refname) %(objectname)"],
                                   capture_output=True, text=True, check=True).stdout
-        before = state()
+        def objects() -> str:
+            return subprocess.run(["git", "--git-dir", git_dir, "count-objects", "-v"], capture_output=True, text=True,
+                                  check=True).stdout
+        before, objects_before = state(), objects()
         self.assertIn("refs/heads/a ", before)
+        # every variable that names a repository or its parts, not only the three that move HEAD: with
+        # GIT_OBJECT_DIRECTORY alone the probe's commit lands in the caller's object store (break test of 527e39a, H-A)
         with mock.patch.dict(os.environ, {"GIT_DIR": git_dir, "GIT_WORK_TREE": str(r.root),
-                                          "GIT_INDEX_FILE": str(r.root / ".git" / "index")}):
+                                          "GIT_INDEX_FILE": str(r.root / ".git" / "index"),
+                                          "GIT_OBJECT_DIRECTORY": str(r.root / ".git" / "objects"),
+                                          "GIT_COMMON_DIR": git_dir}):
             found, why = probe_merge_tree()
         self.assertEqual(found, MERGE_TREE, why)
         self.assertEqual(state(), before)
+        self.assertEqual(objects(), objects_before)
+        with mock.patch.dict(os.environ, {"GIT_OBJECT_DIRECTORY": str(r.root / ".git" / "objects")}):
+            found, why = probe_merge_tree()
+        self.assertEqual(found, MERGE_TREE, why)
+        self.assertEqual(objects(), objects_before)
 
     def test_a_failed_merge_tree_probe_fails_a_real_merge_test_never_skips_it(self):
         # break test of 715b753, H3: the fake gits above check what the probe answers and what merge_tree_verdict makes
