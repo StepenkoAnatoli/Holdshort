@@ -91,9 +91,12 @@ def probe_merge_tree(git: str = "git") -> tuple[bool | None, str]:
     0a24e32, F2, the class of GPT's F1 there)."""
     import shutil as _shutil
     tmp = tempfile.mkdtemp()
-    # no GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or the like from the caller: the probe's init and commit go to its own
-    # temp repository, never to one those name (break test of 715b753, H4). The config isolation stays
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+    # no GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY or the like from the caller: the probe's init and
+    # commit go to its own temp repository, never to one those name (break test of 715b753, H4). What the tests' own git
+    # reads stays: every GIT_CONFIG_* (the config isolation, a GIT_CONFIG_SYSTEM) and GIT_EXEC_PATH, so the probe meets
+    # the git the tests meet (break test of 527e39a, H-B)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") or k.startswith("GIT_CONFIG_") or k == "GIT_EXEC_PATH"}
     env.update(LC_ALL="C", LANGUAGE="")  # untranslated errors
     try:
         def run(*args: str) -> subprocess.CompletedProcess:
