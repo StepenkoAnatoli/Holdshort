@@ -197,6 +197,59 @@ def _tag_text(tag):
     return repr(tag) if type(tag) is str and len(tag) <= 40 else "of type " + type(tag).__name__
 
 
+_SYNC_EXACT = (type(None), bool, int, str, bytes)
+
+
+def _sync_plain(v):
+    """A value whose equality is the builtin's own: no candidate code can run while it is compared or hashed."""
+    t = type(v)
+    return t in _SYNC_EXACT or t in (float, complex) or (t in (tuple, frozenset) and all(_sync_plain(i) for i in v))
+
+
+def _sync_same(a, b):
+    """True only when a and b are the same data: the same object, or plain values of the same exact types, in the same
+    order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0). Anything else is not the
+    same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are left untouched)."""
+    if a is b:
+        return True
+    t = type(a)
+    if t is not type(b):
+        return False
+    if t in _SYNC_EXACT:
+        return a == b
+    if t is float:
+        return a.hex() == b.hex()
+    if t is complex:
+        return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
+    if t is tuple:
+        return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(a, b))
+    if t is frozenset:
+        return _sync_same_members(a, b)
+    return False
+
+
+def _sync_same_members(a, b):
+    # members of plain sets: each one found in the other (builtin hashing only) and the very same data
+    if len(a) != len(b) or not all(_sync_plain(m) for m in a) or not all(_sync_plain(m) for m in b):
+        return False
+    other = {m: m for m in b}
+    miss = object()
+    return all(_sync_same(m, other.get(m, miss)) for m in a)
+
+
+def _sync_same_contents(obj, new):
+    """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
+    iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec)."""
+    if type(obj) is list:
+        return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(obj, new))
+    if type(obj) is dict:
+        return len(obj) == len(new) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
+                                            for (k1, v1), (k2, v2) in zip(obj.items(), new.items()))
+    if type(obj) is set:
+        return _sync_same_members(obj, new)
+    return obj == new   # a bytearray: bytes compare exactly
+
+
 class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
@@ -414,18 +467,18 @@ class Codec:
         for k, v in state.items():
             obj = self.tracked[int(k)]
             new = self.dec_contents(v)
-            # every container takes the other side's contents: == ignores a dict's order and the type of a value
-            # or member (1 == True == 1.0), so an equality shortcut lost a reordering or a changed type (Codex on
-            # b52502d); only a bytearray compares exactly, byte for byte
+            # left untouched only when its contents are exactly the same (order, exact types, every number's bits):
+            # == ignores a dict's order and the type of a value or member (1 == True == 1.0), so that shortcut lost a
+            # reordering or a changed type (Codex on b52502d); rebuilding an unchanged dict or set moved a live
+            # iterator over it (Codex on 26a9aec)
+            if _sync_same_contents(obj, new):
+                continue
             if isinstance(obj, list):
                 obj[:] = new
-            elif isinstance(obj, dict):
+            elif isinstance(obj, (dict, set)):
                 obj.clear()
                 obj.update(new)
-            elif isinstance(obj, set):
-                obj.clear()
-                obj.update(new)
-            elif obj != new:
+            else:
                 obj[:] = new
 
     def _items(self, v, d):

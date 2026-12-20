@@ -2313,5 +2313,52 @@ class S43_SharedContainersSyncExactly(unittest.TestCase):
                     x, (set, bytearray)) else x)
 
 
+class S44_UnchangedSharedContainersAreLeftAlone(unittest.TestCase):
+    """Codex on 26a9aec (P2): S43 made every sync rebuild a shared dict or set (clear, then update), which changes the
+    table under a live iterator even when neither side changed it: d = {'a': 1, 'b': 2, 'c': 3}, del d['a'], shared,
+    it = iter(d); next(it), then an unchanged sync, and list(it) was [] instead of ['c']; a set or dict that grew and
+    shrank lost the rest of its iteration the same way. A container is now left untouched when its contents are the
+    same under an order- and type-sensitive comparison (nested values too, so 1, True and 1.0 still differ); S43's
+    order and type cases still sync."""
+
+    def live(self, make, prep=lambda d: None, mutate=lambda x: None):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = make()
+        prep(d)
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        return d, first, list(it)
+
+    def test_a_live_iterator_over_an_unchanged_dict_with_a_deleted_slot_goes_on(self):
+        _d, first, rest = self.live(lambda: {"a": 1, "b": 2, "c": 3}, lambda d: d.pop("a"))
+        self.assertEqual((first, rest), ("b", ["c"]))
+
+    def test_a_live_iterator_over_an_unchanged_grown_and_shrunk_set_or_dict_goes_on(self):
+        def shrink(c):
+            for i in range(90):
+                c.discard(i) if isinstance(c, set) else c.pop(i)
+        for make in (lambda: set(range(100)), lambda: {i: i for i in range(100)}):
+            with self.subTest(kind=type(make()).__name__):
+                _d, first, rest = self.live(make, shrink)
+                self.assertEqual([first, *rest], list(range(90, 100)))
+
+    def test_a_nested_value_that_changed_type_still_reaches_the_runner(self):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = {"a": (1, 2.0)}
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        x["a"] = (True, 2)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([type(v) for v in d["a"]], [bool, int])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
