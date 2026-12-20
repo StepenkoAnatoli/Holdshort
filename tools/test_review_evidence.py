@@ -35,6 +35,8 @@ class Record(unittest.TestCase):
                 gaps(bad,bad,rows)
             with self.assertRaises(ValueError):  # the same commit spelled otherwise is not SUPERSEDED
                 gaps(pin,bad,rows)
+            with self.assertRaises(ValueError):  # a malformed PIN is refused on its own (Codex on 7237b79, P3)
+                gaps(bad,pin,rows)
 
 
 if __name__ == "__main__":
