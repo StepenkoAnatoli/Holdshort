@@ -764,7 +764,9 @@ def _run_locked(args, cmd: list[str]) -> int:
     if args.repair_exit_code is not None and proc.returncode not in args.repair_exit_code:
         tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "failed", "elapsed_s": round(elapsed, 2),
+        # the cleanup it found, as every other attempt records it (break test of #188 at bd596b5, H3)
+        state["history"].append({"ts": time.time(), "outcome": "failed", "exit_cleanup": result.exit_cleanup,
+                                 "elapsed_s": round(elapsed, 2),
                                  "failing_tests": [s for s in args.failing_tests.split(",") if s],
                                  "diff_hash": args.diff_hash, "error": args.error, "log_tail": tail[-1000:]})
         save_state(args.state, state)
