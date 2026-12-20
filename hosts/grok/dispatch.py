@@ -1027,7 +1027,11 @@ def _pair_mode_preflight(path: Path, real: bool):
         missing = [p for p in (path, auth_path) if p not in present]
         # the two lexists() results were taken apart: a dispatcher may have created and filled the whole pair between
         # them (Codex on 8a2da9c, P2). A writer creates both names before it writes a record, so a partner still
-        # missing after the records were seen is a real half pair; one that has appeared is read under the locks below
+        # missing after the records were seen is a real half pair; one that has appeared is read under the locks below.
+        # The held file is rechecked too: moved aside since, the pair is left to _reserve (break test of 0c40bf0, H1's
+        # class)
+        if not os.path.lexists(present[0]):
+            return None
         if not any(os.path.lexists(p) for p in missing):
             return _incomplete_pair_problem((path, auth_path), missing, present)
     elif not present:

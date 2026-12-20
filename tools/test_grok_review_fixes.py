@@ -6736,5 +6736,37 @@ class Codex_ReviewOf8a2da9c(Base):
         self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
 
 
+
+class BT31_BreakTestOf0c40bf0(Base):
+    """The break test of 0c40bf0 on #187: the half-pair refusal rechecked the missing partner but not the file it had
+    seen holding records, so a pair moved aside during the check was refused as half, which _reserve then accepts as a
+    new pair (H1's class: a pair moved aside during the preflight is left to _reserve)."""
+
+    def test_a_half_pair_whose_held_file_is_moved_aside_during_the_check_is_left_to_the_reservation(self):
+        D = load("dispatch.py")
+        L = self.dir / "held-gone" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # a half pair: the auth ledger holds records, the ledger is missing
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # the preflight's size read (the first lstat is inside lexists)
+                    A.rename(A.with_name(A.name + ".aside"))
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertFalse(A.exists(), "the held file was not moved aside during the check")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # a new pair now
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
