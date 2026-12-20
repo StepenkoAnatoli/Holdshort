@@ -716,6 +716,7 @@ class OpenRouterRun(Temp):
         self.assertEqual(len(files), 1, files)
         return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
 
+    @unittest.skipUnless(base.POSIX, base.NO_RECOVERY_OFF_POSIX)
     def test_a_charge_journaled_but_not_settled_is_reconciled_before_the_next_admission(self):
         """The end is journaled before the ledger settles it. A stop between the two left the shared ledger at the
         smaller reservation; the next reservation against the authorization, from any run, now settles it from the
@@ -842,6 +843,11 @@ class OpenRouterRun(Temp):
                 self.assertTrue(all(not c["sent"] and c["reason_code"] == "authorization-hold" for c in cells), cells[0])
                 self.assertIn("hold", cells[0]["reason"])
                 self.assertIn("approved_at", cells[0]["reason"])
+
+    @unittest.skipUnless(base.POSIX, base.NO_RECOVERY_OFF_POSIX)
+    def test_a_reserve_with_no_journaled_end_holds_once_older_than_the_call_timeout(self):
+        """The mid-call case of the test above: telling "no end recorded" from "recovery unavailable" needs the other
+        run's journal read, so it is POSIX only (GPT round 8 of #195, F3)."""
         # a run killed mid-call: no end, so no hold at once; once older than the call timeout, a hold
         fx = build(self, profiles=[or_profile()])
         self.crash_mid_call(fx, "mc-run-a")
@@ -971,6 +977,7 @@ class OpenRouterRun(Temp):
                 self.assertTrue(all(c["reason_code"] == "authorization-hold" for c in cells), cells[0])
                 self.assertIn("could not be read", cells[0]["reason"])
 
+    @unittest.skipUnless(base.POSIX, base.NO_RECOVERY_OFF_POSIX)
     def test_an_unreadable_journal_hold_is_told_apart_from_a_cost_hold(self):
         """A hold from an unreadable journal is recomputed at each reservation and clears once the journal can be read;
         only a cost hold (an unknown or over-list cost in a settle record) needs a re-approval. The refusal says which
@@ -991,6 +998,9 @@ class OpenRouterRun(Temp):
         fx.evidence = fx.evidence.parent / "evidence-c"
         fx.runner(run_id="mc-run-c").run()  # readable again: run a is reconciled and nothing is held
         self.assertTrue(all(c["status"] == "completed" for c in fx.cells()), fx.cells()[0])
+
+    def test_a_cost_hold_names_the_re_approval(self):
+        """The other half of the test above, on every platform: a cost hold needs no other run's journal read."""
         # a cost hold names the re-approval
         def no_cost(body):
             doc = or_doc(model=body["model"])

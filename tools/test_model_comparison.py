@@ -89,6 +89,16 @@ ENV = {"OPENAI_API_KEY": "test-openai", "ANTHROPIC_API_KEY": "test-anthro", "GEM
        "ARENA_API_KEY": "test-arena", "LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1"}
 CANARY = "CANARY-ANSWER-TEXT-7f3e"
 
+# Guarantees docs/MODEL_COMPARISON_RUNBOOK.md documents as POSIX-only; their tests skip elsewhere (Windows).
+POSIX = os.name == "posix"
+NO_LOCK_OFF_POSIX = ("POSIX only: Windows has no ledger or run lock, fcntl is unavailable "
+                     "(docs/MODEL_COMPARISON_RUNBOOK.md, Limits of these guards)")
+NO_NOFOLLOW_OFF_POSIX = ("POSIX only: O_NOFOLLOW is unavailable on Windows, so a planted symlink is not refused there "
+                         "(docs/MODEL_COMPARISON_RUNBOOK.md, Limits of these guards)")
+NO_RECOVERY_OFF_POSIX = ("POSIX only: Windows lacks the descriptor-relative opens, so another run's journal is "
+                         "'recovery unavailable' there (docs/MODEL_COMPARISON_RUNBOOK.md, manifest-v4: GPT and "
+                         "DeepSeek on OpenRouter)")
+
 
 # --------------------------------------------------------------------------- fixtures
 
@@ -1315,6 +1325,9 @@ class RunnerReview(Temp):
         self.assertEqual(list(tree.rglob("*.json")), [])
         self.assertEqual(len(fx.http["openai"].requests), 0)
 
+    @unittest.skipUnless(POSIX, "Windows will not rename a directory holding an open file, and the run holds its "
+                                "journal open, so the run directory cannot be swapped mid-run there; the guard is "
+                                "covered by test_a_raw_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write")
     def test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write(self):
         fx = self.openai_only()
         tree = self.git_tree()
@@ -1328,6 +1341,26 @@ class RunnerReview(Temp):
             return call
         with self.assertRaises(rn.RunRefused):
             fx.runner(transport_factory=swapping).run()
+        self.assertEqual(list(tree.rglob("*.json")), [])
+
+    def test_a_raw_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write(self):
+        """The resolved-directory guard at the raw write on every platform (the runbook keeps it on Windows): nothing
+        under raw/ is open during the first call, so it can be planted there as a symlink into a git work tree."""
+        fx = self.openai_only()
+        tree = self.git_tree()
+        raw_dir = fx.private / "mc-test-run" / "raw"
+        planted = []
+
+        def swapping(profile):
+            def call(prompt):
+                if not planted:
+                    os.symlink(tree, raw_dir, target_is_directory=True)
+                    planted.append(raw_dir)
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(rn.RunRefused):
+            fx.runner(transport_factory=swapping).run()
+        self.assertEqual(planted, [raw_dir])  # the symlink was planted, not swallowed as a transport error
         self.assertEqual(list(tree.rglob("*.json")), [])
 
     def test_a_work_tree_defined_only_by_git_environment_variables_refuses(self):
@@ -1412,6 +1445,7 @@ class RunnerReview(Temp):
             shutil.rmtree(fx.private / "redo")
         self.assertEqual(len(fx.http["openai"].requests), 11)
 
+    @unittest.skipUnless(POSIX, NO_LOCK_OFF_POSIX)
     def test_a_second_runner_on_the_same_run_id_refuses_while_the_first_runs(self):
         fx = self.openai_only()
         refusals = []
@@ -1446,16 +1480,19 @@ class RunnerReview(Temp):
         self.assertEqual([p for p in tree.rglob("*") if ".git" not in p.parts], [])
         return fx
 
+    @unittest.skipUnless(POSIX, NO_NOFOLLOW_OFF_POSIX)
     def test_a_planted_raw_file_symlink_refuses(self):
         def plant(fx, tree, run_dir):
             (run_dir / "raw").mkdir()
             os.symlink(tree / "leak.json", run_dir / "raw" / "mc-sym--gpt-test--canonical--r1.json")
         self.assert_planted_link_refused(plant)
 
+    @unittest.skipUnless(POSIX, NO_NOFOLLOW_OFF_POSIX)
     def test_a_planted_journal_symlink_refuses(self):
         self.assert_planted_link_refused(lambda fx, tree, run_dir: os.symlink(tree / "journal.jsonl",
                                                                               run_dir / "journal.jsonl"))
 
+    @unittest.skipUnless(POSIX, NO_NOFOLLOW_OFF_POSIX)
     def test_a_planted_ledger_symlink_refuses(self):
         def plant(fx, tree, run_dir):
             record = json.loads((fx.auth_dir / "openai.json").read_text())
@@ -5157,7 +5194,8 @@ class GuardRemoval(unittest.TestCase):
 
     def test_resolved_run_dir_guard(self):
         for name in ("test_a_symlinked_run_dir_into_a_git_tree_refuses",
-                     "test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write"):
+                     "test_a_run_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write",
+                     "test_a_raw_dir_swapped_for_a_symlink_mid_run_refuses_the_raw_write"):
             with self.subTest(name):
                 self.assert_needed(RunnerReview, name,
                                    mock.patch.object(rn.Runner, "_guard", lambda self, directory: directory))
