@@ -311,16 +311,36 @@ EXITING=""
 # it could not remove. A signal must not stop the removal half-way, so the
 # removal ignores HUP, INT and TERM. The hook itself records a signal that
 # arrives meanwhile, and the caller refuses the commit for it.
-# What is left is judged by what can show it. The directory, which holds the
-# worktree, by `rm -rf`'s exit status: rm exits 0 only when its path is gone. The
-# worktree's entry by its own path (below). `git worktree remove`'s status decides
-# neither. It exits 0 without deleting a worktree it cannot look up, taking it for
-# one already gone and dropping only its entry (break test of b4d4afe, H2); given
-# a path through a link (a TMPDIR under macOS's /var), it cannot resolve that path
+# What is left is judged by what can show it, and neither the status of `rm -rf`
+# nor that of `git worktree remove` does. macOS's rm -rf exits 0, saying nothing,
+# for a path below a directory it may not search (CI on 326a1da). git worktree
+# remove exits 0 without deleting a worktree it cannot look up, taking it for one
+# already gone and dropping only its entry (break test of b4d4afe, H2); given a
+# path through a link (a TMPDIR under macOS's /var), it cannot resolve that path
 # to the one it recorded, and fails with the entry kept (CI on 8637d81). It fails
 # when it cannot delete the worktree though it still drops the entry, as the
-# second call after rm then fails on an entry already gone (H3). `[ -e ]` alone
-# would not do: it is false for a path that exists where the hook may not look.
+# second call after rm then fails on an entry already gone (H3). So the directory,
+# which holds the worktree, and the worktree's entry are each taken as removed
+# only where gone() shows it, and the directory is named too where rm failed.
+# `[ -e ]` alone would not do: it is false for a path that exists where the hook
+# may not look.
+#
+# gone PATH: true only where PATH is shown not to be there: neither it nor a link
+# by its name is, and the nearest path above it that is there can be searched, so
+# that no look on the way to PATH was refused.
+gone() {
+  if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
+  UP="$1"
+  while :; do
+    case "$UP" in
+      */*) UP="${UP%/*}"; [ -n "$UP" ] || UP=/ ;;
+      *) UP=. ;;
+    esac
+    [ "$UP" = / ] || [ "$UP" = . ] || [ -e "$UP" ] || [ -L "$UP" ] || continue
+    [ -x "$UP" ]
+    return
+  done
+}
 cleanup() {
   CLEANING=1
   # bash starts a `( )` subshell with the signals the shell traps back at their
@@ -347,7 +367,7 @@ cleanup() {
   done
   CLEANUP_FAILED=""
   REMOVE_FIRST=""
-  if [ -n "$PARENT" ] && { [ "$REMOVE_EXIT" -ne 0 ] || [ -e "$PARENT" ]; }; then
+  if [ -n "$PARENT" ] && { [ "$REMOVE_EXIT" -ne 0 ] || ! gone "$PARENT"; }; then
     CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
     REMOVE_FIRST="remove the directory; then "
   fi
@@ -355,11 +375,10 @@ cleanup() {
   # in the checkout: it is named by its name, not its path (see the header). The cleanup
   # suggested reads git's dry run first: `git worktree prune` prunes every stale
   # entry, another worktree's moved away among them (GPT's review of 586bd52,
-  # R53-F3). It is named where it is still there, or where the directory that
-  # holds it cannot be searched, so that neither git nor the hook could look it up
-  # (break test of b4d4afe, H3).
-  HOLDER="${ADMIN%/*}"
-  if [ -n "$ADMIN" ] && { [ -e "$ADMIN" ] || { [ -e "$HOLDER" ] && ! [ -x "$HOLDER" ]; }; }; then
+  # R53-F3). It is named where it is not shown gone: where it is still there, or
+  # where the directory that holds it cannot be searched, so that neither git nor
+  # the hook could look it up (break test of b4d4afe, H3).
+  if [ -n "$ADMIN" ] && ! gone "$ADMIN"; then
     CLEANUP_FAILED="$CLEANUP_FAILED${CLEANUP_FAILED:+,} its entry worktrees/${ADMIN##*/}"
     CLEANUP_FAILED="$CLEANUP_FAILED in the repository's common git directory"
   fi

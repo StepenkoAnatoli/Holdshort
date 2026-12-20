@@ -39,7 +39,8 @@ index, and these tests pin it:
      path), a git directory named only from outside the checkout (refused before anything is
      made), a
      broken gate worktree, a worktree that cannot be removed and a temporary directory the
-     hook can no longer reach (non-root only: the removal is judged by its exit status), and
+     hook can no longer reach (non-root only), named also where rm exits 0 saying nothing of
+     it, as macOS's does, and
      an interrupt during the gate, which leaves nothing behind. The hook runs no
      tool but git, bash, python3, mktemp, cp and rm, and without any of the last three the
      commit is refused. While the hook
@@ -1855,7 +1856,8 @@ class FailClosed(HookCase):
     def test_a_temporary_directory_the_hook_cannot_reach_refuses(self):
         # The gate passes, then its temporary directory cannot be reached: the TMPDIR above it
         # lost its permissions. `[ -e ]` is false for a path in a directory the hook may not
-        # search, so only the removal's own exit status shows the directory is still there.
+        # search, so the hook takes the directory for gone only where the directory above it can
+        # be searched.
         self.skip_unless_permissions_bind()
         s = self.scratch()
         s.write("f.txt", "1\n2-x\n3\n")
@@ -1873,7 +1875,8 @@ class FailClosed(HookCase):
         # Break test of b4d4afe, H2: git cannot look the worktree up. Given the path it recorded,
         # it takes it for one already gone, drops its entry and exits 0; given a path through a
         # link, as macOS's TMPDIR is (CI on 8637d81), it cannot resolve it and exits 128, the
-        # entry kept. The hook's comment says both; the refusal rests on rm's status, not git's.
+        # entry kept. The hook's comment says both; the refusal rests on neither git's status
+        # nor rm's.
         through_a_link = os.path.realpath(s.tmpdir) != str(s.tmpdir)
         self.assertEqual(self.trace2_exits(trace, "worktree", "remove")[:1],
                          [128 if through_a_link else 0],
@@ -1890,6 +1893,61 @@ class FailClosed(HookCase):
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
+
+    def test_a_temporary_directory_rm_says_nothing_of_is_named_where_not_shown_gone(self):
+        """CI on 326a1da: macOS's rm -rf exited 0, saying nothing, for the hook's temporary
+        directory below a TMPDIR it may not search, and the refusal, which judged the directory
+        by rm's status and `[ -e ]`, did not name it. Through a link, as macOS's TMPDIR is, git
+        kept the worktree's entry, and the refusal named the entry alone; by the real path git
+        drops the entry, and nothing was left to name: the commit was made with the directory
+        left behind. An rm on PATH that hides its failure stands in for macOS's (the real rm's
+        output is discarded and its status recorded); by either path the directory, which
+        cannot be shown gone, is named and the commit refused."""
+        self.skip_unless_permissions_bind()
+        for through_a_link in (False, True):
+            with self.subTest(through_a_link=through_a_link):
+                s = self.scratch()
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head, staged = s.out("rev-parse", "HEAD"), s.out("ls-files", "-s")
+                real_rm = shutil.which("rm", path=s.env["PATH"])
+                statuses, bin_dir = s.root / "rm-statuses", s.root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "rm").write_text(
+                    "#!/bin/sh\n"
+                    'case "$*" in *holdshort-pre-commit*)\n'
+                    f'  {shlex.quote(real_rm)} "$@" 2>/dev/null\n'
+                    f'  echo "$?" >> {shlex.quote(str(statuses))}\n'
+                    "  exit 0 ;;\n"
+                    "esac\n"
+                    f'exec {shlex.quote(real_rm)} "$@"\n', encoding="utf-8", newline="")
+                (bin_dir / "rm").chmod(0o755)
+                s.env["PATH"] = str(bin_dir) + os.pathsep + s.env["PATH"]
+                # The TMPDIR the hook is given: by its real path, or through a link of the test's
+                # own, whatever path the suite's TMPDIR takes.
+                s.env["TMPDIR"] = os.path.realpath(s.tmpdir)
+                if through_a_link:
+                    link = s.root / "tmp-link"
+                    link.symlink_to(s.env["TMPDIR"], target_is_directory=True)
+                    s.env["TMPDIR"] = str(link)
+                s.set_gate("lock-tmpdir")
+                try:
+                    done = s.through_hook("commit", "-m", "x")
+                finally:
+                    s.tmpdir.chmod(0o700)
+                output = done.stdout + done.stderr
+                self.assertTrue(statuses.exists(), "precondition: the hook's rm is the stand-in")
+                left = os.listdir(s.tmpdir)
+                self.assertEqual(len(left), 1, "precondition: the temporary directory was left behind")
+                self.assertNotIn("rm: ", output, "precondition: rm said nothing of what it left")
+                self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+                self.assertIn("was not removed — commit refused", output)
+                self.assertIn(f"{left[0]} in $TMPDIR", output, "the message names what is left")
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertEqual(s.out("ls-files", "-s"), staged)
+                shutil.rmtree(s.tmpdir / left[0])
+                s.git("worktree", "prune")
+                self.assert_no_leftovers(s)
 
     def test_a_worktree_entry_left_behind_is_named_by_its_name(self):
         """Break test of a324284, H1 (a): the entry of a worktree the hook cannot remove is in the
@@ -2046,8 +2104,9 @@ class FailClosed(HookCase):
         was refused, naming a directory already removed, where git could not delete the worktree
         and rm could (a tree deeper than the path limit); and where the directory that holds the
         entries could not be searched, the refusal named the removed directory and not the entry
-        left. The directory is judged by rm's status now, and the entry by its own path, or named
-        where its directory cannot be searched."""
+        left. The directory and the entry are each named now where they cannot be shown gone
+        (the entry where its directory cannot be searched), the directory also where rm fails;
+        git's status decides neither."""
         for mode in ("deep-worktree", "lock-worktrees 500", "lock-worktrees 600"):
             with self.subTest(mode=mode):
                 if mode.startswith("lock-"):
