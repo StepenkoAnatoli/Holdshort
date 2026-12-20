@@ -6826,5 +6826,66 @@ class BT32_BreakTestOf0f1d29b(Base):
         self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))  # both gone: a new pair
 
 
+
+class BT33_BreakTestOf_db90366(Base):
+    """The break test of db90366 on #187: the held file's last recheck compares identity and size, and each condition
+    had no test of its own (a test swapped in a new empty file, which fails both)."""
+
+    def test_a_held_file_truncated_in_place_is_left_to_the_reservation(self):
+        # the size condition alone: same inode, now empty. An empty file beside a missing one is a new pair to _reserve
+        D = load("dispatch.py")
+        L = self.dir / "truncated" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        L.unlink()  # the auth ledger holds records, the ledger is missing
+        ino = os.lstat(A).st_ino
+        real_lstat, seen = os.lstat, []
+
+        def lstat(p, *a, **k):
+            r = real_lstat(p, *a, **k)
+            if str(p) == str(A):
+                seen.append(1)
+                if len(seen) == 2:  # right after the preflight's size read (the first lstat is inside lexists)
+                    os.truncate(A, 0)
+            return r
+        os.lstat = lstat
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.lstat = real_lstat
+        self.assertEqual((real_lstat(A).st_ino, real_lstat(A).st_size), (ino, 0), "the held file was not truncated")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+
+    def test_a_held_file_replaced_by_a_new_pair_after_the_partner_check_is_left_to_the_reservation(self):
+        # the identity condition alone: the held ledger is moved aside and another dispatcher makes a whole new pair
+        # after the partner's recheck. The ledger is then a different, non-empty file, and _reserve accepts the pair
+        D = load("dispatch.py")
+        L = self.dir / "replaced" / "ledger.txt"
+        L.parent.mkdir()
+        A = L.with_name(L.name + ".auth")
+        D._reserve(L, "a" * 64, "task-a", real=True)
+        A.unlink()  # the ledger holds records, the auth ledger is missing
+        real_lexists, seen = os.path.lexists, []
+
+        def lexists(p):
+            r = real_lexists(p)
+            if str(p) == str(A) and len(seen) < 2:
+                seen.append(1)
+                if len(seen) == 2:  # the partner's recheck has looked: now the pair is replaced
+                    L.rename(L.with_name(L.name + ".aside"))
+                    D._reserve(L, "c" * 64, "task-c", real=True)
+            return r
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertTrue(A.exists() and "task-c" in L.read_text(), "no new pair was made after the partner's recheck")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
