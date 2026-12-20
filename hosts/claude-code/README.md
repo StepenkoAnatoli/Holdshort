@@ -690,9 +690,13 @@ names too is refused as not telling which decision it is (GPT review of #193, ro
 later decision's ledger record names, though that decision's file was edited to another since (the same copy, read at
 the later decision's T3 before: GPT review of #193, round 56, the class of R56-F1). A hand-walked file that
 names no Brief, as the committed three do, stands only for a first decision recorded without one: route.mjs dispatches
-only under a decision that records its Brief, so that is never a decision route.mjs made. That such a file is its task's
-first decision's, and not a later one's, is a trust assumption, the hand walks' own record, not a proof: nothing in the
-file or the ledger ties the two. The tier on a reference is
+only under a decision that records its Brief, so every dispatch under that decision was written by hand. That such a
+file is its task's first decision's, and not a later one's, is a trust assumption, the hand walks' own record, not a
+proof, and route.mjs does not check it: where a later decision of the task records no Brief either, a Brief-less copy
+of the later decision's file, with the first decision's file gone, stands for the first decision, so the first
+decision's outcome is counted and cited at the copy's tier and refused at its own, though under an enforced policy the
+ledger records the first decision's tier, and the copy's `ledger-before` names the later decision's place in the
+ledger. route.mjs reads neither, for a filed decision either (fifteenth break test of #193: H3). The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and

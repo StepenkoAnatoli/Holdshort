@@ -13867,6 +13867,40 @@ test('fifteenth break test of #193 (H4): a hand-walked file naming a Brief where
   ]);
 });
 
+// H3 (fifteenth break test of #193): the stated limit of R56-F1's rule. A hand-walked file that names no Brief stands for a
+// first decision recorded without one, and which decision's file it is the hand walks' own record: route.mjs does not
+// check it. The README said nothing in the file or the ledger ties the two, but under an enforced policy the ledger
+// records the first decision's tier, and a copy of a later decision's file names that decision's place in the ledger in
+// its ledger-before; route.mjs reads neither, for a filed decision either. So where both decisions record no Brief, a
+// Brief-less copy of the later decision's file, with the first decision's file gone, stands for the first, and its outcome
+// counts and is cited at the copy's T3 and refused at its own T2. Pinned here as the limit the README and handRefusal state
+test('fifteenth break test of #193 (H3): a Brief-less hand-walked copy of a later decision\'s file stands for a first decision recorded without a Brief, at the copy\'s tier, as the stated limit says', () => {
+  const read = [];
+  const store = (label, opts) => {
+    const { ledger, hand } = briefCopyStore(read, label, opts);
+    read.push(`${label}: the ledger records decision 1 at ${ledger[0]['difficulty-tier']}, and the hand-walked file declares ${hand.decision['difficulty-tier']}, ledger-before last seq ${hand['ledger-before']['last-seq']}`);
+  };
+  // the limit: the later decision's copy, both decisions recording no Brief
+  store('the later decision\'s copy', { fa: null, fb: null, handOf: 4 });
+  // controls: the first decision's own copy, and every file there
+  store('the first decision\'s copy', { fa: null, fb: null, handOf: 1 });
+  store('the later decision\'s copy, every file there', { fa: null, fb: null, handOf: 4, gone: null });
+  assert.deepEqual(read, [
+    'the later decision\'s copy: rate counts fix@T3 accepted 2',
+    'the later decision\'s copy, outcome 3 cited at T2: exit 2 invalid policy: legacy was decided at T3, not T2',
+    'the later decision\'s copy, outcome 3 cited at T3: loads host-policy-5',
+    'the later decision\'s copy: the ledger records decision 1 at T2, and the hand-walked file declares T3, ledger-before last seq 3',
+    'the first decision\'s copy: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
+    'the first decision\'s copy, outcome 3 cited at T2: loads host-policy-5',
+    'the first decision\'s copy, outcome 3 cited at T3: exit 2 invalid policy: legacy was decided at T2, not T3',
+    'the first decision\'s copy: the ledger records decision 1 at T2, and the hand-walked file declares T2, ledger-before last seq 0',
+    'the later decision\'s copy, every file there: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
+    'the later decision\'s copy, every file there, outcome 3 cited at T2: loads host-policy-5',
+    'the later decision\'s copy, every file there, outcome 3 cited at T3: exit 2 invalid policy: legacy was decided at T2, not T3',
+    'the later decision\'s copy, every file there: the ledger records decision 1 at T2, and the hand-walked file declares T3, ledger-before last seq 3'
+  ]);
+});
+
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
 // tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
 const tiePolicy = (lead, haiku, tokens, overhead) => {

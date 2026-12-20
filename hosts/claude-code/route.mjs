@@ -2705,10 +2705,14 @@ const namesItsBrief = (f) => f.brief === (f.dec['brief-fingerprint'] ?? null);
 // later decision filed and hand-walked alike, and the first decision's file gone, the first decision's outcome took the
 // later decision's tier: it counted, and was cited, at T3 and was refused at its own T2 (GPT review of #193, round 56:
 // R56-F1). A hand-walked file that names no Brief stands only for a first decision recorded without one: route.mjs
-// dispatches only under a decision that records its Brief (a delegate or speculative one), so that is a decision
-// route.mjs did not make, as the committed hand walks' are. That such a file is that decision's, and not another's, is
-// the hand walks' own record, which route.mjs takes on trust: nothing in the file or the ledger can show it. With
-// `byTask` (learn's), worked out once per task and entry (R55-F2); `where` names the ledger
+// dispatches only under a decision that records its Brief (a delegate or speculative one), so every dispatch under that
+// decision was written by hand, as the committed hand walks' were. That such a file is that decision's, and not
+// another's, is the hand walks' own record, which route.mjs takes on trust and does not check: with a later decision of
+// the task recorded without a Brief too and the first decision's file gone, a Brief-less copy of the later decision's
+// file stands for the first, at the copy's tier, though under an enforced policy the ledger records the first
+// decision's tier, and the copy's ledger-before names the later decision's place in the ledger. route.mjs reads neither,
+// for a filed decision either (fifteenth break test of #193: H3). With `byTask` (learn's), worked out once per task and
+// entry (R55-F2); `where` names the ledger
 function handRefusal(records, task, entry, byTask = null, where = '') {
   const work = () => {
     const first = firstDecision(records, task, byTask);
