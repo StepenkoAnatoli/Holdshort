@@ -1616,8 +1616,9 @@ class FailClosed(HookCase):
         # refuses before it makes anything. Inside another repository, the checkout would lead
         # git to that one. The refusal says which, and names no path: it named the checkout and
         # the git directory raw, controls and all (break test of a324284, H1).
-        for case, why in (("GIT_DIR and core.worktree", "from the checkout git finds no repository"),
-                          ("--git-dir and --work-tree", "from the checkout git finds no repository"),
+        unknown = "from the checkout git cannot determine the repository"
+        for case, why in (("GIT_DIR and core.worktree", unknown),
+                          ("--git-dir and --work-tree", unknown),
                           ("inside another repository",
                            "from the checkout git finds another git directory")):
             with self.subTest(case=case):

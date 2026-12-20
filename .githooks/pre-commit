@@ -255,7 +255,9 @@ if git_path rev-parse --absolute-git-dir; then
   git_path rev-parse --path-format=absolute --git-common-dir && FOUND_COMMON_DIR="$GOT"
 fi
 if [ -z "$FOUND_GIT_DIR" ]; then
-  WHY="from the checkout git finds no repository"
+  # git's lookup failed: no repository there, or one git cannot read (its
+  # permissions, its config). git's own message, above the refusal, says which.
+  WHY="from the checkout git cannot determine the repository"
 elif [ "$FOUND_GIT_DIR" != "$OWN_GIT_DIR" ]; then
   WHY="from the checkout git finds another git directory"
 elif [ -z "$FOUND_COMMON_DIR" ]; then
