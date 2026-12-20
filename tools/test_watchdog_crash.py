@@ -2142,10 +2142,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
     included, reads as it is. It answered ENOENT for all of /proc before, so a pid sweep that asks first whether /proc
     shows its own view (as alive() and production do), or that looks for the lock's holder in /proc/<pid>/fd, fell back
     to the lock and passed both hidden rows (the break test of 5b74ae4, H1 and H2). os.access answers False, as the
-    call does. A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
+    call does. Each stand-in is in each os.supports_* set its real call is in, so a sweep that asks which forms a call
+    takes (os.stat in os.supports_dir_fd, as shutil's copystat asks) is answered as without it, and the preflight asks
+    that this holds (the break test of 15e763d, H1: they were in none, so such a sweep took another branch in the
+    hidden rows alone, and shutil.copy2(link, follow_symlinks=False) failed there).
+    A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
     listing by descriptor, as os.fwalk makes), are read as the file that descriptor names, its /proc/self/fd link read
     with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
-    as no name, so a sweep that opened /proc through a descriptor of / saw the owner). Each kind of read is shown
+    as no name, so a sweep that opened /proc through a descriptor of / saw the owner). A descriptor is taken as
+    CPython takes one, an object with __index__ included, and a dir_fd of AT_FDCWD (-100) as the working directory
+    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). Each kind of read
+    is shown
     answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
     review), or the sweeper exits non-zero and its row fails. It is Python-level, and covers only the calls named here
@@ -2156,17 +2163,26 @@ def hide_from_proc(mode: str, owner: int) -> None:
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
-    os.readlink, follow_symlinks=False or O_NOFOLLOW, unless the name ends in "/", which follows it for every call),
-    and it is hidden if any directory or link it passes through is. So a name into /proc through a link (/dev/fd/..,
+    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL, unless the name ends in "/", which follows it
+    for every call; a descriptor given as the path names its own file, and open() with an opener is asked where the
+    opener opens it), and it is hidden if any directory or link it passes through is.
+    So a name into /proc through a link (/dev/fd/..,
     /proc/self/root/proc, /dev/stdin) is hidden as /proc is, and so is one that passes through the owner's entry and
     leaves it (/proc/<pid>/.., /proc/self/root/proc/<pid>/cwd/.), while a link into /proc read as a link is not (the
     break tests of 5768d51, H4, and of 722941b, H1, H2 and H5: names were only normalised, then read only where they
     ended, with the last part followed for every call; Codex's eighty-seventh review: a last part before a trailing
-    slash, and a relative target holding "[", were not followed). A name longer than PATH_MAX once joined to its
-    directory's is read as written. The preflight reads through links it makes, which must be answered so: one to
-    /proc (followed, and passed through with ".."), one to the hidden entry (by os.lstat, os.readlink,
-    follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and "/.."), and a relative one
-    whose target, pipe:[1], is a link to /proc; and it reads the first two as links (os.lstat, os.readlink,
+    slash, and a relative target holding "[", were not followed; the break test of 15e763d, H4: a descriptor's own
+    link, follow_symlinks=0, O_CREAT | O_EXCL and an opener's O_NOFOLLOW were followed, and so refused).
+    A walk that reaches a name too long to ask about
+    (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
+    hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
+    short name through a link to a directory that deep reached the owner). The preflight reads through links it
+    makes, which must be answered so: one to /proc (followed, and passed through with ".."), one to the hidden entry
+    (by os.lstat, os.readlink, follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and
+    "/.."), a relative one whose target, pipe:[1], is a link to /proc, and one to a directory of 4094 bytes (its name
+    as os.fsencode gives it to the kernel, which counts bytes: Codex's eighty-ninth review, characters were counted,
+    so under a multibyte TMPDIR the fixture passed PATH_MAX and could not be made) that holds a link to /proc; and it
+    reads the first two as links (os.lstat, os.readlink,
     follow_symlinks=False, O_NOFOLLOW), which must not be refused. Outside the PID view it reads two pids
     relative to a descriptor of /proc (the owner not found, this process found), and in the "hidden" row one relative
     to a descriptor of /proc that the real os.open opened must be refused, so a stand-in that read such a path from
@@ -2179,6 +2195,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
     namespace row."""
     import builtins
     import io
+    import operator
     import pathlib
     refused = mode == "hidden"
     names = {str(owner), str(owner).encode()}
@@ -2189,23 +2206,47 @@ def hide_from_proc(mode: str, owner: int) -> None:
     real_lstat = os.lstat  # the real one too: whether a part of a name is a link
     real_open = os.open  # the real one too: the preflight's directories opened
     by_path = getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)  # a directory opened only to name it
+    at_cwd = -100  # Linux's AT_FDCWD: a dir_fd that names the working directory
     exe = os.path.realpath(sys.executable)  # each asked before any stand-in
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
-    to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
-                                           for name in ("proc", "entry", "pipe:[1]", "alias"))
+    to_proc, to_entry, bracketed, alias, to_deep = (os.path.join(links, name)
+                                                    for name in ("proc", "entry", "pipe:[1]", "alias", "deep"))
+    deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX
 
-    def unlinked():  # at the sweeper's exit, however it exits (os.unlink and os.rmdir are not stood in for)
-        for name in (to_proc, to_entry, bracketed, alias, links):
+    def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
+        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
+        try:  # the link in the deepest directory, by a descriptor of it: its name is past PATH_MAX
+            fd = real_open(deep[-1], by_path)
             try:
-                (os.rmdir if name == links else os.unlink)(name)
+                os.unlink("p", dir_fd=fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        for name in (to_proc, to_entry, bracketed, alias, to_deep, *reversed(deep)):
+            try:
+                (os.rmdir if name in deep else os.unlink)(name)
             except OSError:
                 pass
     atexit.register(unlinked)
-    for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
-                       (bracketed, "/proc"), (alias, "pipe:[1]")):
-        os.symlink(text, link)
+    try:  # a filesystem that refuses links is said (the break test of 15e763d, H5: it raised without a cause)
+        for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
+                           (bracketed, "/proc"), (alias, "pipe:[1]")):
+            os.symlink(text, link)
+        while len(os.fsencode(deep[-1])) < 4094:  # in bytes, as the kernel counts; parts of 1 to 200 ("d"s)
+            more = 4094 - len(os.fsencode(deep[-1]))
+            deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
+            os.mkdir(deep[-1])
+        os.symlink(deep[-1], to_deep)
+        fd = real_open(deep[-1], by_path)
+        try:
+            os.symlink("/proc", "p", dir_fd=fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise SystemExit(f"hide_from_proc({mode!r}): the preflight's links could not be made in {links}: {e!r}")
 
     def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
         try:
@@ -2218,7 +2259,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
         read with the real os.lstat and os.readlink and its target followed as a name, whatever it holds (a target
         that /proc's own links give what is no file, pipe:[...], names nothing in /proc), the last part only where
         FOLLOW or where NAME ends in "/", which follows it for every call; 40 links end the walk (Codex's
-        eighty-seventh review)."""
+        eighty-seventh review), and so does a part too long to ask about (ENAMETOOLONG), the walk then taken to reach
+        the hidden entry (the break test of 15e763d, H3)."""
         follow = follow or name.endswith("/")
         todo, here, passed, hops = [part for part in name.split("/") if part], "/", {"/"}, 0
         while todo:
@@ -2234,7 +2276,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
             try:
                 link = (bool(todo) or follow) and stat.S_ISLNK(real_lstat(there).st_mode)
                 target = readlink(there) if link else ""
-            except OSError:  # absent, or not readable: walked on as written
+            except OSError as e:  # absent, or not readable: walked on as written; past PATH_MAX: the hidden entry
+                if e.errno == errno.ENAMETOOLONG:
+                    return passed | {f"/proc/{owner}"}, there
                 link, target = False, ""
             if link and hops < 40:
                 hops += 1
@@ -2249,13 +2293,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
         ends at."""
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
+        if not isinstance(path, (str, bytes, os.PathLike)) and hasattr(type(path), "__index__"):
+            path = operator.index(path)  # a descriptor as CPython takes one: an int, or any object with __index__
+        if dir_fd is not None and hasattr(type(dir_fd), "__index__"):
+            dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
-            return (walked(name, True)[0] if name.startswith("/") else set()), name
+            return (walked(name, False)[0] if name.startswith("/") else set()), name  # its file itself, a link too
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
-        if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else the working
-            # directory (each asked only then); where that file cannot be read, no name
-            base = described(dir_fd) if isinstance(dir_fd, int) else os.getcwd()
+        if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
+            # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
+            base = described(dir_fd) if isinstance(dir_fd, int) and dir_fd != at_cwd else os.getcwd()
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
@@ -2293,10 +2341,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
         listing = real in (os.listdir, os.scandir)  # each asked here: once made, os.access and the rest are stand-ins
         access, scandir = real is os.access, real is os.scandir
         as_link, opening = real in (os.lstat, os.readlink), real is os.open  # the last part not followed; flags
+        exclusive = getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)  # which follow no last link (EEXIST)
+        file_open = real is io.open  # asked here too, before io.open is a stand-in
 
         def call(*args, **kwargs):
+            if file_open and (args[7:8] or [kwargs.get("opener")])[0] is not None:  # asked where the opener
+                return real(*args, **kwargs)  # opens it, with its own flags (os.open, stood in)
             flags = (args[1] if len(args) > 1 else kwargs.get("flags", 0)) if opening else 0
-            follow = not (as_link or kwargs.get("follow_symlinks") is False or flags & getattr(os, "O_NOFOLLOW", 0))
+            follow = not (as_link or not kwargs.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
+                          or exclusive and flags & exclusive == exclusive)
             reached, end = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
                                     listing, kwargs.get("dir_fd"), follow)
             name = min((n for n in reached if hidden(n)), default="")
@@ -2320,6 +2373,13 @@ def hide_from_proc(mode: str, owner: int) -> None:
         return call
 
     reads = [io.open, os.open, os.listdir, os.scandir, os.stat, os.lstat, os.access, os.readlink]  # io.open: open too
+    supports = [getattr(os, name) for name in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks",
+                                                "supports_effective_ids") if isinstance(getattr(os, name, None), set)]
+
+    def capable():  # which of os's calls stood in for each os.supports_* set holds (as os.py made them at import)
+        return [[getattr(os, name) in supported for name in ("open", "listdir", "scandir", "stat", "lstat", "access",
+                                                              "readlink")] for supported in supports]
+    capable_before = capable()
     stand_ins = [(real, standing_in(real)) for real in reads]
     if not refused:
         stand_ins += [(real, gone(real)) for real in (os.kill, getattr(os, "pidfd_open", None)) if real]
@@ -2329,6 +2389,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
             for real, stand_in in stand_ins:
                 if value is real:
                     setattr(where, attr, staticmethod(stand_in) if where is accessor else stand_in)
+    for supported in supports:  # each stand-in in the sets its real call is in (the break test of 15e763d, H1)
+        supported.update([stand_in for real, stand_in in stand_ins if real in supported])
+    if capable() != capable_before:
+        raise SystemExit(f"hide_from_proc({mode!r}): os.supports_* no longer hold the calls they held")
     # shown in effect before the sweep: each kind of read of the hidden entry answered so, and outside the PID view the
     # owner left out of /proc's listing while the sweeper's own /proc reads as it is
     target = "/proc/self" if refused else f"/proc/{owner}"
@@ -2350,12 +2414,22 @@ def hide_from_proc(mode: str, owner: int) -> None:
     def relative(read):  # READ given a descriptor of /
         read(root)
 
+    class Index:  # a descriptor as an object with __index__, which CPython's calls take as one (H2)
+        def __init__(self, fd):
+            self.fd = fd
+
+        def __index__(self):
+            return self.fd
+
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
                 lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
                 lambda: os.stat(target), lambda: os.lstat(target), lambda: os.readlink(f"{target}/exe"),
                 lambda: os.listdir(f"{target}/fd"), lambda: os.scandir(f"{target}/fd"),
                 lambda: relative(lambda root: os.close(os.open(f"{target[1:]}/stat", os.O_RDONLY, dir_fd=root))),
-                lambda: relative(lambda root: os.stat(target[1:], dir_fd=root))]
+                lambda: relative(lambda root: os.stat(target[1:], dir_fd=root)),
+                # by an __index__ dir_fd, and relative to AT_FDCWD (the break test of 15e763d, H2)
+                lambda: relative(lambda root: os.stat(target[1:], dir_fd=Index(root))),
+                lambda: os.stat(os.path.relpath(target), dir_fd=at_cwd)]
     if refused:
         reads_of += [lambda: os.listdir("/proc"), lambda: os.scandir("/proc"),
                      lambda: os.close(os.open("/proc", directory)),
@@ -2371,7 +2445,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  lambda: os.close(os.open(f"{to_entry}/", by_path | os.O_NOFOLLOW)),
                  lambda: os.lstat(f"{to_entry}//"), lambda: os.lstat(f"{to_entry}/."),
                  lambda: os.lstat(f"{to_entry}/.."),
-                 lambda: os.stat(f"{alias}/{entry}")]  # through a relative link whose target holds "[" (its second)
+                 lambda: os.stat(f"{alias}/{entry}"),  # through a relative link whose target holds "[" (its second)
+                 lambda: os.stat(f"{to_deep}/p/{entry}")]  # a walk past PATH_MAX (the break test of 15e763d, H3)
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
@@ -2388,20 +2463,36 @@ def hide_from_proc(mode: str, owner: int) -> None:
     try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
         # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
+        def no_follow(name, flags):  # an opener that adds O_NOFOLLOW (the break test of 15e763d, H4)
+            return os.open(name, flags | os.O_NOFOLLOW)
         for link in (to_proc, to_entry):
             os.lstat(link)
             os.readlink(link)
             os.stat(link, follow_symlinks=False)
-            os.close(os.open(link, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW))
+            os.stat(link, follow_symlinks=0)  # any false value (the break test of 15e763d, H4)
+            fd = os.open(link, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW)
+            try:
+                os.stat(fd)  # the descriptor's own file: the link
+            finally:
+                os.close(fd)
+            for made in (lambda at: os.close(os.open(at, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
+                         lambda at: open(at, opener=no_follow).close()):
+                try:  # the link not followed: the kernel's EEXIST and ELOOP, not the stand-in's answer
+                    made(link)
+                except OSError as e:
+                    if e.errno not in (errno.EEXIST, errno.ELOOP):
+                        raise
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): a read outside /proc was refused: {e!r}")
     if refused:  # relative to a descriptor of /proc the real os.open opened: refused (the break test of 722941b, H3)
-        try:
-            os.stat("self", dir_fd=proc_dir)
-        except PermissionError:
-            pass
-        else:
-            raise SystemExit(f"hide_from_proc({mode!r}): a read relative to a descriptor of /proc was not refused")
+        for read in (lambda: os.stat("self", dir_fd=proc_dir), lambda: os.stat("self", dir_fd=Index(proc_dir)),
+                     lambda: os.stat(Index(proc_dir))):  # also by an __index__ object (the break test of 15e763d, H2)
+            try:
+                read()
+            except PermissionError:
+                continue
+            raise SystemExit(f"hide_from_proc({mode!r}): a read by or relative to a descriptor of /proc was not "
+                             "refused")
     if os.access(target, os.F_OK):
         raise SystemExit(f"hide_from_proc({mode!r}): os.access found {target}")
     if not refused:
@@ -2441,6 +2532,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
             os.close(proc)
         listings = {"listdir": os.listdir("/proc"), "scandir": scanned("/proc"),
                     "listdir by descriptor": by_descriptor(os.listdir), "scandir by descriptor": by_descriptor(scanned),
+                    "listdir by an __index__ descriptor": by_descriptor(lambda fd: os.listdir(Index(fd))),
                     "listdir through /proc/self/root": os.listdir("/proc/self/root/proc")}
         for how, listed in listings.items():
             if str(owner) in listed or str(os.getpid()) not in listed:
@@ -9637,7 +9729,10 @@ class GroupIdReuse(unittest.TestCase):
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
                 done = run_bounded([*prefix, sys.executable, "-c", sweeper, *args, how, str(owner.pid)],
-                                   capture_output=True, text=True, timeout=60, check=False)
+                                   capture_output=True, text=True, timeout=60, check=False,
+                                   env={**os.environ, "TMPDIR": str(self.dir)})  # the stand-in's links in this
+                # test's own directory, which its teardown removes, however the sweeper ends (the break test of
+                # 15e763d, H5: one killed at its bound left them in the system's TMPDIR)
                 self.assertEqual(done.returncode, 0, (how, done.stderr))
                 removed, failed = json.loads(done.stdout.strip().splitlines()[-1])
                 return removed, failed
