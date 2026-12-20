@@ -2829,7 +2829,9 @@ function categoryMap(traceDir) {
     const was = first.get(key);
     // and in the Brief it records, which a reference checks against its ledger decision (R48-2)
     const brief = j['brief-fingerprint'] ?? null;
-    // a Brief's fingerprint or none, as the ledger reader requires of a ledger record's: the file's value was kept as it
+    // a Brief's fingerprint (64 lowercase hex digits) or none, as the ledger reader requires of a ledger record's, though
+    // a file without the key has none here, where a ledger record without it is not read (seventeenth break test of
+    // #193: H4): the file's value was kept as it
     // stood and compared by identity, so two files at one ledger seq, byte for byte the same, whose brief-fingerprint was
     // a list or an object were refused as different decisions ("another Brief"), and a hand-walked file whose
     // brief-fingerprint was "", false or 0 was said to name a Brief (sixteenth break test of #193: H1)
