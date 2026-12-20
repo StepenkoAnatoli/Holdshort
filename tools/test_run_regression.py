@@ -124,6 +124,11 @@ INJECTED = {
     "GIT_CONFIG_VALUE_0": "setup-gate-proof@example.invalid",
 }
 
+# The errors with which os.lchown() refuses root a change of owner: EINVAL where the uid is not mapped (seen under
+# `unshare -r`), and EPERM, EACCES, EOPNOTSUPP and ENOTSUP (GPT review of 6d82ef5, R50-F2; not seen here).
+OWNER_REFUSED = {getattr(errno, name) for name in ("EINVAL", "EPERM", "EACCES", "EOPNOTSUPP", "ENOTSUP")
+                 if hasattr(errno, name)}
+
 
 class CheckEnv(unittest.TestCase):
     def test_command_line_config_is_dropped_and_the_rest_kept(self):
@@ -1454,7 +1459,9 @@ class LocalState(unittest.TestCase):
         a checkout another user owns. Control: a UTF-8 path, read as before where Python's file system encoding is
         UTF-8. Break test of 0e2efff, H5: root that cannot give the checkout to another user skips that part, as a
         user other than root does: in a user namespace that maps uid 0 alone (`unshare -r`, a rootless container)
-        os.lchown() raised EINVAL, the test failed, and with it the gate on every commit there."""
+        os.lchown() raised EINVAL, the test failed, and with it the gate on every commit there. GPT review of 6d82ef5,
+        R50-F2: only where os.lchown() refuses to change an owner (OWNER_REFUSED); any other error of it, and a
+        listing of the checkout that fails, fail the test."""
         def named(path: bytes) -> str:
             return path.decode("utf-8", "replace") if gate.GIT_NAMES_ARE_UTF8 else os.fsdecode(path)
 
@@ -1488,12 +1495,18 @@ class LocalState(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             theirs = os.fsencode(str(Path(td).resolve())) + b"/lat\xe9"
             _git("init", "-q", os.fsdecode(theirs), cwd=Path(td))
+
+            def unlisted(e: OSError) -> None:
+                raise e
+
+            entries = [entry for top, dirs, files in os.walk(theirs, onerror=unlisted)
+                       for entry in [top] + [os.path.join(top, n) for n in dirs + files]]
             try:
-                for top, dirs, files in os.walk(theirs):
-                    for entry in [top] + [os.path.join(top, n) for n in dirs + files]:
-                        os.lchown(entry, 54321, 54321)
+                for entry in entries:
+                    os.lchown(entry, 54321, 54321)
             except OSError as e:
-                # root in a user namespace that maps uid 0 alone gets EINVAL, root on NFS with root_squash EPERM
+                if e.errno not in OWNER_REFUSED:
+                    raise
                 self.skipTest(f"root here cannot give a checkout to another user ({e.strerror})")
             why = []
             if gate._git_path(Path(os.fsdecode(theirs)), "--show-toplevel", why=why) is not None:
@@ -1501,6 +1514,41 @@ class LocalState(unittest.TestCase):
             self.assertIn("dubious ownership", why[0])
             self.assertIn(f"'{os.fsdecode(theirs)}'", why[0])
             self.assertNotIn("\ufffd", why[0])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
+                         "the part it runs gives a checkout to another user, on Linux as root")
+    def test_only_root_s_refusal_to_give_a_checkout_away_skips_the_real_git_part(self):
+        """GPT review of 6d82ef5, R50-F2: the real-git part of test_a_path_in_git_s_words_is_the_path_python_names
+        skipped on any OSError of os.lchown(), so an I/O error or an entry gone passed as root's refusal, and a listing
+        of the checkout that failed (os.walk() ignores its errors) gave nothing away, and git's not refusing then
+        skipped the part too. That test runs here with os.lchown() failing: EINVAL and EPERM skip the part, EIO and
+        ENOENT are the test's errors; and with the listing of the checkout failing with EIO, an error too."""
+        real_scandir = os.scandir
+
+        def unlistable(path="."):
+            if isinstance(path, bytes) and path.endswith(b"/lat\xe9"):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+            return real_scandir(path)
+
+        cases = [(f"os.lchown() {errno.errorcode[code]}", code, code in (errno.EINVAL, errno.EPERM),
+                  mock.patch.object(os, "lchown", side_effect=OSError(code, os.strerror(code))))
+                 for code in (errno.EINVAL, errno.EPERM, errno.EIO, errno.ENOENT)]
+        cases.append(("the checkout's listing EIO", errno.EIO, False,
+                      mock.patch.object(os, "scandir", side_effect=unlistable)))
+        for case, code, skipped, patch in cases:
+            with self.subTest(case=case):
+                result = unittest.TestResult()
+                with patch:
+                    LocalState("test_a_path_in_git_s_words_is_the_path_python_names").run(result)
+                self.assertEqual(result.failures, [])
+                if skipped:
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual([why for _, why in result.skipped],
+                                     [f"root here cannot give a checkout to another user ({os.strerror(code)})"])
+                else:
+                    self.assertEqual(result.skipped, [])
+                    self.assertEqual(len(result.errors), 1, result.errors)
+                    self.assertIn(f"[Errno {code}] {os.strerror(code)}", result.errors[0][1])
 
     def test_git_s_words_are_asked_untranslated_whatever_the_caller_s_locale(self):
         """Break test of 4ef0c36, H4: _git_path() ran git in the caller's locale, and git translates its `fatal: `
