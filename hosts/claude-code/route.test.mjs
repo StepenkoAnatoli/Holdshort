@@ -13582,6 +13582,50 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
   ]);
 });
 
+// the class of R56-F1: a decision file stands for its ledger decision only when it names the Brief that decision records.
+// The reference check refused a file at the decision's ledger seq naming another Brief (R48-2), and learn counted the
+// outcome at that file's tier all the same, with every citation of it refused: an outcome counted at a tier no reference
+// to it can name, as R55-F1 and R56-F1 were for a hand-walked file
+test('GPT review of #193, round 56 (the class of R56-F1): learn counts an outcome by its decision\'s file only when the file names the Brief its ledger decision records, as the reference check reads it', () => {
+  const read = [];
+  const arrange = (label, { legacy = false, brief = null }) => {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+    const first = decide(reqFor(loadPolicy(HP5_OFF_PATH), 'fix', { taskId: 'filed', difficultyTier: 'T2', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+    dispatch('filed', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+    recordOutcome(outcome({ 'task-id': 'filed', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+    const ledger = join(trace, 'ledger.jsonl');
+    // a dispatch written before decision-seq stands for the task's decision before it, read from that decision's file too
+    if (legacy) writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').map((l) => {
+      if (!l) return l;
+      const { 'decision-seq': _ds, ...r } = JSON.parse(l);
+      return JSON.stringify(r);
+    }).join('\n'));
+    const file = join(trace, 'decisions', 'filed-1.json');
+    if (brief) writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), 'brief-fingerprint': brief }));
+    read.push(`${label}: rate counts ${Object.entries(rate(opts).stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+    const line = 'outcome: filed fix@T2 accepted 2026-10-18 (trace/outcomes/filed-3.json)';
+    try { read.push(`${label}, outcome 3 cited at T2: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}, outcome 3 cited at T2: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
+  };
+  const F = 'f'.repeat(64);
+  arrange('as recorded', {});
+  arrange('the decision file naming another Brief', { brief: F });
+  arrange('a dispatch without decision-seq', { legacy: true });
+  arrange('a dispatch without decision-seq, the decision file naming another Brief', { legacy: true, brief: F });
+  const another = 'exit 2 invalid policy: decision file of filed seq 1 in <store>/trace/decisions names another Brief than ledger decision seq 1';
+  assert.deepEqual(read, [
+    'as recorded: rate counts fix@T2 accepted 1',
+    'as recorded, outcome 3 cited at T2: loads host-policy-5',
+    'the decision file naming another Brief: rate counts unknown accepted 1',
+    `the decision file naming another Brief, outcome 3 cited at T2: ${another}`,
+    'a dispatch without decision-seq: rate counts fix@T2 accepted 1',
+    'a dispatch without decision-seq, outcome 3 cited at T2: loads host-policy-5',
+    'a dispatch without decision-seq, the decision file naming another Brief: rate counts unknown accepted 1',
+    `a dispatch without decision-seq, the decision file naming another Brief, outcome 3 cited at T2: ${another}`
+  ]);
+});
+
 // H7: learn found the decision behind each outcome by reading the whole ledger (decisionFileOf's decisionOf, and its count
 // of the task's unfiled decisions), so computeDecision, decide, the recheck at dispatch and rate grew with the square of
 // the ledger: 24000 records took 1.2 to 2 s in computeDecision, 25 ms before the thirteenth break test's F7. Each task's

@@ -440,8 +440,11 @@ pair no decision had, and a reference to it loaded as a review and was refused a
 that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written
 before `decision-seq`, the task's hand-walked file when that decision is the task's first decision and its one decision
 with no file at its ledger seq (fourteenth break test of #193: H1; GPT review of #193, round 55: R55-F1), and the file
-names that decision's Brief and no other decision file's (GPT review of #193, round 56: R56-F1). An outcome no such file
-tells (its decision's file gone, a later decision's even where the task has a hand-walked file, a hand-walked decision
+names that decision's Brief and no other decision file's (GPT review of #193, round 56: R56-F1); a file at the
+decision's ledger seq tells it only when it names the Brief that decision records, as the reference check requires
+(R48-2; GPT review of #193, round 56, the class of R56-F1: learn read such a file at its tier, so the outcome counted at a
+tier no citation of it could name). An outcome no such file
+tells (its decision's file gone, or naming another Brief, a later decision's even where the task has a hand-walked file, a hand-walked decision
 beside another with no file, a hand-walked file naming another decision's Brief, an outcome with no dispatch) counts under
 `unknown`, as one whose task has no decision file does, and enters no proposal (thirteenth break test of #193: F9;
 before, the task's latest decision file stood in, so such an outcome counted at a later decision's tier while its
@@ -2415,7 +2418,8 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
 3. **The learning loop reads the tier of the dispatch's own decision.** D7 says per task; Item 3 has the lead raise a
    tier and decide the same task again after a `verification-failed` outcome, and a per-task tier would then count the
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
-   `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7); for a dispatch
+   `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7), when the file
+   names the Brief the decision records (the class of R56-F1); for a dispatch
    recorded without one, the task's decision before it, and the task's one hand-walked file only when that decision
    is the task's first decision and its one decision with no file at its ledger seq, and the file names its Brief and
    no other decision file's (the hand-walked records; R49-3; fourteenth break test of #193: H1; R55-F1; R56-F1); an

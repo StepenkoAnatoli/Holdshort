@@ -702,7 +702,7 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
     if (firstSeq !== dec.seq) return `${made}; the task's hand-walked file stands only for its first decision, seq ${firstSeq}, and decision seq ${dec.seq} is a later one`;
     return `${made}; ${handRefusal(store.records, ref.task, m, null, ` in ${ledgerPath(dir)}`)}`;
   }
-  if (decFile.filed && decFile.brief !== (dec['brief-fingerprint'] ?? null)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
+  if (decFile.filed && !namesItsBrief(decFile)) return `decision file of ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')} names another Brief than ledger decision seq ${dec.seq}`;
   // the category of that decision, as its tier: the task's latest category was checked, so a fix's outcome was cited as a
   // review once the task was decided again as one, and refused as the fix it was (thirteenth break test of #193: F7)
   if (decFile.category !== ref.category) return `${ref.task} was decided as ${decFile.category}, not ${ref.category}, at decision seq ${dec.seq}, which its dispatch seq ${disp.seq} was made under`;
@@ -2693,6 +2693,10 @@ function decisionFileOf(records, entry, disp, byTask = null) {
   if (handRefusal(records, disp['task-id'], entry, byTask) !== null) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: entry.hand.brief ?? null };
 }
+// whether the decision file decisionFileOf found names the Brief its ledger decision records: the reference check refuses
+// one that does not (R48-2), and learn counts its outcome as unknown (the class of R56-F1). A hand-walked file that stands
+// for its decision always does (handRefusal)
+const namesItsBrief = (f) => f.brief === (f.dec['brief-fingerprint'] ?? null);
 // why a task's hand-walked file does not stand for the task's first decision, null when it does. A hand-walked file names
 // no ledger seq, so the Brief it names is what ties it to a decision, as a filed one's is checked against its ledger
 // decision's (R48-2). The first decision must have no file at its ledger seq and be the task's one decision without one
@@ -2908,7 +2912,11 @@ function learn(policy, records, catMap, reference = () => null) {
     // tier it declares, null for none (a typed reference to this outcome carries it, or none: E1, E7). A map entry that is
     // a bare category (a caller's own map) is that category at T1. With no file that tells it, the outcome is unknown, as
     // one without a decision file is: it falls back to no other decision's (F9)
-    const file = typeof m === 'string' ? { category: m, tier: 'T1', declared: null } : d ? decisionFileOf(records, m, d, byTask) : null;
+    // and only a file that names the Brief its ledger decision records, as the reference check reads it (R48-2): a file at
+    // the decision's ledger seq naming another Brief was read at its tier, so the outcome counted at a tier at which every
+    // citation of it was refused (GPT review of #193, round 56, the class of R56-F1)
+    const found = typeof m === 'string' ? { category: m, tier: 'T1', declared: null } : d ? decisionFileOf(records, m, d, byTask) : null;
+    const file = found?.dec && !namesItsBrief(found) ? null : found;
     const cat = file?.category ?? 'unknown';
     const tier = file?.tier ?? 'T1';
     const declared = file?.declared ?? null;
