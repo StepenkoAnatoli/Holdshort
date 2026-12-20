@@ -1726,7 +1726,7 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("ls-files", "-s"), staged)
         left = os.listdir(s.tmpdir)
         self.assertEqual(len(left), 1, "the temporary directory was really left behind")
-        self.assertIn(str(s.tmpdir / left[0]), output, "the message names what is left")
+        self.assertIn(f"{left[0]} in $TMPDIR", output, "the message names what is left")
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
@@ -1756,6 +1756,42 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         for left in os.listdir(s.tmpdir):
             shutil.rmtree(s.tmpdir / left)
+        s.git("worktree", "prune")
+        self.assert_no_leftovers(s)
+
+    def test_a_relative_tmpdir_puts_no_path_of_the_checkout_in_the_cleanup_refusals(self):
+        """GPT's review of 586bd52, R53-F1: a relative TMPDIR is taken from the working tree's root,
+        where the hook runs, and the hook made its temporary directory's path absolute by putting
+        the root before it. So the refusals for a worktree it could not remove named that
+        directory by a path that began with the checkout's, and a checkout whose name holds
+        E2 80 AE (U+202E, a bidi override) reached the terminal raw, though TMPDIR holds no
+        control. They name the directory by its name in $TMPDIR now, as its entry is named. The
+        lines checked are the hook's own: `rm`'s own complaint about the directory it could not
+        remove names its path, as the utility writes it (a known limit of the hook's output)."""
+        self.skip_unless_permissions_bind()
+        s = self.scratch(name=os.fsdecode(b"a\xe2\x80\xaeb"))
+        s.env["TMPDIR"] = os.path.join("..", "tmp")  # the scratch's tmp, seen from the checkout
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate("lock-entry")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            for locked in s.tmpdir.glob("*/*/locked"):
+                locked.chmod(0o700)
+        output = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+        self.assertIn("was not removed — commit refused", output)
+        left = os.listdir(s.tmpdir)
+        self.assertEqual(len(left), 1, "precondition: the hook's directory was made in ../tmp and left")
+        own = "\n".join(line for line in output.splitlines() if line.startswith("pre-commit:"))
+        self.assertIn("was not removed — commit refused", own)
+        self.assertNotIn("\u202e", own, "the refusals name no path in the checkout")
+        self.assertNotIn(str(s.root), own, "the refusals name no path in the checkout")
+        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} in $TMPDIR,", own)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
 

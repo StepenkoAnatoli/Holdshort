@@ -150,9 +150,11 @@
 # directory: a path can hold what a terminal takes for a control (a bidi
 # override such as U+202E, CSI as C2 9B), and the escaping the gate gives such a
 # name is Python's (tools/run_regression.py, _shown()). Each refusal says which
-# condition failed instead; a temporary worktree left behind is named under
-# $TMPDIR, and its entry in the git directory by its name (break test of
-# a324284, H1).
+# condition failed instead; a temporary worktree left behind is named by its
+# directory's name in $TMPDIR, and its entry in the git directory by its name
+# (break test of a324284, H1). Not by the directory's path: a relative TMPDIR is
+# taken from the working tree's root, so that path begins with the checkout's
+# (GPT's review of 586bd52, R53-F1).
 set -u
 
 refuse() {
@@ -301,7 +303,7 @@ cleanup() {
   ) || REMOVE_EXIT=$?
   CLEANUP_FAILED=""
   if [ "$REMOVE_EXIT" -ne 0 ] || { [ -n "$PARENT" ] && [ -e "$PARENT" ]; }; then
-    CLEANUP_FAILED=" $PARENT"
+    CLEANUP_FAILED=" ${PARENT##*/} in $TMPWHERE"
   fi
   # The worktree's entry is in the repository's git directory, which can be in the
   # checkout: it is named by its name, not its path (see the header).
@@ -311,7 +313,7 @@ cleanup() {
   fi
   if [ -n "$CLEANUP_FAILED" ]; then
     echo "pre-commit: could not remove the gate's temporary worktree:$CLEANUP_FAILED" \
-         "(remove it with: git worktree remove --force $WT; rm -rf $PARENT; git worktree prune)" >&2
+         "(remove what is left, then run: git worktree prune)" >&2
   fi
   PARENT=""; WT=""; ADMIN=""
   trap 'exit 129' HUP
@@ -325,6 +327,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 TMPBASE="${TMPDIR:-/tmp}"
+# Where the hook's temporary directory is, as its refusals say it: by the
+# variable's name, not by its value (see the header).
+TMPWHERE='$TMPDIR'
+[ -n "${TMPDIR:-}" ] || TMPWHERE="/tmp"
 PARENT="$(mktemp -d "${TMPBASE%/}/holdshort-pre-commit.XXXXXX")" \
   || refuse "cannot make a temporary directory for the gate"
 case "$PARENT" in
@@ -407,9 +413,8 @@ echo "pre-commit: running the regression gate on the content being committed" \
 GATE_EXIT=0
 (cd "$WT" && HOME="$WT" "$PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
 
-WT_SHOWN="$WT"
 if ! cleanup; then
-  echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree $WT_SHOWN" \
+  echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
        "was not removed — commit refused" >&2
   exit 1
 fi
