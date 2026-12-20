@@ -158,8 +158,12 @@
 # (GPT's review of 586bd52, R53-F1).
 #
 # That holds for the hook's own lines, as the gate's escaping holds for the
-# gate's own, and for no other program's: what the commands the hook runs write
-# reaches the terminal as they write it. git's messages, from the hook's git
+# gate's own, and for no other program's: the diagnostics of the commands the
+# hook runs that reach the terminal are passed through without escaping. Not all
+# reach it: the hook discards bash's complaint about the `cd` to the working
+# tree's root, the messages of the cleanup's `git worktree remove`, and the files
+# `git update-index --refresh` lists on its output (break test of b4d4afe, H5;
+# GPT's review of b4d4afe, R54-F2). git's messages, from the hook's other git
 # commands (git_path's among them), can name the checkout or the temporary
 # directory with its controls raw under any locale; so can those of mktemp, cp,
 # rm and bash's cd, where they do not quote a name themselves (GNU's rm and
