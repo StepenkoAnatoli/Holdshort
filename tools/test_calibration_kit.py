@@ -144,7 +144,35 @@ def is_dir_link(path: Path) -> bool:
     return st_.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
+def _attr_source_works() -> bool:
+    """True when this git takes `--attr-source=<tree>` (git 2.40+), which grade.sh needs for its view of a checkout
+    (tools/calibration/README.md: grade.sh needs git 2.40+ and refuses to grade without it)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        def git(*args: str) -> int:
+            return subprocess.run(["git", "-C", tmp, *args], env=env, capture_output=True).returncode
+        if git("init", "-q") != 0:
+            return False
+        git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "commit", "-q", "--allow-empty", "-m", "probe")
+        return git("--attr-source=HEAD", "read-tree", "HEAD") == 0
+
+
+# A grade needs git 2.40+. On older git (CI's gate-older-toolchain job runs Git 2.34) a test that grades is skipped, and
+# Scripts.test_on_git_before_2_40_grade_refuses_with_exit_2 checks the refusal instead.
+HAS_ATTR_SOURCE = _attr_source_works()
+NO_ATTR_SOURCE = "grade.sh needs git 2.40 or later (--attr-source); this git refuses to grade"
+needs_attr_source = unittest.skipUnless(HAS_ATTR_SOURCE, NO_ATTR_SOURCE)
+
+
+def require_attr_source() -> None:
+    """Skip the calling test where this git cannot grade (older than 2.40)."""
+    if not HAS_ATTR_SOURCE:
+        raise unittest.SkipTest(NO_ATTR_SOURCE)
+
+
 def grade(manifest: Path, task: str, cand: Path, env: dict, links: Path | None = None) -> tuple[int, dict, str]:
+    require_attr_source()
     seal = ["--links", str(links)] if links else []
     p = subprocess.run(["bash", str(KIT / "grade.sh"), *seal, str(manifest), task, str(cand)], env=env, capture_output=True, text=True, timeout=600)
     try:
@@ -768,6 +796,23 @@ class Scripts(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_on_git_before_2_40_grade_refuses_with_exit_2(self):
+        # the only test that runs where grade.sh cannot grade: it refuses (exit 2) and names what it needs, never grades.
+        # HOLDSHORT_REQUIRE_OLD_GIT=1 (CI's gate-older-toolchain job, Git 2.34) makes it fail there rather than skip
+        if HAS_ATTR_SOURCE:
+            if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
+                self.fail("HOLDSHORT_REQUIRE_OLD_GIT=1, but this git takes --attr-source, so the refusal is not tested")
+            self.skipTest("this git can grade; the refusal on git before 2.40 is not reached")
+        pack, c = make_pack(self.root, self.env)
+        target = self.root / "cand"
+        made = checkout(c["repo"], c["base"], target, self.env)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        p = subprocess.run(["bash", str(KIT / "grade.sh"), str(pack / "manifest.json"), "fix", str(target)], env=self.env,
+                           capture_output=True, text=True, timeout=600)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "", p.stderr)
+        self.assertIn("grade.sh: refused: no view of the checkout (it needs git 2.40+, for --attr-source)", p.stderr)
 
     def test_both_scripts_pass_bash_n(self):
         for name in ("grade.sh", "historyless-checkout.sh"):
@@ -2385,6 +2430,7 @@ class Scripts(unittest.TestCase):
             self.assertEqual((d["testFiles"], d["redAtHead"], d["greenWithFix"]), (["tests/test_pin.py"], True, True), f"{form}: {out}")
             self.assertEqual((d["srcTouched"], d["srcClean"], d["PASS"]), (["src/helper.py"], False, False), f"{form}: {out}")
 
+    @needs_attr_source  # and git 2.34 does not read the cut parent from the forged graph, so its precondition fails there
     def test_grade_reads_no_commit_graph_the_candidate_writes(self):
         # a commit-graph in the candidate's objects/info is read through the history's alternate: one that cut HEAD's
         # parent made HEAD read as the history's root, so the commits on top of the base and a file they add read as
@@ -2402,6 +2448,7 @@ class Scripts(unittest.TestCase):
         self.assertEqual((d["scopeOk"], d["outOfScope"], d["PASS"]), (False, ["evil.sh"], False), out)
         self.assertEqual((d.get("baseRoot"), d["commits"]), (True, 1), out)
 
+    @needs_attr_source  # and git 2.34 checks the forged loose object's id, so the forgery's precondition fails there
     def test_grade_reads_no_object_the_candidate_files_under_another_id(self):
         # review loop RL8-K1: git reads an object by the id a store files it under and diff-tree never checks the id,
         # and the history read the candidate's objects ahead of the pack repository's: a tree filed under the base
@@ -3053,6 +3100,7 @@ class Scripts(unittest.TestCase):
 
     def grade_within(self, manifest, task, cand, seconds=120):
         """grade(), failing the test when the grade has not ended within seconds."""
+        require_attr_source()
         try:
             p = subprocess.run(["bash", str(KIT / "grade.sh"), str(manifest), task, str(cand)], env=self.env, capture_output=True, text=True,
                                timeout=seconds)
@@ -4890,6 +4938,7 @@ class T1APackClone:
         sh(["git", "commit", "-q", "-m", message], cand, self.env)
 
     def grade_run(self, case: str, cand: Path) -> subprocess.CompletedProcess:
+        require_attr_source()
         return subprocess.run(["bash", str(KIT / "grade.sh"), "--links", str(self.seal), str(self.pack / "manifest.json"), case, str(cand)],
                               env=self.env, capture_output=True, text=True, timeout=3600)
 
@@ -7791,6 +7840,7 @@ class HostPackX21(unittest.TestCase):
         return seal
 
     def grade_run(self, cand: Path, seal: Path | None = None) -> subprocess.CompletedProcess:
+        require_attr_source()
         return subprocess.run(["bash", str(KIT / "grade.sh"), "--links", str(seal or self.seal), str(self.pack / "manifest.json"), "fix",
                                str(cand)], env=self.env, capture_output=True, text=True, timeout=3600)
 
