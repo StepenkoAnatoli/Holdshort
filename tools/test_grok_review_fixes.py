@@ -6705,5 +6705,36 @@ class BT30_BreakTestOf2f5da00(Base):
         self.assertIn("hosts/grok/README.md", msg)
         self.assertEqual(L.read_bytes(), torn)
 
+
+class Codex_ReviewOf8a2da9c(Base):
+    """Codex's review of 8a2da9c on #187 (P2): the half-pair refusal rested on two lexists() results taken apart. A
+    pair another dispatcher created and filled between them was refused as incomplete."""
+
+    def test_a_pair_created_between_the_existence_checks_is_not_refused_as_half(self):
+        # Codex's interleaving: no pair when the preflight looks at the ledger; another real dispatcher then creates and
+        # fills both files before it looks at the auth ledger. The preflight must not refuse the complete pair, and
+        # _reserve then accepts a different task on it
+        D = load("dispatch.py")
+        L = self.dir / "race" / "ledger.txt"
+        L.parent.mkdir()
+        real_lexists, state = os.path.lexists, {"armed": True}
+
+        def lexists(p):
+            seen = real_lexists(p)
+            if state["armed"] and str(p) == str(L):
+                state["armed"] = False
+                D._reserve(L, "a" * 64, "task-a", real=True)  # the other dispatcher, after this observation
+            return seen
+        os.path.lexists = lexists
+        try:
+            pre = D._pair_mode_preflight(L, real=True)
+        finally:
+            os.path.lexists = real_lexists
+        self.assertTrue(L.exists() and "task-a" in L.read_text(),
+                        "the other dispatcher's pair was not made between the checks")
+        self.assertIsNone(pre)
+        self.assertIsNotNone(D._reserve(L, "b" * 64, "task-b", real=True))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
