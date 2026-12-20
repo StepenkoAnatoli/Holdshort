@@ -13768,6 +13768,7 @@ test('fourteenth break test of #193 (H7): what learn proposes from the ledgers t
 // decisionsByTask are taken from route.mjs's text, as they stand, as in the round-57 test below, since no export reaches
 // the scan with the index's records; each ledger's index is checked to be one whose seqs rise, so the legacy task's
 // dispatches are looked up by its bisection and not by the scan it falls back to
+// (run as strict code, as the module runs them: see the round-57 test)
 test('GPT review of #193, round 58 (R58-F2): each dispatch of the H7 ledgers finds the same decision through the decision index as through the ledger scan', () => {
   const src = readFileSync(ROUTE, 'utf8');
   const fn = (name) => {
@@ -13780,7 +13781,7 @@ test('GPT review of #193, round 58 (R58-F2): each dispatch of the H7 ledgers fin
     assert.ok(start >= 0, name);
     return src.slice(start + 1, src.indexOf('\n', start + 1));
   };
-  const { decisionOf, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsByTask };`)();
+  const { decisionOf, decisionsByTask } = new Function(`'use strict';\n${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsByTask };`)();
   const read = [];
   for (const n of [5, 100, 400]) {
     for (const shape of ['tasks', 'one task', 'one task, legacy']) {
@@ -13961,7 +13962,7 @@ test('GPT review of #193, round 58 (the class of R58-F1): a decision whose seq i
     'decision seq 1, dispatches written before decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
   ]);
   // and without the index, which learn always passes: decisionOf, decisionsOfTask and decisionsByTask taken from
-  // route.mjs's text, as in the round-57 test below
+  // route.mjs's text, and run as strict code, as in the round-57 test below
   const src = readFileSync(ROUTE, 'utf8');
   const fn = (name) => {
     const start = src.indexOf(`\nfunction ${name}(`);
@@ -13973,7 +13974,7 @@ test('GPT review of #193, round 58 (the class of R58-F1): a decision whose seq i
     assert.ok(start >= 0, name);
     return src.slice(start + 1, src.indexOf('\n', start + 1));
   };
-  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
+  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`'use strict';\n${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
   const read = [];
   for (const [label, opts] of [['"1", decision-seq "1"', { ds: '1', dseq: '1' }], ['"1", legacy', { ds: '1', legacy: true }], ['[1], legacy', { ds: [1], legacy: true }], ['1, decision-seq 1', {}], ['1, legacy', { legacy: true }]]) {
     const records = fixture(opts);
@@ -14138,6 +14139,10 @@ test('sixteenth break test of #193 (H1): a decision file whose brief-fingerprint
 // and with it: a task id that is NaN or an object has no decision and no decisions by either, a string one has its own.
 // Without the scan's guard an object id found its decisions by reference (decisionsOfTask); without decisionOf's, NaN
 // found its decision through the index, as R56-F2 found
+// The functions run as strict code, as route.mjs runs them as a module: a Function body is sloppy code unless it says
+// otherwise, so a declaration dropped from one of them (`const seq = r.seq;` in decisionsByTask made `seq = r.seq;`)
+// passed this test and R58-F2's while the module threw a ReferenceError, and the global the sloppy copy made hid that
+// error from the tests after it in the file (sixteenth break test of #193: H4)
 test('GPT review of #193, round 57 (R56-F2\'s test): a task id that is not a string has no decision through the ledger scan, without the index, as through the index', () => {
   const src = readFileSync(ROUTE, 'utf8');
   const fn = (name) => {
@@ -14150,7 +14155,7 @@ test('GPT review of #193, round 57 (R56-F2\'s test): a task id that is not a str
     assert.ok(start >= 0, name);
     return src.slice(start + 1, src.indexOf('\n', start + 1));
   };
-  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
+  const { decisionOf, decisionsOfTask, decisionsByTask } = new Function(`'use strict';\n${line('isInt')}\n${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsOfTask, decisionsByTask };`)();
   const read = [];
   for (const [label, task] of [['NaN', NaN], ['an object', {}], ['a string', 'r57']]) {
     // a decision, then a dispatch made under it by decision-seq and one written before decision-seq
