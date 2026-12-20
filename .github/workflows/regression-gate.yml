@@ -130,7 +130,8 @@ jobs:
   # from kernel.org's tarball (sha256 pinned below), puts it first on PATH for
   # every later step, and fails unless `git --version` says 2.34.1. The
   # checkout step still uses the image's Git. The build has no curl, so this
-  # Git has no http(s) transport; the gate reaches remotes only as file://.
+  # Git has no http(s) transport; the gate reaches only local remotes (paths,
+  # and the setup proof's file:// URL).
   # Tests that need a newer Git skip here: tools/test_pr_overlap.py's real
   # merges (2.38+) and every calibration-kit grade (grade.sh needs 2.41+).
   # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
