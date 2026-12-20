@@ -871,17 +871,18 @@ class LocalState(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the C locale has Python decode a name's bytes as surrogates on Linux (macOS: UTF-8)")
     def test_a_checkout_s_controls_are_escaped_in_every_line_that_names_it(self):
-        """Owner's decision on known limit 2, "Escape them": under the ASCII locale the refusals and the failure
-        summary wrote the bytes of the checkout's name raw (since 4171b61's H2), and the `== name ==` lines and the
-        line naming the checkout audited wrote it raw under any locale, so a name holding E2 80 AE (U+202E, a bidi
-        override) or C2 9B (CSI) reached the terminal as those bytes, or as those characters. Each line that names the
-        checkout now escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under the
-        ASCII locale, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8). ESC is escaped too, under an iso2022_jp
-        console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). A lone 9B after the bytes of a
-        printable character is escaped and they are written back, under either locale (GPT review of a324284). The
-        gate refuses a checkout at each name; then a driver runs it on one, with a home check that fails there.
-        Controls: `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are written as their
-        bytes, as before."""
+        """Owner's decision on known limit 2, "Escape them": under the ASCII locale the refusals and the failure summary
+        wrote the bytes of the checkout's name raw (since 4171b61's H2), and the `== name ==` lines and the line naming
+        the checkout audited wrote it raw under any locale, so a name holding E2 80 AE (U+202E, a bidi override) or C2
+        9B (CSI) reached the terminal as those bytes, or as those characters. Each line that names the checkout now
+        escapes them, as repr() escapes them: `\\udce2\\udc80\\udcae` and `\\udcc2\\udc9b` under the ASCII locale on
+        Linux, `\\u202e` and `\\x9b` under a UTF-8 one (C.UTF-8) and where Python decodes names as UTF-8 under the ASCII
+        locale, as on macOS: a stand-in here, UTF-8 mode with an ASCII stdout (break test of a324284, H5). ESC is
+        escaped too, under an iso2022_jp console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). A
+        lone 9B after the bytes of a printable character is escaped and they are written back, under either locale (GPT
+        review of a324284). The gate refuses a checkout at each name; then a driver runs it on one, with a home check
+        that fails there. Controls: `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are
+        written as their bytes, as before."""
         drive = ("import importlib.util, sys\n"
                  "from pathlib import Path\n"
                  "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
@@ -893,10 +894,12 @@ class LocalState(unittest.TestCase):
         ascii_locale = dict(LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
         utf8_locale = dict(LC_ALL="C.UTF-8", LANG="C.UTF-8", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
         iso2022 = dict(ascii_locale, PYTHONIOENCODING="iso2022_jp:surrogateescape")
+        names_utf8 = dict(ascii_locale, PYTHONUTF8="1", PYTHONIOENCODING="ascii:surrogateescape")
         risky = b"a\xe2\x80\xaeb\xc2\x9bc"
         cases = (("ASCII", ascii_locale, risky, b"a\\udce2\\udc80\\udcaeb\\udcc2\\udc9bc"),
                  ("UTF-8", utf8_locale, risky, b"a\\u202eb\\x9bc"),
                  ("ASCII, iso2022_jp", iso2022, risky, b"a\\udce2\\udc80\\udcaeb\\udcc2\\udc9bc"),
+                 ("ASCII, names as UTF-8", names_utf8, risky, b"a\\u202eb\\x9bc"),
                  ("ASCII, iso2022_jp", iso2022, b"x\xc3\x1b$X", b"x\xc3\\x1b$X"),
                  ("ASCII, mixed", ascii_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
                  ("UTF-8, mixed", utf8_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
@@ -915,6 +918,13 @@ class LocalState(unittest.TestCase):
                                                  "sys.stdout.errors)"], env=env, capture_output=True, text=True)
                         if codecs.stdout.split() != ["utf-8", "surrogateescape"]:
                             self.skipTest(f"C.UTF-8 here gives Python {codecs.stdout.strip()!r}")
+                    if locale is names_utf8:
+                        codecs = subprocess.run([sys.executable, "-c", "import sys; print(sys.getfilesystemencoding(), "
+                                                 "sys.getfilesystemencodeerrors(), sys.stdout.encoding, "
+                                                 "sys.stdout.errors)"], env=env, capture_output=True, text=True)
+                        self.assertEqual(codecs.stdout.split(),
+                                         ["utf-8", "surrogateescape", "ascii", "surrogateescape"],
+                                         "precondition: names decoded as UTF-8, an ASCII stdout")
                     path = top + b"/" + name
                     said = {"a refusal": [b"REGRESSION GATE: " + gate.LOCAL_STATE_OPTION.encode() + b" '" + top +
                                           b"/" + shown + b"' is not an absolute path to a directory"],
