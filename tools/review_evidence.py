@@ -1,5 +1,6 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import json
+import os
 import re
 import sys
 
@@ -46,7 +47,17 @@ def main(argv, stdin, stdout):
     try:
         print(json.dumps({"gaps":found}),file=stdout,flush=True)
     except OSError:
-        pass  # the reader went away (a closed pipe); the exit status still reports the result
+        # The reader went away (a closed pipe); the exit status still reports the result. What could not
+        # be written stays buffered, and the interpreter's final flush would fail again and turn the exit
+        # into 120, so point the descriptor at /dev/null (the recipe in the signal module's SIGPIPE note).
+        try:
+            fd = stdout.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        if fd is not None:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, fd)
+            os.close(devnull)
     return 2 if found else 0
 
 

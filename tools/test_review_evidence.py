@@ -164,16 +164,20 @@ class Cli(unittest.TestCase):
 
     @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
     def test_a_broken_pipe_on_the_command_line_keeps_the_exit_status(self):
-        for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
-            with self.subTest(want=want):
-                read, write = os.pipe()
-                os.close(read)  # the reader is gone before the report is written
-                try:
-                    done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
-                                          stdout=write,stderr=subprocess.PIPE)
-                finally:
-                    os.close(write)
-                self.assertEqual((done.returncode,done.stderr),(want,b""))
+        # Buffered stdout is the case that failed (the interpreter's final flush of what could not be written
+        # turned the exit into 120); PYTHONUNBUFFERED set by the caller would hide it, so both are run.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want):
+                    read, write = os.pipe()
+                    os.close(read)  # the reader is gone before the report is written
+                    try:
+                        done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
+                                              stdout=write,stderr=subprocess.PIPE,env=env)
+                    finally:
+                        os.close(write)
+                    self.assertEqual((done.returncode,done.stderr),(want,b""))
 
 
 if __name__ == "__main__":
