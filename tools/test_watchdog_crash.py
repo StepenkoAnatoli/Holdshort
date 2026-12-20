@@ -987,6 +987,21 @@ def own_pid_view(why: str | None = None) -> None:
         raise unittest.SkipTest(f"this test reads pids in /proc: {why}")
 
 
+def fd_links_problem() -> str | None:
+    """Why this runner's /proc cannot show the file a descriptor names (/proc/self/fd), or None where it can: what
+    hide_from_proc reads a descriptor's file, and a name's, by. The "hidden" row asks only this, not own_pid_view(),
+    since it reads no pid (the break test of 5768d51, H3: with another PID namespace's /proc it skipped, and it works
+    there)."""
+    fd = os.open("/", os.O_RDONLY)
+    try:
+        seen = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as e:
+        return f"/proc/self/fd cannot show a descriptor's file ({e!r})"
+    finally:
+        os.close(fd)
+    return None if seen == "/" else f"/proc/self/fd shows {seen!r} for a descriptor of /"
+
+
 STAT_STATES = "RSDZTtWXxKPI"  # proc(5): every state a kernel has shown in /proc/<pid>/stat
 
 
@@ -2135,14 +2150,28 @@ def hide_from_proc(mode: str, owner: int) -> None:
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
-    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). The real case is
-    the test's PID namespace row."""
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is read as
+    written (normalised) and as the kernel finds it, with its last part followed and with only its directory followed
+    (each opened with O_PATH by the real os.open, and its link read as a descriptor's), so a name into /proc through a
+    link (/dev/fd/.., /proc/self/root/proc) is hidden as /proc is (the break test of 5768d51, H4: names were only
+    normalised, which drops a ".." before the kernel follows the link it comes after). Outside the PID view the
+    preflight also reads two pids relative to a descriptor of /proc (the owner not found, this process found), so a
+    stand-in that read such a path from the working directory, or from /, fails it from any working directory (its
+    H1: each read relative to a descriptor was of /, which a working directory of / reads alike). One more read
+    relative to a descriptor, outside /proc, must succeed (this interpreter, by a descriptor of its directory): the
+    stand-in hides nothing there. The directories these reads are given are opened with the real os.open, so that a
+    refusal of one is said, never taken for the stand-in's answer (its H2). The real case is the test's PID namespace
+    row."""
     import builtins
     import io
     import pathlib
     refused = mode == "hidden"
     names = {str(owner), str(owner).encode()}
     readlink = os.readlink  # the real one, taken before any stand-in: the file a descriptor names
+    real_open = os.open  # the real one too: a name's file found, and the preflight's directories opened
+    by_path = getattr(os, "O_PATH", 0)  # a file opened only to name it: no read asked of it
+    exe = os.path.realpath(sys.executable)  # each asked before any stand-in
+    dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
 
     def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
         try:
@@ -2150,17 +2179,34 @@ def hide_from_proc(mode: str, owner: int) -> None:
         except OSError:
             return ""
 
-    def absolute(path: object, listing: bool, dir_fd: object = None) -> str:
+    def found(name: str) -> str:  # the file the kernel finds for NAME, links followed, or "" where it finds none
+        try:
+            fd = real_open(name, by_path)
+        except OSError:
+            return ""
+        try:
+            return described(fd)
+        finally:
+            os.close(fd)
+
+    def absolute(path: object, listing: bool, dir_fd: object = None) -> set:
+        """Each name PATH reaches: as written, normalised (//proc and /proc/../proc too), and as the kernel finds it,
+        with its last part followed and with only its directory followed (a link into /proc, and one in it)."""
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
-            return described(path)
+            return {described(path)} - {""}
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
         if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else the working
             # directory (each asked only then); where that file cannot be read, no name
             base = described(dir_fd) if isinstance(dir_fd, int) else os.getcwd()
             name = os.path.join(base, name) if base else ""
-        return "/" + os.path.normpath(name).lstrip("/") if name else ""  # //proc and /proc/../proc too
+        if not name:
+            return set()
+        head, tail = os.path.split(name.rstrip("/") or "/")
+        directory_found = found(head) if tail else ""
+        return {"/" + os.path.normpath(name).lstrip("/"), found(name),
+                os.path.normpath(os.path.join(directory_found, tail)) if directory_found else ""} - {""}
 
     def hidden(name: str) -> bool:
         if name != "/proc" and not name.startswith("/proc/"):
@@ -2194,15 +2240,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
         access, scandir = real is os.access, real is os.scandir
 
         def call(*args, **kwargs):
-            name = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")), listing, kwargs.get("dir_fd"))
-            if hidden(name):
+            reached = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
+                               listing, kwargs.get("dir_fd"))
+            name = min((n for n in reached if hidden(n)), default="")
+            if name:
                 if access:
                     return False
                 if refused:
                     raise PermissionError(errno.EACCES, "a stand-in: /proc refused", name)
                 raise FileNotFoundError(errno.ENOENT, "a stand-in: no such process in this PID view", name)
             result = real(*args, **kwargs)
-            if listing and name == "/proc":  # outside the PID view: the owner left out of /proc's listing
+            if listing and "/proc" in reached:  # outside the PID view: the owner left out of /proc's listing
                 result = Listing(result) if scandir else [n for n in result if n not in names]
             return result
         return call
@@ -2234,12 +2282,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
         with open(f"{target}/stat"):
             pass
 
-    def relative(read):  # READ given a descriptor of /, which is closed after it
-        root = os.open("/", directory)
-        try:
-            read(root)
-        finally:
-            os.close(root)
+    try:  # the directories the reads relative to a descriptor are given, opened with the real os.open: a refusal is
+        # said here, and never taken for the stand-in's answer (the break test of 5768d51, H2)
+        root, exe_dir = real_open("/", directory), real_open(os.path.dirname(exe), directory)
+    except OSError as e:
+        raise SystemExit(f"hide_from_proc({mode!r}): a directory for the reads relative to a descriptor could not be "
+                         f"opened: {e!r}")
+
+    def relative(read):  # READ given a descriptor of /
+        read(root)
 
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
                 lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
@@ -2251,12 +2302,19 @@ def hide_from_proc(mode: str, owner: int) -> None:
         reads_of += [lambda: os.listdir("/proc"), lambda: os.scandir("/proc"),
                      lambda: os.close(os.open("/proc", directory)),
                      lambda: relative(lambda root: os.close(os.open("proc", directory, dir_fd=root)))]
+    if dev_fd:  # a name into /proc through a link (the break test of 5768d51, H4)
+        reads_of.append(lambda: os.stat(f"/dev/fd/../../{target[len('/proc/'):]}"))
     for number, read in enumerate(reads_of):
         try:
             read()
         except answered:
             continue
         raise SystemExit(f"hide_from_proc({mode!r}): read {number} of {target} was not answered {answered.__name__}")
+    try:  # one read relative to a descriptor outside /proc, which must succeed: the stand-in hides nothing there
+        os.stat(os.path.basename(exe), dir_fd=exe_dir)
+    except OSError as e:
+        raise SystemExit(f"hide_from_proc({mode!r}): {os.path.basename(exe)} was not found relative to a descriptor of "
+                         f"{os.path.dirname(exe)}: {e!r}")
     if os.access(target, os.F_OK):
         raise SystemExit(f"hide_from_proc({mode!r}): os.access found {target}")
     if not refused:
@@ -2281,13 +2339,29 @@ def hide_from_proc(mode: str, owner: int) -> None:
         def scanned(where):
             with os.scandir(where) as entries:
                 return [e.name for e in entries]
+        proc = os.open("proc", directory, dir_fd=root)
+        try:  # by a descriptor of /proc: the owner not found, this process found (H1)
+            for pid, seen in ((owner, False), (os.getpid(), True)):
+                try:
+                    os.stat(str(pid), dir_fd=proc)
+                    shown = True
+                except FileNotFoundError:
+                    shown = False
+                if shown != seen:
+                    raise SystemExit(f"hide_from_proc({mode!r}): pid {pid} was {'not ' * seen}found relative to a "
+                                     "descriptor of /proc")
+        finally:
+            os.close(proc)
         listings = {"listdir": os.listdir("/proc"), "scandir": scanned("/proc"),
-                    "listdir by descriptor": by_descriptor(os.listdir), "scandir by descriptor": by_descriptor(scanned)}
+                    "listdir by descriptor": by_descriptor(os.listdir), "scandir by descriptor": by_descriptor(scanned),
+                    "listdir through /proc/self/root": os.listdir("/proc/self/root/proc")}
         for how, listed in listings.items():
             if str(owner) in listed or str(os.getpid()) not in listed:
                 raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing ({how}) shows the owner, or not this "
                                  "process")
         pathlib.Path("/proc/self/status").read_text()  # its own view as it is: raises if not
+    os.close(root)
+    os.close(exe_dir)
 
 
 # what a hook names until it is removed (remove_recording_hook), in order: a claim's temporary lock file left by a
@@ -9417,13 +9491,15 @@ class GroupIdReuse(unittest.TestCase):
         then hid all of /proc, the sweeper's own view included: the break test of 5b74ae4, H1 and H2); and from a PID
         namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left, each
         as the owner wrote it (the break test of e40e7c2, H4: only their existence was asked, so a sweep that rewrote
-        them passed every row). The hidden rows rest on this runner's /proc: the stand-in reads a descriptor's file
-        there (/proc/self/fd), and outside the PID view hides the owner's pid there; so each asks first that /proc is
-        this runner's own PID view (own_pid_view), as each test that reads its pids there does (the same break test,
-        H3: with no /proc the outside row failed without a cause, and with another view's it hid another process and
-        passed). Once the owner has ended (killed:
-        this test's own unreaped child), a sweep removes them all, and only them: another .pth and a .pth without a lock
-        are left. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
+        them passed every row), and so must the files it does not own (the break test of 5768d51, H5: they were
+        empty, and asked only to exist). The hidden rows rest on this runner's /proc. Outside the PID view, the
+        stand-in hides the owner's pid there, so that row asks first that /proc is this runner's own PID view
+        (own_pid_view), as each test that reads its pids there does (the break test of e40e7c2, H3: with no /proc it
+        failed without a cause, and with another view's it hid another process and passed). The stand-in reads a
+        descriptor's file there (/proc/self/fd), so the "hidden" row asks only that /proc/self/fd shows one
+        (fd_links_problem; the break test of 5768d51, H3: it asked own_pid_view too, and skipped with another
+        namespace's /proc, where it works). Once the owner has ended (killed: this test's own unreaped child), a sweep
+        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
         (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
         while the owner runs, and removed once it has ended."""
         import shutil as _shutil
@@ -9431,8 +9507,12 @@ class GroupIdReuse(unittest.TestCase):
         site_dir.mkdir()
         others = ("zzzz_another.pth", "zzzz_holdshort_record_123_456_00.pth")
         dead_claim = PART_NAME.format(token="1" * 16)
+        theirs = {name: f"# {name}, not the owner's\n".encode() for name in others}
+
+        def left_alone() -> dict:  # each file the owner does not own, as it is now (None: gone)
+            return {name: (site_dir / name).read_bytes() if (site_dir / name).exists() else None for name in others}
         for name in (*others, dead_claim):
-            (site_dir / name).write_text("")
+            (site_dir / name).write_bytes(theirs.get(name, b""))
         load = ("import importlib.util, json, sys\n"
                 "sys.path.insert(0, sys.argv[1])\n"
                 "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
@@ -9481,12 +9561,19 @@ class GroupIdReuse(unittest.TestCase):
                         # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
                         # review, F4: any exit but 0 of `unshare ... true` skipped this row)
                         self.need_namespace(prefix, self.no_pid_namespace)
-                    if how.startswith("hidden"):  # the stand-in reads this runner's /proc (hide_from_proc)
+                    if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
                         own_pid_view()
+                    elif how == "hidden":  # the stand-in reads a descriptor's file in this runner's /proc/self/fd
+                        why = fd_links_problem()
+                        if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                        if why:
+                            self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
                     # the dead claim's temporary file removed by the first sweep (the first row), nothing else
                     self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
                     self.assertEqual(as_written(), written,
                                      f"a live owner's hook was removed or changed by a sweep {how}: {os.listdir(site_dir)}")
+                    self.assertEqual(left_alone(), theirs, f"a sweep {how} changed a file the owner does not own")
             if not _shutil.which("unshare"):
                 with self.subTest(sweeper="in a PID namespace of its own"):
                     self.no_pid_namespace("unshare is missing")
@@ -9498,6 +9585,7 @@ class GroupIdReuse(unittest.TestCase):
             removed, failed = sweep("as it is")
             self.assertEqual((removed, failed), ([os.path.basename(files["part"]), os.path.basename(files["lock"])], {}))
             self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
+            self.assertEqual(left_alone(), theirs, "a sweep changed a file the owner does not own")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_hook_probe_and_the_hook_owner_are_waited_for_only_within_their_bounds(self):
