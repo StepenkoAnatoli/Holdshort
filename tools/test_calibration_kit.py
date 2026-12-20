@@ -179,7 +179,8 @@ def probe_attr_source(git: str = "git") -> tuple[bool | None, str]:
 # A grade needs git 2.41+. On older git (CI's gate-older-toolchain job runs Git 2.34) a test that grades is skipped, and
 # Scripts.test_on_git_before_2_41_grade_refuses_with_exit_2 checks the refusal instead. A probe that fails for any other
 # reason fails those tests, and HOLDSHORT_REQUIRE_ATTR_SOURCE=1 (CI's regression-gate job) fails them on an old git too,
-# so the main gate never loses its grading tests to a skip.
+# so the main gate never loses its grading tests to an attr-source skip (the kit's other prerequisites still skip as
+# they did before).
 ATTR_SOURCE, ATTR_SOURCE_WHY = probe_attr_source()
 HAS_ATTR_SOURCE = ATTR_SOURCE is True
 NO_ATTR_SOURCE = "grade.sh needs git 2.41 or later (--attr-source); this git refuses to grade"
