@@ -6901,16 +6901,26 @@ class MutantTool_ImportIsInert(unittest.TestCase):
         return subprocess.run([sys.executable, *argv], cwd=self.ROOT, capture_output=True, text=True, env=env,
                               timeout=120)
 
+    @staticmethod
+    def _state(path):
+        """The mutant file as it is: absent, or its mtime and bytes (a leftover from an interrupted run is allowed)."""
+        try:
+            with open(path, "rb") as fh:
+                return os.stat(path).st_mtime_ns, fh.read()
+        except FileNotFoundError:
+            return None
+
     def test_importing_the_tool_runs_no_row_and_returns_to_the_importer(self):
         mut = os.path.join(self.ROOT, "tools", "test_grok_review_fixes_mutant.py")
-        self.assertFalse(os.path.exists(mut), "a mutant file was already there")
+        before = self._state(mut)  # compared, not required absent (the break test of 9de5dc7): a run interrupted
+        # elsewhere can leave the file, and that is no failure of the guard
         code = ("import sys; sys.path.insert(0, 'tools'); sys.argv = ['grok_real_fault_mutants.py', %r]; "
                 "import grok_real_fault_mutants as m; print('IMPORTED', len(m.ROWS) > 0, callable(m.main))" % self.NO_ROW)
         r = self._run(["-c", code])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("IMPORTED True True", r.stdout, "the import did not return to the importer: " + r.stdout[-300:])
         self.assertNotIn("rows:", r.stdout, "the import ran the harness")
-        self.assertFalse(os.path.exists(mut), "the import wrote the mutant file")
+        self.assertEqual(self._state(mut), before, "the import wrote or removed the mutant file")
 
     def test_running_the_tool_as_a_script_still_runs_the_rows_it_is_given(self):
         r = self._run(["tools/grok_real_fault_mutants.py", self.NO_ROW])
