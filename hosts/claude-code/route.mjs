@@ -2862,7 +2862,10 @@ function latestOutcomes(records) {
   const latest = new Map();
   for (const r of records) {
     if (r.kind !== 'outcome') continue;
-    const key = outcomeKey(r);
+    // and one whose task id is not a string, which the ledger reader refuses, stands alone too: its key is made from the
+    // id as text, so in records computeDecision is given an outcome of task ["r562"] superseded task r562's own outcome
+    // of that dispatch (fifteenth break test of #193: H2, the class of R56-F2)
+    const key = typeof r['task-id'] === 'string' ? outcomeKey(r) : r;
     latest.delete(key); // re-inserted at the superseding record's place in ledger order
     latest.set(key, r);
   }
@@ -2898,7 +2901,12 @@ function learn(policy, records, catMap, reference = () => null) {
   const tiered = tiersEnforced(policy);
   const stats = {};
   const streams = {};
-  const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch').map((r) => [`${r['task-id']}#${r.seq}`, r]));
+  // a dispatch, and an outcome's categoryMap entry, are found by keys made from the task id as text, so only for a task id
+  // that is a string, as the ledger reader requires: in records computeDecision is given, an outcome whose task id is a
+  // list or an object whose text is a string task's id counted at that task's decision, though a dispatch whose task id
+  // is not a string has none (R56-F2). Such an outcome now answers no dispatch: it is unknown (fifteenth break test of
+  // #193: H2, the class of R56-F2)
+  const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch' && typeof r['task-id'] === 'string').map((r) => [`${r['task-id']}#${r.seq}`, r]));
   // each task's decisions, read once (H7)
   const byTask = decisionsByTask(records);
   for (const r of latestOutcomes(records)) {
@@ -2907,8 +2915,9 @@ function learn(policy, records, catMap, reference = () => null) {
     if (!value || !pid) continue;
     // an own entry only: a caller's map may be a plain object (computeDecision's default, the recheck's), whose inherited
     // members are no task's (H1)
-    const m = Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
-    const d = dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`);
+    const own = typeof r['task-id'] === 'string';
+    const m = own && Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
+    const d = own ? dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`) : undefined;
     // the decision the dispatch was made under (the one its decision-seq names, or, for a dispatch recorded without
     // decision-seq, the task's decision before it, not the task's latest: GPT review of #193, round 49: R49-3), read from
     // its file: its category (the task's latest category counted a fix's outcome as a review when the task was decided

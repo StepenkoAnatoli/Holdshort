@@ -13762,6 +13762,49 @@ test('GPT review of #193, round 56 (R56-F2): a dispatch whose task id is not a s
   ]);
 });
 
+// the class of R56-F2 (fifteenth break test of #193: H2): learn joined an outcome record to its dispatch, and to its task's
+// categoryMap entry, by keys made from the task id as text (`${task}#${seq}`, Object.hasOwn), and latestOutcomes kept one
+// outcome per such key. So in records computeDecision is given, which nothing checks, an outcome whose task id is a list
+// or an object whose text is a string task's id counted at that task's decision, though a dispatch whose task id is not a
+// string has none (R56-F2): two such failures proposed a demotion, and one such acceptance of a dispatch superseded the
+// string task's own failure of it, so the task's two failures proposed none. An outcome record now answers a dispatch,
+// and supersedes another outcome, only when its task id is a string, as the ledger reader requires; one whose id is not
+// is unknown and stands alone
+test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose task id is not a string answers no dispatch and supersedes no outcome', () => {
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  // a decision of task r562 filed as a fix, two dispatches made under it, each answered verification-failed by an outcome
+  // of task `outTask`, and the outcomes in `extra`
+  const proposed = (label, outTask, extra = []) => {
+    const records = [
+      { 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
+      { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': outTask, seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': 2 },
+      { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': outTask, seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 },
+      ...extra
+    ];
+    const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
+  };
+  const accepted4 = (task) => [{ 'task-id': task, seq: 6, kind: 'outcome', ts: at(6), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 4)', 'dispatch-seq': 4 }];
+  assert.deepEqual([
+    proposed('the failures of task ["r562"]', ['r562']),
+    proposed('the failures of a task whose id is an object whose text is r562', { toString: () => 'r562' }),
+    proposed('the failures of task r562, then task ["r562"] accepting dispatch 4', 'r562', accepted4(['r562'])),
+    proposed('the failures of task r562', 'r562'),
+    proposed('the failures of task r562, then task r562 accepting dispatch 4', 'r562', accepted4('r562'))
+  ], [
+    'the failures of task ["r562"]: cc-opus-high, no proposal',
+    'the failures of a task whose id is an object whose text is r562: cc-opus-high, no proposal',
+    'the failures of task r562, then task ["r562"] accepting dispatch 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    // controls: string ids, as the ledger reader requires
+    'the failures of task r562: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the failures of task r562, then task r562 accepting dispatch 4: cc-opus-high, no proposal'
+  ]);
+});
+
 // a policy in which the lead, cc-fable-xhigh (direct), and cc-haiku-high (a delegate) price a category `tie` of `tokens`
 // tokens at the given output rates per million, with `overhead` tokens of brief overhead (H2, H5)
 const tiePolicy = (lead, haiku, tokens, overhead) => {
