@@ -431,75 +431,84 @@ PAUSES = [
   "clock.jump_past(deadline)  # on the caller's thread, before _bounded reads the clock", "pass"),
 ]
 ROWS = ROWS + reply_rows() + PAUSES
-if sys.argv[1:]:  # only the rows whose id starts with one of the arguments
-    ROWS = [r for r in ROWS if any(r[0].startswith(a) for a in sys.argv[1:])]
-src = open(SRC).read()
-FMOD = _load_fm()
-bad = 0
-for row in ROWS:
-    rid, cls, where, tests, act, mutant = row[:6]
-    expect = row[6] if len(row) > 6 else None  # the case the mutant must fail, by its own subtest message
-    base, why = run(SRC, cls, tests)
-    if why or base["failures"]:
-        print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
-        bad += 1
-        continue
-    target = None
-    if expect is not None:
-        # a row naming a case its tests do not have (or naming two) tests nothing: a harness error, never a result
-        target, why = own_case(FMOD, expect, base["cases"])
-        if why:
-            print(f"INVALID {rid}: {why} in its tests")
+def main(argv=None) -> int:
+    """Run the rows whose id starts with one of argv's prefixes (all rows when argv is empty) and return the exit
+    code: 0 when every row is red. Importing this module runs nothing (the break test of f937fdb on #187)."""
+    argv = sys.argv[1:] if argv is None else argv
+    rows = ROWS
+    if argv:  # only the rows whose id starts with one of the arguments
+        rows = [r for r in ROWS if any(r[0].startswith(a) for a in argv)]
+    src = open(SRC).read()
+    FMOD = _load_fm()
+    bad = 0
+    for row in rows:
+        rid, cls, where, tests, act, mutant = row[:6]
+        expect = row[6] if len(row) > 6 else None  # the case the mutant must fail, by its own subtest message
+        base, why = run(SRC, cls, tests)
+        if why or base["failures"]:
+            print(f"INVALID {rid}: the unmutated tests do not pass cleanly ({why or base['failures']})")
             bad += 1
             continue
-    a, b = span(src, cls, where)
-    body = src[a:b]
-    if body.count(act) != 1:
-        print(f"INVALID {rid}: act not found once ({body.count(act)})")
-        bad += 1
-        continue
-    # every line keeps its number (#185 round 23): the mutant is padded to the act's line count, so the call sites
-    # that key the cases are the baseline's
-    if mutant.count("\n") > act.count("\n"):
-        print(f"INVALID {rid}: the mutant has more lines than the act")
-        bad += 1
-        continue
-    body = body.replace(act, mutant + "\n" * (act.count("\n") - mutant.count("\n")))
-    if "real_chat" in mutant:  # the stub replaced OR.chat: keep the real one to delegate to, on the same line
-        body = body.replace("            OR.chat = chat", "            real_chat = OR.chat; OR.chat = chat", 1)
-    open(MUT, "w").write(src[:a] + body + src[b:])
-    res, why = run(MUT, cls, tests)
-    # a subtest is keyed by its index within the run, so the keys mean the same cases only when the mutant ran the
-    # baseline's subtests, in order (#185 round 22, F3): otherwise the row is INVALID, never a result
-    # the mutant's cases must be the baseline's (#185's rule): a key the baseline never had, or a baseline key with
-    # neither its own record nor any record under it, is INVALID; a parent with no record of its own (unittest
-    # gives none when a child failed) is judged by the rows under it
-    if why:
-        print(f"INVALID {rid}: {why}")
-        bad += 1
-        continue
-    base_keys, mut_keys = {k for k, _, _ in base["cases"]}, {k for k, _, _ in res["cases"]}
-    extra = sorted(mut_keys - base_keys)
+        target = None
+        if expect is not None:
+            # a row naming a case its tests do not have (or naming two) tests nothing: a harness error, never a result
+            target, why = own_case(FMOD, expect, base["cases"])
+            if why:
+                print(f"INVALID {rid}: {why} in its tests")
+                bad += 1
+                continue
+        a, b = span(src, cls, where)
+        body = src[a:b]
+        if body.count(act) != 1:
+            print(f"INVALID {rid}: act not found once ({body.count(act)})")
+            bad += 1
+            continue
+        # every line keeps its number (#185 round 23): the mutant is padded to the act's line count, so the call sites
+        # that key the cases are the baseline's
+        if mutant.count("\n") > act.count("\n"):
+            print(f"INVALID {rid}: the mutant has more lines than the act")
+            bad += 1
+            continue
+        body = body.replace(act, mutant + "\n" * (act.count("\n") - mutant.count("\n")))
+        if "real_chat" in mutant:  # the stub replaced OR.chat: keep the real one to delegate to, on the same line
+            body = body.replace("            OR.chat = chat", "            real_chat = OR.chat; OR.chat = chat", 1)
+        open(MUT, "w").write(src[:a] + body + src[b:])
+        res, why = run(MUT, cls, tests)
+        # a subtest is keyed by its index within the run, so the keys mean the same cases only when the mutant ran the
+        # baseline's subtests, in order (#185 round 22, F3): otherwise the row is INVALID, never a result
+        # the mutant's cases must be the baseline's (#185's rule): a key the baseline never had, or a baseline key with
+        # neither its own record nor any record under it, is INVALID; a parent with no record of its own (unittest
+        # gives none when a child failed) is judged by the rows under it
+        if why:
+            print(f"INVALID {rid}: {why}")
+            bad += 1
+            continue
+        base_keys, mut_keys = {k for k, _, _ in base["cases"]}, {k for k, _, _ in res["cases"]}
+        extra = sorted(mut_keys - base_keys)
 
-    def under(child, parent):  # child is a case opened inside parent's subtest: #185's keys decode one way only
-        return child.startswith(parent + " @")
+        def under(child, parent):  # child is a case opened inside parent's subtest: #185's keys decode one way only
+            return child.startswith(parent + " @")
 
-    missing = sorted(k for k in base_keys - mut_keys if not any(under(m, k) for m in mut_keys))
-    if extra or missing:
-        print(f"INVALID {rid}: the mutant's cases are not the baseline's (extra {extra[:2]}, missing {missing[:2]})")
-        bad += 1
-    elif not res["failures"]:
-        print(f"GREEN   {rid}: every named test passed with the act removed")
-        bad += 1
-    elif target is not None and not any(k == target for k, _, _ in res["cases"]):
-        print(f"INVALID {rid}: the mutated run has no case {target}")
-        bad += 1
-    elif target is not None and not any(k == target and kind == "fail" for k, _, kind in res["cases"]):
-        print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
-        bad += 1
-    else:
-        print(f"RED     {rid}: {len(res['failures'])} assertion failure(s) in {len(tests)} test(s)")
-if os.path.exists(MUT):
-    os.unlink(MUT)
-print(f"{len(ROWS)} rows: " + ("all red" if not bad else f"{bad} not red"))
-sys.exit(1 if bad else 0)
+        missing = sorted(k for k in base_keys - mut_keys if not any(under(m, k) for m in mut_keys))
+        if extra or missing:
+            print(f"INVALID {rid}: the mutant's cases are not the baseline's (extra {extra[:2]}, missing {missing[:2]})")
+            bad += 1
+        elif not res["failures"]:
+            print(f"GREEN   {rid}: every named test passed with the act removed")
+            bad += 1
+        elif target is not None and not any(k == target for k, _, _ in res["cases"]):
+            print(f"INVALID {rid}: the mutated run has no case {target}")
+            bad += 1
+        elif target is not None and not any(k == target and kind == "fail" for k, _, kind in res["cases"]):
+            print(f"GREEN   {rid}: its own case ({expect!r}) passed; only others failed")
+            bad += 1
+        else:
+            print(f"RED     {rid}: {len(res['failures'])} assertion failure(s) in {len(tests)} test(s)")
+    if os.path.exists(MUT):
+        os.unlink(MUT)
+    print(f"{len(rows)} rows: " + ("all red" if not bad else f"{bad} not red"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
