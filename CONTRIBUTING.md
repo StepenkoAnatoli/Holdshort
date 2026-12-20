@@ -59,6 +59,8 @@ in a clean, disposable clone.
 Define how you will verify the result before changing behavior. Keep unrelated
 refactors, generated machine state, and other projects out of the pull request.
 Use a separate branch or worktree when work could overlap with another task.
+To see which open branches already change the files you plan to touch, and
+whether they would conflict, run the [branch clash check](docs/PR_OVERLAP.md).
 
 For documentation, check that examples run, relative links exist, and the text
 agrees with the canonical policy. For code, add or update a meaningful test for
