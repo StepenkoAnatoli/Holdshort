@@ -145,10 +145,10 @@ def is_dir_link(path: Path) -> bool:
 
 
 def probe_attr_source(git: str = "git") -> tuple[bool | None, str]:
-    """Whether `git` takes `--attr-source=<tree>` (git 2.40+), which grade.sh needs for its view of a checkout
-    (tools/calibration/README.md: grade.sh needs git 2.40+ and refuses to grade without it).
+    """Whether `git` takes `--attr-source=<tree>` (git 2.41+; git 2.40 has only `git check-attr --source`), which grade.sh needs for its view of a checkout
+    (tools/calibration/README.md: grade.sh needs git 2.41+ and refuses to grade without it).
 
-    (True, "") when it does; (False, why) only when git itself says the option is unknown (git before 2.40); (None, why)
+    (True, "") when it does; (False, why) only when git itself says the option is unknown (git before 2.41); (None, why)
     when the probe failed any other way (no git, a failed init or commit, any other read-tree error). None never reads as
     an old git: a test that grades fails on it rather than skip (GPT review of 920ec69, F1)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -176,13 +176,13 @@ def probe_attr_source(git: str = "git") -> tuple[bool | None, str]:
         return None, why
 
 
-# A grade needs git 2.40+. On older git (CI's gate-older-toolchain job runs Git 2.34) a test that grades is skipped, and
-# Scripts.test_on_git_before_2_40_grade_refuses_with_exit_2 checks the refusal instead. A probe that fails for any other
+# A grade needs git 2.41+. On older git (CI's gate-older-toolchain job runs Git 2.34) a test that grades is skipped, and
+# Scripts.test_on_git_before_2_41_grade_refuses_with_exit_2 checks the refusal instead. A probe that fails for any other
 # reason fails those tests, and HOLDSHORT_REQUIRE_ATTR_SOURCE=1 (CI's regression-gate job) fails them on an old git too,
 # so the main gate never loses its grading tests to a skip.
 ATTR_SOURCE, ATTR_SOURCE_WHY = probe_attr_source()
 HAS_ATTR_SOURCE = ATTR_SOURCE is True
-NO_ATTR_SOURCE = "grade.sh needs git 2.40 or later (--attr-source); this git refuses to grade"
+NO_ATTR_SOURCE = "grade.sh needs git 2.41 or later (--attr-source); this git refuses to grade"
 
 
 def attr_source_verdict(found: bool | None, why: str, environ=None) -> str | None:
@@ -198,7 +198,7 @@ def attr_source_verdict(found: bool | None, why: str, environ=None) -> str | Non
 
 
 def require_attr_source() -> None:
-    """Skip the calling test where this git is older than 2.40; fail it where the probe failed otherwise, or under
+    """Skip the calling test where this git is older than 2.41; fail it where the probe failed otherwise, or under
     HOLDSHORT_REQUIRE_ATTR_SOURCE=1."""
     verdict = attr_source_verdict(ATTR_SOURCE, ATTR_SOURCE_WHY)
     if verdict is None:
@@ -846,7 +846,7 @@ class Scripts(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_on_git_before_2_40_grade_refuses_with_exit_2(self):
+    def test_on_git_before_2_41_grade_refuses_with_exit_2(self):
         # the only test that runs where grade.sh cannot grade: it refuses (exit 2) and names what it needs, never grades.
         # HOLDSHORT_REQUIRE_OLD_GIT=1 (CI's gate-older-toolchain job, Git 2.34) makes it fail there rather than skip
         if ATTR_SOURCE is None:
@@ -854,7 +854,7 @@ class Scripts(unittest.TestCase):
         if HAS_ATTR_SOURCE:
             if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
                 self.fail("HOLDSHORT_REQUIRE_OLD_GIT=1, but this git takes --attr-source, so the refusal is not tested")
-            self.skipTest("this git can grade; the refusal on git before 2.40 is not reached")
+            self.skipTest("this git can grade; the refusal on git before 2.41 is not reached")
         pack, c = make_pack(self.root, self.env)
         target = self.root / "cand"
         made = checkout(c["repo"], c["base"], target, self.env)
@@ -863,11 +863,13 @@ class Scripts(unittest.TestCase):
                            capture_output=True, text=True, timeout=600)
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertEqual(p.stdout, "", p.stderr)
+        # grade.sh's message says 2.40+, but the option it needs came in git 2.41; grade.sh is hash-pinned by recorded launch
+        # packets, so its text is left as it is
         self.assertIn("grade.sh: refused: no view of the checkout (it needs git 2.40+, for --attr-source)", p.stderr)
 
     @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
     def test_only_git_saying_the_option_is_unknown_reads_as_an_old_git(self):
-        # GPT review of 920ec69, F1: the probe read any failure as a git before 2.40, so a broken probe on a new git
+        # GPT review of 920ec69, F1: the probe read any failure as a git before 2.41, so a broken probe on a new git
         # skipped every grading test, and the main gate passed with none of them run. Now only git's own "unknown
         # option" is an old git; every other failure is None, which a grading test fails on
         real = shutil.which("git")

@@ -105,7 +105,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      # HOLDSHORT_REQUIRE_ATTR_SOURCE=1: every calibration-kit grade must run here (git 2.40+), never skip as on an
+      # HOLDSHORT_REQUIRE_ATTR_SOURCE=1: every calibration-kit grade must run here (git 2.41+), never skip as on an
       # old git; gate-older-toolchain is where they skip
       - name: Run the full regression gate (mirror of the pre-commit hook)
         env:
@@ -130,7 +130,7 @@ jobs:
   # checkout step still uses the image's Git. The build has no curl, so this
   # Git has no http(s) transport; the gate reaches remotes only as file://.
   # Tests that need a newer Git skip here: tools/test_pr_overlap.py's real
-  # merges (2.38+) and every calibration-kit grade (grade.sh needs 2.40+).
+  # merges (2.38+) and every calibration-kit grade (grade.sh needs 2.41+).
   # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
   # (pr_overlap's merge-tree UNKNOWN fallback, grade.sh's refusal with exit 2)
   # fail instead of skip if a newer Git is found.
