@@ -144,31 +144,80 @@ def is_dir_link(path: Path) -> bool:
     return st_.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
-def _attr_source_works() -> bool:
-    """True when this git takes `--attr-source=<tree>` (git 2.40+), which grade.sh needs for its view of a checkout
-    (tools/calibration/README.md: grade.sh needs git 2.40+ and refuses to grade without it)."""
+def probe_attr_source(git: str = "git") -> tuple[bool | None, str]:
+    """Whether `git` takes `--attr-source=<tree>` (git 2.40+), which grade.sh needs for its view of a checkout
+    (tools/calibration/README.md: grade.sh needs git 2.40+ and refuses to grade without it).
+
+    (True, "") when it does; (False, why) only when git itself says the option is unknown (git before 2.40); (None, why)
+    when the probe failed any other way (no git, a failed init or commit, any other read-tree error). None never reads as
+    an old git: a test that grades fails on it rather than skip (GPT review of 920ec69, F1)."""
     with tempfile.TemporaryDirectory() as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        def git(*args: str) -> int:
-            return subprocess.run(["git", "-C", tmp, *args], env=env, capture_output=True).returncode
-        if git("init", "-q") != 0:
-            return False
-        git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "commit", "-q", "--allow-empty", "-m", "probe")
-        return git("--attr-source=HEAD", "read-tree", "HEAD") == 0
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C", LANGUAGE="")  # untranslated errors
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, errors="replace",
+                                  timeout=60)
+        try:
+            for step in (("init", "-q"),
+                         ("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid", "commit", "-q", "--allow-empty",
+                          "-m", "probe")):
+                p = run(*step)
+                if p.returncode != 0:
+                    return None, f"git {' '.join(step)} exit {p.returncode}: {(p.stdout + p.stderr).strip()}"
+            p = run("--attr-source=HEAD", "read-tree", "HEAD")
+        except (OSError, subprocess.SubprocessError) as e:
+            return None, f"cannot run {git}: {e!r}"
+        if p.returncode == 0:
+            return True, ""
+        why = f"git --attr-source=HEAD read-tree HEAD exit {p.returncode}: {(p.stdout + p.stderr).strip()}"
+        if "unknown option: --attr-source" in p.stderr:
+            return False, why
+        return None, why
 
 
 # A grade needs git 2.40+. On older git (CI's gate-older-toolchain job runs Git 2.34) a test that grades is skipped, and
-# Scripts.test_on_git_before_2_40_grade_refuses_with_exit_2 checks the refusal instead.
-HAS_ATTR_SOURCE = _attr_source_works()
+# Scripts.test_on_git_before_2_40_grade_refuses_with_exit_2 checks the refusal instead. A probe that fails for any other
+# reason fails those tests, and HOLDSHORT_REQUIRE_ATTR_SOURCE=1 (CI's regression-gate job) fails them on an old git too,
+# so the main gate never loses its grading tests to a skip.
+ATTR_SOURCE, ATTR_SOURCE_WHY = probe_attr_source()
+HAS_ATTR_SOURCE = ATTR_SOURCE is True
 NO_ATTR_SOURCE = "grade.sh needs git 2.40 or later (--attr-source); this git refuses to grade"
-needs_attr_source = unittest.skipUnless(HAS_ATTR_SOURCE, NO_ATTR_SOURCE)
+
+
+def attr_source_verdict(found: bool | None, why: str, environ=None) -> str | None:
+    """What a test that grades does with a probe result: None to run, "skip: ..." or "fail: ..."."""
+    environ = os.environ if environ is None else environ
+    if found is True:
+        return None
+    if found is None:
+        return f"fail: the --attr-source probe failed, so it is unknown whether this git can grade: {why}"
+    if environ.get("HOLDSHORT_REQUIRE_ATTR_SOURCE") == "1":
+        return f"fail: HOLDSHORT_REQUIRE_ATTR_SOURCE=1, but {NO_ATTR_SOURCE}: {why}"
+    return f"skip: {NO_ATTR_SOURCE}"
 
 
 def require_attr_source() -> None:
-    """Skip the calling test where this git cannot grade (older than 2.40)."""
-    if not HAS_ATTR_SOURCE:
-        raise unittest.SkipTest(NO_ATTR_SOURCE)
+    """Skip the calling test where this git is older than 2.40; fail it where the probe failed otherwise, or under
+    HOLDSHORT_REQUIRE_ATTR_SOURCE=1."""
+    verdict = attr_source_verdict(ATTR_SOURCE, ATTR_SOURCE_WHY)
+    if verdict is None:
+        return
+    kind, _, message = verdict.partition(": ")
+    if kind == "skip":
+        raise unittest.SkipTest(message)
+    raise AssertionError(message)
+
+
+def needs_attr_source(test):
+    """require_attr_source() before the test's own body."""
+    import functools
+
+    @functools.wraps(test)
+    def wrapper(*args, **kwargs):
+        require_attr_source()
+        return test(*args, **kwargs)
+    return wrapper
 
 
 def grade(manifest: Path, task: str, cand: Path, env: dict, links: Path | None = None) -> tuple[int, dict, str]:
@@ -800,6 +849,8 @@ class Scripts(unittest.TestCase):
     def test_on_git_before_2_40_grade_refuses_with_exit_2(self):
         # the only test that runs where grade.sh cannot grade: it refuses (exit 2) and names what it needs, never grades.
         # HOLDSHORT_REQUIRE_OLD_GIT=1 (CI's gate-older-toolchain job, Git 2.34) makes it fail there rather than skip
+        if ATTR_SOURCE is None:
+            self.fail(f"the --attr-source probe failed, so it is unknown whether this git can grade: {ATTR_SOURCE_WHY}")
         if HAS_ATTR_SOURCE:
             if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
                 self.fail("HOLDSHORT_REQUIRE_OLD_GIT=1, but this git takes --attr-source, so the refusal is not tested")
@@ -813,6 +864,41 @@ class Scripts(unittest.TestCase):
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertEqual(p.stdout, "", p.stderr)
         self.assertIn("grade.sh: refused: no view of the checkout (it needs git 2.40+, for --attr-source)", p.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
+    def test_only_git_saying_the_option_is_unknown_reads_as_an_old_git(self):
+        # GPT review of 920ec69, F1: the probe read any failure as a git before 2.40, so a broken probe on a new git
+        # skipped every grading test, and the main gate passed with none of them run. Now only git's own "unknown
+        # option" is an old git; every other failure is None, which a grading test fails on
+        real = shutil.which("git")
+        self.assertIsNotNone(real)
+
+        def fake(name: str, body: str) -> str:
+            path = self.root / name
+            path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            path.chmod(0o755)
+            return str(path)
+        attr = 'for a in "$@"; do case "$a" in --attr-source*) {}; esac; done; exec {} "$@"'
+        old = fake("old-git", attr.format('echo "unknown option: $a" >&2; exit 129', shlex.quote(real)))
+        broken = fake("broken-git", attr.format('echo "fatal: something else" >&2; exit 128', shlex.quote(real)))
+        no_init = fake("no-init-git", f'[ "$3" = init ] && {{ echo "fatal: cannot init" >&2; exit 128; }}; exec {shlex.quote(real)} "$@"')
+        no_commit = fake("no-commit-git", 'for a in "$@"; do [ "$a" = commit ] && { echo "fatal: no commit" >&2; exit 128; }; '
+                         f'done; exec {shlex.quote(real)} "$@"')
+        found, why = probe_attr_source(old)
+        self.assertEqual(found, False, why)
+        self.assertIn("unknown option: --attr-source", why)
+        for git, said in ((broken, "something else"), (no_init, "cannot init"), (no_commit, "no commit")):
+            found, why = probe_attr_source(git)
+            self.assertIsNone(found, f"{git}: {why}")
+            self.assertIn(said, why)
+        found, why = probe_attr_source(str(self.root / "no-such-git"))
+        self.assertIsNone(found, why)
+        # what a grading test does with each answer
+        self.assertIsNone(attr_source_verdict(True, "", {}))
+        self.assertTrue(attr_source_verdict(None, "x", {}).startswith("fail: "))
+        self.assertTrue(attr_source_verdict(None, "x", {"HOLDSHORT_REQUIRE_ATTR_SOURCE": "1"}).startswith("fail: "))
+        self.assertTrue(attr_source_verdict(False, "x", {}).startswith("skip: "))
+        self.assertTrue(attr_source_verdict(False, "x", {"HOLDSHORT_REQUIRE_ATTR_SOURCE": "1"}).startswith("fail: "))
 
     def test_both_scripts_pass_bash_n(self):
         for name in ("grade.sh", "historyless-checkout.sh"):
