@@ -13433,57 +13433,152 @@ test('fourteenth break test of #193 (H1): a task whose hand-walked outcome the p
 // missing took the hand-walked file's tier, so its outcome counted, and was cited, at the first decision's T2 and refused
 // at its own T3. The hand-walked file now stands only for the task's first decision (the hand walks predate the
 // adapter), and only while that is the task's one decision with no file at its ledger seq; a later decision with no file
-// is untold: unknown to learn, refused at every tier
+// is untold: unknown to learn, refused at every tier. The second decision's Brief is the first's, or another (GPT review
+// of #193, round 56): the rule is the same either way
 test('GPT review of #193, round 55 (R55-F1): a hand-walked file stands only for the task\'s first decision, so a later decision whose file is gone is untold', () => {
-  const store = tmp();
-  const trace = join(store, 'trace');
-  const pol = loadPolicy(HP5_OFF_PATH);
-  const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
-  const decideAt = (tier, over = {}) => decide(reqFor(pol, 'fix', { taskId: 'legacy', difficultyTier: tier, now: LATE, ...over }), { traceDir: trace, policyPath: HP5_OFF_PATH });
-  // decision seq 1 at T2, dispatch 2, accepted 3, as route.mjs records them
-  const first = decideAt('T2');
-  dispatch('legacy', 'cc-opus-high', { ...opts, projectStop: CLEAR });
-  recordOutcome(outcome({ 'task-id': 'legacy', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
-  // a second, legacy cycle kept by hand: decision seq 4 at T3 (its file names ledger seq 4 and declares T3), dispatch 5
-  // written before decision-seq, accepted 6 answering it; copies of the first cycle's records and files, the Briefs agreeing
-  const ledger = join(trace, 'ledger.jsonl');
-  const recs = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  const of = (kind) => recs.find((r) => r['task-id'] === 'legacy' && r.kind === kind);
-  const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
-  const again = [{ ...of('decision'), seq: 4 }, { ...legacyDispatch, seq: 5 }, { ...of('outcome'), seq: 6, 'dispatch-seq': 5, detail: of('outcome').detail.replace('dispatch seq 2', 'dispatch seq 5') }];
-  writeFileSync(ledger, [...recs, ...again].map((r) => `${JSON.stringify(r)}\n`).join(''));
-  const firstFile = JSON.parse(readFileSync(join(trace, 'decisions', 'legacy-1.json'), 'utf8'));
-  writeFileSync(join(trace, 'decisions', 'legacy-4.json'), JSON.stringify({ ...firstFile, 'ledger-seq': 4, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } }));
-  cpSync(join(trace, 'outcomes', 'legacy-3.json'), join(trace, 'outcomes', 'legacy-6.json'));
-  // and the first decision hand-walked as well as filed: a copy of its file that names no ledger seq, the same decision,
-  // not a hand walk that differs from it
-  const { 'ledger-seq': _seq, ...hand } = firstFile;
-  writeFileSync(join(trace, 'decisions', 'hand-legacy.json'), JSON.stringify(hand));
   const read = [];
-  const learnt = (label) => {
-    const r = rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE });
-    read.push(`${label}: rate counts ${Object.entries(r.stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+  const expected = [];
+  for (const briefs of ['the same', 'distinct']) {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    const pol = loadPolicy(HP5_OFF_PATH);
+    const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+    const decideAt = (tier, over = {}) => decide(reqFor(pol, 'fix', { taskId: 'legacy', difficultyTier: tier, now: LATE, ...over }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+    // decision seq 1 at T2, dispatch 2, accepted 3, as route.mjs records them
+    const first = decideAt('T2');
+    dispatch('legacy', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+    recordOutcome(outcome({ 'task-id': 'legacy', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+    // a second, legacy cycle kept by hand: decision seq 4 at T3 (its file names ledger seq 4 and declares T3), dispatch 5
+    // written before decision-seq, accepted 6 answering it; copies of the first cycle's records and files, on the first
+    // cycle's Brief or on another
+    const other = briefs === 'distinct' ? { 'brief-fingerprint': 'b'.repeat(64) } : {};
+    const ledger = join(trace, 'ledger.jsonl');
+    const recs = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const of = (kind) => recs.find((r) => r['task-id'] === 'legacy' && r.kind === kind);
+    const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
+    const again = [{ ...of('decision'), seq: 4 }, { ...legacyDispatch, seq: 5 }, { ...of('outcome'), seq: 6, 'dispatch-seq': 5, detail: of('outcome').detail.replace('dispatch seq 2', 'dispatch seq 5') }].map((r) => ({ ...r, ...other }));
+    writeFileSync(ledger, [...recs, ...again].map((r) => `${JSON.stringify(r)}\n`).join(''));
+    const firstFile = JSON.parse(readFileSync(join(trace, 'decisions', 'legacy-1.json'), 'utf8'));
+    writeFileSync(join(trace, 'decisions', 'legacy-4.json'), JSON.stringify({ ...firstFile, 'ledger-seq': 4, ...other, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } }));
+    const firstOutcome = JSON.parse(readFileSync(join(trace, 'outcomes', 'legacy-3.json'), 'utf8'));
+    writeFileSync(join(trace, 'outcomes', 'legacy-6.json'), JSON.stringify({ ...firstOutcome, ...(other['brief-fingerprint'] ? { 'original-brief-fingerprint': other['brief-fingerprint'] } : {}) }));
+    // and the first decision hand-walked as well as filed: a copy of its file that names no ledger seq, the same decision,
+    // not a hand walk that differs from it
+    const { 'ledger-seq': _seq, ...hand } = firstFile;
+    writeFileSync(join(trace, 'decisions', 'hand-legacy.json'), JSON.stringify(hand));
+    const learnt = (label) => {
+      const r = rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE });
+      read.push(`${briefs} Briefs, ${label}: rate counts ${Object.entries(r.stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+    };
+    const cite = (label, tier) => {
+      const line = `outcome: legacy fix@${tier} accepted 2026-10-18 (trace/outcomes/legacy-6.json)`;
+      try { read.push(`${briefs} Briefs, ${label}, outcome 6 cited at ${tier}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${briefs} Briefs, ${label}, outcome 6 cited at ${tier}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
+    };
+    learnt('every decision filed');
+    cite('every decision filed', 'T3');
+    cite('every decision filed', 'T2');
+    // the second decision's file gone: the hand-walked file is the first decision's, and tells nothing of the second
+    rmSync(join(trace, 'decisions', 'legacy-4.json'));
+    learnt('the second decision\'s file gone');
+    cite('the second decision\'s file gone', 'T3');
+    cite('the second decision\'s file gone', 'T2');
+    const made = `trace/outcomes/legacy-6.json's dispatch seq 5, written without decision-seq, was made under decision seq 4, which has no decision file in <store>/trace/decisions; the task's hand-walked file stands only for its first decision, seq 1, and decision seq 4 is a later one`;
+    expected.push(
+      `${briefs} Briefs, every decision filed: rate counts fix@T2 accepted 1, fix@T3 accepted 1`,
+      `${briefs} Briefs, every decision filed, outcome 6 cited at T3: loads host-policy-5`,
+      `${briefs} Briefs, every decision filed, outcome 6 cited at T2: exit 2 invalid policy: legacy was decided at T3, not T2`,
+      `${briefs} Briefs, the second decision's file gone: rate counts fix@T2 accepted 1, unknown accepted 1`,
+      `${briefs} Briefs, the second decision's file gone, outcome 6 cited at T3: exit 2 invalid policy: ${made}`,
+      `${briefs} Briefs, the second decision's file gone, outcome 6 cited at T2: exit 2 invalid policy: ${made}`
+    );
+  }
+  assert.deepEqual(read, expected);
+});
+
+// R56-F1: the reverse of R55-F1. A hand-walked file stood for its task's first decision whatever Brief it named: with a
+// later decision filed and hand-walked alike (a copy of its file that names no ledger seq) and the first decision's file
+// gone, the first decision's outcome took the later decision's tier, so it counted, and was cited, at T3 and was refused
+// at its own T2, though the hand-walked file names the later decision's Brief, which neither learn nor the reference check
+// read. A hand-walked file now names the Brief of the decision it stands for, as a filed one does (R48-2): one that names a
+// Brief stands for the task's first decision when that decision records it and no other decision file of the task names
+// it; one that names none stands only for a first decision recorded without one, as the committed hand walks were. The
+// records and files are GPT's: decision 1 at T2 (Brief a), dispatch 2 written before decision-seq, accepted 3; decision 4
+// at T3 (Brief b), dispatch 5 written before decision-seq, accepted 6; each decision's file at its ledger seq, and a
+// hand-walked copy of one of them
+test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not name its task\'s first decision\'s Brief, or names another decision file\'s too, does not stand for that decision', () => {
+  const A = 'a'.repeat(64);
+  const B = 'b'.repeat(64);
+  const read = [];
+  const arrange = (label, { briefs = 'distinct', handOf, noBrief = false, gone = null }) => {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    const opts = { traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE };
+    const first = decide(reqFor(loadPolicy(HP5_OFF_PATH), 'fix', { taskId: 'legacy', difficultyTier: 'T2', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+    dispatch('legacy', 'cc-opus-high', { ...opts, projectStop: CLEAR });
+    recordOutcome(outcome({ 'task-id': 'legacy', outcome: 'accepted', 'owner-profile': 'cc-opus-high', 'original-brief-fingerprint': first.briefFingerprint }), opts);
+    const [fa, fb] = briefs === 'distinct' ? [A, B] : [A, A];
+    const ledger = join(trace, 'ledger.jsonl');
+    const recs = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.deepEqual(recs.map((r) => `${r['task-id']} ${r.seq} ${r.kind}`), ['legacy 1 decision', 'legacy 2 dispatch', 'legacy 3 outcome']);
+    const of = (kind) => recs.find((r) => r.kind === kind);
+    const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
+    const cycle = (s, fp) => [{ ...of('decision'), seq: s }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
+    writeFileSync(ledger, [...cycle(1, fa), ...cycle(4, fb)].map((r) => `${JSON.stringify(r)}\n`).join(''));
+    const dir = join(trace, 'decisions');
+    const firstFile = JSON.parse(readFileSync(join(dir, 'legacy-1.json'), 'utf8'));
+    const files = { 1: { ...firstFile, 'brief-fingerprint': fa }, 4: { ...firstFile, 'ledger-seq': 4, 'brief-fingerprint': fb, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } } };
+    for (const s of [1, 4]) writeFileSync(join(dir, `legacy-${s}.json`), JSON.stringify(files[s]));
+    // the hand-walked copy: one decision's file with only its ledger seq removed (and, for `noBrief`, its Brief)
+    const { 'ledger-seq': _seq, ...hand } = files[handOf];
+    if (noBrief) delete hand['brief-fingerprint'];
+    writeFileSync(join(dir, 'hand-legacy.json'), JSON.stringify(hand));
+    const firstOutcome = JSON.parse(readFileSync(join(trace, 'outcomes', 'legacy-3.json'), 'utf8'));
+    writeFileSync(join(trace, 'outcomes', 'legacy-3.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fa }));
+    writeFileSync(join(trace, 'outcomes', 'legacy-6.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fb }));
+    if (gone) rmSync(join(dir, `legacy-${gone}.json`));
+    read.push(`${label}: rate counts ${Object.entries(rate(opts).stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`);
+    for (const tier of ['T2', 'T3']) {
+      const line = `outcome: legacy fix@${tier} accepted 2026-10-18 (trace/outcomes/legacy-3.json)`;
+      try { read.push(`${label}, outcome 3 cited at ${tier}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}, outcome 3 cited at ${tier}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
+    }
   };
-  const cite = (label, tier) => {
-    const line = `outcome: legacy fix@${tier} accepted 2026-10-18 (trace/outcomes/legacy-6.json)`;
-    try { read.push(`${label}, outcome 6 cited at ${tier}: loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`); } catch (e) { read.push(`${label}, outcome 6 cited at ${tier}: exit ${e.code} ${e.message.replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '').replaceAll(store, '<store>')}`); }
-  };
-  learnt('every decision filed');
-  cite('every decision filed', 'T3');
-  cite('every decision filed', 'T2');
-  // the second decision's file gone: the hand-walked file is the first decision's, and tells nothing of the second
-  rmSync(join(trace, 'decisions', 'legacy-4.json'));
-  learnt('the second decision\'s file gone');
-  cite('the second decision\'s file gone', 'T3');
-  cite('the second decision\'s file gone', 'T2');
-  const made = `trace/outcomes/legacy-6.json's dispatch seq 5, written without decision-seq, was made under decision seq 4, which has no decision file in <store>/trace/decisions; the task's hand-walked file stands only for its first decision, seq 1, and decision seq 4 is a later one`;
+  // control: every file there, so the hand-walked copy stands for nothing
+  arrange('GPT\'s store', { handOf: 4 });
+  // GPT's case: the hand-walked copy is the later decision's, and names its Brief b; the first decision recorded a
+  arrange('GPT\'s store, legacy-1.json gone', { handOf: 4, gone: 1 });
+  // the same copy without its Brief: it names none, and the first decision records one, as every decision route.mjs
+  // dispatches under does
+  arrange('the later decision\'s copy naming no Brief, legacy-1.json gone', { handOf: 4, noBrief: true, gone: 1 });
+  // one Brief for both decisions: the copy names the first decision's Brief, and the later decision's file names it too
+  arrange('one Brief for both decisions, the later decision\'s copy, legacy-1.json gone', { briefs: 'the same', handOf: 4, gone: 1 });
+  // controls: the first decision's own copy, its Brief that decision's and no other file's, stands for it...
+  arrange('the first decision\'s copy, legacy-1.json gone', { handOf: 1, gone: 1 });
+  // ...but not where the later decision's file names that Brief as well: the copy then does not tell which decision it is,
+  // so it tells neither
+  arrange('one Brief for both decisions, the first decision\'s copy, legacy-1.json gone', { briefs: 'the same', handOf: 1, gone: 1 });
+  const made = 'trace/outcomes/legacy-3.json\'s dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions';
+  const another = `exit 2 invalid policy: ${made}; the task's hand-walked file names another Brief than its first decision, seq 1, records in <store>/trace/ledger.jsonl, so it is not that decision's file`;
+  const none = `exit 2 invalid policy: ${made}; the task's hand-walked file names no Brief, and its first decision, seq 1, records one in <store>/trace/ledger.jsonl: a hand-walked file that names none stands only for a decision recorded without one, as the hand walks were`;
+  const both = `exit 2 invalid policy: ${made}; the task's hand-walked file names the Brief of its decision file at ledger seq 4 as well, so it does not tell which decision it is`;
   assert.deepEqual(read, [
-    'every decision filed: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
-    'every decision filed, outcome 6 cited at T3: loads host-policy-5',
-    'every decision filed, outcome 6 cited at T2: exit 2 invalid policy: legacy was decided at T3, not T2',
-    'the second decision\'s file gone: rate counts fix@T2 accepted 1, unknown accepted 1',
-    `the second decision's file gone, outcome 6 cited at T3: exit 2 invalid policy: ${made}`,
-    `the second decision's file gone, outcome 6 cited at T2: exit 2 invalid policy: ${made}`
+    'GPT\'s store: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
+    'GPT\'s store, outcome 3 cited at T2: loads host-policy-5',
+    'GPT\'s store, outcome 3 cited at T3: exit 2 invalid policy: legacy was decided at T2, not T3',
+    'GPT\'s store, legacy-1.json gone: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `GPT's store, legacy-1.json gone, outcome 3 cited at T2: ${another}`,
+    `GPT's store, legacy-1.json gone, outcome 3 cited at T3: ${another}`,
+    'the later decision\'s copy naming no Brief, legacy-1.json gone: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `the later decision's copy naming no Brief, legacy-1.json gone, outcome 3 cited at T2: ${none}`,
+    `the later decision's copy naming no Brief, legacy-1.json gone, outcome 3 cited at T3: ${none}`,
+    'one Brief for both decisions, the later decision\'s copy, legacy-1.json gone: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `one Brief for both decisions, the later decision's copy, legacy-1.json gone, outcome 3 cited at T2: ${both}`,
+    `one Brief for both decisions, the later decision's copy, legacy-1.json gone, outcome 3 cited at T3: ${both}`,
+    'the first decision\'s copy, legacy-1.json gone: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
+    'the first decision\'s copy, legacy-1.json gone, outcome 3 cited at T2: loads host-policy-5',
+    'the first decision\'s copy, legacy-1.json gone, outcome 3 cited at T3: exit 2 invalid policy: legacy was decided at T2, not T3',
+    'one Brief for both decisions, the first decision\'s copy, legacy-1.json gone: rate counts unknown accepted 1, fix@T3 accepted 1',
+    `one Brief for both decisions, the first decision's copy, legacy-1.json gone, outcome 3 cited at T2: ${both}`,
+    `one Brief for both decisions, the first decision's copy, legacy-1.json gone, outcome 3 cited at T3: ${both}`
   ]);
 });
 

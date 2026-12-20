@@ -439,9 +439,10 @@ host-policy-5) counts at `T1`. The category was the task's latest decision's unt
 pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. Both are read from
 that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written
 before `decision-seq`, the task's hand-walked file when that decision is the task's first decision and its one decision
-with no file at its ledger seq (fourteenth break test of #193: H1; GPT review of #193, round 55: R55-F1). An outcome no
-such file tells (its decision's file gone, a later decision's even where the task has a hand-walked file, a hand-walked
-decision beside another with no file, an outcome with no dispatch) counts under
+with no file at its ledger seq (fourteenth break test of #193: H1; GPT review of #193, round 55: R55-F1), and the file
+names that decision's Brief and no other decision file's (GPT review of #193, round 56: R56-F1). An outcome no such file
+tells (its decision's file gone, a later decision's even where the task has a hand-walked file, a hand-walked decision
+beside another with no file, a hand-walked file naming another decision's Brief, an outcome with no dispatch) counts under
 `unknown`, as one whose task has no decision file does, and enters no proposal (thirteenth break test of #193: F9;
 before, the task's latest decision file stood in, so such an outcome counted at a later decision's tier while its
 reference was refused). A
@@ -676,7 +677,16 @@ unresolvable, and every later command, on any task, exited 2). The hand walks pr
 is its task's first decision's and stands for no later one: that a decision is the task's one without a file says
 which files are there, not which decision the hand-walked file is, and with the first decision filed and hand-walked
 alike, a later decision whose file went missing was read at the first decision's tier, counted and cited at T2 and
-refused at its own T3 (GPT review of #193, round 55: R55-F1). The tier on a reference is
+refused at its own T3 (GPT review of #193, round 55: R55-F1). A hand-walked file names no ledger seq, so the Brief it
+names is what ties it to a decision: it stands for the first decision only when it names the Brief that decision records
+and no other decision file of the task names it. A copy of a later decision's file, with the first decision's file gone,
+was read at the later decision's tier, counted and cited at T3 and refused at the first decision's own T2, since the
+Brief was read for the duplicate check and then dropped; it is now refused, and a copy whose Brief a later decision's file
+names too is refused as not telling which decision it is (GPT review of #193, round 56: R56-F1). A hand-walked file that
+names no Brief, as the committed three do, stands only for a first decision recorded without one: route.mjs dispatches
+only under a decision that records its Brief, so that is never a decision route.mjs made. That such a file is its task's
+first decision's, and not a later one's, is a trust assumption, the hand walks' own record, not a proof: nothing in the
+file or the ledger ties the two. The tier on a reference is
 the host's declaration: when the task's decision carries `difficulty-tier` the two must match; when it does not (every
 decision before revision 5) any declared tier is accepted, and the line must then say `would be T<k> by the table`.
 A bare reference reads T1. An unresolvable reference is an invalid policy: exit 2, the reason naming the profile and
@@ -2407,8 +2417,9 @@ Found while building revision 5 (unit sr-policy-5). The lead decides.
    first, failed dispatch at the raised tier, hiding a demotion of the lower one. `learn()` reads the dispatch's
    `decision-seq` and that decision file's tier, and its category (thirteenth break test of #193: F7); for a dispatch
    recorded without one, the task's decision before it, and the task's one hand-walked file only when that decision
-   is the task's first decision and its one decision with no file at its ledger seq (the hand-walked records; R49-3;
-   fourteenth break test of #193: H1; R55-F1); an outcome no file
+   is the task's first decision and its one decision with no file at its ledger seq, and the file names its Brief and
+   no other decision file's (the hand-walked records; R49-3; fourteenth break test of #193: H1; R55-F1; R56-F1); an
+   outcome no file
    tells counts as `unknown` (thirteenth break test of #193: F9; before, at the task's latest tier). Pinned
    by a test; the lead may revert to the per-task reading.
 4. **Every pre-revision outcome counts at T1.** By D7 a decision without a tier counts at T1, so `rate` on the
