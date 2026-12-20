@@ -6565,7 +6565,7 @@ class BT30_BreakTestOf2f5da00(Base):
     """The break test of 2f5da00 on #187 (and GPT round 30's P3s): the real preflight refused a pair moved aside
     between its existence check and its open with a read-only report's wording (H1); a half pair holding records
     reached the live price fetch before _reserve refused it (H2); a refusal after the live price fetch said "No
-    request sent" (GPT round 30, P3 1)."""
+    request sent" (GPT round 30, P3 1); and the claims GPT round 30 found without a direct test."""
 
     fresh = Coord26_RealOutcomes.fresh  # its helper only: subclassing it would run its tests twice
 
@@ -6659,6 +6659,51 @@ class BT30_BreakTestOf2f5da00(Base):
         self.assertEqual(self.used.read_text().count("mock-task"), 1)
         self.assertEqual(list((self.dir / "state").glob("dispatch-*")), [])
 
+
+    def test_the_preflight_reads_the_pair_shapes_it_leaves_to_the_reservation_without_changing_them(self):
+        # GPT round 30's untested claims: on a generation-only unmarked pair, a missing half beside an empty file and an
+        # empty pair the preflight decides nothing (None), creates no name and changes no byte, mode or mtime; and
+        # _reserve then accepts each, so the preflight refused nothing it would accept
+        D = load("dispatch.py")
+        g = "6" * 32
+        shapes = {"generation only, unmarked": (f"generation {g}\n", f"generation {g}\n"),
+                  "an empty ledger, its auth ledger missing": ("", None),
+                  "an empty auth ledger, its ledger missing": (None, ""),
+                  "an empty pair": ("", "")}
+
+        def tree(d):
+            return {p.name: (p.lstat().st_mode, p.lstat().st_mtime_ns, p.read_bytes()) for p in sorted(d.iterdir())}
+        for n, (label, (ledger, auth)) in enumerate(shapes.items()):
+            for real in (True, False):
+                with self.subTest(label, real=real):
+                    L = self.dir / f"shape-{n}-{real}" / "ledger.txt"
+                    L.parent.mkdir()
+                    for f, text in ((L, ledger), (L.with_name(L.name + ".auth"), auth)):
+                        if text is not None:
+                            f.write_text(text)
+                            f.chmod(0o600)
+                    before = tree(L.parent)
+                    self.assertIsNone(D._pair_mode_preflight(L, real=real))
+                    self.assertEqual(tree(L.parent), before, "the preflight created or changed a file")
+                    gen = D._reserve(L, "b" * 64, "task-b", real=True) if real else D._reserve(L, "b" * 64, "task-b")
+                    self.assertIsNotNone(gen)
+
+    def test_append_line_refuses_a_torn_last_byte_with_the_fresh_pair_steps(self):
+        # the direct append branch (GPT round 30: only the strict scan's branch had a test): nothing is joined to the
+        # torn line, the file is unchanged, and the refusal gives the fresh-pair steps
+        D = load("dispatch.py")
+        L = self.dir / "torn" / "ledger.txt"
+        L.parent.mkdir()
+        torn = b"generation " + b"7" * 32 + b"\nformat r"
+        L.write_bytes(torn)
+        L.chmod(0o600)
+        with self.assertRaises(OSError) as cm, D._flocked(L) as fd:
+            D._append_line(L, "x", fd)
+        msg = str(cm.exception)
+        self.assertIn("ends without a newline (an interrupted write?)", msg)
+        self.assertIn("stop every dispatcher using this one, move both files aside together", msg)
+        self.assertIn("hosts/grok/README.md", msg)
+        self.assertEqual(L.read_bytes(), torn)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
