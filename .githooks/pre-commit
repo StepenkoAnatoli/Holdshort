@@ -418,7 +418,23 @@ on_signal() {
   [ -z "$CLEANING" ] && [ -z "$EXITING" ] || return 0
   leave "$1"
 }
-trap cleanup EXIT
+# The EXIT trap: cleanup, then the status the hook exits with. A signal recorded
+# and not yet exited for is that status, as it is on the main path, unless the
+# hook is exiting for a signal already: a refusal that a signal then met during
+# this cleanup exited 1, the signal not said (GPT's review of cf4614c, R55-F1).
+# The `exit` sets the status the EXIT trap ends the hook with. EXITING is set in
+# the trap's first command, with the status read.
+on_exit() {
+  EXIT_STATUS=$? EXITING=1
+  cleanup
+  case "$SIGNAL_EXITS" in
+    *" $EXIT_STATUS "*) return ;;
+  esac
+  [ -n "$SIGNALLED" ] || return
+  echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
+  exit "$SIGNALLED"
+}
+trap on_exit EXIT
 TRAPPED=""
 SIGNAL_EXITS=" "
 for SIG in HUP INT TERM PIPE ALRM USR1 USR2 XCPU XFSZ VTALRM; do

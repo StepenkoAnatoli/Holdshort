@@ -688,6 +688,26 @@ class HookCase(unittest.TestCase):
                 exits[event["sid"]] = event.get("code")
         return [exits.get(sid) for sid in starts]
 
+    @staticmethod
+    def trace2_hook_exits(trace: Path) -> list:
+        """The exit codes of the hooks a GIT_TRACE2_EVENT log shows the top-level git running, in
+        the order they started. The hook's own git commands write to the same log; their events
+        carry a nested session id."""
+        hooks, codes = [], {}
+        lines = trace.read_text(encoding="utf-8", errors="replace").splitlines() if trace.exists() else []
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if "/" in event.get("sid", "/"):
+                continue
+            if event.get("event") == "child_start" and event.get("child_class") == "hook":
+                hooks.append(event.get("child_id"))
+            elif event.get("event") == "child_exit":
+                codes[event.get("child_id")] = event.get("code")
+        return [codes.get(child) for child in hooks]
+
     def assert_no_leftovers(self, s: Scratch, worktrees=1):
         self.assertEqual(len(s.worktrees()), worktrees,
                          f"the gate's temporary worktree must be removed: {s.worktrees()}")
@@ -2388,6 +2408,39 @@ class FailClosed(HookCase):
                 while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
                     time.sleep(0.1)
                 self.assert_no_leftovers(s)
+
+    @POSIX_SIGNALS
+    def test_a_signal_during_the_exit_cleanup_is_the_hooks_status(self):
+        """GPT's review of cf4614c, R55-F1: a signal the hook recorded while its EXIT trap removed
+        the worktree, after a refusal, did not reach its exit status: the hook exited 1, the
+        refusal's, and said nothing of the signal, though the same signal during the main path's
+        removal ends the hook with the signal's status and says so. The EXIT trap does both now.
+        The control sends nothing, and exits with the refusal's 1."""
+        for sig, status in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (None, 1)):
+            with self.subTest(signal=sig.name if sig else "none (control)"):
+                s = self.scratch()
+                head = s.out("rev-parse", "HEAD")
+                s.git("rm", "-q", "--cached", "tools/run_regression.py")  # gate missing: refused
+                trace = s.root / "trace2.json"
+                s.env["GIT_TRACE2_EVENT"] = str(trace)
+                during = None
+                if sig is not None:
+                    def during(proc, sig=sig):
+                        hooks = hook_pids(proc.pid)
+                        self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+                        os.kill(hooks[0], sig)
+
+                code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "start", during)
+                del s.env["GIT_TRACE2_EVENT"]
+                self.assertIn("missing — refusing commit", output)
+                self.assertNotEqual(code, 0, output)
+                self.assertEqual(self.trace2_hook_exits(trace), [status], output)
+                if sig is None:
+                    self.assertNotIn("interrupted", output)
+                else:
+                    self.assertIn(f"interrupted (exit {status}) while removing the gate's worktree", output)
+                self.assert_no_leftovers(s)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""
