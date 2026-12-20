@@ -175,7 +175,12 @@ set -u
 
 refuse() {
   echo "pre-commit: $* — commit refused" >&2
-  exit 1
+  leave 1
+}
+# Every exit but the hook's last goes through leave() (see on_signal() below).
+leave() {
+  EXITING=1
+  exit "$1"
 }
 
 NL='
@@ -215,7 +220,7 @@ GATE="tools/run_regression.py"
 # python3, not `python`: many distributions ship only the former, and a missing
 # interpreter must refuse the commit rather than skip the gate.
 PY="$(command -v python3 || command -v python || true)"
-[ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; exit 1; }
+[ -n "$PY" ] || { echo "pre-commit: no python3 on PATH — commit refused" >&2; leave 1; }
 
 # Only an unborn branch (a first commit) may lack a HEAD commit. `rev-parse -q
 # --verify` exits 1 for a name that does not resolve; any other failure is an
@@ -293,6 +298,8 @@ PARENT=""
 WT=""
 ADMIN=""
 SIGNALLED=""
+CLEANING=""
+EXITING=""
 # Removes the gate's worktree and the hook's temporary directory, and says what
 # it could not remove. A signal must not stop the removal half-way, so the
 # removal ignores HUP, INT and TERM. The hook itself records a signal that
@@ -302,9 +309,7 @@ SIGNALLED=""
 # still drops the worktree's entry under .git/worktrees). `[ -e ]` alone would
 # not do: it is false for a path that exists where the hook may not look.
 cleanup() {
-  trap 'SIGNALLED=129' HUP
-  trap 'SIGNALLED=130' INT
-  trap 'SIGNALLED=143' TERM
+  CLEANING=1
   # bash starts a `( )` subshell with the signals the shell traps back at their
   # defaults, until the subshell's own `trap ''` has run: HUP, INT or TERM in that
   # window ends it before it has removed anything, and it is run again (break test
@@ -352,15 +357,25 @@ cleanup() {
          "to keep)" >&2
   fi
   PARENT=""; WT=""; ADMIN=""
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  CLEANING=""
   [ -z "$CLEANUP_FAILED" ]
 }
+# HUP, INT and TERM are recorded, and the hook exits for one only where none of
+# its own is being removed: not while cleanup runs, and not once the hook has
+# begun to exit, as its EXIT trap runs cleanup then. An `exit` run from a signal's
+# trap inside the EXIT trap ends the shell there, the removal not done and nothing
+# said of it; the traps cleanup set for this came only once it had started (break
+# test of b4d4afe, H1 (b)). So every exit but the last goes through leave(), which
+# marks it first.
+on_signal() {
+  SIGNALLED=$1
+  [ -z "$CLEANING" ] && [ -z "$EXITING" ] || return 0
+  leave "$1"
+}
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 TMPBASE="${TMPDIR:-/tmp}"
 # Where the hook's temporary directory is, as its refusals say it: by the
@@ -442,7 +457,7 @@ case "$NL$LISTING" in
 esac
 wt_git update-index --refresh >/dev/null \
   || refuse "the gate's checkout does not hold every file being committed"
-[ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; exit 1; }
+[ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; leave 1; }
 
 echo "pre-commit: running the regression gate on the content being committed" \
      "(tree ${TREE:0:12} $ON) in a temporary worktree"
@@ -452,15 +467,15 @@ GATE_EXIT=0
 if ! cleanup; then
   echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
        "was not removed — commit refused" >&2
-  exit 1
+  leave 1
 fi
 if [ -n "$SIGNALLED" ]; then
   echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
-  exit "$SIGNALLED"
+  leave "$SIGNALLED"
 fi
 if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2
-  exit 1
+  leave 1
 fi
 # Last, with nothing of the hook's left to remove: the index git reads once the
 # hook exits must hold the tree the gate checked. Read-only, and no lock: what

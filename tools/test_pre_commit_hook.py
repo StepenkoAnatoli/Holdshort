@@ -46,8 +46,9 @@ index, and these tests pin it:
      removes its worktree it is paused (an rm on PATH waits for the test): Ctrl-C to the whole
      commit then leaves nothing behind, and a signal to the hook alone (INT, TERM, HUP) still
      refuses the commit after the removal finishes. Ctrl-C as the removal starts, before its
-     subshell ignores signals, leaves nothing behind either (a DEBUG trap given through
-     BASH_ENV stalls the hook there: break test of b4d4afe, H1 (a));
+     subshell ignores signals, leaves nothing behind either, nor does a second signal as
+     cleanup starts in the hook's exit, after a refusal or an interrupt (a DEBUG trap given
+     through BASH_ENV stalls the hook there: break test of b4d4afe, H1);
   7. content staged while the gate runs, or while the hook removes its worktree, refuses the
      commit: a plain `git commit` does not hold the index lock while its hooks run, and would
      commit it ungated. An intent-to-add entry, which the commit does not record, does not;
@@ -2005,6 +2006,40 @@ class FailClosed(HookCase):
                 else:
                     self.assertNotEqual(code, 0, output)
                     self.assertEqual(s.out("rev-parse", "HEAD"), head)
+
+    @POSIX_SIGNALS
+    def test_a_signal_as_cleanup_starts_on_exit_leaves_nothing_behind(self):
+        """Break test of b4d4afe, H1 (b): once the hook exits (a refusal, or the gate interrupted),
+        its EXIT trap runs cleanup, and the hook's traps for HUP, INT and TERM ran `exit` until
+        cleanup set its own. A second signal as cleanup started ended the shell part-way through
+        the EXIT trap: the worktree was left, and nothing said so. A signal then is recorded, not
+        obeyed, now. The control stalls there and sends nothing."""
+        for case in ("after a refusal, TERM to the hook", "after an interrupt during the gate, Ctrl-C again",
+                     "after a refusal, no signal (control)"):
+            with self.subTest(case=case):
+                s = self.scratch()
+                head = s.out("rev-parse", "HEAD")
+                if case.startswith("after a refusal"):
+                    s.git("rm", "-q", "--cached", "tools/run_regression.py")  # gate missing
+                else:
+                    s.write("f.txt", "1\n2-x\n3\n")
+                    s.git("add", "f.txt")
+                    s.set_gate("interrupt")
+
+                def term_to_the_hook(proc):
+                    hooks = hook_pids(proc.pid)
+                    self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+                    os.kill(hooks[0], signal.SIGTERM)
+
+                def interrupt(proc):
+                    os.killpg(proc.pid, signal.SIGINT)
+
+                during = {"after a refusal, TERM to the hook": term_to_the_hook,
+                          "after an interrupt during the gate, Ctrl-C again": interrupt}.get(case)
+                code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "start", during)
+                self.assertNotEqual(code, 0, output)
+                self.assert_no_leftovers(s)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""
