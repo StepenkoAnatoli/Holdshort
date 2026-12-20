@@ -62,12 +62,14 @@ def main(argv, stdin, stdout):
     if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
         raise SystemExit("pipe the rows on stdin: "+USAGE)
     found = gaps(argv[0],argv[1],json.load(stdin,object_pairs_hook=unique))
+    report = json.dumps({"gaps":found})
     try:
-        print(json.dumps({"gaps":found}),file=stdout,flush=True)
-    except OSError:
-        # The reader went away (a closed pipe); the exit status still reports the result. What could not
-        # be written stays buffered, and the interpreter's final flush would fail again and turn the exit
-        # into 120, so point the descriptor at /dev/null (the recipe in the signal module's SIGPIPE note).
+        print(report,file=stdout,flush=True)
+    except (OSError, ValueError):
+        # The reader went away (OSError, a closed pipe) or the stream was already closed (ValueError); the
+        # exit status still reports the result. What could not be written to a pipe stays buffered, and the
+        # interpreter's final flush would fail again and turn the exit into 120, so point the descriptor at
+        # /dev/null (the recipe in the signal module's SIGPIPE note). A closed stream has no descriptor.
         try:
             fd = stdout.fileno()
         except (AttributeError, OSError, ValueError):

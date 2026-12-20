@@ -159,9 +159,27 @@ class Cli(unittest.TestCase):
         self.assertIn("pipe the rows on stdin",str(stop.exception.code))
 
     def test_a_closed_output_keeps_the_exit_status(self):
-        for rows,live,want in [(good_rows(),PIN,0),(good_rows()[1:],PIN,2),(good_rows(),"b"*40,2)]:
-            with self.subTest(want=want,live=live):
-                self.assertEqual(self.run_main([PIN,live],rows,ClosedPipe())[0],want)
+        # A reader that went away (the write raises OSError) and a stream already closed (it raises ValueError).
+        def closed():
+            out = io.StringIO()
+            out.close()
+            return out
+        for output in (ClosedPipe,closed):
+            for rows,live,want in [(good_rows(),PIN,0),(good_rows()[1:],PIN,2),(good_rows(),"b"*40,2)]:
+                with self.subTest(output=output.__name__,want=want,live=live):
+                    self.assertEqual(self.run_main([PIN,live],rows,output())[0],want)
+
+    @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
+    def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
+        # sys.stdout closed by the caller before main() runs, and descriptor 1 closed by the shell (`>&-`).
+        call = ("import runpy,sys;sys.stdout.close();sys.argv=sys.argv[1:];"
+                "runpy.run_path(sys.argv[0],run_name='__main__')")
+        for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+            for how,cmd in [("sys.stdout closed",[sys.executable,"-c",call,str(TOOL),PIN,PIN]),
+                            ("shell >&-",["sh","-c",'"$0" "$1" "$2" "$2" >&-',sys.executable,str(TOOL),PIN])]:
+                with self.subTest(how=how,want=want):
+                    done = subprocess.run(cmd,input=json.dumps(rows).encode(),capture_output=True)
+                    self.assertEqual((done.returncode,done.stderr),(want,b""))
 
     def test_the_command_line_exit_codes(self):
         # The README's exit codes, through the real interpreter: 0, 2, and 1 with a message.
