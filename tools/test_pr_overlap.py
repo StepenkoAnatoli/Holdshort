@@ -362,12 +362,15 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual((pair["shared"], pair["conflicted"]), ([name], [name]))
 
     def _write_bytes_name(self, raw: bytes, text: str) -> str:
-        name = os.fsdecode(raw)
+        """Write a file whose name is exactly `raw` and return the name the tool reports
+        for it: git's bytes decoded as UTF-8 with surrogate escapes. That is not the
+        name os.fsdecode gives under every locale (Latin-1 reads b"\\xe9" as "é"), so the
+        file is written under the locale's form and the report's form is returned."""
         try:
-            (self.repo.root / name).write_text(text, encoding="utf-8")
+            (self.repo.root / os.fsdecode(raw)).write_text(text, encoding="utf-8")
         except (OSError, UnicodeError) as exc:  # e.g. macOS or Windows reject the name
             self.skipTest(f"this filesystem cannot hold {raw!r}: {exc}")
-        return name
+        return raw.decode("utf-8", "surrogateescape")
 
     @needs_merge_tree
     def test_a_carriage_return_in_a_name_keeps_its_identity(self):
