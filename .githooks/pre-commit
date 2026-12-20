@@ -330,6 +330,10 @@ EXITING=""
 # gone PATH: true only where PATH is shown not to be there: neither it nor a link
 # by its name is, and the nearest path above it that is there can be searched, so
 # that no look on the way to PATH was refused.
+# Its status is given, never left to a bare `return`: in a trap, the EXIT trap's
+# cleanup among them, that gives the status the trap began with, not the last
+# command's. So after a refusal made once the worktree existed, the exit's cleanup
+# took what it had removed for not gone, and named it (break test of cf4614c, N2).
 gone() {
   if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
   UP="$1"
@@ -339,8 +343,8 @@ gone() {
       *) UP=. ;;
     esac
     [ "$UP" = / ] || [ "$UP" = . ] || [ -e "$UP" ] || [ -L "$UP" ] || continue
-    [ -x "$UP" ]
-    return
+    if [ -x "$UP" ]; then return 0; fi
+    return 1
   done
 }
 cleanup() {
@@ -428,9 +432,9 @@ on_exit() {
   EXIT_STATUS=$? EXITING=1
   cleanup
   case "$SIGNAL_EXITS" in
-    *" $EXIT_STATUS "*) return ;;
+    *" $EXIT_STATUS "*) return 0 ;;
   esac
-  [ -n "$SIGNALLED" ] || return
+  [ -n "$SIGNALLED" ] || return 0
   echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
   exit "$SIGNALLED"
 }

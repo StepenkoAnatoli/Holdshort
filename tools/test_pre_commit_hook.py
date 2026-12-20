@@ -708,11 +708,14 @@ class HookCase(unittest.TestCase):
                 codes[event.get("child_id")] = event.get("code")
         return [codes.get(child) for child in hooks]
 
-    def assert_no_leftovers(self, s: Scratch, worktrees=1):
+    def assert_no_leftovers(self, s: Scratch, worktrees=1, output=None):
         self.assertEqual(len(s.worktrees()), worktrees,
                          f"the gate's temporary worktree must be removed: {s.worktrees()}")
         self.assertEqual(sorted(os.listdir(s.tmpdir)), [],
                          "the gate's temporary directory must be removed")
+        if output is not None:
+            # Nothing is left, so nothing may be named as left.
+            self.assertNotIn("could not remove the gate's temporary worktree", output)
 
 
 class OperationsInProgress(HookCase):
@@ -1714,7 +1717,10 @@ class FailClosed(HookCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("tools/run_regression.py missing", done.stdout + done.stderr)
         self.assertFalse(s.record.exists())
-        self.assert_no_leftovers(s)
+        # Break test of cf4614c, N2: the cleanup the hook's exit runs named the directory and
+        # the entry it had removed, as gone() took a bare `return`'s status, in the EXIT trap
+        # the refusal's 1.
+        self.assert_no_leftovers(s, output=done.stdout + done.stderr)
 
     def test_commit_from_a_linked_worktree(self):
         s = self.scratch()
