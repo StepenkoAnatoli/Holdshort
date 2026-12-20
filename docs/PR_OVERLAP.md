@@ -90,7 +90,10 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
   checks that fallback instead, so the regression gate still passes. CI's
   `gate-older-toolchain` job runs the gate on Git 2.34.1 with
   `HOLDSHORT_REQUIRE_OLD_GIT=1`, so that fallback check fails there rather
-  than skip if the job ever gets a newer git.
+  than skip if the job ever gets a newer git. Only an old git's own answer
+  (`fatal: unknown rev --write-tree`) counts as old: any other failure of the
+  test's probe fails the tests, and the `regression-gate` job sets
+  `HOLDSHORT_REQUIRE_MERGE_TREE=1`, so the real-merge tests cannot skip there.
 - It is not part of the regression gate: whether open branches clash is a fact
   about the remote at one moment, not about the commit being tested.
   `tools/test_pr_overlap.py` tests the tool itself.
