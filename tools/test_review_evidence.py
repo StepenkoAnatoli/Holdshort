@@ -177,6 +177,22 @@ class Cli(unittest.TestCase):
                 self.assertEqual((done.returncode,done.stdout),(1,b""))
                 self.assertTrue(done.stderr.strip())
 
+    def test_a_repeated_key_is_refused_not_read_last_wins(self):
+        # json.load keeps the last of two equal keys, so a failed row could be read as passed.
+        row = '{"sha":"%s","check":"%s","reviewer":"%s","evidence":"test log",%s}'
+        def rows(**odd):
+            return ("["+",".join(row % (PIN,k,k,odd.get(k,'"passed":true')) for k in CHECKS)+"]").encode()
+        self.assertEqual(json.loads(rows()),good_rows())  # the template is the clean record
+        for odd in (dict(coverage='"passed":false,"passed":true'),
+                    dict(coverage='"passed":true,"check":"coverage"'),
+                    dict(independent='"passed":true,"reviewer":"someone else"')):
+            with self.subTest(odd=odd):
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=rows(**odd),capture_output=True)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertIn(b"Duplicate key",done.stderr)
+                with self.assertRaisesRegex(ValueError,"Duplicate key"):
+                    main([PIN,PIN],Stdin(rows(**odd).decode()),io.StringIO())
+
     @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
     def test_a_broken_pipe_on_the_command_line_keeps_the_exit_status(self):
         # Buffered stdout is the case that failed (the interpreter's final flush of what could not be written

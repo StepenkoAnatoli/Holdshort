@@ -18,6 +18,14 @@ def who(row):
     return " ".join(unicodedata.normalize("NFKC",unicodedata.normalize("NFKC",v).casefold()).split())
 
 
+def unique(pairs):
+    """json object_pairs_hook: refuse an object that repeats a key, which json.load would resolve last-wins."""
+    keys = [k for k,_ in pairs]
+    if len(set(keys))!=len(keys):
+        raise ValueError("Duplicate key in a JSON object")
+    return dict(pairs)
+
+
 def gaps(pin, live, rows):
     for sha in (pin,live):
         if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
@@ -53,7 +61,7 @@ def main(argv, stdin, stdout):
         raise SystemExit(USAGE)
     if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
         raise SystemExit("pipe the rows on stdin: "+USAGE)
-    found = gaps(argv[0],argv[1],json.load(stdin))
+    found = gaps(argv[0],argv[1],json.load(stdin,object_pairs_hook=unique))
     try:
         print(json.dumps({"gaps":found}),file=stdout,flush=True)
     except OSError:
