@@ -2093,7 +2093,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     included, reads as it is. It answered ENOENT for all of /proc before, so a pid sweep that asks first whether /proc
     shows its own view (as alive() and production do), or that looks for the lock's holder in /proc/<pid>/fd, fell back
     to the lock and passed both hidden rows (the break test of 5b74ae4, H1 and H2). os.access answers False, as the
-    call does. A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
+    call does. Each stand-in is in each os.supports_* set its real call is in, so a sweep that asks which forms a call
+    takes (os.stat in os.supports_dir_fd, as shutil's copystat asks) is answered as without it, and the preflight asks
+    that this holds (the break test of 15e763d, H1: they were in none, so such a sweep took another branch in the
+    hidden rows alone, and shutil.copy2(link, follow_symlinks=False) failed there).
+    A path given relative to a directory's descriptor (dir_fd), and a descriptor given as the path (a
     listing by descriptor, as os.fwalk makes), are read as the file that descriptor names, its /proc/self/fd link read
     with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
     as no name, so a sweep that opened /proc through a descriptor of / saw the owner). Each kind of read is shown
@@ -2271,6 +2275,13 @@ def hide_from_proc(mode: str, owner: int) -> None:
         return call
 
     reads = [io.open, os.open, os.listdir, os.scandir, os.stat, os.lstat, os.access, os.readlink]  # io.open: open too
+    supports = [getattr(os, name) for name in ("supports_dir_fd", "supports_fd", "supports_follow_symlinks",
+                                                "supports_effective_ids") if isinstance(getattr(os, name, None), set)]
+
+    def capable():  # which of os's calls stood in for each os.supports_* set holds (as os.py made them at import)
+        return [[getattr(os, name) in supported for name in ("open", "listdir", "scandir", "stat", "lstat", "access",
+                                                              "readlink")] for supported in supports]
+    capable_before = capable()
     stand_ins = [(real, standing_in(real)) for real in reads]
     if not refused:
         stand_ins += [(real, gone(real)) for real in (os.kill, getattr(os, "pidfd_open", None)) if real]
@@ -2280,6 +2291,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
             for real, stand_in in stand_ins:
                 if value is real:
                     setattr(where, attr, staticmethod(stand_in) if where is accessor else stand_in)
+    for supported in supports:  # each stand-in in the sets its real call is in (the break test of 15e763d, H1)
+        supported.update([stand_in for real, stand_in in stand_ins if real in supported])
+    if capable() != capable_before:
+        raise SystemExit(f"hide_from_proc({mode!r}): os.supports_* no longer hold the calls they held")
     # shown in effect before the sweep: each kind of read of the hidden entry answered so, and outside the PID view the
     # owner left out of /proc's listing while the sweeper's own /proc reads as it is
     target = "/proc/self" if refused else f"/proc/{owner}"
