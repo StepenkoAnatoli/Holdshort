@@ -2105,15 +2105,20 @@ def hide_from_proc(mode: str, owner: int) -> None:
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
-    as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and followed (its
-    last part only by a call that follows it: not os.lstat, os.readlink, follow_symlinks=False or O_NOFOLLOW), and it
-    is hidden if any directory or link it passes through is. So a name into /proc through a link (/dev/fd/..,
+    as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
+    followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
+    os.readlink, follow_symlinks=False or O_NOFOLLOW, unless the name ends in "/", which follows it for every call),
+    and it is hidden if any directory or link it passes through is. So a name into /proc through a link (/dev/fd/..,
     /proc/self/root/proc, /dev/stdin) is hidden as /proc is, and so is one that passes through the owner's entry and
     leaves it (/proc/<pid>/.., /proc/self/root/proc/<pid>/cwd/.), while a link into /proc read as a link is not (the
     break tests of 5768d51, H4, and of 722941b, H1, H2 and H5: names were only normalised, then read only where they
-    ended, with the last part followed for every call). A name longer than PATH_MAX once joined to its directory's is
-    read as written. The preflight reads through a link to /proc it makes (followed, and passed through with ".."),
-    and reads that link itself with os.lstat, which must not be refused. Outside the PID view it reads two pids
+    ended, with the last part followed for every call; Codex's eighty-seventh review: a last part before a trailing
+    slash, and a relative target holding "[", were not followed). A name longer than PATH_MAX once joined to its
+    directory's is read as written. The preflight reads through links it makes, which must be answered so: one to
+    /proc (followed, and passed through with ".."), one to the hidden entry (by os.lstat, os.readlink,
+    follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and "/.."), and a relative one
+    whose target, pipe:[1], is a link to /proc; and it reads the first two as links (os.lstat, os.readlink,
+    follow_symlinks=False, O_NOFOLLOW), which must not be refused. Outside the PID view it reads two pids
     relative to a descriptor of /proc (the owner not found, this process found), and in the "hidden" row one relative
     to a descriptor of /proc that the real os.open opened must be refused, so a stand-in that read such a path from
     the working directory, or from /, fails it in either row (the break tests of 5768d51, H1, and of 722941b, H3).
@@ -2137,17 +2142,21 @@ def hide_from_proc(mode: str, owner: int) -> None:
     by_path = getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)  # a directory opened only to name it
     exe = os.path.realpath(sys.executable)  # each asked before any stand-in
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
-    links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own link to /proc
-    to_proc = os.path.join(links, "proc")
-    os.symlink("/proc", to_proc)
+    links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
+    # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
+    to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
+                                           for name in ("proc", "entry", "pipe:[1]", "alias"))
 
     def unlinked():  # at the sweeper's exit, however it exits (os.unlink and os.rmdir are not stood in for)
-        try:
-            os.unlink(to_proc)
-            os.rmdir(links)
-        except OSError:
-            pass
+        for name in (to_proc, to_entry, bracketed, alias, links):
+            try:
+                (os.rmdir if name == links else os.unlink)(name)
+            except OSError:
+                pass
     atexit.register(unlinked)
+    for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
+                       (bracketed, "/proc"), (alias, "pipe:[1]")):
+        os.symlink(text, link)
 
     def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
         try:
@@ -2157,8 +2166,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
 
     def walked(name: str, follow: bool) -> tuple:
         """Each directory and link the kernel passes through for NAME (absolute), and the name it ends at: each link
-        read with the real os.lstat and os.readlink and followed, the last part only where FOLLOW; a link whose target
-        is no path (pipe:[...]) ends the walk there, as do 40 links."""
+        read with the real os.lstat and os.readlink and its target followed as a name, whatever it holds (a target
+        that /proc's own links give what is no file, pipe:[...], names nothing in /proc), the last part only where
+        FOLLOW or where NAME ends in "/", which follows it for every call; 40 links end the walk (Codex's
+        eighty-seventh review)."""
+        follow = follow or name.endswith("/")
         todo, here, passed, hops = [part for part in name.split("/") if part], "/", {"/"}, 0
         while todo:
             part = todo.pop(0)
@@ -2175,7 +2187,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 target = readlink(there) if link else ""
             except OSError:  # absent, or not readable: walked on as written
                 link, target = False, ""
-            if link and hops < 40 and (target.startswith("/") or "[" not in target):
+            if link and hops < 40:
                 hops += 1
                 todo[:0] = [part for part in target.split("/") if part]
                 here = "/" if target.startswith("/") else here
@@ -2302,7 +2314,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
     entry = target[len("/proc/"):]
     reads_of += [lambda: os.stat(f"{to_proc}/{entry}"),  # through the preflight's own link to /proc
                  lambda: os.stat(f"{to_proc}/{entry}/.."),  # passing through the entry and leaving it
-                 lambda: os.stat(f"{target}/..")]  # the same, by name (the break test of 722941b, H1)
+                 lambda: os.stat(f"{target}/.."),  # the same, by name (the break test of 722941b, H1)
+                 # through the link to the entry by calls that follow no last part: a trailing slash follows it, as
+                 # "//", "/." and "/.." do (Codex's eighty-seventh review, its first P2)
+                 lambda: os.lstat(f"{to_entry}/"), lambda: os.readlink(f"{to_entry}/"),
+                 lambda: os.stat(f"{to_entry}/", follow_symlinks=False),
+                 lambda: os.close(os.open(f"{to_entry}/", by_path | os.O_NOFOLLOW)),
+                 lambda: os.lstat(f"{to_entry}//"), lambda: os.lstat(f"{to_entry}/."),
+                 lambda: os.lstat(f"{to_entry}/.."),
+                 lambda: os.stat(f"{alias}/{entry}")]  # through a relative link whose target holds "[" (its second)
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
@@ -2312,10 +2332,18 @@ def hide_from_proc(mode: str, owner: int) -> None:
             read()
         except answered:
             continue
+        except OSError as e:
+            raise SystemExit(f"hide_from_proc({mode!r}): read {number} of {target} was not answered "
+                             f"{answered.__name__}: {e!r}")
         raise SystemExit(f"hide_from_proc({mode!r}): read {number} of {target} was not answered {answered.__name__}")
-    try:  # one read relative to a descriptor outside /proc, and the link to /proc read as a link: neither refused
+    try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
+        # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
-        os.lstat(to_proc)
+        for link in (to_proc, to_entry):
+            os.lstat(link)
+            os.readlink(link)
+            os.stat(link, follow_symlinks=False)
+            os.close(os.open(link, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW))
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): a read outside /proc was refused: {e!r}")
     if refused:  # relative to a descriptor of /proc the real os.open opened: refused (the break test of 722941b, H3)
