@@ -402,12 +402,15 @@ def _named(value: str) -> str:
 
 
 def _readable(run: str) -> str:
-    """A run of bytes Python decoded as surrogates, each left as it is where the bytes it is one of read as a
-    printable character, and else escaped as repr() escapes it (`\\udce2`): read as UTF-8 where they are UTF-8, and a
-    byte that is none as Latin-1, whose 80-9F are the C1 controls. A terminal takes the bytes of a control, format or
-    bidi character for what they mean, not as text: E2 80 AE (U+202E) turns what follows it around, and C2 9B or a
-    lone 9B begins a control sequence (owner's decision on known limit 2: "Escape them"). A byte of a printable
-    character is written back as before: C3 A9 (U+00E9), and E9 alone, which is no UTF-8 (`lat\\xe9`)."""
+    """A run of bytes Python decoded as surrogates, each left as it is where the bytes it is one of read as a printable
+    character, and else escaped as repr() escapes it (`\\udce2`): read as UTF-8 where they are UTF-8, and a byte that is
+    none as Latin-1, whose 80-9F are the C1 controls. A terminal takes the bytes of a control, format or bidi character
+    for what they mean, not as text: E2 80 AE (U+202E) turns what follows it around, and C2 9B or a lone 9B begins a
+    control sequence (owner's decision on known limit 2: "Escape them"). A byte of a printable character is written back
+    as before: C3 A9 (U+00E9), and E9 alone, which is no UTF-8 (`lat\\xe9`). So is a printable character one of whose
+    bytes a console reading 8-bit C1 controls, not UTF-8, takes for a control: 9B (CSI) in U+015B (C5 9B), U+011B (C4
+    9B) and U+201B (E2 80 9B) (break test of a324284, H2: a known limit; escaping each such byte would escape names that
+    read as text, each of U+0440-U+044F (D1 80-D1 8F) among them)."""
     data = run.encode("utf-8", "surrogateescape")
     shown, at = [], 0
     while at < len(data):
@@ -426,13 +429,14 @@ def _readable(run: str) -> str:
 
 def _shown(text: str) -> str:
     """text as a line of the gate shows it: each character a terminal would not show as text (a control, a format or
-    bidi character, a line break; str.isprintable()) escaped as repr() escapes it, and each run of bytes Python
-    decoded as surrogates as _readable() leaves it, where the file system's names are decoded with surrogateescape.
-    The `== name ==` lines and the line that names the checkout audited wrote the checkout's name raw under any
-    locale, and the refusals and the failure summary under the ASCII locale wrote the bytes _named() left, so a name
-    holding U+202E or U+009B reached the terminal as those characters or their bytes (owner's decision on known limit
-    2: "Escape them"). A refusal is shown so whole: git's words in it can quote the checkout too. A name that reads
-    as text is shown as before."""
+    bidi character, a line break; str.isprintable()) escaped as repr() escapes it, and each run of bytes Python decoded
+    as surrogates as _readable() leaves it, where the file system's names are decoded with surrogateescape. The
+    `== name ==` lines and the line that names the checkout audited wrote the checkout's name raw under any locale, and
+    the refusals and the failure summary under the ASCII locale wrote the bytes _named() left, so a name holding U+202E
+    or U+009B reached the terminal as those characters or their bytes (owner's decision on known limit 2: "Escape
+    them"). A refusal is shown so whole: git's words in it can quote the checkout too. A name that reads as text is
+    shown as before, even where its bytes hold one that a console reading 8-bit C1 controls takes for a control
+    (_readable())."""
     byte = sys.getfilesystemencodeerrors() == "surrogateescape"
     shown = []
     for run in re.split("([\udc80-\udcff]+)", text) if byte else [text]:

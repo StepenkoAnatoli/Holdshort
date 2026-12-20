@@ -800,13 +800,14 @@ class LocalState(unittest.TestCase):
 
     def test_named_quotes_a_name_as_repr_and_leaves_its_bytes(self):
         """Break test of 4171b61, H2: _named() is repr() with each byte Python decoded as a surrogate left as it is,
-        where the file system's names are decoded with surrogateescape, for _say() to write back. Controls: a
-        backslash of the name followed by `udcc3` stays doubled, a surrogate below U+DC80 (no byte) stays escaped,
-        and where the file system's names are decoded otherwise (Windows: surrogatepass) repr() stands. Break test of
-        0e2efff, H2: a character the locale decoded stays as repr() shows it, a no-break space and a bidi mark
-        escaped, as the docstring and the CHANGELOG now say. Owner's decision on known limit 2, "Escape them": the
-        bytes of a character a terminal would not show as text are escaped too, U+202E (E2 80 AE) and CSI (C2 9B, or a
-        lone 9B), where those of a printable one (C3 A9, a lone E9, E2 82 AC) are left as they are."""
+        where the file system's names are decoded with surrogateescape, for _say() to write back. Controls: a backslash
+        of the name followed by `udcc3` stays doubled, a surrogate below U+DC80 (no byte) stays escaped, and where the
+        file system's names are decoded otherwise (Windows: surrogatepass) repr() stands. Break test of 0e2efff, H2: a
+        character the locale decoded stays as repr() shows it, a no-break space and a bidi mark escaped, as the
+        docstring and the CHANGELOG now say. Owner's decision on known limit 2, "Escape them": the bytes of a character
+        a terminal would not show as text are escaped too, U+202E (E2 80 AE) and CSI (C2 9B, or a lone 9B), where those
+        of a printable one (C3 A9, a lone E9, E2 82 AC) are left as they are, U+015B's (C5 9B) too, whose 9B a console
+        reading 8-bit C1 controls takes for CSI (break test of a324284, H2: a known limit)."""
         for value, named in (("plain 'quote'", "\"plain 'quote'\""),
                              ("caf\udcc3\udca9", "'caf\udcc3\udca9'"),
                              ("a\\udcc3 \udcc3", "'a\\\\udcc3 \udcc3'"),
@@ -817,7 +818,8 @@ class LocalState(unittest.TestCase):
                              ("bidi \udce2\udc80\udcae csi \udcc2\udc9b \udc9b",
                               "'bidi \\udce2\\udc80\\udcae csi \\udcc2\\udc9b \\udc9b'"),
                              ("text \udcc3\udca9\udce9\udce2\udc82\udcac",
-                              "'text \udcc3\udca9\udce9\udce2\udc82\udcac'")):
+                              "'text \udcc3\udca9\udce9\udce2\udc82\udcac'"),
+                             ("limit \udcc5\udc9b", "'limit \udcc5\udc9b'")):
             with self.subTest(value=value):
                 with mock.patch.object(gate.sys, "getfilesystemencodeerrors", return_value="surrogateescape"):
                     self.assertEqual(gate._named(value), named)
@@ -880,9 +882,10 @@ class LocalState(unittest.TestCase):
         locale, as on macOS: a stand-in here, UTF-8 mode with an ASCII stdout (break test of a324284, H5). ESC is
         escaped too, under an iso2022_jp console, beside a byte apart() writes back (GPT review of 6d82ef5, R50-F1). A
         lone 9B after the bytes of a printable character is escaped and they are written back, under either locale (GPT
-        review of a324284). The gate refuses a checkout at each name; then a driver runs it on one, with a home check
-        that fails there. Controls: `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are
-        written as their bytes, as before."""
+        review of a324284). U+015B (C5 9B), a printable character whose 9B a console reading 8-bit C1 controls takes for
+        CSI, is written as its bytes under either locale (break test of a324284, H2: a known limit). The gate refuses a
+        checkout at each name; then a driver runs it on one, with a home check that fails there. Controls:
+        `caf\\xc3\\xa9` and `lat\\xe9`, whose bytes read as printable characters, are written as their bytes, as before."""
         drive = ("import importlib.util, sys\n"
                  "from pathlib import Path\n"
                  "spec = importlib.util.spec_from_file_location('rr', sys.argv[1])\n"
@@ -903,6 +906,8 @@ class LocalState(unittest.TestCase):
                  ("ASCII, iso2022_jp", iso2022, b"x\xc3\x1b$X", b"x\xc3\\x1b$X"),
                  ("ASCII, mixed", ascii_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
                  ("UTF-8, mixed", utf8_locale, b"\xc3\xa9\x9b", b"\xc3\xa9\\udc9b"),
+                 ("ASCII, limit", ascii_locale, b"\xc5\x9b", b"\xc5\x9b"),
+                 ("UTF-8, limit", utf8_locale, b"\xc5\x9b", b"\xc5\x9b"),
                  ("ASCII, control", ascii_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
                  ("UTF-8, control", utf8_locale, b"caf\xc3\xa9", b"caf\xc3\xa9"),
                  ("ASCII, control", ascii_locale, b"lat\xe9", b"lat\xe9"),
