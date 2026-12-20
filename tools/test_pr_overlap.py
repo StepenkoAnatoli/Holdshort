@@ -66,6 +66,16 @@ spec.loader.exec_module(po)
 LINES = "".join(f"line {i}\n" for i in range(1, 21))
 
 
+def _os_text(text: str) -> str:
+    """`text` as this process must spell it for the OS to receive its UTF-8 bytes.
+
+    The fixture names files and branches in UTF-8, as git stores them. Under an ASCII locale with Python's UTF-8
+    mode off (LC_ALL=C, PYTHONUTF8=0) a non-ASCII str cannot be encoded as a path or an argument, so creating the
+    fixture raised UnicodeEncodeError before the tool ran. The surrogate-escaped form maps back to the same bytes;
+    under a UTF-8 file system encoding (and on Windows) it is `text` unchanged."""
+    return os.fsdecode(text.encode("utf-8"))
+
+
 def _merge_tree_works() -> bool:
     """True when this git can simulate a merge (`git merge-tree --write-tree`, git
     2.38+). Older git is supported: the tool then reports every merge as UNKNOWN."""
@@ -101,14 +111,14 @@ class Repo:
         self.commit("base")
 
     def git(self, *args: str) -> str:
-        proc = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
+        proc = subprocess.run(["git", "-C", str(self.root), *map(_os_text, args)], capture_output=True,
                               text=True, encoding="utf-8")
         if proc.returncode != 0:
             raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
         return proc.stdout
 
     def write(self, path: str, text: str) -> None:
-        target = self.root / path
+        target = self.root / _os_text(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="\n")
 
@@ -121,7 +131,7 @@ class Repo:
         self.git("switch", "-q", "-c", name, start)
 
     def edit_line(self, path: str, number: int, text: str) -> None:
-        lines = (self.root / path).read_text(encoding="utf-8").splitlines(keepends=True)
+        lines = (self.root / _os_text(path)).read_text(encoding="utf-8").splitlines(keepends=True)
         lines[number - 1] = text + "\n"
         self.write(path, "".join(lines))
 
@@ -413,7 +423,7 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(conflict.returncode, po.EXIT_CONFLICT, conflict.stderr)
         self.assertIn(b"CONFLICT in caf\\xe9.txt", conflict.stdout)
         self.assertEqual(conflict.stderr, b"")
-        usage = tool("a", "n\u00f6-such-branch")
+        usage = tool("a", _os_text("n\u00f6-such-branch"))
         self.assertEqual(usage.returncode, po.EXIT_USAGE)
         # Under LC_ALL=C Python reads the argument's UTF-8 bytes as escapes; either
         # way the message names the ref and the stream can hold it.
