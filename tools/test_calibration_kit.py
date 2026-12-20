@@ -942,6 +942,33 @@ class Scripts(unittest.TestCase):
                     self.assertEqual(outcome(fn), want)
                     self.assertEqual(ran, [1] if want == "ran" else [])
 
+    def test_every_grade_helper_fails_on_a_failed_probe_before_grade_sh_runs(self):
+        # break test of 527e39a, H-D: the test above checks require_attr_source itself, not that the helpers call it. With
+        # the call taken out of grade(), it stayed green, and on a failed probe grade() would run grade.sh instead of
+        # failing. Each real helper, with the probe failed: AssertionError, and no subprocess started
+        import types
+        import unittest.mock as mock
+        stub = types.SimpleNamespace(env={}, seal=Path("seal"), pack=Path("pack"))
+        calls = {
+            "grade": lambda: grade(Path("manifest.json"), "fix", Path("cand"), {}),
+            "Scripts.grade_within": lambda: Scripts.grade_within(stub, Path("manifest.json"), "fix", Path("cand")),
+            "T1APackClone.grade_run": lambda: T1APackClone.grade_run(stub, "fix", Path("cand")),
+            "HostPackX21.grade_run": lambda: HostPackX21.grade_run(stub, Path("cand")),
+        }
+        for name, call in calls.items():
+            with self.subTest(helper=name), \
+                    mock.patch.dict(require_attr_source.__globals__, {"ATTR_SOURCE": None, "ATTR_SOURCE_WHY": "the probe"}), \
+                    mock.patch.object(subprocess, "run", side_effect=AssertionError("ran a subprocess")) as run:
+                try:
+                    call()
+                except unittest.SkipTest as e:
+                    self.fail(f"{name} skipped on a failed probe: {e}")
+                except AssertionError as e:
+                    self.assertIn("the --attr-source probe failed", str(e))
+                else:
+                    self.fail(f"{name} returned on a failed probe")
+                self.assertEqual(run.call_count, 0, name)
+
     def test_both_scripts_pass_bash_n(self):
         for name in ("grade.sh", "historyless-checkout.sh"):
             p = subprocess.run(["bash", "-n", str(KIT / name)], capture_output=True, text=True, timeout=30)
