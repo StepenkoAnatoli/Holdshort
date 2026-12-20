@@ -9360,7 +9360,13 @@ class GroupIdReuse(unittest.TestCase):
         stand-in had replaced own_start, which no sweep has read since a lock owns a hook: the break test of 77f09aa, H7;
         it then missed pathlib's reads, and answered EACCES only: the break test of f92b645, H1 and H2; its second row
         then hid all of /proc, the sweeper's own view included: the break test of 5b74ae4, H1 and H2); and from a PID
-        namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left. Once the owner has ended (killed:
+        namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left, each
+        as the owner wrote it (the break test of e40e7c2, H4: only their existence was asked, so a sweep that rewrote
+        them passed every row). The hidden rows rest on this runner's /proc: the stand-in reads a descriptor's file
+        there (/proc/self/fd), and outside the PID view hides the owner's pid there; so each asks first that /proc is
+        this runner's own PID view (own_pid_view), as each test that reads its pids there does (the same break test,
+        H3: with no /proc the outside row failed without a cause, and with another view's it hid another process and
+        passed). Once the owner has ended (killed:
         this test's own unreaped child), a sweep removes them all, and only them: another .pth and a .pth without a lock
         are left. A claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds
         (a dead claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep
@@ -9380,10 +9386,13 @@ class GroupIdReuse(unittest.TestCase):
         owner_code = load + ("import fcntl, os\n"
                              "files, fd = m.claim_hook(sys.argv[3])\n"
                              "for kind in ('pth', 'hook'):\n"
-                             "    open(files[kind], 'x').close()\n"
+                             "    with open(files[kind], 'x') as f:\n"
+                             "        f.write(f'# the owner\\'s {kind}\\n')\n"
                              "files['part'] = os.path.join(sys.argv[3], m.PART_NAME.format(token='2' * 16))\n"
                              "held = os.open(files['part'], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)\n"
                              "fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a claim of its own under way\n"
+                             "for kind, at in (('lock', fd), ('part', held)):  # each file the owner's own line\n"
+                             "    os.write(at, f'# the owner\\'s {kind}\\n'.encode())\n"
                              "print(json.dumps(files), flush=True)\n"
                              "sys.stdin.read()\n")
         sweeper = load + ("if sys.argv[4].startswith('hidden'):  # the owner in no process this sweep can see\n"
@@ -9395,6 +9404,11 @@ class GroupIdReuse(unittest.TestCase):
         try:  # its first line read with a deadline (GPT's seventy-third review, F3: a readline with no bound)
             files = json.loads(ready_line(owner.stdout, LOCK_OWNER_READY, "the hook's owner"))
             self.assertEqual(sorted(files), ["hook", "lock", "part", "pth"], files)
+            written = {kind: f"# the owner's {kind}\n".encode() for kind in files}
+
+            def as_written() -> dict:  # each of the owner's files as it is now (None: gone)
+                return {kind: Path(f).read_bytes() if os.path.exists(f) else None for kind, f in files.items()}
+            self.assertEqual(as_written(), written, "the owner did not write its files")
 
             def sweep(how: str, prefix: tuple[str, ...] = ()) -> tuple[list, dict]:
                 done = run_bounded([*prefix, sys.executable, "-c", sweeper, *args, how, str(owner.pid)],
@@ -9412,10 +9426,12 @@ class GroupIdReuse(unittest.TestCase):
                         # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
                         # review, F4: any exit but 0 of `unshare ... true` skipped this row)
                         self.need_namespace(prefix, self.no_pid_namespace)
+                    if how.startswith("hidden"):  # the stand-in reads this runner's /proc (hide_from_proc)
+                        own_pid_view()
                     # the dead claim's temporary file removed by the first sweep (the first row), nothing else
                     self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
-                    self.assertTrue(all(os.path.exists(f) for f in files.values()),
-                                    f"a live owner's hook was removed by a sweep {how}: {os.listdir(site_dir)}")
+                    self.assertEqual(as_written(), written,
+                                     f"a live owner's hook was removed or changed by a sweep {how}: {os.listdir(site_dir)}")
             if not _shutil.which("unshare"):
                 with self.subTest(sweeper="in a PID namespace of its own"):
                     self.no_pid_namespace("unshare is missing")
