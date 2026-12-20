@@ -154,7 +154,7 @@
 # directory's name in $TMPDIR, and its entry in the common git directory by its
 # name (break test of a324284, H1; of b4d4afe, H4: from a linked worktree, the
 # git directory is that worktree's own). Not by the directory's path: a relative TMPDIR is
-# taken from the working tree's root, so that path begins with the checkout's
+# taken from the working tree's root, so that path can begin with the checkout's
 # (GPT's review of 586bd52, R53-F1).
 #
 # That holds for the hook's own lines, as the gate's escaping holds for the
@@ -316,8 +316,9 @@ EXITING=""
 # for a path below a directory it may not search (CI on 326a1da). git worktree
 # remove exits 0 without deleting a worktree it cannot look up, taking it for one
 # already gone and dropping only its entry (break test of b4d4afe, H2); given a
-# path through a link (a TMPDIR under macOS's /var), it cannot resolve that path
-# to the one it recorded, and fails with the entry kept (CI on 8637d81). It fails
+# path through a link (a TMPDIR under macOS's /var), it could not resolve that
+# path to the one it recorded, and failed with the entry kept (CI on 8637d81):
+# the hook gives it the path it recorded now (see TMPREAL below). It fails
 # when it cannot delete the worktree though it still drops the entry, as the
 # second call after rm then fails on an entry already gone (H3). So the directory,
 # which holds the worktree, and the worktree's entry are each taken as removed
@@ -414,12 +415,25 @@ TMPBASE="${TMPDIR:-/tmp}"
 # variable's name, not by its value (see the header).
 TMPWHERE='$TMPDIR'
 [ -n "${TMPDIR:-}" ] || TMPWHERE="/tmp"
-PARENT="$(mktemp -d "${TMPBASE%/}/holdshort-pre-commit.XXXXXX")" \
-  || refuse "cannot make a temporary directory for the gate"
-case "$PARENT" in
+# The directory is made in TMPDIR's physical path, which holds no link: removed
+# and judged gone by that path, it is the directory the hook made, even where a
+# link on TMPDIR's way is removed or pointed elsewhere while the gate runs, and
+# git records the worktree by that path too. By TMPDIR's own path, rm and git
+# found nothing there once its link was gone, and gone() took the directory,
+# still at the link's old target, for gone: the refusal named the worktree's
+# entry alone (break test of cf4614c, H3). A relative TMPDIR is taken from the
+# working tree's root, where the hook runs; `./` keeps it from CDPATH and from
+# being read as an option, and the dot keeps a newline that ends the path.
+case "$TMPBASE" in
   /*) ;;
-  *) PARENT="$PWD/$PARENT" ;;
+  *) TMPBASE="./$TMPBASE" ;;
 esac
+TMPREAL="$(CDPATH='' cd -P -- "$TMPBASE" && pwd -P && echo .)" \
+  || refuse "cannot make a temporary directory for the gate"
+TMPREAL="${TMPREAL%.}"
+TMPREAL="${TMPREAL%"$NL"}"
+PARENT="$(mktemp -d "${TMPREAL%/}/holdshort-pre-commit.XXXXXX")" \
+  || refuse "cannot make a temporary directory for the gate"
 
 # The tree this commit records, from a copy of the index: `git write-tree` locks
 # the index it reads and may rewrite it, and the hook neither waits on another

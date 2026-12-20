@@ -227,6 +227,9 @@ if mode == "lock-parent":
 if mode == "lock-tmpdir":
     # The TMPDIR the hook made its temporary directory in; the gate inherits it.
     pathlib.Path(os.environ["TMPDIR"]).chmod(0)
+if mode == "unlink-tmpdir":
+    # The TMPDIR the hook was given is a link: it goes while the gate runs.
+    os.unlink(os.environ["TMPDIR"])
 if mode == "deep-worktree":
     # A tree deeper than the system's path limit in the gate's checkout, made by relative names:
     # git cannot delete it (it builds each path whole), rm can.
@@ -1948,6 +1951,31 @@ class FailClosed(HookCase):
                 shutil.rmtree(s.tmpdir / left[0])
                 s.git("worktree", "prune")
                 self.assert_no_leftovers(s)
+
+    def test_a_tmpdir_link_removed_during_the_gate_leaves_nothing_behind(self):
+        """Break test of cf4614c, H3: with TMPDIR a link, removed while the gate ran, the hook's rm
+        and git found nothing by TMPDIR's path, and gone() took the directory, still at the link's
+        old target, for gone: the refusal named the worktree's entry alone, and the directory was
+        left with nothing naming it. The hook makes its directory in TMPDIR's physical path now,
+        and removes it by that path: the passing commit is made, and nothing is left."""
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        link = s.root / "tmp-link"
+        try:
+            link.symlink_to(os.path.realpath(s.tmpdir), target_is_directory=True)
+        except OSError as e:  # Windows, without the right to make a link
+            self.skipTest(f"cannot make a link here: {e}")
+        s.env["TMPDIR"] = str(link)
+        s.set_gate("unlink-tmpdir")
+        done = s.through_hook("commit", "-m", "x")
+        output = done.stdout + done.stderr
+        self.assertTrue(s.record.exists(), "precondition: the gate ran")
+        self.assertFalse(os.path.lexists(link), "precondition: the gate removed TMPDIR's link")
+        self.assert_no_leftovers(s)
+        self.assertEqual(done.returncode, 0, output)
+        self.assertNotEqual(s.out("rev-parse", "HEAD"), head, "the passing commit is made")
 
     def test_a_worktree_entry_left_behind_is_named_by_its_name(self):
         """Break test of a324284, H1 (a): the entry of a worktree the hook cannot remove is in the
