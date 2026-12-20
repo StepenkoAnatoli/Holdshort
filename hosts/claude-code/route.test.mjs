@@ -13760,6 +13760,47 @@ test('fourteenth break test of #193 (H7): what learn proposes from the ledgers t
   ]);
 });
 
+// the test above pins what learn proposes, which counts outcomes per category, so a decisionOf whose index chose another
+// decision of the same category (in the H7 ledgers, two decisions earlier, as `t.list[lo >= 4 ? lo - 3 : lo - 1]` does
+// from a task's fourth decision on) kept every count and passed it (GPT review of #193, round 58: R58-F2). Here each
+// dispatch of the H7 ledgers, at 5 cycles and at the H7 test's 100 and 400, finds its decision through the decision index
+// and through the ledger scan without it, and the two must be the same decision. decisionOf, decisionsOfTask and
+// decisionsByTask are taken from route.mjs's text, as they stand, as in the round-57 test below, since no export reaches
+// the scan with the index's records; each ledger's index is checked to be one whose seqs rise, so the legacy task's
+// dispatches are looked up by its bisection and not by the scan it falls back to
+test('GPT review of #193, round 58 (R58-F2): each dispatch of the H7 ledgers finds the same decision through the decision index as through the ledger scan', () => {
+  const src = readFileSync(ROUTE, 'utf8');
+  const fn = (name) => {
+    const start = src.indexOf(`\nfunction ${name}(`);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n}\n', start) + 2);
+  };
+  const line = (name) => {
+    const start = src.indexOf(`\nconst ${name} = `);
+    assert.ok(start >= 0, name);
+    return src.slice(start + 1, src.indexOf('\n', start + 1));
+  };
+  const { decisionOf, decisionsByTask } = new Function(`${fn('decisionOf')}\n${line('decisionsOfTask')}\n${fn('decisionsByTask')}\nreturn { decisionOf, decisionsByTask };`)();
+  const read = [];
+  for (const n of [5, 100, 400]) {
+    for (const shape of ['tasks', 'one task', 'one task, legacy']) {
+      const { records } = h7Ledger(shape, n, true, (k) => (k % 2 === 0 ? 'docs-mechanical' : 'fix'));
+      const byTask = decisionsByTask(records);
+      const dispatches = records.filter((r) => r.kind === 'dispatch');
+      const legacy = dispatches.filter((r) => !Object.hasOwn(r, 'decision-seq')).length;
+      const differ = dispatches.filter((r) => decisionOf(records, r, byTask) !== decisionOf(records, r)).map((r) => `${r['task-id']} ${r.seq}: ${decisionOf(records, r, byTask)?.seq ?? 'none'} by the index, ${decisionOf(records, r)?.seq ?? 'none'} by the scan`);
+      const found = dispatches.filter((r) => decisionOf(records, r) !== null).length;
+      const rising = [...byTask.values()].every((t) => t.rising);
+      read.push(`${n} cycles, ${shape}: ${dispatches.length} dispatches (${legacy} written before decision-seq), ${found} with a decision, index seqs rising: ${rising}; ${differ.length ? `differ: ${differ.slice(0, 3).join('; ')}${differ.length > 3 ? ` and ${differ.length - 3} more` : ''}` : 'none differ'}`);
+    }
+  }
+  assert.deepEqual(read, [5, 100, 400].flatMap((n) => [
+    `${n} cycles, tasks: ${n} dispatches (0 written before decision-seq), ${n} with a decision, index seqs rising: true; none differ`,
+    `${n} cycles, one task: ${n} dispatches (0 written before decision-seq), ${n} with a decision, index seqs rising: true; none differ`,
+    `${n} cycles, one task, legacy: ${2 * n} dispatches (${2 * n} written before decision-seq), ${2 * n} with a decision, index seqs rising: true; none differ`
+  ]));
+});
+
 // R56-F2: the decision index (R55-F2) keys each task's decisions by its id in a Map, which matches NaN with NaN, where the
 // ledger scan beside it compares ids with ===, which does not: in records computeDecision is given, which nothing checks
 // (the ledger reader requires a task id to be a string), two dispatches of a task whose id is NaN found their decision
