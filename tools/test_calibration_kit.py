@@ -860,13 +860,18 @@ class Scripts(unittest.TestCase):
         target = self.root / "cand"
         made = checkout(c["repo"], c["base"], target, self.env)
         self.assertEqual(made.returncode, 0, made.stderr)
-        p = subprocess.run(["bash", str(KIT / "grade.sh"), str(pack / "manifest.json"), "fix", str(target)], env=self.env,
-                           capture_output=True, text=True, timeout=600)
+        # LC_ALL=C: git's own words, untranslated
+        p = subprocess.run(["bash", str(KIT / "grade.sh"), str(pack / "manifest.json"), "fix", str(target)],
+                           env=dict(self.env, LC_ALL="C", LANGUAGE=""), capture_output=True, text=True, timeout=600)
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertEqual(p.stdout, "", p.stderr)
         # grade.sh's message says 2.40+, but the option it needs came in git 2.41; grade.sh is hash-pinned by recorded launch
-        # packets, so its text is left as it is
-        self.assertIn("grade.sh: refused: no view of the checkout (it needs git 2.40+, for --attr-source)", p.stderr)
+        # packets, so its text is left as it is. It says the same for any failure of its view's read-tree or update-index,
+        # so the refusal must also be git's own answer to --attr-source at read-tree, not another failure (break test of
+        # 715b753, H2)
+        self.assertIn("grade.sh: refused: no view of the checkout (it needs git 2.40+, for --attr-source): git (view) read-tree ",
+                      p.stderr)
+        self.assertIn("unknown option: --attr-source", p.stderr)
 
     @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
     def test_only_git_saying_the_option_is_unknown_reads_as_an_old_git(self):
