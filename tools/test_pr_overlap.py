@@ -523,18 +523,26 @@ class PrOverlapTests(unittest.TestCase):
         base.update(NO_COLOR="1", PYTHON_COLORS="0")
 
         def run_rerun(cwd: Path, encoding: str) -> tuple[int, str, str]:
-            """(exit status, unittest's summary line, the run's stderr) for one rerun."""
-            run = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), test],
-                                 stdin=subprocess.DEVNULL, capture_output=True, cwd=cwd,
-                                 env=dict(base, PYTHONIOENCODING=encoding), timeout=1500)
+            """(exit status, unittest's summary line, the run's stderr) for one rerun. The
+            summary is the line right after unittest's "Ran N test(s) in" line, so text a
+            startup or exit hook writes to stderr afterwards is not taken for it."""
+            run = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), "-v",
+                                  test], stdin=subprocess.DEVNULL, capture_output=True,
+                                 cwd=cwd, env=dict(base, PYTHONIOENCODING=encoding),
+                                 timeout=1500)
             log = run.stderr.decode(encoding, "replace")
-            summary = [line for line in log.splitlines() if line.startswith(("OK", "FAILED"))]
-            return run.returncode, summary[-1] if summary else "", log
+            lines = log.splitlines()
+            ran = [i for i, line in enumerate(lines)
+                   if line.startswith("Ran ") and " in " in line]
+            after = [line for line in lines[ran[-1] + 1:] if line.strip()] if ran else []
+            return run.returncode, after[0] if after else "", log
 
         code, summary, log = run_rerun(Path(self._tmp.name), "utf-8")
         self.assertEqual(code, 0, log[-3000:])
         if summary != "OK":  # the rerun skipped: Latin-1 is not available here
-            self._no_latin1(f"the Latin-1 rerun did not run: {summary or log[-300:]}")
+            why = [line for line in log.splitlines() if "... skipped" in line]
+            self._no_latin1(f"the Latin-1 rerun did not run ({summary or 'no summary'}): "
+                            f"{why[-1].split('... skipped', 1)[1].strip() if why else log[-300:]}")
         code, summary, log = run_rerun(hostile, "utf-16")
         self.assertEqual((code, summary), (0, "OK"), log[-3000:])
 
@@ -562,8 +570,10 @@ class PrOverlapTests(unittest.TestCase):
         except (OSError, subprocess.TimeoutExpired) as exc:
             self._no_latin1(f"localedef cannot run: {exc}")
         # PYTHONIOENCODING is pinned so an inherited one (utf-16, utf-8-sig) cannot garble
-        # the probe's answer or the report; both run in the test's own temp dir, because
-        # `python -c` imports from its working directory first (a random.py there broke it).
+        # the probe's answer or the report. The child runs in the test's own temp dir,
+        # because `python -c` imports from its working directory first and the child
+        # imports much of the stdlib (a random.py there broke it); the probe, which
+        # imports only sys, runs there too so the two stay alike.
         env = dict(os.environ, LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
                    PYTHONCOERCECLOCALE="0", PYTHONIOENCODING="utf-8")
         workdir = self._tmp.name
