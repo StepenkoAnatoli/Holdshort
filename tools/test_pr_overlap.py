@@ -404,8 +404,10 @@ class PrOverlapTests(unittest.TestCase):
         write = self._write_bytes_name  # not a raw-name test: see RAW_NAME_TESTS below
 
         def attempt(error: BaseException) -> None:
+            # An ASCII name, so the error comes from the patched write on every platform:
+            # on Windows os.fsdecode itself refuses b"\xe9" before any write is tried.
             with mock.patch.object(Path, "write_text", side_effect=error):
-                write(b"caf\xe9.txt", "x\n")
+                write(b"cafe.txt", "x\n")
 
         for refused in (OSError(errno.EILSEQ, "Illegal byte sequence"),
                         OSError(errno.EINVAL, "Invalid argument"),
