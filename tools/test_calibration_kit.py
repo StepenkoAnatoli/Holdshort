@@ -903,6 +903,40 @@ class Scripts(unittest.TestCase):
         self.assertTrue(attr_source_verdict(False, "x", {}).startswith("skip: "))
         self.assertTrue(attr_source_verdict(False, "x", {"HOLDSHORT_REQUIRE_ATTR_SOURCE": "1"}).startswith("fail: "))
 
+    def test_a_failed_attr_source_probe_fails_a_grading_test_never_skips_it(self):
+        # break test of 715b753, H3: the fake gits above check what the probe answers and what attr_source_verdict makes
+        # of it, but not what a grading test does with it. Each answer, through needs_attr_source and through
+        # require_attr_source (which grade(), grade_within() and grade_run() call): a failed probe fails the test and
+        # runs none of it, never skips it
+        import unittest.mock as mock
+        ran = []
+        marked = needs_attr_source(lambda: ran.append(1))
+
+        def graded() -> None:
+            require_attr_source()
+            ran.append(1)
+
+        def outcome(fn) -> str:
+            try:
+                fn()
+            except unittest.SkipTest:
+                return "skip"
+            except AssertionError:
+                return "fail"
+            return "ran"
+        for found, require, want in ((True, False, "ran"), (None, False, "fail"), (None, True, "fail"),
+                                     (False, True, "fail"), (False, False, "skip")):
+            for fn in (marked, graded):
+                ran.clear()
+                with self.subTest(found=found, require=require, via=getattr(fn, "__name__", "")), \
+                        mock.patch.dict(require_attr_source.__globals__, {"ATTR_SOURCE": found, "ATTR_SOURCE_WHY": "the probe"}), \
+                        mock.patch.dict(os.environ):
+                    os.environ.pop("HOLDSHORT_REQUIRE_ATTR_SOURCE", None)
+                    if require:
+                        os.environ["HOLDSHORT_REQUIRE_ATTR_SOURCE"] = "1"
+                    self.assertEqual(outcome(fn), want)
+                    self.assertEqual(ran, [1] if want == "ran" else [])
+
     def test_both_scripts_pass_bash_n(self):
         for name in ("grade.sh", "historyless-checkout.sh"):
             p = subprocess.run(["bash", "-n", str(KIT / name)], capture_output=True, text=True, timeout=30)

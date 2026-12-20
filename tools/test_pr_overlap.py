@@ -590,6 +590,34 @@ class PrOverlapTests(unittest.TestCase):
         self.assertTrue(merge_tree_verdict(False, "x", {}).startswith("skip: "))
         self.assertTrue(merge_tree_verdict(False, "x", {"HOLDSHORT_REQUIRE_MERGE_TREE": "1"}).startswith("fail: "))
 
+    def test_a_failed_merge_tree_probe_fails_a_real_merge_test_never_skips_it(self):
+        # break test of 715b753, H3: the fake gits above check what the probe answers and what merge_tree_verdict makes
+        # of it, but not what a test marked needs_merge_tree does with it. Each answer, run through the decorator
+        # itself: a failed probe fails the test and runs none of it, never skips it
+        import unittest.mock as mock
+        ran = []
+        marked = needs_merge_tree(lambda: ran.append(1))
+
+        def outcome() -> str:
+            try:
+                marked()
+            except unittest.SkipTest:
+                return "skip"
+            except AssertionError:
+                return "fail"
+            return "ran"
+        for found, require, want in ((True, False, "ran"), (None, False, "fail"), (None, True, "fail"),
+                                     (False, True, "fail"), (False, False, "skip")):
+            ran.clear()
+            with self.subTest(found=found, require=require), \
+                    mock.patch.dict(needs_merge_tree.__globals__, {"MERGE_TREE": found, "MERGE_TREE_WHY": "the probe"}), \
+                    mock.patch.dict(os.environ):
+                os.environ.pop("HOLDSHORT_REQUIRE_MERGE_TREE", None)
+                if require:
+                    os.environ["HOLDSHORT_REQUIRE_MERGE_TREE"] = "1"
+                self.assertEqual(outcome(), want)
+                self.assertEqual(ran, [1] if want == "ran" else [])
+
     def test_an_unanswerable_merge_is_unknown_never_clean(self):
         r = self.repo
         r.branch("a"); r.edit_line("shared.txt", 2, "a"); r.commit("a")
