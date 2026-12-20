@@ -2190,8 +2190,10 @@ class FailClosed(HookCase):
                 left = sorted(os.listdir(s.tmpdir))
                 entries = sorted(os.listdir(holder)) if holder.exists() else []
                 if mode == "deep-worktree":
-                    self.assertNotEqual(self.trace2_exits(trace, "worktree", "remove")[:1], [0],
-                                        "precondition: git cannot delete the worktree")
+                    # An empty list would say no removal ran, not that git failed one.
+                    removes = self.trace2_exits(trace, "worktree", "remove")
+                    self.assertTrue(removes, "precondition: the hook ran `git worktree remove`")
+                    self.assertNotEqual(removes[0], 0, "precondition: git cannot delete the worktree")
                     # Break test of b4d4afe, H5 (GPT's review of b4d4afe, R54-F2): the header says the
                     # hook discards the cleanup's `git worktree remove` messages, and it does.
                     theirs = [line for line in output.splitlines() if line.startswith(("error:", "fatal:"))]
