@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 if __package__:
     from .review_evidence import CHECKS,gaps,main
 else:
@@ -169,17 +170,37 @@ class Cli(unittest.TestCase):
                 with self.subTest(output=output.__name__,want=want,live=live):
                     self.assertEqual(self.run_main([PIN,live],rows,output())[0],want)
 
+    def test_no_descriptor_left_for_dev_null_keeps_the_exit_status(self):
+        # Pointing the descriptor at /dev/null is best effort: os.open failing (no descriptor left) is not a refusal.
+        class Unwritable(ClosedPipe):
+            def fileno(self):
+                return 99
+        def no_descriptors(*a, **k):
+            raise OSError(24, "Too many open files")
+        with mock.patch.object(os, "open", no_descriptors), mock.patch.object(os, "dup2") as dup2:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(want=want):
+                    self.assertEqual(self.run_main([PIN,PIN],rows,Unwritable())[0],want)
+        dup2.assert_not_called()
+
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
-        # sys.stdout closed by the caller before main() runs, and descriptor 1 closed by the shell (`>&-`).
-        call = ("import runpy,sys;sys.stdout.close();sys.argv=sys.argv[1:];"
-                "runpy.run_path(sys.argv[0],run_name='__main__')")
-        for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
-            for how,cmd in [("sys.stdout closed",[sys.executable,"-c",call,str(TOOL),PIN,PIN]),
-                            ("shell >&-",["sh","-c",'"$0" "$1" "$2" "$2" >&-',sys.executable,str(TOOL),PIN])]:
-                with self.subTest(how=how,want=want):
-                    done = subprocess.run(cmd,input=json.dumps(rows).encode(),capture_output=True)
-                    self.assertEqual((done.returncode,done.stderr),(want,b""))
+        # sys.stdout closed by the caller before main() runs; descriptor 1 closed after the interpreter set up
+        # sys.stdout (os.open then hands that same number back for /dev/null); descriptor 1 closed by the shell
+        # (`>&-`). Each buffered and unbuffered: PYTHONUNBUFFERED set by the caller hides a final flush that fails.
+        def through(close):
+            return [sys.executable,"-c","import os,runpy,sys;"+close+";sys.argv=sys.argv[1:];"
+                    "runpy.run_path(sys.argv[0],run_name='__main__')",str(TOOL),PIN,PIN]
+        ways = [("sys.stdout closed",through("sys.stdout.close()")),
+                ("descriptor 1 closed",through("os.close(1)")),
+                ("shell >&-",["sh","-c",'"$0" "$1" "$2" "$2" >&-',sys.executable,str(TOOL),PIN])]
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                for how,cmd in ways:
+                    with self.subTest(how=how,stdout=buffering,want=want):
+                        done = subprocess.run(cmd,input=json.dumps(rows).encode(),capture_output=True,env=env)
+                        self.assertEqual((done.returncode,done.stderr),(want,b""))
 
     def test_the_command_line_exit_codes(self):
         # The README's exit codes, through the real interpreter: 0, 2, and 1 with a message.

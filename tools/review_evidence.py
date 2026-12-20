@@ -75,9 +75,15 @@ def main(argv, stdin, stdout):
         except (AttributeError, OSError, ValueError):
             fd = None
         if fd is not None:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, fd)
-            os.close(devnull)
+            try:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+            except OSError:  # best effort: the result is in the exit status either way
+                devnull = None
+            # A descriptor closed under an open stream is the lowest free number, so os.open may hand it back:
+            # it is /dev/null already, and closing it would undo that.
+            if devnull is not None and devnull!=fd:
+                os.dup2(devnull, fd)
+                os.close(devnull)
     return 2 if found else 0
 
 
