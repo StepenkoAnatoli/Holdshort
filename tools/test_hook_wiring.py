@@ -253,7 +253,8 @@ class HookWiring(unittest.TestCase):
         r = self._cli(hook.parent.parent, env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn(b"Traceback", r.stderr)
-        self.assertIn(b" missing from the worktree (deleted after wiring?)\n", r.stdout)
+        # print() ends the line with os.linesep: "\r\n" on Windows.
+        self.assertIn(b" missing from the worktree (deleted after wiring?)" + os.linesep.encode(), r.stdout)
         if sys.platform != "win32":  # LC_ALL=C does not make Python's console ASCII on Windows
             self.assertIn(b"hook_wiring: FAIL \\u2014 pre-commit gate is NOT enforcing on this checkout:\n", r.stdout)
             self.assertIn(b"  - repo-local core.hooksPath is unset \\u2014 run `python tools/install_hooks.py`",
