@@ -2114,13 +2114,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
-    os.readlink, follow_symlinks=False or O_NOFOLLOW, unless the name ends in "/", which follows it for every call),
-    and it is hidden if any directory or link it passes through is. So a name into /proc through a link (/dev/fd/..,
+    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL, unless the name ends in "/", which follows it
+    for every call; a descriptor given as the path names its own file, and open() with an opener is asked where the
+    opener opens it), and it is hidden if any directory or link it passes through is.
+    So a name into /proc through a link (/dev/fd/..,
     /proc/self/root/proc, /dev/stdin) is hidden as /proc is, and so is one that passes through the owner's entry and
     leaves it (/proc/<pid>/.., /proc/self/root/proc/<pid>/cwd/.), while a link into /proc read as a link is not (the
     break tests of 5768d51, H4, and of 722941b, H1, H2 and H5: names were only normalised, then read only where they
     ended, with the last part followed for every call; Codex's eighty-seventh review: a last part before a trailing
-    slash, and a relative target holding "[", were not followed). A walk that reaches a name too long to ask about
+    slash, and a relative target holding "[", were not followed; the break test of 15e763d, H4: a descriptor's own
+    link, follow_symlinks=0, O_CREAT | O_EXCL and an opener's O_NOFOLLOW were followed, and so refused).
+    A walk that reaches a name too long to ask about
     (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
     hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
     short name through a link to a directory that deep reached the owner). The preflight reads through links it
@@ -2240,7 +2244,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
             dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
-            return (walked(name, True)[0] if name.startswith("/") else set()), name
+            return (walked(name, False)[0] if name.startswith("/") else set()), name  # its file itself, a link too
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
         if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
             # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
@@ -2282,10 +2286,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
         listing = real in (os.listdir, os.scandir)  # each asked here: once made, os.access and the rest are stand-ins
         access, scandir = real is os.access, real is os.scandir
         as_link, opening = real in (os.lstat, os.readlink), real is os.open  # the last part not followed; flags
+        exclusive = getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)  # which follow no last link (EEXIST)
+        file_open = real is io.open  # asked here too, before io.open is a stand-in
 
         def call(*args, **kwargs):
+            if file_open and (args[7:8] or [kwargs.get("opener")])[0] is not None:  # asked where the opener
+                return real(*args, **kwargs)  # opens it, with its own flags (os.open, stood in)
             flags = (args[1] if len(args) > 1 else kwargs.get("flags", 0)) if opening else 0
-            follow = not (as_link or kwargs.get("follow_symlinks") is False or flags & getattr(os, "O_NOFOLLOW", 0))
+            follow = not (as_link or not kwargs.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
+                          or exclusive and flags & exclusive == exclusive)
             reached, end = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
                                     listing, kwargs.get("dir_fd"), follow)
             name = min((n for n in reached if hidden(n)), default="")
@@ -2399,11 +2408,25 @@ def hide_from_proc(mode: str, owner: int) -> None:
     try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
         # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
+        def no_follow(name, flags):  # an opener that adds O_NOFOLLOW (the break test of 15e763d, H4)
+            return os.open(name, flags | os.O_NOFOLLOW)
         for link in (to_proc, to_entry):
             os.lstat(link)
             os.readlink(link)
             os.stat(link, follow_symlinks=False)
-            os.close(os.open(link, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW))
+            os.stat(link, follow_symlinks=0)  # any false value (the break test of 15e763d, H4)
+            fd = os.open(link, getattr(os, "O_PATH", 0) | os.O_NOFOLLOW)
+            try:
+                os.stat(fd)  # the descriptor's own file: the link
+            finally:
+                os.close(fd)
+            for made in (lambda at: os.close(os.open(at, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
+                         lambda at: open(at, opener=no_follow).close()):
+                try:  # the link not followed: the kernel's EEXIST and ELOOP, not the stand-in's answer
+                    made(link)
+                except OSError as e:
+                    if e.errno not in (errno.EEXIST, errno.ELOOP):
+                        raise
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): a read outside /proc was refused: {e!r}")
     if refused:  # relative to a descriptor of /proc the real os.open opened: refused (the break test of 722941b, H3)
