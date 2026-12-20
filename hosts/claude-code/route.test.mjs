@@ -14092,6 +14092,44 @@ test('fifteenth break test of #193 (H3): a Brief-less hand-walked copy of a late
   ]);
 });
 
+// H1 (sixteenth break test of #193): categoryMap kept a decision file's brief-fingerprint as it stood and compared it by
+// identity, so two files at one ledger seq, byte for byte the same, whose brief-fingerprint was a list or an object were
+// refused as different decisions ("another Brief"), and a hand-walked file whose brief-fingerprint was "", false, 0 or a
+// list was said to name a Brief. Such a file is now refused as such, as a ledger record with that brief-fingerprint is
+test('sixteenth break test of #193 (H1): a decision file whose brief-fingerprint is neither null nor a fingerprint is refused as such', () => {
+  const read = [];
+  const tried = (f, store = null) => { try { return f(); } catch (e) { return `exit ${e.code} ${store ? e.message.replaceAll(store, '<store>') : e.message}`; } };
+  // two decision files at one ledger seq, byte for byte the same
+  for (const [label, fp] of [['["a"]', ['a']], ['{"v":1}', { v: 1 }], ['"x"', 'x'], ['""', ''], ['false', false], ['0', 0], ['a fingerprint', 'a'.repeat(64)], ['null', null]]) {
+    const trace = tmp();
+    run(req({ taskId: 't1', category: 'fix' }), { traceDir: trace });
+    const dir = join(trace, 'decisions');
+    const text = JSON.stringify({ ...JSON.parse(readFileSync(join(dir, 't1-1.json'), 'utf8')), 'brief-fingerprint': fp });
+    writeFileSync(join(dir, 't1-1.json'), text);
+    writeFileSync(join(dir, 't1-1b.json'), text);
+    read.push(`two identical files, brief-fingerprint ${label}: rate ${tried(() => `${rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW }).proposals.length} proposals`)}`);
+  }
+  // a hand-walked file standing for a first decision recorded without a Brief (H3's store, the first decision's copy)
+  for (const [label, fp] of [['""', ''], ['false', false], ['0', 0], ['["x"]', ['x']], ['null', null]]) {
+    const { hand, store } = briefCopyStore([], `hand-walked ${label}`, { fa: null, fb: null, handOf: 1 });
+    writeFileSync(join(store, 'trace', 'decisions', 'hand-legacy.json'), JSON.stringify({ ...hand, 'brief-fingerprint': fp }));
+    const counts = tried(() => `counts ${Object.entries(rate({ traceDir: join(store, 'trace'), policyPath: HP5_OFF_PATH, now: LATE }).stats.stats['cc-opus-high']).map(([k, v]) => `${k} accepted ${v.accepted}`).join(', ')}`, store);
+    const line = 'outcome: legacy fix@T2 accepted 2026-10-18 (trace/outcomes/legacy-3.json)';
+    const cited = tried(() => `loads ${loadPolicy(withLine('cc-opus-high', line, store))['policy-revision']}`, store).replace(`profile cc-opus-high evidence '${line}' cannot be resolved: `, '');
+    read.push(`hand-walked file, brief-fingerprint ${label}: rate ${counts}; outcome 3 cited at T2: ${cited}`);
+  }
+  const refused = (f) => `decision file ${f}: brief-fingerprint is neither null nor a Brief's fingerprint (64 lowercase hex digits)`;
+  assert.deepEqual(read, [
+    ...['["a"]', '{"v":1}', '"x"', '""', 'false', '0'].map((l) => `two identical files, brief-fingerprint ${l}: rate exit 4 ${refused('t1-1.json')}`),
+    // controls
+    'two identical files, brief-fingerprint a fingerprint: rate 0 proposals',
+    'two identical files, brief-fingerprint null: rate 0 proposals',
+    ...['""', 'false', '0', '["x"]'].map((l) => `hand-walked file, brief-fingerprint ${l}: rate exit 4 ${refused('hand-legacy.json')}; outcome 3 cited at T2: exit 2 invalid policy: the outcome store <store>/trace is unreadable (${refused('hand-legacy.json')})`),
+    // control
+    'hand-walked file, brief-fingerprint null: rate counts fix@T2 accepted 1, fix@T3 accepted 1; outcome 3 cited at T2: loads host-policy-5'
+  ]);
+});
+
 // R56-F2's guard on the ledger scan (GPT review of #193, round 57, on its test): R56-F2's test reaches decisionOf through
 // computeDecision, whose learn always passes the decision index, so it does not exercise the scan that runs without it.
 // The callers that skip the index (outcome's link check and the reference check) are given records the ledger reader

@@ -2829,6 +2829,11 @@ function categoryMap(traceDir) {
     const was = first.get(key);
     // and in the Brief it records, which a reference checks against its ledger decision (R48-2)
     const brief = j['brief-fingerprint'] ?? null;
+    // a Brief's fingerprint or none, as the ledger reader requires of a ledger record's: the file's value was kept as it
+    // stood and compared by identity, so two files at one ledger seq, byte for byte the same, whose brief-fingerprint was
+    // a list or an object were refused as different decisions ("another Brief"), and a hand-walked file whose
+    // brief-fingerprint was "", false or 0 was said to name a Brief (sixteenth break test of #193: H1)
+    if (!(brief === null || (isStr(brief) && FINGERPRINT.test(brief)))) throw new RouterError(4, `decision file ${f}: brief-fingerprint is neither null nor a Brief's fingerprint (64 lowercase hex digits)`);
     if (!was) first.set(key, { f, category: j.request.category, declared: t ?? null, brief });
     else if (was.category !== j.request.category || was.declared !== (t ?? null) || was.brief !== brief) {
       const said = (c, d) => `${c}, ${d ?? 'no tier'}`;

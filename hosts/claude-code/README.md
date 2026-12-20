@@ -664,7 +664,10 @@ task's latest decision until the thirteenth break test of #193: F7, refused as `
 reference is the one its dispatch names (`decision-seq`, written on every dispatch since that field): it must be an
 earlier decision record of that task in the ledger, the Brief the dispatch carries must be that decision's, and its
 decision file must be in `decisions/` at that ledger seq with the same Brief; two decision files at one ledger seq that
-differ in their Brief are refused like two that differ in category or tier, and the category checked above and the tier
+differ in their Brief are refused like two that differ in category or tier, a decision file whose `brief-fingerprint`
+is neither 64 hex digits nor `null` is refused as such, as a ledger record's is (sixteenth break test of #193: H1;
+before, two such files byte for byte the same were refused as different decisions, and a hand-walked one whose value
+was `""` was said to name a Brief), and the category checked above and the tier
 checked below are that decision's (GPT review of #193, round 48: R48-2; before, a `decision-seq` naming no decision
 fell back to the task's latest decision). A dispatch written before `decision-seq` stands for the task's latest
 decision before it (there must be one), and its category and tier are that decision's file's, at its ledger seq; a
