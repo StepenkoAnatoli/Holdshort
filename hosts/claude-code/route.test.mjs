@@ -13966,20 +13966,25 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // GPT review of #193, round 59 (R59-F2): learn gave an outcome whose map entry is a bare category (a caller's own map)
 // that category before looking for the dispatch it answers, so in records computeDecision is given two failures whose
 // dispatch-seq was [2], which answer no dispatch and are unknown with the decision files' entry, proposed demoting the
-// route with a bare one. A bare category now counts an outcome only when it answers a dispatch, as a file's does
+// route with a bare one. A bare category now counts an outcome only when it answers a dispatch, as a file's does. A
+// file's entry also needs the decision the dispatch was made under, and a bare category, the task's and no decision's,
+// does not: the rows for dispatches made under no decision in the records show that limit (seventeenth break test of
+// #193: H1; round 41's test, R41-1, counts such outcomes at a bare category too)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
-  // whose dispatch-seq is `o2` and `o4` (none when undefined)
-  const proposed = (label, catMap, o2, o4) => {
+  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when
+  // undefined), and `decision` whether the records hold the decision
+  const proposed = (label, catMap, o2, o4, { under = 1, decision = true } = {}) => {
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
+    const made = under === undefined ? {} : { 'decision-seq': under };
     const records = [
-      { 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
-      { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      ...(decision ? [{ 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' }] : []),
+      { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
       { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', ...ds(o2) },
-      { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
+      { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
       { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', ...ds(o4) }
     ];
     const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
@@ -13993,14 +13998,23 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     // controls
     proposed('the decision files\' entry, both failures with dispatch-seq [2]', entry, [2], [2]),
     proposed('a bare category, the failures of dispatches 2 and 4', { r562: 'fix' }, 2, 4),
-    proposed('the decision files\' entry, the failures of dispatches 2 and 4', entry, 2, 4)
+    proposed('the decision files\' entry, the failures of dispatches 2 and 4', entry, 2, 4),
+    // the limit: dispatches made under no decision in the records (H1)
+    proposed('a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision', { r562: 'fix' }, 2, 4, { under: 9 }),
+    proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision', entry, 2, 4, { under: 9 }),
+    proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: undefined, decision: false }),
+    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: undefined, decision: false })
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
     'a bare category, failures with no dispatch-seq: cc-opus-high, no proposal',
     'the decision files\' entry, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
-    'the decision files\' entry, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
+    'the decision files\' entry, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
+    'a bare category, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal'
   ]);
 });
 

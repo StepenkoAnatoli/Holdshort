@@ -2948,8 +2948,12 @@ function learn(policy, records, catMap, reference = () => null) {
     // again as one, with the fix's tier, a pair no decision had: thirteenth break test of #193, F7), its tier, and the
     // tier it declares, null for none (a typed reference to this outcome carries it, or none: E1, E7). A map entry that is
     // a bare category (a caller's own map) is that category at T1, for an outcome that answers a dispatch, as a file's
-    // is: one that answered none was counted in it, though with the decision files' entry it is unknown, so two failures
-    // whose dispatch-seq was [2] proposed demoting the route (GPT review of #193, round 59: R59-F2). With no file that
+    // is only for one: one that answered none was counted in it, though with the decision files' entry it is unknown, so
+    // two failures whose dispatch-seq was [2] proposed demoting the route (GPT review of #193, round 59: R59-F2). A bare
+    // category is the task's, not a decision's, so it also counts an outcome of a dispatch made under no decision in the
+    // records (a decision-seq that names none, or no decision of the task before it), which a file's entry, read from the
+    // decision the dispatch was made under, leaves unknown (seventeenth break test of #193: H1; round 41's test, R41-1,
+    // counts such outcomes at a bare category). With no file that
     // tells it, the outcome is unknown, as one without a decision file is: it falls back to no other decision's (F9)
     // and only a file that names the Brief its ledger decision records, as the reference check reads it (R48-2): a file at
     // the decision's ledger seq naming another Brief was read at its tier, so the outcome counted at a tier at which every
