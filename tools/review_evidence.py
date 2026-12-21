@@ -100,9 +100,9 @@ def gaps(pin, live, rows):
 def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
-    If the report cannot be written and stdout is sys.stdout, sys.stdout is set to None, so the interpreter's final
-    flush cannot turn the exit into 120: a caller running main() in its own process then finds sys.stdout None, and
-    its later print() writes nothing. Another stream given as stdout is left as it is, also one over sys.stdout's
+    If the report cannot be written and stdout is sys.stdout, sys.stdout is set to None, and sys.stderr too if it is
+    the same stream, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
+    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it is, also one over sys.stdout's
     buffer or descriptor: what could not be written stays in it, for its owner to discard."""
     if len(argv)!=2:
         raise SystemExit(USAGE)
@@ -124,35 +124,37 @@ def main(argv, stdin, stdout):
         # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
         # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
         if stdout is sys.stdout:
-            sys.stdout = None
+            take_out(stdout)
     return 2 if found else 0
 
 
-def flushable_stdout():
-    """Take sys.stdout out (None) if it cannot be flushed, closed under a stream or detached: the interpreter's final
-    flush would fail on it and turn any exit, a refusal's 1 as well as 0 or 2, into 120. That flush skips None."""
-    if sys.stdout is not None:
-        try:
-            sys.stdout.flush()
-        except (OSError, ValueError):
-            sys.stdout = None
+def take_out(stream):
+    """Set each of sys.stdout and sys.stderr that is `stream` to None. The interpreter's final flush skips None, and on
+    a stream that could not be written it would fail again and turn the exit into 120. Both names are checked, so a
+    stream that is both (a launcher's sys.stderr = sys.stdout, or the reverse) does not stay behind under the other."""
+    for name in ("stdout","stderr"):
+        if getattr(sys,name) is stream:
+            setattr(sys,name,None)
 
 
-def flushable_stderr():
-    """The same for sys.stderr, run by atexit: the interpreter writes a refusal's message after main() has returned,
-    and on a pipe whose reader is gone (`2>&1` into one too) the message stays in the stream, so the final flush, which
-    comes after atexit, would fail on it and turn exit 1 into 120; a detached sys.stderr fails that flush on any exit."""
-    if sys.stderr is not None:
+def flushable(name):
+    """Flush sys.stdout or sys.stderr (`name`), and take it out if that fails: a pipe whose reader is gone, a closed
+    descriptor, or a stream closed or detached. Otherwise the final flush would turn any exit, a refusal's 1 as well
+    as 0 or 2, into 120."""
+    stream = getattr(sys,name)
+    if stream is not None:
         try:
-            sys.stderr.flush()
+            stream.flush()
         except (OSError, ValueError):
-            sys.stderr = None
+            take_out(stream)
 
 
 if __name__=="__main__":
-    atexit.register(flushable_stderr)
+    # The interpreter writes a refusal's message to stderr after main() has returned, and runs atexit after that and
+    # before its final flush: so stderr, which holds that message, is flushed there. stdout is flushed in the finally.
+    atexit.register(flushable,"stderr")
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
     finally:  # on every exit, refusals included
-        flushable_stdout()
+        flushable("stdout")
     sys.exit(status)
