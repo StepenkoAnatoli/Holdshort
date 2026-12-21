@@ -119,7 +119,16 @@ class Record(unittest.TestCase):
                            # invisible characters (Unicode's default-ignorable code points): a zero-width space, a
                            # byte order mark, a soft hyphen, a word joiner, a variation selector, a Hangul filler
                            ("alice","alice\u200b"),("alice","\ufeffal\u00adice"),("alice","a\u2060lice\ufe0f"),
-                           ("alice","al\u3164ice")]:
+                           ("alice","al\u3164ice"),
+                           # dropped before normalizing, so a combining mark after one still composes (break test of
+                           # 13a1c36)
+                           ("Zo\u00eb","Zoe\u200b\u0308"),
+                           # a combining grapheme joiner blocks canonical reordering, so only dropping it before NFD lets
+                           # two orders of the same marks compare equal
+                           ("a\u0323\u0301","a\u0301\u034f\u0323"),
+                           # D145's reason for NFD before the first casefold: U+0345 out of canonical order casefolds to
+                           # a starter that no later normalization moves back
+                           ("\u1fb7","\u03b1\u0345\u0342")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
         for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2")]:
@@ -128,13 +137,14 @@ class Record(unittest.TestCase):
 
     def test_every_default_ignorable_code_point_range_is_dropped(self):
         # Default_Ignorable_Code_Point from Unicode 17.0's DerivedCoreProperties.txt (the same in 15.1 and 16.0), adjacent
-        # ranges merged. Each end of each range, written into a reused reviewer's name, is still the same reviewer. U+2065
-        # is unassigned (Cn), so no category rule finds it (Codex on 80a8792).
+        # ranges merged. Every code point of each range, unassigned ones within it included, written into a reused
+        # reviewer's name, is still the same reviewer. U+2065 is unassigned (Cn), so no category rule finds it (Codex on
+        # 80a8792); a table of its ends alone could leave out the inside of a range (break test of 13a1c36).
         ranges = [(0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),
                   (0x200B,0x200F),(0x202A,0x202E),(0x2060,0x206F),(0x3164,0x3164),(0xFE00,0xFE0F),(0xFEFF,0xFEFF),
                   (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF)]
         rows = good_rows()
-        for c in sorted({0x2065}|{end for r in ranges for end in r}):
+        for c in sorted({c for a,b in ranges for c in range(a,b+1)}):
             with self.subTest(code_point="U+%04X" % c):
                 same = with_row(with_row(rows,"coverage",reviewer="alice"),"independent",reviewer="al"+chr(c)+"ice"+chr(c))
                 self.assertEqual(gaps(PIN,PIN,same),["independent reviewer reused"])
