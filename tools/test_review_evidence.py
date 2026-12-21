@@ -150,7 +150,9 @@ class Record(unittest.TestCase):
                            ("\u1fb7","\u03b1\u0345\u0342")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
-        for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2")]:
+        # punctuation shows, so it makes another name (mutant of ca59bef: punctuation dropped)
+        for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2"),
+                           ("rev correctness","rev-correctness")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
 
