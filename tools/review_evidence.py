@@ -1,7 +1,6 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import atexit
 import json
-import os
 import re
 import sys
 import time
@@ -155,12 +154,12 @@ def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
     If the report cannot be written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout
-    is set to None, and sys.stderr too if it is the same stream, or another object over its buffer that then cannot be
-    flushed either, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
-    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it
-    is, also one over sys.stdout's buffer or descriptor: what could not be written stays in it, for its owner to
-    discard. LOST is then set to why, unless the reader went away (a broken pipe); main() writes nothing about it to
-    stderr, which the command line does."""
+    is set to None (and closed if it still cannot be flushed; see take_out()), and sys.stderr too if it is the same
+    stream, or another object over its buffer that then cannot be flushed either, so the interpreter's final flush
+    cannot turn the exit into 120: a caller running main() in its own process then finds them None, and its later
+    print() writes nothing. Another stream given as stdout is left as it is, also one over sys.stdout's buffer or
+    descriptor: what could not be written stays in it, for its owner to discard. LOST is then set to why, unless the
+    reader went away (a broken pipe); main() writes nothing about it to stderr, which the command line does."""
     global LOST
     LOST = None
     if len(argv)!=2:
@@ -235,45 +234,40 @@ def shares_a_layer(one, other):
     return any(a is b for a in layers(one) for b in layers(other))
 
 
-TAKEN = []  # every stream take_out() set to None, kept until the interpreter exits (see take_out())
+TAKEN = []  # every stream take_out() set to None, kept referenced until the interpreter exits (see take_out())
 
 
 def take_out(stream):
     """Set each of sys.stdout and sys.stderr that is `stream` to None. The interpreter's final flush skips None, and on
     a stream that could not be written it would fail again and turn the exit into 120. Both names are checked, so a
     stream that is both (a launcher's sys.stderr = sys.stdout, or the reverse) does not stay behind under the other.
-    The stream is kept in TAKEN: sys.stdout may have been the last reference to a stream a caller made itself
-    (sys.stdout = io.TextIOWrapper(sys.stdout.buffer), or os.fdopen(1, "w")), and finalized when it was set to None, its
-    close() failed again on what could not be written. Python 3.13 and later log that failure to sys.stderr (3.10 to
-    3.12 in development mode), so on a stderr that cannot take it either (2>&1 into the same dead pipe) the final flush
-    of sys.stderr turned the exit into 120 (break test of 7e5f599). Kept, it is finalized only after that flush."""
+    sys.stdout may have been the last reference to a stream a caller made itself (sys.stdout =
+    io.TextIOWrapper(sys.stdout.buffer), or os.fdopen(1, "w")). Finalized when it was set to None, its close() failed
+    again on what could not be written, and Python 3.13 and later (3.10 to 3.12 in development mode) logged that to
+    sys.stderr: on a stderr that cannot take it either (2>&1 into the same dead pipe) the final flush of sys.stderr
+    turned the exit into 120 (break test of 7e5f599). So a stream that still cannot be flushed is closed here, by hand,
+    which raises nothing past this function and logs nothing; one that can still be flushed is kept in TAKEN, open,
+    so that dropping it closes nothing a caller or launcher still uses."""
+    taken = False
     for name in ("stdout","stderr"):
         if getattr(sys,name) is stream:
             setattr(sys,name,None)
-            TAKEN.append(stream)
-
-
-def quiet_taken():
-    """On the command line, at exit: point the descriptor of each stream in TAKEN at os.devnull. Such a stream still
-    holds what could not be written, and closed at the interpreter's teardown its close() failed again: Python 3.13
-    and later printed "Exception ignored ... BrokenPipeError" to stderr, where the README promises a broken pipe is
-    silent (Codex P3 on 8330d35; a launcher's sys.stdout = os.fdopen(1, "w")). Over os.devnull the close succeeds and
-    says nothing. A stream with no descriptor is left as it is."""
-    for stream in TAKEN:
+            taken = True
+    if taken:
+        TAKEN.append(stream)
+        # A stream that still cannot be flushed holds what could not be written. Closed now, by hand, it stays closed
+        # whatever its close() raises, and teardown finds nothing left to fail: kept open, its close() at teardown
+        # failed again and Python 3.13 and later printed "Exception ignored ... BrokenPipeError" on stderr, where the
+        # README promises a broken pipe is silent (Codex P3 on 8330d35), and the pending bytes could still go to a
+        # descriptor a launcher reused by then (Codex P2 on 9e925e7). A stream that can still be flushed, such as
+        # sys.stderr.buffer set as sys.stdout, stays open, with its descriptor, for whoever still writes to it.
         try:
-            fd = stream.fileno()
-        except (OSError, ValueError, AttributeError):  # closed, detached, or no descriptor (io.StringIO, io.BytesIO)
-            continue
-        try:
-            null = os.open(os.devnull,os.O_WRONLY)
-        except OSError:
-            return
-        try:
-            os.dup2(null,fd)
-        except OSError:
-            pass
-        finally:
-            os.close(null)
+            stream.flush()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def flushable(name):
@@ -293,7 +287,6 @@ if __name__=="__main__":
     # before its final flush: so stderr, which holds that message, is flushed there. stdout is flushed in the finally,
     # and in atexit again after stderr (atexit runs last what was registered first): two objects can hold one buffer
     # (sys.stderr.buffer set as sys.stdout), and taking out a failed sys.stderr left the message in sys.stdout.
-    atexit.register(quiet_taken)  # registered first, so it runs last: after both flushes, before teardown
     atexit.register(flushable,"stdout")
     atexit.register(flushable,"stderr")
     try:

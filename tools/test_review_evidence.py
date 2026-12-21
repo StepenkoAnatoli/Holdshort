@@ -561,7 +561,7 @@ class Cli(unittest.TestCase):
         # broken pipe: at the interpreter's teardown its close() failed again, and Python 3.13 and later printed
         # "Exception ignored ... BrokenPipeError" on stderr, where the README promises a broken pipe is silent (Codex
         # P3 on 8330d35). On /dev/full, the one line that says why stays the only one. Run under -X dev, where 3.10 to
-        # 3.12 print it too; ResourceWarning, about the launcher's own stream left open, is the launcher's.
+        # 3.12 print it too; ResourceWarning, about the launcher's own stream, is the launcher's.
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for alias in ("sys.stdout=os.fdopen(1,'w')","sys.stdout=io.TextIOWrapper(sys.stdout.buffer)"):
             call = "import io,os,runpy,sys;"+alias+";sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
@@ -585,7 +585,24 @@ class Cli(unittest.TestCase):
                             self.assertEqual(done.returncode,want)
                             self.assertRegex(done.stderr,LOST_LINE % rb"OSError: \[Errno 28\]")
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
-        self.assertIn("the broken pipe stays silent also when a launcher set its own `sys.stdout`",readme)
+        self.assertIn("The broken pipe stays silent also when a launcher or a caller set its own `sys.stdout`",readme)
+        self.assertIn("a stream taken out that still cannot be flushed is closed then",readme)
+
+    def test_a_stream_taken_out_that_can_still_write_is_left_open_for_the_launcher(self):
+        # sys.stdout = sys.stderr.buffer: the report raised TypeError and the stream was taken out, but descriptor 2
+        # still wrote. At exit its descriptor was pointed at os.devnull, so a launcher's own cleanup written to it
+        # afterwards was lost (Codex P2 on 9e925e7). Only a stream that still cannot be flushed is closed at exit.
+        call = ("import atexit,os,runpy,sys;atexit.register(lambda: os.write(2,b'cleanup\\n'));"
+                "sys.stdout=sys.stderr.buffer;sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want):
+                    done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
+                                          capture_output=True,env=env)
+                    self.assertEqual(done.returncode,want)
+                    self.assertTrue(done.stderr.endswith(b"cleanup\n"),done.stderr)
+                    self.assertRegex(done.stderr[:-len(b"cleanup\n")],LOST_LINE % b"TypeError: ")
 
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
