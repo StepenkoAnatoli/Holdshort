@@ -2550,6 +2550,25 @@ class FailClosed(HookCase):
                        "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGPOLL", "SIGPWR",
                        "SIGSTKFLT", "SIGLOST")
 
+    @staticmethod
+    def signal_probe_hook(numbers: list[int]) -> str:
+        """The probe hook of signals_a_hook_starts_with_ignored: it starts with the hook's own
+        first line, so the shell that git's start of a hook is asked about is the one that runs
+        the hook (`#!/usr/bin/env bash` takes the first bash on PATH, which on macOS need not be
+        /bin/bash)."""
+        first = HOOK.read_text(encoding="utf-8").split("\n", 1)[0]
+        probe = "".join(f"trap 'echo caught {n}' {n}\nkill -{n} $$\n" for n in numbers)
+        return first + "\n" + probe + "echo probe done\nexit 1\n"
+
+    def test_the_signal_probe_hook_starts_as_the_hook_does(self):
+        """GPT round 57, R57-F1: the probe hook began `#!/bin/bash` while the hook begins
+        `#!/usr/bin/env bash`, so where those are two shells (Homebrew's bash on PATH on macOS)
+        the probe asked about a shell that does not run the hook. This fails if the probe's first
+        line is not the hook's."""
+        first = HOOK.read_text(encoding="utf-8").split("\n", 1)[0]
+        self.assertTrue(first.startswith("#!"), first)
+        self.assertEqual(self.signal_probe_hook([1, 2]).split("\n", 1)[0], first)
+
     def signals_a_hook_starts_with_ignored(self, numbers: list[int]) -> set[int]:
         """Those of `numbers` that a hook this git starts has ignored on entry. bash can neither
         trap nor reset such a signal, and it ends nothing: Git 2.54 and later start their hooks
@@ -2557,9 +2576,8 @@ class FailClosed(HookCase):
         start_command() keeps an ignored signal ignored (run-command.c). A probe hook traps each
         number, sends it to itself, and says which of its traps ran."""
         s = self.scratch()
-        probe = "".join(f"trap 'echo caught {n}' {n}\nkill -{n} $$\n" for n in numbers)
         hook = s.repo / ".githooks" / "pre-commit"
-        hook.write_text("#!/bin/bash\n" + probe + "echo probe done\nexit 1\n", encoding="utf-8", newline="")
+        hook.write_text(self.signal_probe_hook(numbers), encoding="utf-8", newline="")
         s.write("f.txt", "probe\n")
         s.git("add", "f.txt")
         done = s.git("commit", "-m", "probe", check=False)
