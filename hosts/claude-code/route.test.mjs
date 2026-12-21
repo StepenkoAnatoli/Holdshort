@@ -14003,7 +14003,12 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // value: a bare category that read the dispatches' decision-seq through Number() passed every row, R41-1 and the whole
 // suite, and proposed demoting the route for dispatches whose decision-seq was "1". So every form of 1 that is not the
 // number, and that Number(), parseInt, Math.trunc, ==, a key made from text or a test of null for absence could take
-// for it, is a row of its own, with either entry (GPT review of #193, round 63: R63-F2)
+// for it, is a row of its own, with either entry (GPT review of #193, round 63: R63-F2). And a dispatch whose
+// decision-seq is its own key with the value undefined names no decision, unlike one without the key, which was made
+// under the task's latest decision before it: the fixture's default turned `under: undefined` into 1, so no row passed
+// undefined, and a lookup that tested the value for absence (`!== undefined`) in place of the key passed every row and
+// proposed demoting the route for such dispatches. The fixture now keeps an explicit undefined, and the rows set it
+// beside dispatches without the key, with either entry (GPT review of #193, round 65: R65-F1)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
@@ -14018,11 +14023,14 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
   ];
   const lateEntry = { r562: { categories: { 6: 'fix' }, tiers: { 6: 'T1' }, declared: { 6: null }, briefs: { 6: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
-  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when NONE:
-  // undefined is the default, 1, and null is the value null), `decision` whether the records hold the decision, and
-  // `late` whether the task recorded it after the outcomes, at seq 6, and not before the dispatches, at seq 1
+  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (1 when not
+  // given, none when NONE, and any other value as it is, undefined and null included: R65-F1), `decision` whether the
+  // records hold the decision, and `late` whether the task recorded it after the outcomes, at seq 6, and not before the
+  // dispatches, at seq 1
   const NONE = Symbol('no decision-seq');
-  const proposed = (label, catMap, o2, o4, { under = 1, decision = true, late = false } = {}) => {
+  const proposed = (label, catMap, o2, o4, opts = {}) => {
+    const { decision = true, late = false } = opts;
+    const under = Object.hasOwn(opts, 'under') ? opts.under : 1;
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
     const made = under === NONE ? {} : { 'decision-seq': under };
     assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${Object.keys(made)}`);
@@ -14062,7 +14070,13 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     ...ONE_FORMS.flatMap(([form, under]) => [
       proposed(`a bare category, dispatches 2 and 4 under decision-seq ${form}`, { r562: 'fix' }, 2, 4, { under }),
       proposed(`the decision files' entry, dispatches 2 and 4 under decision-seq ${form}`, entry, 2, 4, { under })
-    ])
+    ]),
+    // a decision-seq whose value is undefined names no decision; dispatches without the key were made under decision 1,
+    // the task's latest before them (R65-F1)
+    proposed('a bare category, dispatches 2 and 4 under decision-seq undefined', { r562: 'fix' }, 2, 4, { under: undefined }),
+    proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq undefined', entry, 2, 4, { under: undefined }),
+    proposed('a bare category, decision 1, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: NONE }),
+    proposed('the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: NONE })
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
@@ -14081,7 +14095,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     ...ONE_FORMS.flatMap(([form]) => [
       `a bare category, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`,
       `the decision files' entry, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`
-    ])
+    ]),
+    'a bare category, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
+    'the decision files\' entry, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
+    'a bare category, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
   ]);
 });
 
