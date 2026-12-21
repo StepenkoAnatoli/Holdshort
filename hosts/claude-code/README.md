@@ -432,9 +432,12 @@ ledger frozen at that commit.
 
 **The learning loop and `rate`** (D7, D8). Under an enforced policy the outcome streams are per (profile, category,
 tier): `qualification-stats.json` keys read `fix@T1`, the demotion proposal `demote <profile> from <category>@T<k>:
-...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts in the category and at
-the tier of the decision its dispatch was made under, under any policy; a decision without a tier (every one before
-host-policy-5) counts at `T1`. The category was the task's latest decision's until the thirteenth break test of #193
+...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`. An outcome counts in the category of
+the decision its dispatch was made under, under any policy, and at that decision's tier under an enforced one; a
+decision without a tier (every one before host-policy-5) counts at `T1`. Under an untiered policy the streams are per
+(profile, category), so outcomes at different tiers count in one stream: a profile's `verification-failed` outcomes at
+`T1` and then at `T2` propose `demote <profile> from <category>` (twentieth break test of #193: H6). The category was
+the task's latest decision's until the thirteenth break test of #193
 (F7): a fix decided at T2, dispatched and accepted, then the same task decided as a review, counted `review@T2`, a
 pair no decision had, and a reference to it loaded as a review and was refused as the fix it was. Both are read from
 that decision's file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written

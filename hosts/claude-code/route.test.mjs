@@ -14233,6 +14233,59 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
   ]) assert.ok(readme.includes(sentence), `the README says: ${sentence}`);
 });
 
+// twentieth break test of #193, H6: the README said that an outcome counts "in the category and at the tier of the
+// decision its dispatch was made under, under any policy", and under an untiered policy learn keeps one stream per
+// (profile, category), so outcomes at different tiers count in one stream. No test read a trace with decisions at two
+// tiers under an untiered policy, so a learn that kept the streams apart by tier there and printed the bare category
+// passed the whole suite and proposed nothing for failures at T1 and then at T2. The README now says that the tier
+// counts under an enforced policy, and that under an untiered one outcomes at different tiers count in one stream; this
+// test computes it with the decision files' entry and reads the sentences
+test('twentieth break test of #193 (H6): under an untiered policy outcomes at different tiers count in one stream, as the README says', () => {
+  const pol = loadPolicy(POLICY_PATH);
+  const x = pol.profiles.find((p) => p.id === 'cc-opus-high');
+  const OPUS_U = `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`;
+  const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
+  const F = 'verification-failed';
+  const A = 'accepted';
+  // tasks t0, t1, ... in order, each a decision at the tier given, a dispatch under it and an outcome answering it, with
+  // the decision files' entry (as R63-F1's runs, on the untiered policy)
+  const runs = (seqs) => {
+    const recs = [];
+    const map = {};
+    seqs.forEach(([tier, value], i) => {
+      const id = `t${i}`;
+      const b = 1 + 3 * i;
+      const ts = (n) => `2026-12-01T00:${String(n).padStart(2, '0')}:00Z`;
+      recs.push(
+        { 'task-id': id, seq: b, kind: 'decision', ts: ts(b), profile: OPUS_U, detail: 'route delegate', 'brief-fingerprint': null, 'difficulty-tier': tier },
+        { 'task-id': id, seq: b + 1, kind: 'dispatch', ts: ts(b + 1), profile: OPUS_U, detail: 'dispatch', 'decision-seq': b },
+        { 'task-id': id, seq: b + 2, kind: 'outcome', ts: ts(b + 2), profile: OPUS_U, detail: `outcome ${value} (dispatch seq ${b + 1})`, 'dispatch-seq': b + 1 }
+      );
+      map[id] = { categories: { [b]: 'fix' }, tiers: { [b]: tier }, declared: { [b]: tier }, briefs: { [b]: null }, hand: null };
+    });
+    const d = computeDecision(req({ taskId: 'tz-new', category: 'fix' }), pol, recs, map);
+    assert.equal(d.profile, 'cc-opus-high');
+    return d['pending-proposals'].map(proposalLine);
+  };
+  assert.deepEqual([
+    runs([['T1', F], ['T2', F]]),
+    runs([['T2', F], ['T1', F]]),
+    runs([['T1', F], ['T2', A], ['T1', F]]),
+    runs([['T1', F], ['T1', F]])
+  ], [
+    ['demote cc-opus-high from fix: 2 consecutive verification-failed (t0, t1)'],
+    ['demote cc-opus-high from fix: 2 consecutive verification-failed (t0, t1)'],
+    [],
+    ['demote cc-opus-high from fix: 2 consecutive verification-failed (t0, t1)']
+  ]);
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+  for (const sentence of [
+    'An outcome counts in the category of the decision its dispatch was made under, under any policy, and at that decision\'s tier under an enforced one; a decision without a tier (every one before host-policy-5) counts at `T1`.',
+    'Under an untiered policy the streams are per (profile, category), so outcomes at different tiers count in one stream: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose `demote <profile> from <category>` (twentieth break test of #193: H6).'
+  ]) assert.ok(readme.includes(sentence), `the README says: ${sentence}`);
+  assert.ok(!readme.includes('in the category and at the tier of the decision its dispatch was made under, under any policy'), 'the README no longer says the tier counts under any policy');
+});
+
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
 // tables (Object.hasOwn(entry.declared, seq), entry.categories[seq]), which reads the seq as text, so in records
 // computeDecision is given a decision whose seq was "1", with dispatches whose decision-seq was "1", or [1] or "1" with
