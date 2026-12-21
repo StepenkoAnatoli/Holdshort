@@ -3988,6 +3988,27 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertNotIn("CANARY_TOKEN", canary.failure)
         self.assertIn("whatever the token", canary.failure)
 
+    def test_the_cannot_probe_message_names_the_commit_that_ends_it(self):
+        # Break test of 9dde98c, F2: the message said "run again once main has a commit after it". A commit after the
+        # workflow change that changes them again (main's 3d80d91, #290, then 31e8775, #293), or one that changes no
+        # file, leaves no base all the same. X changed the workflow files here, and TIP comes after it. (A TIP that
+        # changes files but not the workflow files ends it: the test that picks X above.)
+        third = [("regression-gate.yml", "7" * 40)]
+        for label, trees, listing in (
+            ("the workflow files changed again", {}, {self.X: OTHER_WORKFLOWS, BASE: third, self.B1: third}),
+            ("no file changed", {TIP: "1" * 40, self.X: "1" * 40}, {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}),
+        ):
+            with self.subTest(after_the_change=label):
+                api = FakeApi()
+                api.history = [TIP, self.X, BASE, self.B1]
+                api.commit_trees = trees
+                api.workflow_listing = listing
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("a later commit that changes files but not .github/workflows", canary.failure)
+                self.assertNotIn("once main has a commit after it", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
         canary, code = run_probe(api)
