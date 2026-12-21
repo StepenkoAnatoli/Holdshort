@@ -180,9 +180,11 @@ def main(argv, stdin, stdout):
     report = json.dumps({"gaps":found})
     try:
         print(report,file=stdout,flush=True)
-    except (OSError, ValueError):
-        # The report could not be written: the reader went away or the descriptor is closed (OSError), or the stream
-        # is closed or detached (ValueError). The exit status still reports the result. What could not be written
+    except (OSError, ValueError, TypeError):
+        # The report could not be written: the reader went away or the descriptor is closed (OSError), the stream
+        # is closed or detached (ValueError), or it takes only bytes (TypeError: sys.stdout.buffer set as sys.stdout,
+        # or io.BytesIO given to main()), which exited 1 as if the rows were refused. The exit status still reports
+        # the result. What could not be written
         # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
         # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
         if stdout is sys.stdout:

@@ -335,6 +335,27 @@ class Cli(unittest.TestCase):
                         os.close(write)
                     self.assertEqual((done.returncode,done.stderr),(want,b""))
 
+    def test_a_stdout_that_takes_only_bytes_keeps_the_exit_status(self):
+        # print() of the report to a binary stream raised TypeError, which nothing caught: io.BytesIO given to main(),
+        # or sys.stdout.buffer set as sys.stdout by a launcher, exited 1 with a traceback and nothing on stdout, which
+        # the README reads as refused input, for clean and gapped rows alike (break test of b4806a8).
+        for rows,live,want in [(good_rows(),PIN,0),(good_rows()[1:],PIN,2),(good_rows(),"b"*40,2)]:
+            with self.subTest(want=want,live=live):
+                self.assertEqual(self.run_main([PIN,live],rows,io.BytesIO())[0],want)
+        with mock.patch.object(sys,"stdout",io.BytesIO()) as binary:
+            self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),binary),0)
+            self.assertIs(sys.stdout,None)
+        call = ("import runpy,sys;sys.stdout=sys.stdout.buffer;sys.argv=sys.argv[1:];"
+                "runpy.run_path(sys.argv[0],run_name='__main__')")
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want):
+                    done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
+                                          capture_output=True,env=env)
+                    self.assertEqual((done.returncode,done.stderr),(want,b""))
+        self.assertIn("a stdout that takes only bytes",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
         # sys.stdout closed or detached by the caller before main() runs; descriptor 1 closed after the interpreter
