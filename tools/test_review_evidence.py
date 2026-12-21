@@ -317,14 +317,19 @@ def fill(write):
 
 
 def drain_after(tool, read, data):
-    """Give the process `tool` `data` on stdin, let it run for up to a second, then read the pipe `read` to its end
-    while it runs on: (what was read, its stderr if piped). A tool that does not wait for room has ended by then."""
+    """Give the process `tool` `data` on stdin and let it end on its own, with nothing reading the pipe `read`: the tool
+    never waits for room (GPT on ee3ce15: the pipe was drained after a second whether or not the tool had ended). Then
+    read the pipe to its end: (what was read, its stderr if piped). A tool still running after a minute is killed and
+    fails the test."""
     tool.stdin.write(data)
     tool.stdin.close()
     try:
-        tool.wait(timeout=1)
+        tool.wait(timeout=60)
     except subprocess.TimeoutExpired:
-        pass
+        tool.kill()
+        tool.wait(timeout=60)
+        os.close(read)
+        raise AssertionError("the tool waited for room on the pipe instead of ending")
     chunks = []
     with open(read,"rb",buffering=0) as pipe:
         while True:
@@ -335,7 +340,6 @@ def drain_after(tool, read, data):
     err = b"" if tool.stderr is None else tool.stderr.read()
     if tool.stderr is not None:
         tool.stderr.close()
-    tool.wait(timeout=60)
     return b"".join(chunks), err
 
 
@@ -731,6 +735,10 @@ class Cli(unittest.TestCase):
                 self.assertEqual(broken.stderr,healthy.stderr)
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("with or without a broken pipe",readme)
+        # GPT on ee3ce15: the limits of the check and of a failed write are stated
+        for words in ("An `io.FileIO` subclass, an `io.FileIO` that already has a `write` of its own on the instance",
+                      "in a stateful encoding (ISO-2022-JP) left in another mode"):
+            self.assertIn(words,readme)
 
     def test_a_stream_taken_out_that_can_still_write_is_left_open_for_the_launcher(self):
         # sys.stdout = sys.stderr.buffer: the report raised TypeError and the stream was taken out, but descriptor 2
@@ -1301,6 +1309,33 @@ class Cli(unittest.TestCase):
             del raw.write
             quiet(raw,loud(raw))
             self.assertNotIn("write",vars(raw))
+            # GPT on ee3ce15: another thread's write set while quiet() runs, between a look and a delete, was deleted.
+            # A stand-in whose attributes set a replacement at quiet()'s first look or take, as that thread would:
+            # the replacement stays.
+            class Racing(dict):
+                def __init__(self, value):
+                    super().__init__(write=value)
+                    self.raced = False
+                def race(self):
+                    if not self.raced:
+                        self.raced = True
+                        dict.__setitem__(self,"write",replacement)
+                def get(self, *args):
+                    found = dict.get(self,*args)
+                    self.race()
+                    return found
+                def pop(self, *args):
+                    self.race()
+                    return dict.pop(self,*args)
+            class Stand:
+                pass
+            for when in ("before quiet()","during quiet()"):
+                with self.subTest(replacement=when):
+                    stand = Stand()
+                    hook = object()
+                    stand.__dict__ = Racing(replacement if when=="before quiet()" else hook)
+                    quiet(stand,hook)
+                    self.assertIs(dict.get(vars(stand),"write"),replacement)
         finally:
             for stream in streams:
                 try:

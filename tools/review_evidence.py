@@ -326,11 +326,16 @@ def loud(raw):
 
 
 def quiet(raw, checked):
-    """Delete loud()'s write, `checked`, from `raw` if it is still the one set there. A write someone else set
-    meanwhile stays (GPT and Codex on 03787e5)."""
+    """Take loud()'s write, `checked`, off `raw`, and leave a write someone else set there. It is taken out of the
+    instance's attributes in one step, and what was taken is put back unless it is loud()'s, and only if no write has
+    been set since: so a write that another thread sets at any moment stays, the latest one if there were two (GPT on
+    ee3ce15: a write set between a check and a delete was deleted). Another thread's write made in that instant
+    reaches io.FileIO.write itself."""
     try:
-        if vars(raw).get("write") is checked:
-            del raw.write
+        found = vars(raw)
+        taken = found.pop("write",None)
+        if taken is not None and taken is not checked:
+            found.setdefault("write",taken)
     except Exception:
         pass
 
