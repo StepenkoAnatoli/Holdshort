@@ -1,6 +1,5 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import json
-import os
 import re
 import sys
 import unicodedata
@@ -66,24 +65,12 @@ def main(argv, stdin, stdout):
     try:
         print(report,file=stdout,flush=True)
     except (OSError, ValueError):
-        # The reader went away (OSError, a closed pipe) or the stream was already closed (ValueError); the
-        # exit status still reports the result. What could not be written to a pipe stays buffered, and the
-        # interpreter's final flush would fail again and turn the exit into 120, so point the descriptor at
-        # /dev/null (the recipe in the signal module's SIGPIPE note). A closed stream has no descriptor.
-        try:
-            fd = stdout.fileno()
-        except (AttributeError, OSError, ValueError):
-            fd = None
-        if fd is not None:
-            try:
-                devnull = os.open(os.devnull, os.O_WRONLY)
-            except OSError:  # best effort: the result is in the exit status either way
-                devnull = None
-            # A descriptor closed under an open stream is the lowest free number, so os.open may hand it back:
-            # it is /dev/null already, and closing it would undo that.
-            if devnull is not None and devnull!=fd:
-                os.dup2(devnull, fd)
-                os.close(devnull)
+        # The report could not be written: the reader went away or the descriptor is closed (OSError), or the stream
+        # is closed or detached (ValueError). The exit status still reports the result. What could not be written
+        # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
+        # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
+        if stdout is sys.stdout:
+            sys.stdout = None
     return 2 if found else 0
 
 

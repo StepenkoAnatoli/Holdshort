@@ -170,28 +170,47 @@ class Cli(unittest.TestCase):
                 with self.subTest(output=output.__name__,want=want,live=live):
                     self.assertEqual(self.run_main([PIN,live],rows,output())[0],want)
 
-    def test_no_descriptor_left_for_dev_null_keeps_the_exit_status(self):
-        # Pointing the descriptor at /dev/null is best effort: os.open failing (no descriptor left) is not a refusal.
-        class Unwritable(ClosedPipe):
-            def fileno(self):
-                return 99
-        def no_descriptors(*a, **k):
-            raise OSError(24, "Too many open files")
-        with mock.patch.object(os, "open", no_descriptors), mock.patch.object(os, "dup2") as dup2:
+    def test_a_failed_stdout_is_taken_out_of_sys_stdout(self):
+        # The interpreter's final flush of sys.stdout would fail again on what could not be written and turn the
+        # exit into 120; it skips None. A stream that is not sys.stdout, or one that took the report, is left alone.
+        for output,taken in [(ClosedPipe(),True),(io.StringIO(),False)]:
+            with self.subTest(output=type(output).__name__), mock.patch.object(sys,"stdout",output):
+                self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),output),0)
+                self.assertIs(sys.stdout,None if taken else output)
+        with mock.patch.object(sys,"stdout",io.StringIO()) as kept:
+            self.assertEqual(self.run_main([PIN,PIN],good_rows(),ClosedPipe())[0],0)
+            self.assertIs(sys.stdout,kept)
+
+    @unittest.skipIf(os.name=="nt","RLIMIT_NOFILE and a pipe whose reader is gone are POSIX")
+    def test_main_in_another_program_keeps_the_exit_status_with_no_descriptor_left(self):
+        # The tool imported and main() called by another program, with no descriptor left (RLIMIT_NOFILE 3) and a
+        # pipe whose reader is gone: that program's exit status is main()'s, not 120, and nothing goes to stderr.
+        call = ("import resource,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"
+                "resource.setrlimit(resource.RLIMIT_NOFILE,(3,3));"
+                "sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,sys.stdout))")
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
             for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
-                with self.subTest(want=want):
-                    self.assertEqual(self.run_main([PIN,PIN],rows,Unwritable())[0],want)
-        dup2.assert_not_called()
+                with self.subTest(stdout=buffering,want=want):
+                    read, write = os.pipe()
+                    os.close(read)
+                    try:
+                        done = subprocess.run([sys.executable,"-c",call,str(TOOL.parent),PIN,PIN],
+                                              input=json.dumps(rows).encode(),stdout=write,stderr=subprocess.PIPE,env=env)
+                    finally:
+                        os.close(write)
+                    self.assertEqual((done.returncode,done.stderr),(want,b""))
 
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
-        # sys.stdout closed by the caller before main() runs; descriptor 1 closed after the interpreter set up
-        # sys.stdout (os.open then hands that same number back for /dev/null); descriptor 1 closed by the shell
-        # (`>&-`). Each buffered and unbuffered: PYTHONUNBUFFERED set by the caller hides a final flush that fails.
+        # sys.stdout closed or detached by the caller before main() runs; descriptor 1 closed after the interpreter
+        # set up sys.stdout; descriptor 1 closed by the shell (`>&-`). Each buffered and unbuffered: PYTHONUNBUFFERED
+        # set by the caller hides a final flush that fails.
         def through(close):
             return [sys.executable,"-c","import os,runpy,sys;"+close+";sys.argv=sys.argv[1:];"
                     "runpy.run_path(sys.argv[0],run_name='__main__')",str(TOOL),PIN,PIN]
         ways = [("sys.stdout closed",through("sys.stdout.close()")),
+                ("sys.stdout detached",through("_kept=sys.stdout.detach()")),
                 ("descriptor 1 closed",through("os.close(1)")),
                 ("shell >&-",["sh","-c",'"$0" "$1" "$2" "$2" >&-',sys.executable,str(TOOL),PIN])]
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
