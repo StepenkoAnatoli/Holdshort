@@ -345,12 +345,15 @@ class Cli(unittest.TestCase):
         # the report stayed in the one buffer, main() took out only sys.stdout, and the final flush of sys.stderr
         # failed on the report and turned the exit into 120, where the README has main() take out sys.stderr with
         # sys.stdout when the two are one stream, also two objects over one buffer (break test of 9c3779d). The
-        # reverse too: sys.stdout over sys.stderr's buffer, with stderr on that pipe.
+        # reverse too: sys.stdout over sys.stderr's buffer, with stderr on that pipe. And a codecs writer over it,
+        # which keeps the buffer as .stream and has no .buffer, so it stayed and exited 120 (break test of 5ecca54).
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
             for alias,fd in [("sys.stderr=sys.stdout.buffer","stdout"),
                              ("_kept=sys.stderr=io.TextIOWrapper(sys.stdout.buffer)","stdout"),
-                             ("_kept=sys.stdout=io.TextIOWrapper(sys.stderr.buffer)","stderr")]:
+                             ("_kept=sys.stdout=io.TextIOWrapper(sys.stderr.buffer)","stderr"),
+                             ("_kept=sys.stderr=codecs.getwriter('utf-8')(sys.stdout.buffer)","stdout"),
+                             ("_kept=sys.stdout=codecs.getwriter('utf-8')(sys.stderr.buffer)","stderr")]:
                 for given in ("sys.stdout","None"):
                     for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
                         with self.subTest(stdout=buffering,alias=alias,given=given,want=want):
@@ -358,16 +361,17 @@ class Cli(unittest.TestCase):
                             os.close(read)
                             streams = dict(stdout=write,stderr=subprocess.DEVNULL) if fd=="stdout" else dict(
                                 stdout=subprocess.DEVNULL,stderr=write)
-                            call = ("import io,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"+alias+";"
-                                    "sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,"+given+"))")
+                            call = ("import codecs,io,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"
+                                    +alias+";sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,"+given+"))")
                             try:
                                 done = subprocess.run([sys.executable,"-c",call,str(TOOL.parent),PIN,PIN],
                                                       input=json.dumps(rows).encode(),env=env,**streams)
                             finally:
                                 os.close(write)
                             self.assertEqual(done.returncode,want)
-        # In this process: a sys.stderr over the failed buffer goes with sys.stdout; one over the same buffer that can
-        # still be flushed (stdout took only bytes, so nothing was written), and one over a buffer of its own, stay.
+        # In this process: a sys.stderr over the failed buffer goes with sys.stdout, a codecs writer over it too, and
+        # a writer two layers over it; one over the same buffer that can still be flushed (stdout took only bytes, so
+        # nothing was written), one over a buffer of its own, and one whose .buffer cannot be read, stay.
         class Gone(io.RawIOBase):
             broken = True
             def writable(self):
@@ -380,9 +384,25 @@ class Cli(unittest.TestCase):
         shared = io.BufferedWriter(gone)
         out, err, own = io.TextIOWrapper(shared), io.TextIOWrapper(shared), io.TextIOWrapper(io.BufferedWriter(apart))
         own.write("the caller's own, not flushed")
+        import codecs
+        writer = codecs.getwriter("utf-8")(shared)
+        class Through:  # a writer two layers over the shared buffer: its .stream is a text stream over it
+            def __init__(self, inner):
+                self.stream = inner
+            def write(self, text):
+                return self.stream.write(text)
+            def flush(self):
+                self.stream.flush()
+        class Unreadable(io.TextIOBase):  # its .buffer raises: the walk stops there, and the result stays 0
+            @property
+            def buffer(self):
+                raise io.UnsupportedOperation("no buffer")
+        through, unreadable = Through(err), Unreadable()
         try:
-            for stdout,stderr,want in [(out,err,None),(out,own,own)]:
-                with self.subTest(stderr="shared" if stderr is err else "its own"), \
+            for label,stdout,stderr,want in [("shared",out,err,None),("codecs writer",out,writer,None),
+                                             ("two layers",out,through,None),("unreadable",out,unreadable,unreadable),
+                                             ("its own",out,own,own)]:
+                with self.subTest(stderr=label), \
                         mock.patch.object(sys,"stdout",stdout), mock.patch.object(sys,"stderr",stderr):
                     self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),None),0)
                     self.assertEqual((sys.stdout,sys.stderr),(None,want))

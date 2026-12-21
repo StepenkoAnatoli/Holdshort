@@ -191,18 +191,35 @@ def main(argv, stdin, stdout):
         if stdout is None or stdout is sys.stdout:  # print() reads None as sys.stdout
             failed = sys.stdout
             take_out(failed)
-            # Another object over the same buffer (sys.stdout.buffer set as sys.stderr, or a text stream over it)
-            # holds what could not be written too, and the final flush of it turned the exit into 120 (break test of
-            # 9c3779d). Flushed, it is taken out only if that fails: one that can still write stays.
-            if sys.stderr is not None and below(sys.stderr) is below(failed):
+            # Another object over the same buffer (sys.stdout.buffer set as sys.stderr, or a text stream or a codecs
+            # writer over it) holds what could not be written too, and the final flush of it turned the exit into 120
+            # (break tests of 9c3779d and 5ecca54). Flushed, it is taken out only if that fails: one that can still
+            # write stays. A sys.stderr that shares no layer with sys.stdout is the caller's, and is not touched.
+            if sys.stderr is not None and shares_a_layer(sys.stderr,failed):
                 flushable("stderr")
     return 2 if found else 0
 
 
-def below(stream):
-    """The buffer that `stream` writes into: its .buffer for a text stream over a binary one, else `stream` itself."""
-    buffer = getattr(stream,"buffer",None)
-    return stream if buffer is None else buffer
+def layers(stream):
+    """`stream` and each object it writes through, down to the bottom: a text stream's .buffer (io.TextIOWrapper), a
+    codecs writer's .stream (codecs.getwriter(), codecs.StreamReaderWriter), and so on, at most 8 deep. With .buffer
+    alone, a codecs writer over sys.stdout's buffer set as sys.stderr stayed, and the final flush of it turned the exit
+    into 120 (break test of 5ecca54). An attribute that cannot be read (a detached stream, or a property that raises)
+    ends the walk there, so it cannot turn a result into a refusal."""
+    found = []
+    while stream is not None and len(found)<8 and all(stream is not seen for seen in found):
+        found.append(stream)
+        try:
+            inner = getattr(stream,"buffer",None)
+            stream = getattr(stream,"stream",None) if inner is None else inner
+        except Exception:
+            break
+    return found
+
+
+def shares_a_layer(one, other):
+    """Whether `one` and `other` write through a common object, so what one could not write is pending in the other."""
+    return any(a is b for a in layers(one) for b in layers(other))
 
 
 def take_out(stream):
