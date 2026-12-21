@@ -7692,6 +7692,34 @@ class Matcher(unittest.TestCase):
             ends = {r.get("op") for r in records if r.get("event") == "done"}
             self.assertTrue(all(r.get("op") in ends for r in changes), records)  # each completed
 
+    def test_a_named_temporary_files_own_unlink_is_completed(self):
+        """tempfile binds os.unlink as a default argument when it is imported (_TemporaryFileCloser.cleanup's or
+        close's unlink=_os.unlink, on every build), so closing a NamedTemporaryFile called the unwrapped os.unlink: its
+        removal was recorded within tempfile with no op, never had a "done" record, and stayed live to the run's end (a
+        later launch reusing its inode could be refused). The hook now rebinds such a default to the wrapped call when
+        it is that very function; the removal then completes like TemporaryDirectory's."""
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, os, tempfile
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                os.chdir({td!r})
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                exec(compile("with tempfile.NamedTemporaryFile(dir='.') as f:\\n    pass\\n", "<string>", "exec"))
+                """)
+            r = subprocess.run([sys.executable, "-I", "-c", run], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            records = [json.loads(line) for f in out.glob("audit-*.jsonl") for line in f.read_text().splitlines()]
+            removals = [x for x in records if x.get("change") and x.get("event") == "os.remove"]
+            self.assertEqual(len(removals), 1, records)  # the file's own removal, by tempfile
+            ends = {x.get("op") for x in records if x.get("event") == "done"}
+            self.assertIsNotNone(removals[0].get("op"), records)
+            self.assertIn(removals[0]["op"], ends, records)  # it completed
+
     def test_a_tempfile_alias_of_rmtree_is_wrapped_too(self):
         """Ubuntu's and Debian's system Pythons (3.11, 3.12) patch tempfile to bind _rmtree = shutil.rmtree at import,
         so TemporaryDirectory's cleanup called the unwrapped rmtree: its removal had no op, never a "done" record, and
