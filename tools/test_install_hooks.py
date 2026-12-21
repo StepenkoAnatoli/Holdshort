@@ -501,7 +501,10 @@ class HookInterpreter(unittest.TestCase):
         for name in needed:
             # The system's own tool where there is one: a wrapper first on PATH (some hosted
             # shells put an rm guard there) can rely on a later PATH entry this PATH lacks.
-            found = (None if name == "python3" else shutil.which(name, path="/usr/bin:/bin")) \
+            # python3 and git are the tools under test, taken from PATH: CI's
+            # gate-older-toolchain job puts the Git it builds first on PATH, and /usr/bin's
+            # is the image's newer one (break test of 403d915, H3).
+            found = (None if name in ("python3", "git") else shutil.which(name, path="/usr/bin:/bin")) \
                 or shutil.which(name)
             if found:
                 (bin_dir / name).symlink_to(found)
@@ -515,6 +518,23 @@ class HookInterpreter(unittest.TestCase):
         subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, env=env, check=True)
         subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=repo, env=env, check=True)
         return {"tmp": tmp, "repo": repo, "env": env, "bin": bin_dir}
+
+    def test_the_hook_runs_the_git_first_on_path(self):
+        """Break test of 403d915, H3: the git these tests commit through, and the hook's own
+        git, was /usr/bin's wherever there was one, not the git first on PATH: in CI's
+        gate-older-toolchain job, the image's newer Git, not the 2.34.1 the job builds and runs
+        the gate on. This fails if the shim PATH's git is not PATH's."""
+        if sys.platform == "win32":
+            self.skipTest("the hook is a bash script; Windows CI does not commit through it")
+        found = shutil.which("git")
+        self.assertIsNotNone(found)
+        first = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, first, True)
+        (first / "git").symlink_to(found)
+        with mock.patch.dict(os.environ, {"PATH": str(first) + os.pathsep + os.environ["PATH"]}):
+            c = self._repo_with_shim_path()
+        self.addCleanup(shutil.rmtree, c["tmp"], True)
+        self.assertEqual(os.readlink(c["bin"] / "git"), str(first / "git"))
 
     def test_runs_the_gate_where_only_python3_exists(self):
         if sys.platform == "win32":
