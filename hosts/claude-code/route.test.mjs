@@ -13999,20 +13999,33 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // the check for a dispatch without decision-seq passed every row (eighteenth break test of #193: F1). And a decision
 // the task recorded after the dispatches is none they were made under, whether their decision-seq names it or they
 // have none: a bare category that took any decision of the task, at any seq, passed every row but the last four
-// (eighteenth break test of #193: F2)
+// (eighteenth break test of #193: F2). And a decision-seq names the decision whose seq is that number and no other
+// value: a bare category that read the dispatches' decision-seq through Number() passed every row, R41-1 and the whole
+// suite, and proposed demoting the route for dispatches whose decision-seq was "1". So every form of 1 that is not the
+// number, and that Number(), parseInt, Math.trunc, ==, a key made from text or a test of null for absence could take
+// for it, is a row of its own, with either entry (GPT review of #193, round 63: R63-F2)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+  // the forms of 1 that are not the number 1 (R63-F2), each taken for 1 by a lookup that coerces: Number() and == take
+  // every one but 1.5 and null, parseInt every one but "0x1", true and null, Math.trunc(Number()) every one but null, a
+  // key made from text "1", [1], ["1"], 1n and the Number object, and a test of null for absence null, which then finds
+  // the task's decision before the dispatch
+  const ONE_FORMS = [
+    ['"1"', '1'], ['" 1"', ' 1'], ['"01"', '01'], ['"1.0"', '1.0'], ['"1e0"', '1e0'], ['"0x1"', '0x1'],
+    ['true', true], ['1.5', 1.5], ['null', null], ['[1]', [1]], ['["1"]', ['1']], ['1n', 1n], ['a Number object of 1', Object(1)]
+  ];
   const lateEntry = { r562: { categories: { 6: 'fix' }, tiers: { 6: 'T1' }, declared: { 6: null }, briefs: { 6: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
-  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when null:
-  // undefined is the default, 1), `decision` whether the records hold the decision, and `late` whether the task
-  // recorded it after the outcomes, at seq 6, and not before the dispatches, at seq 1
+  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when NONE:
+  // undefined is the default, 1, and null is the value null), `decision` whether the records hold the decision, and
+  // `late` whether the task recorded it after the outcomes, at seq 6, and not before the dispatches, at seq 1
+  const NONE = Symbol('no decision-seq');
   const proposed = (label, catMap, o2, o4, { under = 1, decision = true, late = false } = {}) => {
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
-    const made = under === null ? {} : { 'decision-seq': under };
-    assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${JSON.stringify(made)}`);
+    const made = under === NONE ? {} : { 'decision-seq': under };
+    assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${Object.keys(made)}`);
     const dec = (seq) => (decision ? [{ 'task-id': 'r562', seq, kind: 'decision', ts: at(seq), profile: OPUS_TUPLE, detail: 'route delegate' }] : []);
     const records = [
       ...(late ? [] : dec(1)),
@@ -14037,13 +14050,19 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     // dispatches made under no decision in the records: unknown with either entry (H1)
     proposed('a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision', { r562: 'fix' }, 2, 4, { under: 9 }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision', entry, 2, 4, { under: 9 }),
-    proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: null, decision: false }),
-    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: null, decision: false }),
+    proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: NONE, decision: false }),
+    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: NONE, decision: false }),
     // the task's only decision recorded after the dispatches: unknown with either entry (F2)
     proposed('a bare category, dispatches 2 and 4 under decision-seq 6, a later decision', { r562: 'fix' }, 2, 4, { under: 6, late: true }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 6, a later decision', lateEntry, 2, 4, { under: 6, late: true }),
-    proposed('a bare category, only a later decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: null, late: true }),
-    proposed('the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq', lateEntry, 2, 4, { under: null, late: true })
+    proposed('a bare category, only a later decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: NONE, late: true }),
+    proposed('the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq', lateEntry, 2, 4, { under: NONE, late: true }),
+    // dispatches whose decision-seq is a form of 1 that is not the number: made under no decision, with either entry
+    // (R63-F2)
+    ...ONE_FORMS.flatMap(([form, under]) => [
+      proposed(`a bare category, dispatches 2 and 4 under decision-seq ${form}`, { r562: 'fix' }, 2, 4, { under }),
+      proposed(`the decision files' entry, dispatches 2 and 4 under decision-seq ${form}`, entry, 2, 4, { under })
+    ])
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
@@ -14058,7 +14077,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     'a bare category, dispatches 2 and 4 under decision-seq 6, a later decision: cc-opus-high, no proposal',
     'the decision files\' entry, dispatches 2 and 4 under decision-seq 6, a later decision: cc-opus-high, no proposal',
     'a bare category, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
-    'the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal'
+    'the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
+    ...ONE_FORMS.flatMap(([form]) => [
+      `a bare category, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`,
+      `the decision files' entry, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`
+    ])
   ]);
 });
 
