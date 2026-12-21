@@ -234,13 +234,22 @@ def shares_a_layer(one, other):
     return any(a is b for a in layers(one) for b in layers(other))
 
 
+TAKEN = []  # every stream take_out() set to None, kept until the interpreter exits (see take_out())
+
+
 def take_out(stream):
     """Set each of sys.stdout and sys.stderr that is `stream` to None. The interpreter's final flush skips None, and on
     a stream that could not be written it would fail again and turn the exit into 120. Both names are checked, so a
-    stream that is both (a launcher's sys.stderr = sys.stdout, or the reverse) does not stay behind under the other."""
+    stream that is both (a launcher's sys.stderr = sys.stdout, or the reverse) does not stay behind under the other.
+    The stream is kept in TAKEN: sys.stdout may have been the last reference to a stream a caller made itself
+    (sys.stdout = io.TextIOWrapper(sys.stdout.buffer), or os.fdopen(1, "w")), and finalized when it was set to None, its
+    close() failed again on what could not be written. Python 3.13 and later log that failure to sys.stderr (3.10 to
+    3.12 in development mode), so on a stderr that cannot take it either (2>&1 into the same dead pipe) the final flush
+    of sys.stderr turned the exit into 120 (break test of 7e5f599). Kept, it is finalized only after that flush."""
     for name in ("stdout","stderr"):
         if getattr(sys,name) is stream:
             setattr(sys,name,None)
+            TAKEN.append(stream)
 
 
 def flushable(name):

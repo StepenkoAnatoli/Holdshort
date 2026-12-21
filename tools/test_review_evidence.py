@@ -441,6 +441,33 @@ class Cli(unittest.TestCase):
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("(and `sys.stderr` with it when the two are one stream, also two objects over one buffer)",readme)
 
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_main_in_another_program_keeps_the_exit_status_with_a_sys_stdout_of_its_own(self):
+        # Another program that set sys.stdout to a stream of its own over descriptor 1 (a text stream over
+        # sys.stdout.buffer, or os.fdopen(1, "w")) and kept no other reference to it, stdout and stderr on one pipe
+        # whose reader is gone (2>&1): main() set sys.stdout to None, which finalized the stream at once; its close()
+        # failed on the report, Python 3.13 and later log that to sys.stderr (3.10 to 3.12 in development mode, -X
+        # dev), and the final flush of sys.stderr then failed on the message: exit 120 (break test of 7e5f599).
+        # Buffered only: an unbuffered sys.stderr keeps nothing for the final flush to fail on.
+        base = {k:v for k,v in os.environ.items() if k not in ("PYTHONUNBUFFERED","PYTHONDEVMODE")}
+        for opts in ([],["-X","dev"]):
+            for alias in ("sys.stdout=io.TextIOWrapper(sys.stdout.buffer,encoding='utf-8')",
+                          "sys.stdout=os.fdopen(1,'w')"):
+                for given in ("sys.stdout","None"):
+                    for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                        with self.subTest(opts=opts,alias=alias,given=given,want=want):
+                            read, write = os.pipe()
+                            os.close(read)
+                            call = ("import io,os,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"+alias+
+                                    ";sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,"+given+"))")
+                            try:
+                                done = subprocess.run([sys.executable,*opts,"-c",call,str(TOOL.parent),PIN,PIN],
+                                                      input=json.dumps(rows).encode(),stdout=write,stderr=write,
+                                                      env=base)
+                            finally:
+                                os.close(write)
+                            self.assertEqual(done.returncode,want)
+
     def test_a_stdout_that_takes_only_bytes_keeps_the_exit_status(self):
         # print() of the report to a binary stream raised TypeError, which nothing caught: io.BytesIO given to main(),
         # or sys.stdout.buffer set as sys.stdout by a launcher, exited 1 with a traceback and nothing on stdout, which
