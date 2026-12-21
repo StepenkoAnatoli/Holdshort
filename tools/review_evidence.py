@@ -4,6 +4,7 @@ import codecs
 import errno
 import io
 import json
+import os
 import re
 import sys
 import threading
@@ -110,12 +111,19 @@ def read_all(stream):
     followed later by more text read clean although the whole is not JSON. Read on, waiting until there is more, to
     the end (read() returns empty), waiting a moment whenever there is nothing yet. Not in select(), which takes no
     pipe on Windows (OSError) and no descriptor from FD_SETSIZE (1024) up elsewhere (ValueError), so a stream it
-    could not take refused a whole, valid record."""
+    could not take refused a whole, valid record. A codecs reader over such a stdin raises TypeError instead when its
+    stream has nothing yet (it adds the None to the bytes it holds), and the input was refused (Codex on cb8a341);
+    waits() says when that TypeError means nothing yet, and then it is waited for too."""
     chunks = []
+    wait = waits(stream)
     while True:
         try:
             chunk = stream.read()
         except BlockingIOError:
+            chunk = None
+        except TypeError:
+            if not wait:
+                raise
             chunk = None
         if chunk is None:
             time.sleep(0.01)
@@ -123,6 +131,27 @@ def read_all(stream):
             chunks.append(chunk)
         else:
             return chunk.join(chunks)
+
+
+def waits(stream):
+    """Whether a TypeError from `stream`.read() means only that the non-blocking stdin under it has nothing yet, so that
+    reading again loses nothing. True only for a codecs reader that reads by codecs.StreamReader's own read (directly,
+    or as a codecs.StreamReaderWriter's reader) over a binary stream on a non-blocking descriptor: that read adds what
+    its stream returned to the bytes it holds, and None, which such a stream returns when there is nothing yet,
+    raises TypeError there before anything is changed, so what it decoded stays in its buffers for the next read. A
+    reader of another kind (the CJK codecs' readers, a subclass with a read of its own) may drop what it decoded, so
+    its input is refused, as is a reader over a text stream, whose str would raise the same TypeError for ever."""
+    try:
+        reader = getattr(stream,"reader",stream) if type(stream) is codecs.StreamReaderWriter else stream
+        if not isinstance(reader,codecs.StreamReader) or type(reader).read is not codecs.StreamReader.read:
+            return False
+        if "read" in vars(reader) or "read" in vars(stream):
+            return False
+        if not isinstance(stream.stream,(io.BufferedIOBase,io.RawIOBase)):
+            return False
+        return not os.get_blocking(stream.stream.fileno())
+    except Exception:
+        return False
 
 
 def gaps(pin, live, rows):

@@ -1097,6 +1097,72 @@ class Cli(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Extra data"):
                 main([PIN,PIN],Stdin([clean,None,b" []"]),io.StringIO())
 
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_codecs_reader_over_a_non_blocking_stdin_is_waited_for(self):
+        # Codex on cb8a341: a launcher's codecs reader over a non-blocking stdin raised TypeError in
+        # codecs.StreamReader.read() (bytes + None) when nothing had arrived yet, and valid rows were refused with exit
+        # 1. The rest of the rows is written 100 ms after the first part; main() waits for it and reads the whole.
+        import codecs
+        import threading
+        waits = main.__globals__["waits"]
+        clean, gapped = json.dumps(good_rows()).encode(), json.dumps(good_rows()[1:]).encode()
+        reader = codecs.getreader("utf-8")
+        def through_rw(binary):
+            return codecs.StreamReaderWriter(binary,reader,codecs.getwriter("utf-8"))
+        for label,make in [("a codecs reader",reader),("a codecs.StreamReaderWriter",through_rw)]:
+            for data,want in [(clean,0),(gapped,2)]:
+                with self.subTest(stdin=label,want=want):
+                    read, write = os.pipe()
+                    os.set_blocking(read,False)
+                    os.write(write,data[:20])
+                    def later():
+                        time.sleep(0.1)
+                        os.write(write,data[20:])
+                        os.close(write)
+                    writer = threading.Thread(target=later)
+                    binary = os.fdopen(read,"rb")
+                    stdin = make(binary)
+                    try:
+                        self.assertTrue(waits(stdin))
+                        writer.start()
+                        self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),want)
+                    finally:
+                        writer.join(30)
+                        binary.close()
+        # A reader that cannot be waited for refuses the input rather than read it wrong: a CJK codec's reader (which
+        # may drop what it decoded), a reader with a read of its own, and one over a text stream, whose str would raise
+        # the same TypeError for ever (one with no .buffer to read instead: a codecs reader hands that attribute on to
+        # its stream, and main() reads the bytes of a text stream that has one). Nothing arrives, so each refuses at once.
+        class OwnRead(reader):
+            def read(self, *args, **kwargs):
+                return super().read(*args,**kwargs)
+        for label,make in [("a CJK codec's reader",codecs.getreader("shift_jis")),("a reader with its own read",OwnRead),
+                           ("a reader over a text stream",lambda b: reader(io.StringIO(json.dumps(good_rows()))))]:
+            with self.subTest(refused=label):
+                read, write = os.pipe()
+                os.set_blocking(read,False)
+                binary = os.fdopen(read,"rb")
+                stdin = make(binary)
+                try:
+                    self.assertFalse(waits(stdin))
+                    with self.assertRaises(TypeError):
+                        main([PIN,PIN],stdin,io.StringIO())
+                finally:
+                    os.close(write)
+                    try:
+                        binary.close()
+                    except OSError:
+                        pass
+        read, write = os.pipe()
+        try:
+            with os.fdopen(read,"rb",closefd=False) as binary:
+                self.assertFalse(waits(reader(binary)))  # a blocking stdin: read() never returns None
+        finally:
+            os.close(read)
+            os.close(write)
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("is waited for like a stdin of bytes when it reads by `codecs.StreamReader`'s own `read`",readme)
+
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe and descriptor numbers past FD_SETSIZE are POSIX")
     def test_a_non_blocking_stdin_past_fd_setsize_is_read(self):
         # Codex's case on 0f1f61b: a non-blocking pipe on descriptor 1024, its writer closing a moment after the rows.
