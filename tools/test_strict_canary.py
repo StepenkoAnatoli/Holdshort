@@ -269,8 +269,11 @@ class FakeApi:
             if sha in history:  # main's first-parent line, newest first; each commit its own tree
                 i = history.index(sha)
                 tree = getattr(self, "commit_trees", {}).get(sha, hashlib.sha1(sha.encode()).hexdigest())
-                return 200, {"sha": sha, "tree": {"sha": tree},
-                             "parents": [{"sha": history[i + 1]}] if i + 1 < len(history) else []}
+                parents = [history[i + 1]] if i + 1 < len(history) else []
+                merged = getattr(self, "second_parents", {}).get(sha)  # a merge's second parent: main's are merges
+                if merged:
+                    parents.append(merged)
+                return 200, {"sha": sha, "tree": {"sha": tree}, "parents": [{"sha": parent} for parent in parents]}
             parents = {HEAD2: self.refresh_parents, HEAD1: [BASE]}.get(sha, [])
             raw = [{"sha": parent} for parent in parents]
             if sha == HEAD2 and self.refresh_parents_raw is not None:
@@ -3929,6 +3932,28 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 self.assertEqual(code, 1, canary.failure)
                 self.assertIn(f"git/commits/{missing[:7]} carried no parent list", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_merge_commit_is_followed_by_its_first_parent_only(self):
+        # Break test of 9dbd557, F3: every commit on main is a merge whose second parent is the merged branch's head
+        # (c07733d for #293's). The fake's history had single-parent commits, so walking parents[-1] passed the test
+        # above. Here each merge's second parent B2 qualifies and is nearer than BASE.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.second_parents = {TIP: self.B2, self.X: self.B2, BASE: self.B2}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [BASE])
+        self.assertEqual(api.calls_matching("GET", f"/git/commits/{self.B2}"), [], "a merged branch's head was walked")
+
+    def test_a_base_with_the_tips_tree_at_the_stale_depth_is_skipped_too(self):
+        # Break test of 9dbd557, F3: the test above puts the tip's tree only at depth 1, the nearer fallback. A commit
+        # STALE_BASE_DEPTH back can have it as well (a change and its revert after it); the next qualifying one is used.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
 
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
