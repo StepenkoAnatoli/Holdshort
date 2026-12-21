@@ -51,7 +51,10 @@ class Record(unittest.TestCase):
         for k,v,want in [("passed",1,"correctness failed or stale"),("sha","b"*40,"correctness failed or stale"),
                          ("reviewer","independent","independent reviewer reused"),
                          ("evidence"," ","correctness missing evidence")]+[
-                         ("reviewer",v,"correctness missing reviewer") for v in (None,""," ",5)]:
+                         ("reviewer",v,"correctness missing reviewer") for v in (None,""," ",5)]+[
+                         # only invisible characters is no name and no evidence (break test of 13a1c36)
+                         (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
+                         for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b")]:
             self.assertEqual(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]),[want])
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+[dict(rows[0],check="style")])

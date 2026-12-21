@@ -57,8 +57,8 @@ def gaps(pin, live, rows):
         by[name] = row
         if row.get("sha")!=pin or row.get("passed") is not True:
             issues.append(name+" failed or stale")
-        for key in ("evidence","reviewer"):
-            if not isinstance(row.get(key),str) or not row[key].strip():
+        for key in ("evidence","reviewer"):  # only spaces and invisible characters is missing too
+            if not isinstance(row.get(key),str) or not "".join(filter(visible,row[key])).strip():
                 issues.append(name+" missing "+key)
     issues.extend("missing "+k for k in CHECKS if k not in by)
     if "independent" in by:
