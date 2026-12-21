@@ -183,9 +183,31 @@ refuse() {
   leave 1
 }
 # Every exit but the hook's last goes through leave() (see on_signal() below).
+# It removes what the hook made before it exits. An `exit` left the removal to
+# the EXIT trap, and a fork that failed there, after bash's retries, ended bash
+# in its EXIT trap: the worktree was left, and nothing named it (break test of
+# 060ba3e, H2). A fork that fails here ends bash outside it, and the EXIT trap
+# then names what may be left first, and tries again (on_exit(), below). A
+# signal recorded meanwhile is the status, as on the main path, unless the hook
+# exits for a signal already (GPT's review of cf4614c, R55-F1).
 leave() {
   EXITING=1
-  exit "$1"
+  LEAVE_STATUS=$1
+  if [ -n "${PARENT:-}${WT:-}" ]; then
+    cleanup || :
+  fi
+  if [ -n "${SIGNALLED:-}" ]; then
+    case "${SIGNAL_EXITS:- }" in
+      *" $LEAVE_STATUS "*) ;;
+      *)
+        echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's" \
+             "worktree — commit refused" >&2
+        LEAVE_STATUS=$SIGNALLED
+        ;;
+    esac
+  fi
+  trap - EXIT
+  exit "$LEAVE_STATUS"
 }
 
 NL='

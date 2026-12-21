@@ -2683,6 +2683,64 @@ class FailClosed(HookCase):
         self.assertIn("the gate's temporary worktree was removed after all", output)
         self.assert_no_leftovers(s)
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() != 0,
+                         "a process limit set on the running hook (prlimit, Linux), which binds a user "
+                         "other than root")
+    def test_a_fork_that_fails_as_a_signal_s_removal_starts_names_what_may_be_left(self):
+        """Break test of 060ba3e, H2: TERM during the gate, then a removal that cannot fork (the
+        hook's process limit, lowered once the signal is sent). The exit left the removal to the
+        EXIT trap, and bash gave the trap up after its retries: the worktree was left, and nothing
+        named it. leave() removes first now, so bash ends the hook outside its EXIT trap, which
+        names what may be left, with no fork, and tries again. The test lets that try fork, once
+        the line is out."""
+        import resource
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate("wait")
+        started, go = s.root / "gate-started", s.root / "gate-go"
+        proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True)
+        reader, finished = LineReader(proc.stdout), False
+        try:
+            deadline = time.monotonic() + 120
+            while not started.exists():
+                self.assertLess(time.monotonic(), deadline, "the gate never started")
+                time.sleep(0.05)
+            hooks = hook_pids(proc.pid)
+            self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+            soft, hard = resource.prlimit(hooks[0], resource.RLIMIT_NPROC)
+            os.kill(hooks[0], signal.SIGTERM)
+            resource.prlimit(hooks[0], resource.RLIMIT_NPROC, (1, hard))
+            go.touch()
+            # The limit is lifted once the line is out, or after 60 s without it.
+            reader.wait_for(lambda line: "before it had removed the gate's temporary worktree" in line, 60)
+            try:
+                resource.prlimit(hooks[0], resource.RLIMIT_NPROC, (soft, hard))
+            except ProcessLookupError:
+                pass  # the hook is gone: the assertions below say what it left
+            proc.wait(timeout=120)
+            finished = True
+        finally:
+            go.touch()
+            if not finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=60)
+        output = reader.text(60)
+        self.assertIn("fork", output, "precondition: a fork of the hook's failed")
+        self.assertIn("pre-commit: interrupted by SIGTERM (exit 143) — commit refused", output)
+        self.assertNotEqual(proc.returncode, 0, output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        named = [line for line in output.splitlines() if "before it had removed" in line]
+        self.assertEqual(len(named), 1, output)
+        self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ in \$TMPDIR, its entry worktrees/", output)
+        self.assertIn("the gate's temporary worktree was removed after all", output)
+        self.assert_no_leftovers(s)
+
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""
 
