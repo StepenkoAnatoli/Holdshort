@@ -2114,7 +2114,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
-    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL, unless the name ends in "/", which follows it
+    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL (open()'s "x" too: the break test of
+    e195b9a, H3), unless the name ends in "/", which follows it
     for every call; a descriptor given as the path names its own file, and open() with an opener is asked where the
     opener opens it), and it is hidden if any directory or link it passes through is.
     So a name into /proc through a link (/dev/fd/..,
@@ -2301,6 +2302,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
             if file_open and (args[7:8] or [kwargs.get("opener")])[0] is not None:  # asked where the opener
                 return real(*args, **kwargs)  # opens it, with its own flags (os.open, stood in)
             flags = (args[1] if len(args) > 1 else kwargs.get("flags", 0)) if opening else 0
+            if file_open and "x" in str(args[1] if len(args) > 1 else kwargs.get("mode", "r")):
+                flags = exclusive  # open()'s "x": O_CREAT | O_EXCL (the break test of e195b9a, H3)
             follow = not (as_link or not kwargs.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
                           or exclusive and flags & exclusive == exclusive)
             reached, end = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
@@ -2437,7 +2440,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
             finally:
                 os.close(fd)
             for made in (lambda at: os.close(os.open(at, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
-                         lambda at: open(at, opener=no_follow).close()):
+                         lambda at: open(at, "x").close(), lambda at: open(at, opener=no_follow).close()):
                 try:  # the link not followed: the kernel's EEXIST and ELOOP, not the stand-in's answer
                     made(link)
                 except OSError as e:
