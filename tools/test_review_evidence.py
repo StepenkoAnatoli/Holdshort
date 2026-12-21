@@ -408,6 +408,23 @@ class Cli(unittest.TestCase):
         self.assertEqual((done.returncode,done.stdout),(1,b""))
         self.assertIn(b"UnicodeEncodeError",done.stderr)
 
+    def test_the_readme_says_text_is_read_as_already_decoded(self):
+        # The limit, as the README states it: a codecs reader set as sys.stdin decodes the UTF-8 bytes of "Zoë" and
+        # "ZOË" as Latin-1, and the two names it gives are two reviewers (exit 0), where the plain command line finds
+        # one reused (exit 2). The README said UTF-8 held "whether stdin gives text or bytes" and named no such limit
+        # (break test of 75efa76).
+        rows = [dict(r,reviewer="Zo\u00eb") if r["check"]=="coverage" else dict(r,reviewer="ZO\u00cb")
+                if r["check"]=="independent" else r for r in good_rows()]
+        data = json.dumps(rows,ensure_ascii=False).encode("utf-8")
+        call = ("import codecs,runpy,sys;sys.stdin=codecs.getreader('latin-1')(sys.stdin.buffer);sys.argv=sys.argv[1:];"
+                "runpy.run_path(sys.argv[0],run_name='__main__')")
+        plain = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True)
+        decoded = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=data,capture_output=True)
+        self.assertEqual((plain.returncode,decoded.returncode),(2,0))
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("is read as already decoded",readme)
+        self.assertIn("can make one reviewer read as two",readme)
+
     def test_the_rows_are_read_as_utf8_whatever_the_locale(self):
         # Decoded in the locale's encoding (C with coercion and UTF-8 mode off, or PYTHONIOENCODING), "Zoë" and "ZOË"
         # became two reviewers and invalid UTF-8 was read as text, so a reused reviewer read clean (break test of d77090e).
