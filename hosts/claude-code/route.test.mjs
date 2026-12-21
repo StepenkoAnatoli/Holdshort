@@ -14177,7 +14177,10 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
   ]);
   // R67-F1: an outcome counts at its decision's tier and at no other, so one at another tier neither adds to a tier's run
   // of failures nor breaks it; an accepted outcome at the same tier breaks it (the control). Tasks t0, t1, ... in order,
-  // each a decision at the tier given, a dispatch under it and an outcome answering it, with the decision files' entry
+  // each a decision at the tier given, a dispatch under it and an outcome answering it, with the decision files' entry.
+  // An accepted outcome at a lower tier does not break a higher tier's run either: no run had one between two failures
+  // at a higher tier, so a learn that took a pass at a lower tier for a pass at every higher tier passed the whole suite
+  // and proposed nothing for T2 F, T1 A, T2 F (twentieth break test of #193: H2)
   const F = 'verification-failed';
   const A = 'accepted';
   const runs = (seqs) => {
@@ -14204,14 +14207,16 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     runs([['T1', F], ['T2', F], ['T1', F]]),
     runs([['T1', F], ['T2', A], ['T1', F]]),
     runs([['T2', F], ['T1', F], ['T2', F]]),
-    runs([['T1', F], ['T1', A], ['T1', F]])
+    runs([['T1', F], ['T1', A], ['T1', F]]),
+    runs([['T2', F], ['T1', A], ['T2', F]])
   ], [
     [],
     [],
     ['demote cc-opus-high from fix@T1: 2 consecutive verification-failed (t0, t2)'],
     ['demote cc-opus-high from fix@T1: 2 consecutive verification-failed (t0, t2)'],
     ['demote cc-opus-high from fix@T2: 2 consecutive verification-failed (t0, t2)'],
-    []
+    [],
+    ['demote cc-opus-high from fix@T2: 2 consecutive verification-failed (t0, t2)']
   ]);
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
   for (const sentence of [
