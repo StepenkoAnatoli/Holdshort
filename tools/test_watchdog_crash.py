@@ -2113,7 +2113,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
-    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Their pid is
+    taken as those two calls take it, any object with __index__ included, and one of 0 or below (a process group, or
+    every process) is left to them as it is: the owner's pid is hidden, not its place in a process group (Codex's
+    ninety-second review: an object with __index__ for the owner's pid was compared as it was, and found it). A name
+    is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
     os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL (open()'s "x" too: the break test of
@@ -2347,11 +2351,18 @@ def hide_from_proc(mode: str, owner: int) -> None:
             return result
         return call
 
-    def gone(real):
-        def call(pid, *args, **kwargs):
-            if pid == owner:
+    def gone(real):  # os.kill and os.pidfd_open of the owner's pid: no such process
+        by_name = real is not os.kill  # os.pidfd_open takes its pid as pid= too; os.kill takes no keyword
+
+        def call(*args, **kwargs):
+            pid = args[0] if args else kwargs.get("pid") if by_name else None
+            try:  # the pid as the real call converts it: an int, a bool, an IntEnum, any object with __index__
+                number = operator.index(pid)
+            except TypeError:  # none it takes (a float, a keyword to os.kill, none given): the real call refuses it
+                number = None
+            if number == owner:
                 raise ProcessLookupError(errno.ESRCH, "a stand-in: no such process in this PID view")
-            return real(pid, *args, **kwargs)
+            return real(*args, **kwargs)
         return call
 
     reads = [io.open, os.open, os.listdir, os.scandir, os.stat, os.lstat, os.access, os.readlink]  # io.open: open too
@@ -2500,14 +2511,25 @@ def hide_from_proc(mode: str, owner: int) -> None:
                              "refused")
     if os.access(target, os.F_OK):
         raise SystemExit(f"hide_from_proc({mode!r}): os.access found {target}")
-    if not refused:
-        for signalled in (lambda: os.kill(owner, 0), lambda: os.pidfd_open(owner)) if hasattr(os, "pidfd_open") else (
-                lambda: os.kill(owner, 0),):
+    if not refused:  # the owner's pid not found, given as an int or as an object with __index__ (Codex's
+        # ninety-second review), and to os.pidfd_open by name too
+        pidfd_open = getattr(os, "pidfd_open", None)
+        for signalled in (lambda: os.kill(owner, 0), lambda: os.kill(Index(owner), 0),
+                          *((lambda: pidfd_open(owner), lambda: pidfd_open(Index(owner)),
+                             lambda: pidfd_open(pid=Index(owner))) if pidfd_open else ())):
             try:
                 signalled()
             except ProcessLookupError:
                 continue
             raise SystemExit(f"hide_from_proc({mode!r}): pid {owner} was found by kill or pidfd_open")
+        for taken in (lambda: os.kill(pid=owner, signal=0), lambda: os.kill(float(owner), 0)):  # what the real
+            try:  # os.kill refuses (a keyword, a float), refused as it is, not answered for the owner
+                taken()
+            except TypeError:
+                continue
+            except ProcessLookupError:
+                pass
+            raise SystemExit(f"hide_from_proc({mode!r}): os.kill took a pid the real call refuses")
         def by_descriptor(read):  # READ given a descriptor of /proc, opened through one of / (as os.fwalk opens it)
             listings = []
             relative(lambda root: listings.append(at(read, os.open("proc", directory, dir_fd=root))))
