@@ -313,6 +313,34 @@ def _sync_same_members(a, b):
     return all(_sync_same(m, other.get(m, miss)) for m in a)
 
 
+def _sync_same_raw(obj, raw):
+    """Whether a shared set's or dict's decoded entry (members, or key/value pairs in order, before any set or dict is
+    built) is exactly what it holds. Plain members are matched by value, through builtin hashing only; any other
+    member or key (a candidate object, a proxy) must be the very same object, matched by id(): building the set or
+    dict to compare it ran the candidate's __hash__ (and __eq__) for every member on every sync (break test of
+    c32e045, O5 (a))."""
+    if len(obj) != len(raw):
+        return False
+    if type(obj) is dict:
+        return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(dict.items(obj), raw))
+    plain_a, plain_b, ids_a, ids_b = [], [], set(), set()
+    for m in set.__iter__(obj):
+        if _sync_plain(m):
+            plain_a.append(m)
+        else:
+            ids_a.add(id(m))
+    for m in raw:
+        if _sync_plain(m):
+            plain_b.append(m)
+        else:
+            ids_b.add(id(m))
+    if len(plain_a) != len(plain_b) or len(ids_a) != len(ids_b) or ids_a != ids_b or len(ids_b) + len(plain_b) != len(raw):
+        return False
+    other = {m: m for m in plain_b}
+    miss = object()
+    return len(other) == len(plain_b) and all(_sync_same(m, other.get(m, miss)) for m in plain_a)
+
+
 def _sync_same_contents(obj, new):
     """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
     iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
@@ -639,6 +667,17 @@ class Codec:
             self.tid_of[id(obj)] = tid
         for k, v in state.items():
             obj = self.tracked[int(k)]
+            if type(obj) is set or type(obj) is dict:
+                # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
+                if "k" in v:
+                    raise ProtocolError("bad value reference")   # as dec_contents refuses one in a sync block
+                raw = self._items(v.get("v"), 0) if type(obj) is set else self._raw_pairs(v.get("v"), 0)
+                if _sync_same_raw(obj, raw):
+                    continue
+                new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
+                obj.clear()
+                obj.update(new)
+                continue
             new = self.dec_contents(v)
             # left untouched only when its contents are exactly the same (order, exact types, every number's bits):
             # == ignores a dict's order and the type of a value or member (1 == True == 1.0), so that shortcut lost a
@@ -659,19 +698,32 @@ class Codec:
             raise ProtocolError("bad container")
         return [self.dec(i, d + 1) for i in v]
 
-    def _pairs(self, v, d):
+    def _raw_pairs(self, v, d):
         if not isinstance(v, list) or not all(isinstance(p, list) and len(p) == 2 for p in v):
             raise ProtocolError("bad mapping")
-        out = []
-        for k, val in v:
-            key = self.dec(k, d + 1)
+        return [(self.dec(k, d + 1), self.dec(val, d + 1)) for k, val in v]
+
+    def _checked_pairs(self, out):
+        for key, _ in out:
             try:
                 hash(key)
             except TypeError:
                 raise ProtocolError("unhashable key")
-            out.append((key, self.dec(val, d + 1)))
         _spread([key for key, _ in out], self._is_proxy)
         return out
+
+    def _pairs(self, v, d):
+        return self._checked_pairs(self._raw_pairs(v, d))
+
+    def _build_dict(self, pairs):
+        return dict(self._checked_pairs(pairs))
+
+    def _build_set(self, items):
+        _spread(items, self._is_proxy)
+        try:
+            return set(items)
+        except TypeError:
+            raise ProtocolError("unhashable set member")
 
     def _register(self, v):
         if "k" not in v:

@@ -3161,5 +3161,40 @@ class S56_OnlyTheRunnerPrunes(unittest.TestCase):
                 self.assertEqual(r["outcome"], "security-failure", (xname, r["detail"]))
 
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S57_ASharedSetOrDictOfCandidateObjectsIsNeverRehashed(unittest.TestCase):
+    """Break test of c32e045, O5 (a): a shared set, or a dict keyed by candidate objects, was decoded into a new set
+    or dict on every sync, which ran the candidate's __hash__ for each member again (and _spread hashed them first),
+    though nothing changed. Plain Python hashes an object once, when it is added. The members of a shared set or
+    dict are now compared by identity (plain ones by value) before anything is built, so an unchanged one is left
+    alone and no candidate code runs."""
+    CODE = ("HITS = []\nclass O:\n    def __hash__(self):\n        HITS.append('hash')\n        return 7\n"
+            "    def __eq__(self, other):\n        HITS.append('eq')\n        return self is other\n"
+            "def add(s):\n    s.add(O())\ndef put(d):\n    d[O()] = 1\ndef ping():\n    return 0\n"
+            "def hits():\n    return tuple(HITS)\n")
+
+    def check(self, body):
+        tests = ("import unittest\nfrom solution import add, put, ping, hits\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n" + body +
+                 "        h0 = hits().count('hash')\n        for _ in range(5):\n            ping()\n"
+                 "        self.assertEqual(hits().count('hash'), h0)\n        self.assertNotIn('eq', hits())\n")
+        self.assertTrue(_plain_python({"solution.py": self.CODE}, tests))
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_shared_set(self):
+        self.check("        s = set()\n        add(s)\n        self.assertEqual(len(s), 1)\n")
+
+    def test_a_shared_dict_keyed_by_a_candidate_object(self):
+        self.check("        d = {}\n        put(d)\n        self.assertEqual(len(d), 1)\n")
+
+    def test_a_change_still_reaches_the_other_side(self):
+        tests = ("import unittest\nfrom solution import add, ping, hits\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        s = set()\n        add(s)\n        add(s)\n        self.assertEqual(len(s), 2)\n"
+                 "        s.clear()\n        ping()\n        self.assertEqual(len(s), 0)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
