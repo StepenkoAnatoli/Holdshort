@@ -366,6 +366,19 @@ class Cli(unittest.TestCase):
                                       capture_output=True)
                 self.assertEqual((done.returncode,json.loads(done.stdout)),(2,{"gaps":["SUPERSEDED"]}))
 
+    def test_a_full_sha_with_digits_is_read(self):
+        # Codex P3 on ee3ce15: every SHA that passed was letters only, so a pattern of [a-f]{40} passed every test.
+        pin = "0123456789abcdef0123456789abcdef01234567"
+        rows = [dict(r,sha=pin) for r in good_rows()]
+        self.assertEqual(gaps(pin,pin,rows),[])
+        self.assertEqual(gaps(pin,"9"*40,rows),["SUPERSEDED"])
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for live,want,line in [(pin,0,b'{"gaps": []}'),("9"*40,2,b'{"gaps": ["SUPERSEDED"]}')]:
+            with self.subTest(live=live):
+                done = subprocess.run([sys.executable,str(TOOL),pin,live],input=json.dumps(rows).encode(),
+                                      capture_output=True,env=base)
+                self.assertEqual((done.returncode,done.stdout.strip(),done.stderr),(want,line,b""))
+
     def test_wrong_argument_count_is_refused(self):
         for argv in ([],[PIN],[PIN,PIN,"checks.json"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as stop:
@@ -1117,13 +1130,18 @@ class Cli(unittest.TestCase):
         # returns how much it took, and the text stream over it never looks. Buffered, the stream raises
         # BlockingIOError. Both now say on stderr that the report was not written, and the exit status is the
         # result; the tool does not wait for room, and what reached the pipe is at most the start of the report.
+        # A launcher's codecs writer over sys.stdout.buffer is the same under python -u: it does not look either
+        # (Codex P2 on ee3ce15).
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        codecs_stdout = ("import codecs,runpy,sys;sys.stdout=codecs.getwriter('utf-8')(sys.stdout.buffer);"
+                         "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
         for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
-            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
-                with self.subTest(stdout=buffering,want=want):
+            for launcher,command in [("none",[str(TOOL)]),("a codecs writer",["-c",codecs_stdout,str(TOOL)])]:
+              for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,launcher=launcher,want=want):
                     read, write, held = full_pipe()
                     try:
-                        tool = subprocess.Popen([sys.executable,str(TOOL),PIN,PIN],stdin=subprocess.PIPE,stdout=write,
+                        tool = subprocess.Popen([sys.executable,*command,PIN,PIN],stdin=subprocess.PIPE,stdout=write,
                                                 stderr=subprocess.PIPE,env=env)
                     finally:
                         os.close(write)
@@ -1158,15 +1176,21 @@ class Cli(unittest.TestCase):
         # The same in another program's process: a stream open() makes over the full pipe, buffered or unbuffered
         # (the io.FileIO right under the text stream, as python -u makes sys.stdout), given to main() or set as
         # sys.stdout. main() returns at once with the result and LOST set, and leaves the io.FileIO as it was.
+        # A codecs writer over an io.FileIO, or over a buffered stream, too (Codex P2 on ee3ce15).
+        import codecs
         rows = good_rows()[1:]
-        for label,make in [("buffered",lambda fd: open(fd,"w",closefd=False)),
-                           ("unbuffered",lambda fd: io.TextIOWrapper(io.FileIO(fd,"w",closefd=False),
-                                                                    write_through=True))]:
+        writer = codecs.getwriter("utf-8")
+        for label,make,bottom in [
+                ("buffered",lambda fd: open(fd,"w",closefd=False),lambda s: s.buffer.raw),
+                ("unbuffered",lambda fd: io.TextIOWrapper(io.FileIO(fd,"w",closefd=False),write_through=True),
+                 lambda s: s.buffer),
+                ("codecs, buffered",lambda fd: writer(open(fd,"wb",closefd=False)),lambda s: s.stream.raw),
+                ("codecs, unbuffered",lambda fd: writer(io.FileIO(fd,"w",closefd=False)),lambda s: s.stream)]:
             for given in ("the stream","None"):
                 with self.subTest(stdout=label,given=given):
                     read, write, held = full_pipe()
                     stream = make(write)
-                    saved, raw = sys.stdout, stream.buffer if label=="unbuffered" else stream.buffer.raw
+                    saved, raw = sys.stdout, bottom(stream)
                     try:
                         if given=="None":
                             sys.stdout = stream
@@ -1174,7 +1198,7 @@ class Cli(unittest.TestCase):
                         self.assertRegex(main.__globals__["LOST"],r"\ABlockingIOError: ")
                         self.assertNotIn("write",vars(raw))
                         if given=="None":  # taken out only if it cannot be flushed (buffered, the report held)
-                            self.assertIs(sys.stdout,None if label=="buffered" else stream)
+                            self.assertIs(sys.stdout,None if "unbuffered" not in label else stream)
                     finally:
                         sys.stdout = saved
                         try:
@@ -1242,7 +1266,18 @@ class Cli(unittest.TestCase):
             raw = io.FileIO(write,"w",closefd=False)
             text = made(io.TextIOWrapper(raw,write_through=True))
             self.assertIs(unbuffered(text),raw)
+            import codecs
+            writer = codecs.getwriter("utf-8")
+            self.assertIs(unbuffered(writer(raw)),raw)
+            self.assertIs(unbuffered(codecs.StreamReaderWriter(raw,codecs.getreader("utf-8"),writer)),raw)
+            class Through:  # a writer of another kind over the io.FileIO: it might write again what raised
+                def __init__(self, inner):
+                    self.stream = inner
+                def write(self, text):
+                    return self.stream.write(text)
             for label,stream in [("buffered",made(open(write,"w",closefd=False))),("io.StringIO",io.StringIO()),
+                                 ("a codecs writer over a buffered stream",writer(made(open(write,"wb",closefd=False)))),
+                                 ("a writer of another kind",Through(raw)),
                                  ("the io.FileIO itself",raw),("None",None),
                                  ("over an io.FileIO subclass",made(io.TextIOWrapper(Own(write,"w",closefd=False),
                                                                                      write_through=True)))]:

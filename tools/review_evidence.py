@@ -1,5 +1,6 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import atexit
+import codecs
 import errno
 import io
 import json
@@ -283,15 +284,23 @@ def flushable(name):
 
 
 def unbuffered(stream):
-    """The io.FileIO right under `stream` when `stream` is a text stream that writes straight through to it, as python
-    -u (PYTHONUNBUFFERED) makes sys.stdout. On a non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe can
-    set) io.FileIO.write takes only what fits and returns how much (None for nothing), and the text stream never looks,
-    so the report was lost with exit 0 or 2 and nothing said (GPT on 8330d35, Codex on e300c0f). A buffered stream
-    raises BlockingIOError itself. None for any other stream, for an io.FileIO subclass, for an io.FileIO whose write
-    is already an attribute of its own, and for a stream whose layers cannot be read."""
+    """The io.FileIO that `stream` writes straight through to, if it does: walked by layers(), an unbuffered text stream
+    as python -u (PYTHONUNBUFFERED) makes sys.stdout, or a codecs writer over sys.stdout.buffer then (Codex on
+    ee3ce15), or a chain of such writers. Each layer above the io.FileIO must be one of these, which drop what a write
+    that raised did not take and never write it again; another may retry, and get the same bytes twice. On a
+    non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe can set) io.FileIO.write takes only what fits
+    and returns how much (None for nothing), and neither a text stream nor a codecs writer looks, so the report was
+    lost with exit 0 or 2 and nothing said (GPT on 8330d35, Codex on e300c0f). A buffered stream raises
+    BlockingIOError itself, and layers() stops at it: a raise from below it would make it write the same bytes twice.
+    None for any other stream, for an io.FileIO subclass, for an io.FileIO whose write is already an attribute of its
+    own, and for a stream whose layers cannot be read."""
     try:
-        raw = stream.buffer if isinstance(stream,io.TextIOWrapper) else None
-        return raw if type(raw) is io.FileIO and "write" not in vars(raw) else None
+        found = layers(stream)
+        raw = found[-1] if len(found)>1 else None
+        writers = (io.TextIOWrapper,codecs.StreamWriter,codecs.StreamReaderWriter)
+        if type(raw) is not io.FileIO or "write" in vars(raw) or not all(isinstance(w,writers) for w in found[:-1]):
+            return None
+        return raw
     except Exception:
         return None
 
