@@ -3955,6 +3955,36 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertEqual(code, 0, canary.failure)
         self.assertEqual(self.parent_of_marker(api), [self.B1])
 
+    def test_the_walk_stops_at_stale_base_scan(self):
+        # O1 from the break test of 9dbd557: a commit just past STALE_BASE_SCAN that would qualify is never read,
+        # and one at the bound still is.
+        chain = [TIP] + [f"{n:040x}" for n in range(1, sc.STALE_BASE_SCAN + 2)]
+        for qualifying, expected in ((sc.STALE_BASE_SCAN + 1, 3), (sc.STALE_BASE_SCAN, 0)):
+            with self.subTest(qualifying_depth=qualifying):
+                api = FakeApi()
+                api.history = chain
+                api.workflow_listing = {sha: OTHER_WORKFLOWS for d, sha in enumerate(chain) if d not in (0, qualifying)}
+                canary, code = run_probe(api)
+                self.assertEqual(code, expected, canary.failure)
+                past = chain[sc.STALE_BASE_SCAN + 1]
+                self.assertEqual(api.calls_matching("GET", f"/git/commits/{past}"), [], "read past the bound")
+                self.assertEqual(api.calls_matching("GET", f"?ref={past}"), [], "workflow files read past the bound")
+                if expected == 3:
+                    self.assertIn(f"none of the {sc.STALE_BASE_SCAN} commits", canary.failure)
+                    self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+                else:
+                    self.assertEqual(self.parent_of_marker(api), [chain[qualifying]])
+
+    def test_the_cannot_probe_message_does_not_offer_a_token_that_would_not_help(self):
+        # O2 from the break test of 9dbd557: the base is refused for every token, so CANARY_TOKEN changes nothing here.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertNotIn("CANARY_TOKEN", canary.failure)
+        self.assertIn("whatever the token", canary.failure)
+
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
         canary, code = run_probe(api)

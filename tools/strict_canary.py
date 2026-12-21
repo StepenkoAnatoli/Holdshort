@@ -114,6 +114,10 @@ Exit status
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
+   Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
+   first-parent line has the tip's .github/workflows and content the tip lacks,
+   which holds after a merge that changed the workflow files until main has a
+   commit after it (see _pick_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
@@ -858,10 +862,10 @@ class StrictCanary:
             return self._picked(tip, *nearer)
         raise EnvironmentBlocked(
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
-            "the tip's .github/workflows and different content. A branch whose workflow files differ from main's "
-            "is refused to a job's GITHUB_TOKEN (it needs the `workflows` permission, which only a CANARY_TOKEN "
-            "with the workflow scope can carry), and a head with main's own content is not behind it. Run again "
-            "once main has a commit after its last workflow change"
+            "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
+            "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
+            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This follows a merge "
+            "that changed .github/workflows; run again once main has a commit after it"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
