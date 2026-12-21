@@ -341,6 +341,37 @@ def _sync_same_raw(obj, raw):
     return len(other) == len(plain_b) and all(_sync_same(m, other.get(m, miss)) for m in plain_a)
 
 
+def _sync_children(v):
+    """The members of an exact builtin container, through its own iterator (no candidate code), else none."""
+    t = type(v)
+    if t is tuple:
+        return list(tuple.__iter__(v))
+    if t is frozenset:
+        return list(frozenset.__iter__(v))
+    if t is list:
+        return list(list.__iter__(v))
+    if t is set:
+        return list(set.__iter__(v))
+    if t is dict or _sync_is_one_of(t, _SYNC_MAPS):
+        return [i for kv in dict.items(v) for i in kv]
+    if t is _co.deque:
+        return list(_co.deque.__iter__(v))
+    return []
+
+
+def _sync_walk(starts):
+    """Every object reachable from starts through _sync_children, each once (by identity)."""
+    out, seen, todo = [], set(), list(starts)
+    while todo:
+        v = todo.pop()
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
+        out.append(v)
+        todo.extend(_sync_children(v))
+    return out
+
+
 def _sync_same_contents(obj, new):
     """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
     iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
@@ -411,9 +442,33 @@ class Codec:
     def enc_value(self, x):
         saved, self.memo = self.memo, {}
         try:
-            return self.enc(x)
+            out = self.enc(x)
+            if self.side == "executor":
+                self._tuple_cycle(self.memo)
+            return out
         finally:
             self.memo = saved
+
+    def _tuple_cycle(self, memo):
+        """Executor, after a value is encoded: refuse a reference cycle through one of its tuples or frozensets that
+        leaves the value through a shared container (the tuple holds a shared list whose contents reach the tuple).
+        The tuple would go once in the value and once in that container's sync entry, and the runner would build
+        two tuples: N-02 makes such a cycle an error, never a silent change (break test of c32e045, O5 (c)). A
+        loop through a container inside the value (one memo) is rebuilt as it is, and is not refused. Exact builtin
+        types only, with their own iterators: no candidate code runs."""
+        mine = {id(v): v for _k, v in memo.values() if type(v) is tuple or type(v) is frozenset}
+        if not mine:
+            return
+        def shared(v):
+            tid = self.tid_of.get(id(v))
+            return tid is not None and self.tracked.get(tid) is v
+        exits = [v for v in _sync_walk(mine.values()) if _sync_is_one_of(type(v), _SYNC_SHARED) and shared(v)]
+        for t in _sync_walk(exits) if exits else ():
+            if id(t) not in mine:
+                continue
+            for x in _sync_walk(_sync_children(t)):   # t reaches a shared container that reaches t: a loop through it
+                if any(x is e for e in exits) and any(w is t for w in _sync_walk([x])):
+                    raise ProtocolError("a reference cycle through a tuple or frozenset is not supported")
 
     def prune(self):
         """Runner: drop every tracked container that only this table references: the test can no longer reach

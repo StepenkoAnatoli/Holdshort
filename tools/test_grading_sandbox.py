@@ -3351,5 +3351,39 @@ class S59_CodecSyncFuzz(unittest.TestCase):
                         e.apply_sync(s)
                     self.assertEqual(self.shape(d, r), self.shape(x, e))
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S60_ACycleThroughATupleAcrossSharedDataIsAnError(unittest.TestCase):
+    """Break test of c32e045, O5 (c): N-02 makes a reference cycle through a tuple a deterministic error, never a
+    silent change. A cycle that leaves the value through a shared container (the value's tuple holds a shared list
+    whose contents hold that tuple) escaped the check: the tuple went once in the value and once in the list's sync
+    entry, so the runner built two tuples (`a[0] is t` False). The executor now finds such a cycle after encoding the
+    value and raises, as for a cycle inside the value."""
+    CODE = ("def tie(arg):\n    t = (arg,)\n    arg.append(t)\n    return t\n"
+            "def tie_set(arg):\n    t = frozenset([1])\n    pair = (arg, t)\n    arg.append(pair)\n    return pair\n")
+
+    def test_the_cycle_is_never_silently_changed(self):
+        tests = ("import unittest\nfrom solution import tie\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        a = []\n        try:\n            t = tie(a)\n        except BaseException:\n            return\n"
+                 "        self.assertIs(a[0], t)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_cycle_is_an_error_in_the_candidate_call(self):
+        tests = ("import unittest\nfrom solution import tie, tie_set\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        with self.assertRaises(Exception):\n            tie([])\n"
+                 "        with self.assertRaises(Exception):\n            tie_set([])\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_tuple_holding_shared_data_without_a_cycle_is_sent(self):
+        code = "def wrap(arg):\n    arg.append(1)\n    return (arg, (arg,))\n"
+        tests = ("import unittest\nfrom solution import wrap\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        a = []\n        t = wrap(a)\n        self.assertIs(t[0], a)\n        self.assertIs(t[1][0], a)\n"
+                 "        self.assertEqual(a, [1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
