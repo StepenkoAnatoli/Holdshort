@@ -8,15 +8,17 @@ CHECKS = ("correctness", "coverage", "documentation", "verification", "independe
 USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
 
 
-# Unicode's default-ignorable code points that are not format characters (category Cf, dropped by category):
-# invisible, so a name written with one is still the same name.
-IGNORABLE = ((0x034F,0x034F),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),(0x3164,0x3164),(0xFE00,0xFE0F),
-             (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0xE0000,0xE0FFF))
+# Unicode's Default_Ignorable_Code_Point property: invisible, so a name written with one is still the same name. Taken
+# from Unicode 17.0's DerivedCoreProperties.txt (the same in 15.1 and 16.0), adjacent ranges merged; it includes
+# unassigned code points (U+2065, U+FFF0..U+FFF8 and most of U+E0000..U+E0FFF), so no category rule can stand for it.
+DEFAULT_IGNORABLE = ((0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),
+                     (0x200B,0x200F),(0x202A,0x202E),(0x2060,0x206F),(0x3164,0x3164),(0xFE00,0xFE0F),(0xFEFF,0xFEFF),
+                     (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF))
 
 
 def visible(c):
     o = ord(c)
-    return unicodedata.category(c)!="Cf" and not any(a<=o<=b for a,b in IGNORABLE)
+    return not any(a<=o<=b for a,b in DEFAULT_IGNORABLE)
 
 
 def who(row):

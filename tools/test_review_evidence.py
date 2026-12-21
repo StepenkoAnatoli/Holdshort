@@ -119,6 +119,19 @@ class Record(unittest.TestCase):
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
 
+    def test_every_default_ignorable_code_point_range_is_dropped(self):
+        # Default_Ignorable_Code_Point from Unicode 17.0's DerivedCoreProperties.txt (the same in 15.1 and 16.0), adjacent
+        # ranges merged. Each end of each range, written into a reused reviewer's name, is still the same reviewer. U+2065
+        # is unassigned (Cn), so no category rule finds it (Codex on 80a8792).
+        ranges = [(0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),
+                  (0x200B,0x200F),(0x202A,0x202E),(0x2060,0x206F),(0x3164,0x3164),(0xFE00,0xFE0F),(0xFEFF,0xFEFF),
+                  (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF)]
+        rows = good_rows()
+        for c in sorted({0x2065}|{end for r in ranges for end in r}):
+            with self.subTest(code_point="U+%04X" % c):
+                same = with_row(with_row(rows,"coverage",reviewer="alice"),"independent",reviewer="al"+chr(c)+"ice"+chr(c))
+                self.assertEqual(gaps(PIN,PIN,same),["independent reviewer reused"])
+
     def test_input_that_is_not_an_array_of_check_objects_is_refused(self):
         for rows in ({},"",None,5,{"check":"coverage"},["correctness"],[None],[{}],[{"reviewer":"x"}]):
             with self.subTest(rows=rows):
