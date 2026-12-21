@@ -2113,21 +2113,30 @@ def hide_from_proc(mode: str, owner: int) -> None:
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
-    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Each argument a
-    stand-in reads (a pid, a path or descriptor, dir_fd, os.open's flags, follow_symlinks, open()'s mode) is bound as
-    the real call binds it, by its own signature, and converted as it converts it, once: an object's __index__,
-    __fspath__ or __bool__ is asked here, and what it answered is both what is checked and what is passed on in its
-    place; a str or bytes is read by its own characters, not its methods, and on 3.10 a path given as a buffer
-    (bytearray), which it takes, is read too (Codex's ninety-second review: an object with __index__ for the owner's
-    pid was compared as it was, and found it; its ninety-third: it was converted to be checked and passed on as it
-    was, so that the real call converted it again, and an __index__ that answered a pid of no process first reached
-    the owner after). Arguments the real call refuses (a keyword it takes none of, a descriptor where it takes none,
-    a float) are passed to it to refuse. The owner's pid, and a name or descriptor the stand-in hides, are passed on
-    as a pid of no process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that
-    the real call converts, and refuses, the arguments the stand-in does not read (a signal, a mode, open()'s
-    buffering) as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL for flags it refuses); for a
-    name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A pid of 0 or below (a process group, or
-    every process) is left to the real call as it is: the owner's pid is hidden, not its place in a process group.
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Each argument
+    is converted once, where and as the real call converts it, and what it answered then is both what the stand-in
+    reads and what the real call is given (Codex's ninety-second review: an object with __index__ for the owner's pid
+    was compared as it was, and found it; its ninety-third: it was converted to be checked and passed on as it was,
+    so that the real call converted it again; its ninety-fourth: the stand-in converted them in another order than
+    the real call, open()'s file before its buffering and closefd, os.open's and os.access's mode after dir_fd, and
+    read a buffer's bytes but passed on the buffer, so that a hook that changed another argument's value was taken
+    otherwise). Os's calls are given each argument as a tap, which the real call converts where it would, by the
+    tap's __index__, __fspath__ or __bool__, as its converter asks; that converts the one given there as the
+    converter would (a str or bytes as it is, read by its own characters, not its methods; on 3.10 a buffer's bytes,
+    its deprecation said; a descriptor by __index__ before a name by __fspath__; a bool descriptor said, as 3.13 says
+    it) and keeps what it answered. The last argument's tap stops the call before it does anything else, and the
+    real call is then given what was taken, which it converts with no hook to ask. An argument it refuses as given (a
+    keyword it takes none of, a descriptor where it takes none, a float) is passed to it so, to be refused where it
+    would be. Open() converts its arguments itself: a descriptor is read where FileIO converts it, and a name where
+    FileIO opens it, with the flags it made of the mode, by the stand-in's opener, or by the caller's where one is
+    given. Os.kill and os.pidfd_open convert the pid first, so the stand-in converts it before the real call, which
+    converts the rest. The owner's pid, and a name or descriptor the stand-in hides, are passed on as a pid of no
+    process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that the real call
+    refuses what it refuses of the rest as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL for
+    flags it refuses); for a name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A warning the
+    conversion gives is given where the real call gives it, but names a line of the stand-in. A pid of 0 or below (a
+    process group, or every process) is left to the real call as it is: the owner's pid is hidden, not its place in
+    a process group.
     A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
@@ -2168,7 +2177,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     read by a hook that answers otherwise when asked again, which must be asked once and the call given what it
     answered then, and makes calls the real call refuses (a keyword, a mode not a str, a float, a descriptor to
     os.lstat), which must be refused so; outside the PID view each pid read must be answered as the real call answers
-    a pid of no process (Codex's ninety-third review). The real case is the test's PID namespace row."""
+    a pid of no process (Codex's ninety-third review). It gives each call's arguments by hooks that say when they are
+    asked, a later one changing the name or descriptor given: the stand-in must ask them in the order the real call
+    asks them, answer as it answers, and take the name as it was where the real call takes it, for a hidden name too,
+    which the preflight learns from the real call on names it does not hide (Codex's ninety-fourth review). The real
+    case is the test's PID namespace row."""
     import builtins
     import io
     import operator
@@ -2194,6 +2207,14 @@ def hide_from_proc(mode: str, owner: int) -> None:
             buffers = True
         except TypeError:
             buffers = False
+    with warnings.catch_warnings(record=True) as said:  # 3.13 on: a bool taken as a descriptor is said
+        warnings.simplefilter("always")
+        try:
+            os.stat(False)
+        except OSError:
+            pass
+    bool_fd = (said[0].category, str(said[0].message)) if said else None
+    exclusive = getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)  # follows no last link (EEXIST)
     exe = os.path.realpath(sys.executable)  # each asked before any stand-in
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
@@ -2365,13 +2386,19 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 kwargs[name] = value
         return real(*args, **kwargs)
 
-    # Each argument a stand-in reads, as the real call converts it: (what the call uses, what is passed on to it), or
-    # None where it refuses it with no hook of its own to ask, which is then passed to it to refuse. A hook is asked
-    # once, here, and what it answered is passed on; a value that asks none (an int, a str) is passed on as it is.
+    # Each argument is converted once, where and as the real call converts it, and what it answered then is what the
+    # stand-in reads and what the real call is given (Codex's ninety-fourth review: the stand-in converted them in
+    # another order than the real call, and read a buffer's bytes but passed on the buffer, so that a hook that
+    # changed another argument's value was taken otherwise). For os's calls each argument is passed to the real call
+    # as a tap, which the real call converts where it would, by the tap's hook (__index__, __fspath__ or __bool__,
+    # as its converter asks); the hook converts the one given there, as that converter would, and keeps what it
+    # answered. The last argument's tap stops the call (Taken) before it does anything else; the real call is then
+    # given what was taken, which it converts with no hook to ask. One the real call refuses as given (a float, a
+    # descriptor where it takes none) is passed to it as given, to be refused where it would be.
     def as_own(text):  # a str or bytes (a subclass too) by its own characters, as a str or bytes of its own
         return (str if issubclass(type(text), str) else bytes).__getitem__(text, slice(None))
 
-    def as_number(value):  # a pid, a descriptor, os.open's flags: an int (a bool, an IntEnum), or by its __index__
+    def as_number(value):  # a pid: an int (a bool, an IntEnum), or by its __index__: (what is read, what is passed)
         if issubclass(type(value), int):
             return operator.index(value), value
         if hasattr(type(value), "__index__"):
@@ -2379,108 +2406,208 @@ def hide_from_proc(mode: str, owner: int) -> None:
             return value, value
         return None
 
-    def as_descriptor(value):  # dir_fd: None, or a descriptor
-        return (None, None) if value is None else as_number(value)
+    class Taken(BaseException):  # the last tap's: every argument converted, so the real call goes no further
+        pass
 
-    def as_truth(value):  # follow_symlinks: its truth (__bool__)
-        value = bool(value)
-        return value, value
+    class Tap:  # an argument passed to the real call for one given: its hook converts that one by CONVERT, where the
+        # real call converts it; GIVEN: the one given, where the real call names it as given in its errors (a
+        # descriptor, a buffer), not as converted
+        def __init__(self, convert, last: bool, given: object = None):
+            self.convert, self.last, self.given, self.value = convert, last, given, None
+            self.passed = self
 
-    def as_mode(value):  # open()'s mode: a str, by its own characters (not str(), which a subclass answers itself)
-        return (as_own(value), value) if issubclass(type(value), str) else None
+        def take(self):
+            self.value = self.convert()
+            if self.last:
+                raise Taken
+            return self.value
 
-    def as_path(value, listing: bool, by_fd: bool):  # a path to os's calls, as their path_converter takes it: None
-        # for a listing (the working directory); a str or bytes; on 3.10 any buffer; a descriptor where the call
-        # takes one (by_fd), an __index__ before an __fspath__; else os.fspath's answer, as a str or bytes of its own
+    class TapIndex(Tap):
+        __index__ = Tap.take
+
+    class TapPath(Tap):
+        __fspath__ = Tap.take
+
+    class TapTruth(Tap):
+        __bool__ = Tap.take
+
+    class Given(Tap):  # passed on as given: one the real call converts with no hook to ask (None), or refuses
+        def __init__(self, value):
+            super().__init__(None, False)
+            self.value = self.passed = value
+
+    def descriptor(value):  # a descriptor by its __index__, a bool said as the real call says it (3.13 on)
+        if isinstance(value, bool) and bool_fd:
+            warnings.warn(bool_fd[1], bool_fd[0], stacklevel=2)
+        return operator.index(value)
+
+    def path_tap(value, last: bool, by_fd: bool, said):  # posixmodule's path_converter, its branches in its order: a
+        # str or bytes; on 3.10 a buffer, its bytes taken there and the deprecation said (SAID); a descriptor where
+        # the call takes one (an __index__ before an __fspath__); else __fspath__'s answer. None: refused as given
         kind = type(value)
-        if value is None and listing:
-            return None, None
         if issubclass(kind, (str, bytes)):
-            return as_own(value), value
+            return TapPath(lambda: value, last)
         if buffers:
             try:
-                with memoryview(value) as view:
-                    return view.tobytes(), value  # its bytes, read as the call reads them (it says it is deprecated)
+                memoryview(value).release()
             except TypeError:
                 pass
+            else:
+                def copied():
+                    if said:
+                        warnings.warn(said[1].rsplit("bytearray", 1)[0] + kind.__name__, said[0], stacklevel=2)
+                    with memoryview(value) as view:
+                        return view.tobytes()
+                return TapPath(copied, last, value)
         if by_fd and hasattr(kind, "__index__"):
-            return as_number(value)
+            return TapIndex(lambda: descriptor(value), last, value)
         if hasattr(kind, "__fspath__"):
-            value = as_own(os.fspath(value))
-            return value, value
+            return TapPath(lambda: os.fspath(value), last)
         return None
 
-    def as_file(value):  # open()'s file, as _io.open and FileIO take it: a float refused; a descriptor (an int, or
-        # any object with __index__, a str's subclass too) before a name; a name as as_path() takes it
-        kind, asked = type(value), False
-        if issubclass(kind, float):
-            return None
-        if issubclass(kind, int) or hasattr(kind, "__index__"):
+    def dir_fd_tap(value, last: bool):  # dir_fd_converter: None, or a descriptor by __index__
+        if value is None:
+            return TapIndex(lambda: None, True) if last else Given(None)
+        return TapIndex(lambda: descriptor(value), last) if hasattr(type(value), "__index__") else None
+
+    def number_tap(value, last: bool):  # an int (os.open's flags, a mode): by __index__
+        return TapIndex(lambda: operator.index(value), last) if hasattr(type(value), "__index__") else None
+
+    def truth_tap(value, last: bool):  # a truth (follow_symlinks, effective_ids): bool(), any object
+        return TapTruth(lambda: bool(value), last)
+
+    taps_of = {"dir_fd": dir_fd_tap, "flags": number_tap, "mode": number_tap, "follow_symlinks": truth_tap,
+               "effective_ids": truth_tap}
+
+    def warned(call):  # the warning CALL gives, as (its category, its message), or None
+        with warnings.catch_warnings(record=True) as given:
+            warnings.simplefilter("always")
             try:
-                return as_number(value)
-            except TypeError:  # its __index__ refused: a name then, which FileIO takes without asking it again
-                asked = True
-        if issubclass(kind, (str, bytes)):
-            return as_own(value), as_own(value) if asked else value
-        if hasattr(kind, "__fspath__"):
-            value = as_own(os.fspath(value))
-            return value, value
-        if asked:
-            raise TypeError(f"expected str, bytes or os.PathLike object, not {kind.__name__}")
-        return None
+                call()
+            except OSError:
+                pass
+        return (given[0].category, str(given[0].message)) if given else None
 
-    def standing_in(real):
+    def hidden_by(name: str):  # the stand-in's answer for a hidden NAME
+        if refused:
+            return PermissionError(errno.EACCES, "a stand-in: /proc refused", name)
+        return FileNotFoundError(errno.ENOENT, "a stand-in: no such process in this PID view", name)
+
+    def standing_in(real):  # os's calls that read a path
         listing = real in (os.listdir, os.scandir)  # each asked here: once made, os.access and the rest are stand-ins
         access, scandir = real is os.access, real is os.scandir
-        as_link, opening = real in (os.lstat, os.readlink), real is os.open  # the last part not followed; flags
-        exclusive = getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)  # which follow no last link (EEXIST)
-        file_open = real is io.open  # asked here too, before io.open is a stand-in
+        as_link = real in (os.lstat, os.readlink)  # the last part not followed
         by_fd = real in getattr(os, "supports_fd", ())  # a descriptor taken as its path (listdir, scandir, stat)
         order, bind = binding(real)
-        slot = order[0]  # its path ("file" for open())
-        reading = [(slot, as_file if file_open else lambda value: as_path(value, listing, by_fd))]  # in its order
-        reading += [("flags", as_number)] if opening else [("mode", as_mode)] if file_open else []
-        reading += [(name, convert) for name, convert in (("dir_fd", as_descriptor), ("follow_symlinks", as_truth))
-                    if name in order]
+        slot = order[0]  # its path
+        if slot != "path" or set(order[1:]) - set(taps_of):
+            raise SystemExit(f"hide_from_proc({mode!r}): {real.__name__} takes an argument no stand-in converts")
+        said = warned(lambda: real(bytearray(no_name.encode()), *[0] * (real in (os.open, os.access)))) if buffers \
+            else None  # 3.10: what it says of a path given as a buffer
 
         def call(*args, **kwargs):
             try:
                 given = bind(*args, **kwargs)
             except TypeError:  # arguments it refuses as given (a keyword it takes none of, too many): to it to refuse
                 return real(*args, **kwargs)
-            if file_open and given["opener"] is not None:  # asked where the opener opens it, with its own flags
-                return real(*args, **kwargs)  # (os.open, stood in)
-            read, passed = {}, {}  # each argument it reads, converted once (Codex's ninety-third review)
-            for name, convert in reading:
-                taken = convert(given[name])
-                if taken is None:  # one it refuses with no hook to ask (a float, a descriptor where it takes none)
-                    return passed_on(real, order, args, kwargs, passed)
-                read[name] = taken[0]
-                if taken[1] is not given[name]:
-                    passed[name] = taken[1]
-            flags = read.get("flags", 0)
-            if file_open and "x" in read["mode"]:
-                flags = exclusive  # open()'s "x": O_CREAT | O_EXCL (the break test of e195b9a, H3)
-            follow = not (as_link or not read.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
-                          or exclusive and flags & exclusive == exclusive)
-            reached, end = absolute(read[slot], listing, read.get("dir_fd"), follow)
-            name = min((n for n in reached if hidden(n)), default="")
-            if name:  # passed on as a name of nothing, or a descriptor not open, so that the real call converts and
-                # refuses the arguments not read here as it would; then answered as the condition answers
+            taps = {}
+            for name in order:
+                last = name == order[-1]
+                tap = (Given(None) if given[name] is None and listing else
+                       path_tap(given[name], last, by_fd, said) if name == slot else taps_of[name](given[name], last))
+                taps[name] = tap if tap is not None else Given(given[name])
+            if not (listing and given[slot] is None):  # a listing given no path converts none
                 try:
-                    answer = passed_on(real, order, args, kwargs,
-                                       {**passed, slot: no_fd if isinstance(read[slot], int) else no_name})
+                    real(**{name: tap.passed for name, tap in taps.items()})
+                except Taken:
+                    pass
+                else:
+                    raise SystemExit(f"hide_from_proc({mode!r}): {real.__name__} went past its last argument")
+            values = {name: tap.value for name, tap in taps.items()}
+            path = values[slot]
+            flags = values.get("flags", 0)
+            follow = not (as_link or not values.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
+                          or exclusive and flags & exclusive == exclusive)
+            reached, end = absolute(as_own(path) if isinstance(path, (str, bytes)) else path, listing,
+                                    values.get("dir_fd"), follow)
+            name = min((n for n in reached if hidden(n)), default="")
+            if name:  # passed on as a name of nothing, or a descriptor not open, so that the real call refuses
+                # what it refuses of the rest as it would; then answered as the condition answers
+                try:
+                    answer = real(**{**values, slot: no_fd if isinstance(path, int) else no_name})
                 except OSError:
                     answer = False
                 if access:
                     return answer
-                if refused:
-                    raise PermissionError(errno.EACCES, "a stand-in: /proc refused", name)
-                raise FileNotFoundError(errno.ENOENT, "a stand-in: no such process in this PID view", name)
-            result = passed_on(real, order, args, kwargs, passed)
+                raise hidden_by(name)
+            try:
+                result = real(**values)
+            except OSError as e:  # named as the real call names it: a descriptor or a buffer as given
+                if taps[slot].given is not None and e.filename is path:
+                    e.filename = taps[slot].given
+                raise
             if listing and end == "/proc":  # outside the PID view: the owner left out of /proc's listing
                 result = Listing(result) if scandir else [n for n in result if n not in names]
             return result
+        return call
+
+    class TapFile:  # open()'s file given as a number: FileIO converts it once the mode is read, by __index__ as a
+        # descriptor (a bool said, 3.13 on), and where that fails, whatever the error, by __fspath__ as a name
+        def __init__(self, given):
+            self.given, self.name, self.hidden = given, None, ""
+
+        def __index__(self):
+            if isinstance(self.given, bool) and bool_fd:
+                warnings.warn(bool_fd[1], bool_fd[0], stacklevel=2)
+            fd = operator.index(self.given)
+            if not -2**31 <= fd < 2**31:
+                raise OverflowError("Python int too large to convert to C int")
+            if fd >= 0:
+                self.hidden = min((n for n in absolute(fd, False)[0] if hidden(n)), default="")
+            return no_fd if self.hidden else fd
+
+        def __fspath__(self):
+            self.name = os.fspath(self.given)
+            return self.name
+
+    def opening(real):  # io.open (open() too): the real call converts each argument itself, in its own order; a
+        # descriptor is read where FileIO converts it (TapFile), and a name where FileIO opens it, with the flags it
+        # made of the mode, by the stand-in's opener, or by the caller's where one is given (os.open, stood in)
+        bind = binding(real)[1]
+
+        def call(*args, **kwargs):
+            try:
+                given = bind(*args, **kwargs)
+            except TypeError:  # arguments it refuses as given: passed to it to refuse
+                return real(*args, **kwargs)
+            kind, theirs, tap = type(given["file"]), given["opener"], None
+            if (any(hasattr(kind, hook) for hook in ("__index__", "__int__", "__float__")) or issubclass(kind, complex)
+                    ) and not issubclass(kind, float):  # a number, as _io.open asks (PyNumber_Check): FileIO's
+                tap = given["file"] = TapFile(given["file"])
+
+            def opener(name, flags):  # FileIO's: NAME as it gives it (the tap, where a number was taken as a name)
+                taken = tap.name if name is tap else name
+                if name is tap:
+                    name = tap.given
+                if theirs is not None:
+                    return theirs(name, flags)
+                follow = not (flags & getattr(os, "O_NOFOLLOW", 0) or exclusive and flags & exclusive == exclusive)
+                reached = absolute(as_own(taken), False, None, follow)[0]
+                hid = min((n for n in reached if hidden(n)), default="")
+                if hid:
+                    raise hidden_by(hid)
+                try:
+                    return real_open(taken, flags, 0o666)
+                except OSError as e:  # named as FileIO names it
+                    e.filename = name
+                    raise
+            given["opener"] = opener
+            try:
+                return real(**given)
+            except OSError:
+                if tap is not None and tap.hidden:
+                    raise hidden_by(tap.hidden) from None
+                raise
         return call
 
     def gone(real):  # os.kill and os.pidfd_open: the owner's pid passed on as a pid of no process, which the real
@@ -2506,7 +2633,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
         return [[getattr(os, name) in supported for name in ("open", "listdir", "scandir", "stat", "lstat", "access",
                                                               "readlink")] for supported in supports]
     capable_before = capable()
-    stand_ins = [(real, standing_in(real)) for real in reads]
+    stand_ins = [(real, opening(real) if real is io.open else standing_in(real)) for real in reads]
     if not refused:
         stand_ins += [(real, gone(real)) for real in (os.kill, getattr(os, "pidfd_open", None)) if real]
     accessor = getattr(pathlib, "_NormalAccessor", None)  # 3.10: pathlib's own copies, bound at its import
@@ -2708,6 +2835,179 @@ def hide_from_proc(mode: str, owner: int) -> None:
         raise SystemExit(f"hide_from_proc({mode!r}): a read by a hook was refused: {e!r}")
     finally:
         os.close(exe_file)
+
+    class Traced:  # an argument whose conversion hook says in LOG that it was asked, then makes THEN's change
+        def __init__(self, log, label, value, then=None):
+            self.log, self.label, self.value, self.then = log, label, value, then
+
+        def asked(self, hook):
+            self.log.append(f"{self.label}.{hook}")
+            if self.then:
+                self.then()
+            return self.value
+
+    class TracedIndex(Traced):
+        def __index__(self):
+            return self.asked("index")
+
+    class TracedPath(Traced):
+        def __fspath__(self):
+            return self.asked("fspath")
+
+    class TracedTruth(Traced):
+        def __bool__(self):
+            return self.asked("bool")
+
+    class TracedEither(Traced):  # open()'s closefd, which 3.10 converts by __index__ and 3.12 on by __bool__
+        def __index__(self):
+            return int(self.asked("index"))
+
+        def __bool__(self):
+            return bool(self.asked("bool"))
+
+    class TracedFallback(TracedPath):  # open()'s file: a number whose __index__ fails, so FileIO takes it as a name
+        def __index__(self):
+            self.log.append(f"{self.label}.index")
+            raise ValueError("not a descriptor")
+
+    def outcome(got):  # what a call answered, as compared: the file it reached, or what it gave
+        if isinstance(got, os.stat_result):
+            return "stat", got.st_dev, got.st_ino
+        if isinstance(got, io.IOBase):
+            with got:
+                return (type(got).__name__, *os.fstat(got.fileno())[1:3])
+        if isinstance(got, int) and not isinstance(got, bool):  # a descriptor os.open opened
+            try:
+                return ("descriptor", *os.fstat(got)[1:3])
+            finally:
+                os.close(got)
+        if isinstance(got, (bool, str, list)):
+            return type(got).__name__, sorted(got) if isinstance(got, list) else got
+        with got:  # os.scandir's entries
+            return "entries", sorted(entry.name for entry in got)
+
+    def traced(call, make, first, second):  # the hooks CALL asks, and the warnings it gives, in order, and what it
+        # answers, for the arguments MAKE makes of FIRST, a name or descriptor that a later hook changes to SECOND
+        log = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.showwarning = lambda message, category, *args, **kwargs: log.append(
+                f"{category.__name__}: {message}")
+            try:
+                got = outcome(make(log, first, second)(call))
+            except Exception as e:  # noqa: BLE001 - compared, not handled
+                got = "raised", type(e).__name__, getattr(e, "errno", None), str(e)
+        return log, got
+
+    def to(tracer, value):  # a hook's change: TRACER gives VALUE from then on
+        return lambda: setattr(tracer, "value", value)
+
+    def by_buffering(log, first, second):  # open() converts its buffering and closefd before its file
+        file = TracedPath(log, "file", first)
+        return lambda call: call(file, "rb", buffering=TracedIndex(log, "buffering", -1, to(file, second)),
+                                 closefd=TracedEither(log, "closefd", True))
+
+    def by_buffering_fd(log, first, second):  # and a descriptor, which FileIO converts once the mode is read
+        file = TracedIndex(log, "file", first)
+        return lambda call: call(file, "rb", buffering=TracedIndex(log, "buffering", -1, to(file, second)),
+                                 closefd=False)
+
+    def fallen_back(log, first, second):
+        return lambda call: call(TracedFallback(log, "file", first), "rb")
+
+    def by_flags(log, first, second):  # os.open: its path, flags, mode, dir_fd
+        path = TracedPath(log, "path", first)
+        return lambda call: call(path, TracedIndex(log, "flags", os.O_RDONLY, to(path, second)),
+                                 TracedIndex(log, "mode", 0o777), dir_fd=TracedIndex(log, "dir_fd", root))
+
+    def by_follow(log, first, second):  # os.stat: its path, dir_fd, follow_symlinks
+        path = TracedPath(log, "path", first)
+        return lambda call: call(path, dir_fd=TracedIndex(log, "dir_fd", root),
+                                 follow_symlinks=TracedTruth(log, "follow", True, to(path, second)))
+
+    def by_follow_fd(log, first, second):
+        path = TracedIndex(log, "path", first)
+        return lambda call: call(path, follow_symlinks=TracedTruth(log, "follow", True, to(path, second)))
+
+    def by_follow_buffer(log, first, second):  # 3.10: a buffer, whose bytes the real call takes as it converts it
+        path = bytearray(first.encode())
+        return lambda call: call(path, follow_symlinks=TracedTruth(
+            log, "follow", True, lambda: path.__setitem__(slice(None), second.encode())))
+
+    def by_dir_fd(log, first, second):  # os.lstat and os.readlink: the path, dir_fd
+        path = TracedPath(log, "path", first)
+        return lambda call: call(path, dir_fd=TracedIndex(log, "dir_fd", root, to(path, second)))
+
+    def by_mode(log, first, second):  # os.access: its path, mode, dir_fd, effective_ids, follow_symlinks
+        path = TracedPath(log, "path", first)
+        return lambda call: call(path, TracedIndex(log, "mode", os.F_OK, to(path, second)),
+                                 dir_fd=TracedIndex(log, "dir_fd", root), effective_ids=TracedTruth(log, "eff", False),
+                                 follow_symlinks=TracedTruth(log, "follow", True))
+
+    def listed(log, first, second):
+        return lambda call: call(TracedPath(log, "path", first))
+
+    def refusing(build):  # a call that the real call refuses at an argument, after it converted those before it
+        return lambda log, first, second: lambda call: build(log, call)
+
+    orders = [lambda log, call: call(TracedPath(log, "file", exe), "rb", buffering=TracedIndex(log, "buffering", -1),
+                                     encoding=5),
+              lambda log, call: call(TracedPath(log, "file", exe), "q", buffering=TracedIndex(log, "buffering", -1)),
+              lambda log, call: call(TracedPath(log, "path", exe), TracedIndex(log, "flags", 0), 1.5,
+                                     dir_fd=TracedIndex(log, "dir_fd", root)),
+              lambda log, call: call(TracedPath(log, "path", exe), dir_fd=1.5,
+                                     follow_symlinks=TracedTruth(log, "follow", True)),
+              lambda log, call: call(TracedPath(log, "path", exe), 1.5, dir_fd=TracedIndex(log, "dir_fd", root),
+                                     effective_ids=TracedTruth(log, "eff", False)),
+              lambda log, call: call(False, follow_symlinks=TracedTruth(log, "follow", True)),  # a bool descriptor
+              lambda log, call: call(exe, dir_fd=False, follow_symlinks=TracedTruth(log, "follow", True)),
+              lambda log, call: call(False, "rb", buffering=TracedIndex(log, "buffering", -1), closefd=False),
+              lambda log, call: call(TracedIndex(log, "pid", no_pid), TracedIndex(log, "signal", 0)),
+              lambda log, call: call(TracedIndex(log, "pid", no_pid), TracedIndex(log, "flags", 0))]
+    real_io_open, real_os_open, real_listdir, real_scandir, real_stat, real_lstat, real_access, real_readlink = reads
+    stood, nothing = dict(stand_ins), os.path.join(links, "none")  # a name of nothing outside /proc
+    exe_file, devnull = real_open(exe, os.O_RDONLY), real_open("/dev/null", os.O_RDONLY)
+    try:
+        cases = [  # (the real call, how its arguments are made, the two names it is given, a hidden one, or None)
+            (real_io_open, by_buffering, (exe, "/dev/null"), f"{target}/stat"),
+            (real_io_open, by_buffering_fd, (exe_file, devnull), None),
+            (real_io_open, fallen_back, (exe, "/dev/null"), f"{target}/stat"),
+            (real_os_open, by_flags, (exe, "/dev/null"), f"{target}/stat"),
+            (real_stat, by_follow, (exe, "/dev/null"), target), (real_stat, by_follow_fd, (exe_dir, root), None),
+            (real_lstat, by_dir_fd, (to_proc, alias), target), (real_access, by_mode, (exe, nothing), target),
+            (real_readlink, by_dir_fd, (to_proc, alias), f"{target}/exe"),
+            (real_listdir, listed, (os.path.dirname(exe), "/"), f"{target}/fd"),
+            (real_scandir, listed, (os.path.dirname(exe), "/"), f"{target}/fd"),
+            *[(real, refusing(build), (None, None), None) for real, build in zip(
+                (real_io_open, real_io_open, real_os_open, real_stat, real_access, real_stat, real_stat, real_io_open,
+                 real_kill, real_pidfd), orders)
+              if real is not None]]
+        if buffers:
+            cases.append((real_stat, by_follow_buffer, (exe, "/dev/null"), target))
+        for number, (real, make, (first, second), hid) in enumerate(cases):
+            asked = traced(real, make, first, second)
+            own = traced(stood.get(real, real), make, first, second)
+            if own != asked:
+                raise SystemExit(f"hide_from_proc({mode!r}): traced call {number} asked {own[0]} and answered "
+                                 f"{own[1]}, where the real call asked {asked[0]} and answered {asked[1]}")
+            if hid is None:
+                continue
+            taken = [traced(real, make, name, name)[1] for name in (first, second)]
+            if taken[0] == taken[1] or asked[1] not in taken:
+                raise SystemExit(f"hide_from_proc({mode!r}): traced call {number}: which name the real call took "
+                                 f"could not be told ({asked[1]}, {taken})")
+            hid_answer = (("bool", False) if real is real_access else
+                          ("raised", answered.__name__, errno.EACCES if refused else errno.ENOENT))
+            took_first = asked[1] == taken[0]
+            for given_names, expected in (((first, hid), taken[0] if took_first else hid_answer),
+                                          ((hid, first), hid_answer if took_first else taken[0])):
+                log, got = traced(stood.get(real, real), make, *given_names)
+                if (log, got[:3] if got[0] == "raised" else got) != (asked[0], expected):
+                    raise SystemExit(f"hide_from_proc({mode!r}): traced call {number} given {given_names} asked {log} "
+                                     f"and answered {got}, not {asked[0]} and {expected}")
+    finally:
+        os.close(exe_file)
+        os.close(devnull)
     for number, made in enumerate((  # what the real call refuses, refused as it is, not answered as hidden
             lambda: os.stat(file=target), lambda: os.listdir(f"{target[1:]}/fd", dir_fd=root),  # keywords
             lambda: opened_stat(f"{target}/stat", 5), lambda: os.stat(os.path.relpath(target), dir_fd=1.5),
