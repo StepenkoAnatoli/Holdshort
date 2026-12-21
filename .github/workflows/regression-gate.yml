@@ -145,10 +145,12 @@ jobs:
   # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
   # (pr_overlap's merge-tree UNKNOWN fallback, grade.sh's refusal with exit 2)
   # fail instead of skip if a newer Git is found. A last step runs
-  # tools/test_pr_overlap.py and tools/test_calibration_kit.py again on the
-  # image's Git (asserted not to be the 2.34.1 build), with
-  # HOLDSHORT_REQUIRE_MERGE_TREE, _ATTR_SOURCE and _LATIN1, so the tests that
-  # skip on 2.34.1 still run on Python 3.10.
+  # tools/test_pr_overlap.py, tools/test_calibration_kit.py and
+  # tools/test_model_comparison.py again on the image's Git (asserted not to be
+  # the 2.34.1 build), with HOLDSHORT_REQUIRE_MERGE_TREE, _ATTR_SOURCE and
+  # _LATIN1, so the tests that skip on 2.34.1 still run on Python 3.10 (no flag
+  # stops the "home\r" case from skipping on a Git that drops the CR; the
+  # image's Git keeps it).
   # Not a required context: it exists so a newer-Git-only option fails on the
   # PR instead of in a contributor's clone.
   gate-older-toolchain:
@@ -212,6 +214,7 @@ jobs:
           python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 10))'
           python tools/test_pr_overlap.py
           python tools/test_calibration_kit.py
+          python tools/test_model_comparison.py
 
   watcher-once:
     name: watcher-once-proof
