@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 if __package__:
-    from .review_evidence import CHECKS,gaps,main
+    from .review_evidence import CHECKS,gaps,main,who
 else:
-    from review_evidence import CHECKS,gaps,main
+    from review_evidence import CHECKS,gaps,main,who
 
 TOOL = Path(__file__).resolve().parent / "review_evidence.py"
 PIN = "a"*40
@@ -155,7 +155,10 @@ class Record(unittest.TestCase):
                            ("\u1fb7","\u03b1\u0345\u034f\u0342"),("\u1fb7","\u03b1\u0345\u200b\u0342"),
                            # D145's reason for NFD before the first casefold: U+0345 out of canonical order casefolds to
                            # a starter that no later normalization moves back
-                           ("\u1fb7","\u03b1\u0345\u0342")]:
+                           ("\u1fb7","\u03b1\u0345\u0342"),
+                           # a compatibility form's space is dropped before NFD, as a written one is: U+00A8 is a space
+                           # and a diaeresis (Codex on 8684351)
+                           ("\u03b1\u0345\u00a8","\u03b1\u0345 \u0308"),("\u03b1\u0345\u00a8","\u03b1\u0345\u0308")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
         # punctuation shows, so it makes another name (mutant of ca59bef: punctuation dropped)
@@ -163,6 +166,26 @@ class Record(unittest.TestCase):
                            ("rev correctness","rev-correctness")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
+
+    def test_a_spelling_and_its_normal_forms_are_one_reviewer(self):
+        # Every string of up to three of these characters against its NFC, NFD, NFKC and NFKD, and with a space, a
+        # zero-width space or a combining grapheme joiner put in at each position. U+00A8 brought its space only after
+        # the first casefold, so "\u03b1\u0345\u00a8" and its NFKD were two reviewers (Codex on 8684351).
+        import itertools
+        import unicodedata
+        chars = ["a","\u03b1","\u0391","\u03b9","\u0345","\u0308","\u0342","\u0301","\u0323","\u00a8","\u1fb7",
+                 "\u1fbe","\u0390"," ","\u200b","\u034f","\u00b4","\u1fc1","\u037a","\u1fbd"]
+        def spellings(x):
+            yield from (unicodedata.normalize(form,x) for form in ("NFC","NFD","NFKC","NFKD"))
+            for i in range(len(x)+1):
+                for c in (" ","\u200b","\u034f"):
+                    yield x[:i]+c+x[i:]
+        split = []
+        for k in (1,2,3):
+            for t in itertools.product(chars,repeat=k):
+                x = "".join(t)
+                split += [(x,y) for y in spellings(x) if who({"reviewer":y})!=who({"reviewer":x})]
+        self.assertEqual(split[:5],[])
 
     def test_every_default_ignorable_code_point_range_is_dropped(self):
         # Default_Ignorable_Code_Point from Unicode 17.0's DerivedCoreProperties.txt (the same in 15.1 and 16.0), adjacent

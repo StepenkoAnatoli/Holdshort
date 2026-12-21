@@ -35,15 +35,18 @@ def visible(c):
 def who(row):
     """The row's reviewer as one identity for the reuse rule: only what shows in the name, compared by Unicode's
     compatibility caseless match (D146 in chapter 3 of the Unicode Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))).
-    What does not show is dropped before NFD (a combining grapheme joiner blocks the canonical reordering that must put
-    U+0345 last before casefold makes it a starter) and again after D146 (compatibility forms such as U+00A8 decompose to
-    a space and a mark), and NFKD then puts back in canonical order the marks it kept apart. Matching two spellings only
-    adds a gap; failing to match them would let a reused reviewer read clean."""
+    Compatibility forms are decomposed first (NFKD), so a space or another character that does not show which one
+    brings (U+00A8 is a space and U+0308) is dropped with the rest. What does not show is dropped before NFD (a space or
+    a combining grapheme joiner blocks the canonical reordering that must put U+0345 last before casefold makes it a
+    starter) and again after D146, and NFKD then puts back in canonical order the marks it kept apart. So a spelling and
+    its NFKD are one identity. Matching two spellings only adds a gap; failing to match them would let a reused reviewer
+    read clean."""
     v = row.get("reviewer")
     if not isinstance(v,str):
         return v
     n = unicodedata.normalize
-    v = n("NFKD",n("NFKD",n("NFD","".join(filter(visible,v))).casefold()).casefold())
+    v = "".join(filter(visible,n("NFKD",v)))
+    v = n("NFKD",n("NFKD",n("NFD",v).casefold()).casefold())
     return n("NFKD","".join(filter(visible,v)))
 
 
