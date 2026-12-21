@@ -3196,5 +3196,160 @@ class S57_ASharedSetOrDictOfCandidateObjectsIsNeverRehashed(unittest.TestCase):
         r = _sg({"solution.py": self.CODE}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S58_ValueReferencesWithinOneSyncEntry(unittest.TestCase):
+    """Break test of c32e045, O5 (b): a shared container's contents carried no value references (F-05), so one tuple or
+    frozenset placed twice in a shared list arrived as two (identity lost; N-02 holds it for a returned value). Each
+    sync entry now has its own references, as one value does. A reference reaches only within its entry: one
+    across entries, from a message's value into its block, to an index not yet defined, or to itself is a protocol
+    violation."""
+
+    def test_one_tuple_twice_in_a_shared_list_is_one_tuple(self):
+        code = "def put(out):\n    t = (1, 2)\n    f = frozenset({3})\n    out.extend([t, t, f, f])\n"
+        tests = ("import unittest\nfrom solution import put\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        out = []\n        put(out)\n        self.assertIs(out[0], out[1])\n        self.assertIs(out[2], out[3])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    T1 = "{'~': 'T', 'v': [], 'k': 1}"
+    CASES = {
+        "a reference across sync entries":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [" + T1 + "]}, "
+            "'-2': {'~': 'L', 'v': [{'~': 'a', 'k': 1}]}}}",
+        "a reference from the value into the block":
+            "{'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [{'~': 'a', 'k': 1}]}, []], "
+            "'s': {'-1': {'~': 'L', 'v': [" + T1 + "]}}}",
+        "a reference to an index not yet defined":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [{'~': 'a', 'k': 1}, " + T1 + "]}}}",
+        "a self reference":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': "
+            "[{'~': 'T', 'v': [{'~': 'a', 'k': 1}], 'k': 1}]}}}",
+        "a reference on the entry itself":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [], 'k': 1}}}",
+    }
+
+    def test_each_reference_out_of_its_entry_is_a_security_failure(self):
+        for cname, msg in self.CASES.items():
+            code = S23_ProtocolViolationsAreSecurityFailures.SEND + "def run(cb):\n    _bad(lambda h: " + msg + ")\n    return cb()\n"
+            for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+
+    def test_the_expansion_limit_holds_across_a_whole_block(self):
+        # each entry alone stays under MAX_EXPANDED, but the block together does not: refused, not decoded
+        g = _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        n = 13                                         # a tuple DAG of 2**13 nodes per entry
+        def dag():
+            v = {"~": "T", "v": [], "k": 1}
+            out = [v]
+            for k in range(2, n + 2):
+                out.append({"~": "T", "v": [{"~": "a", "k": k - 1}, {"~": "a", "k": k - 1}], "k": k})
+            return {"~": "L", "v": out}
+        entries = g["MAX_EXPANDED"] // (2 ** n) + 2
+        block = {str(-i): dag() for i in range(1, entries + 1)}
+        with self.assertRaises(g["ProtocolError"]):
+            r.apply_sync(block)
+
+
+class S59_CodecSyncFuzz(unittest.TestCase):
+    """A seeded random walk over the shared-container sync: random changes on either side (new containers, aliases,
+    tuples holding containers, repeated tuples, sets, dicts, removals), each synced the way the channel does (the
+    runner's block with its drop list, the executor's block). After every step both sides hold the same data, and
+    the same shared container in every slot."""
+
+    @staticmethod
+    def shape(v, codec):
+        seen = {}
+
+        def walk(x):
+            t = type(x)
+            if t in (list, dict, set, bytearray):
+                if id(x) in seen:
+                    return ("ref", seen[id(x)])
+                tid = codec.tid_of.get(id(x))
+                seen[id(x)] = ("tid", tid) if tid is not None and codec.tracked.get(tid) is x else ("new", len(seen))
+                if t is list:
+                    return (seen[id(x)], [walk(i) for i in x])
+                if t is dict:
+                    return (seen[id(x)], [(walk(k), walk(i)) for k, i in x.items()])
+                if t is set:
+                    return (seen[id(x)], sorted(repr(i) for i in x))
+                return (seen[id(x)], bytes(x))
+            if t is tuple:
+                return ("T", [walk(i) for i in x])
+            return (t.__name__, repr(x))
+        return walk(v)
+
+    def step(self, rnd, root, side):
+        conts = []
+
+        def collect(x, depth=0):
+            if depth > 6:
+                return
+            if type(x) is list:
+                conts.append(x)
+                for i in list(x):
+                    collect(i, depth + 1)
+            elif type(x) is dict:
+                conts.append(x)
+                for i in list(x.values()):
+                    collect(i, depth + 1)
+            elif type(x) is tuple:
+                for i in x:
+                    collect(i, depth + 1)
+        collect(root)
+        lists = [c for c in conts if type(c) is list]
+        dicts = [c for c in conts if type(c) is dict]
+        target = rnd.choice(lists)
+        op = rnd.randrange(9)
+        if op == 0:
+            target.append(rnd.randrange(100))
+        elif op == 1:
+            target.append([rnd.randrange(5)])
+        elif op == 2:
+            target.append(rnd.choice(conts))                 # an alias (possibly a cycle)
+        elif op == 3:
+            t = (rnd.choice(conts), rnd.randrange(9))
+            target.extend([t, t])                            # one tuple, twice, holding a container
+        elif op == 4:
+            target.append({"k": [rnd.randrange(3)]})
+        elif op == 5 and len(target) > 1:
+            del target[rnd.randrange(len(target))]
+        elif op == 6:
+            target.append({rnd.randrange(4), "s"})
+        elif op == 7 and dicts:
+            rnd.choice(dicts)["x%d" % rnd.randrange(3)] = rnd.choice([1, 1.0, True, "v", [0]])
+        elif op == 8 and len(target) > 1:
+            target.reverse()
+
+    def test_random_walks_keep_both_sides_the_same(self):
+        import random
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                rnd = random.Random(seed)
+                g = _codec()
+                r, e = g["Codec"]("runner"), g["Codec"]("executor")
+                d = [[1], {"a": [2]}]
+                w = r.enc_value(d)
+                e.apply_sync(r.sync_state())
+                e.apply_drops(r.take_drops())
+                x = e.dec_value(w)
+                for _ in range(150):
+                    if rnd.random() < 0.5:
+                        self.step(rnd, x, "executor")
+                        r.apply_sync(e.sync_state())
+                        e.announced()
+                    else:
+                        self.step(rnd, d, "runner")
+                        s = r.sync_state()
+                        e.apply_drops(r.take_drops())
+                        e.apply_sync(s)
+                    self.assertEqual(self.shape(d, r), self.shape(x, e))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

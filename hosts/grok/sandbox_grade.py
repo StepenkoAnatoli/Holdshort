@@ -591,7 +591,7 @@ class Codec:
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
 
     def sync_state(self):
-        saved, self.memo = self.memo, None   # shared-container contents never use value-local references
+        saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
         # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
         # must not end this one's sharing of new containers (Codex on 7a257a5)
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
@@ -615,7 +615,13 @@ class Codec:
             if not pending:
                 return out
             for tid in pending:
-                out[str(tid)] = self.enc_contents(self.tracked[tid])
+                # each entry has its own value references, as one value has: a tuple or frozenset repeated in one
+                # container's contents stays one object (break test of c32e045, O5 (b)); none reach across entries
+                self.memo = {}
+                try:
+                    out[str(tid)] = self.enc_contents(self.tracked[tid])
+                finally:
+                    self.memo = None
 
     # ------------------------------------------------------------------ decoding
     def apply_sync(self, state):
@@ -665,12 +671,21 @@ class Codec:
             obj = kinds[state[str(tid)]["~"]]()
             self.tracked[tid] = obj
             self.tid_of[id(obj)] = tid
+        saved = self.dmemo, self.dsize, self.dcount
+        self.dcount = 0                # the expansion limit holds for the whole block, not per entry (O5 (b))
+        try:
+            self._apply_entries(state)
+        finally:
+            self.dmemo, self.dsize, self.dcount = saved
+
+    def _apply_entries(self, state):
         for k, v in state.items():
+            if "k" in v:
+                raise ProtocolError("bad value reference")   # on the entry itself: a reference names a value in it
+            self.dmemo, self.dsize = {}, {}   # references reach only within this entry (O5 (b))
             obj = self.tracked[int(k)]
             if type(obj) is set or type(obj) is dict:
                 # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
-                if "k" in v:
-                    raise ProtocolError("bad value reference")   # as dec_contents refuses one in a sync block
                 raw = self._items(v.get("v"), 0) if type(obj) is set else self._raw_pairs(v.get("v"), 0)
                 if _sync_same_raw(obj, raw):
                     continue
