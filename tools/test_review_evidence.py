@@ -113,6 +113,9 @@ class Record(unittest.TestCase):
                            # is not default-ignorable (interlinear annotation anchor)
                            ("Claude Code","ClaudeCode"),("GPT 5","GPT5"),("a\u0323\u0301","a\u0301 \u0323"),
                            ("alice","al\u0000ice\u001f"),("alice","\ufff9alice\ufffb"),
+                           # what shows is dropped again after D146: U+00A8 decomposes to a space and a mark, and NFKD
+                           # then puts the marks that space kept apart back in canonical order
+                           ("a\u00a8","a\u0308"),("a\u0301\u00a8\u0323","a\u0323\u0301\u0308"),
                            ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE"),
                            # D146's steps: a letter with no case of its own until NFKD (bold A), a casefold whose output
                            # needs normalizing again (Greek iota, F2 of d77090e), and a title case that composes otherwise
@@ -308,6 +311,12 @@ class Cli(unittest.TestCase):
                                           capture_output=True,env=env)
                     self.assertEqual((done.returncode,done.stdout),(1,b""))
                     self.assertIn(b"UnicodeDecodeError",done.stderr)
+                # a byte order mark is refused, not skipped: decoding as "utf-8-sig" would read it (mutant of 99bf8e1's
+                # fixes)
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=b"\xef\xbb\xbf"+data,capture_output=True,
+                                      env=env)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertIn(b"BOM",done.stderr)
 
     def test_a_repeated_key_is_refused_not_read_last_wins(self):
         # json.load keeps the last of two equal keys, so a failed row could be read as passed.
