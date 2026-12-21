@@ -76,6 +76,7 @@ import time
 import weakref
 import tokenize
 import traceback
+import types
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -4290,6 +4291,41 @@ def _audit_op(real, k: int):
     return op
 
 
+def _rebind_captured(module, originals) -> None:
+    """Point module's own references to a wrapped call (OPS_CALLS) at the wrapper: a module-level name bound to the
+    original at import, and a default argument holding it, of the module's functions and of its classes' methods.
+    Identity is the only test: a reference to anything else is left as it is. Only tempfile is passed: its removals
+    are recorded within tempfile and must complete (the wrapped call's "done"), and it captures two of them:
+    - Debian's and Ubuntu's system Pythons (3.11, 3.12) bind _rmtree = shutil.rmtree at import, which
+      TemporaryDirectory's cleanup calls (r44_f4 on Ubuntu's 3.11 and 3.12);
+    - every build binds unlink=_os.unlink as a default of _TemporaryFileCloser.cleanup (3.12, 3.13) or close (3.10,
+      3.11), which closing a NamedTemporaryFile calls (the break test of 33f8ce2, H1).
+    A reference taken elsewhere before the install, or later than this, keeps what it has."""
+    def wrapped(value):
+        for original, owner, name in originals:
+            if value is original:
+                return getattr(owner, name)
+        return value
+
+    def rebind_defaults(fn):
+        fn = getattr(fn, "__func__", fn)  # a classmethod's or staticmethod's function
+        if not isinstance(fn, types.FunctionType):
+            return
+        if fn.__defaults__:
+            fn.__defaults__ = tuple(wrapped(d) for d in fn.__defaults__)
+        if fn.__kwdefaults__:
+            fn.__kwdefaults__ = {k: wrapped(v) for k, v in fn.__kwdefaults__.items()}
+
+    for attr, value in list(vars(module).items()):
+        if wrapped(value) is not value:
+            setattr(module, attr, wrapped(value))
+        elif isinstance(value, types.FunctionType) and value.__module__ == module.__name__:
+            rebind_defaults(value)
+        elif isinstance(value, type) and value.__module__ == module.__name__:
+            for member in vars(value).values():
+                rebind_defaults(member)
+
+
 def _walk(path: str | None, search: bool = False, start: tuple | None = None) -> tuple:
     """(names, directories, files, proved): _walk_full without its failure."""
     return _walk_full(path, search, start)[:4]
@@ -5292,13 +5328,11 @@ def audit_install(out_dir: str, root: str, files, child: bool, proc: str | None 
     for name in SYNC_WRITES:  # the synchronous writes: their completion is their own (GPT on dd618a0, F3)
         setattr(pathlib.Path, name, _audit_sync(getattr(pathlib.Path, name), "Path." + name))
     pathlib.Path.open = _audit_sync_open(pathlib.Path.open)  # their file, by identity (GPT on ebcdba2, F4)
-    unwrapped_rmtree = shutil.rmtree
+    originals = [(getattr(module, name), module, name) for (module, name) in OPS_CALLS]
     for (module, name), k in OPS_CALLS.items():  # their completion (GPT on 7cc1cbf, F1)
         setattr(module, name, _audit_op(getattr(module, name), k))
     import tempfile
-    if getattr(tempfile, "_rmtree", None) is unwrapped_rmtree:  # Debian's and Ubuntu's system Pythons bind
-        tempfile._rmtree = shutil.rmtree  # _rmtree = shutil.rmtree at import, and TemporaryDirectory's cleanup calls
-        # that: its removal must be the wrapped call too, or it has no completion (r44_f4 on Ubuntu's 3.11 and 3.12)
+    _rebind_captured(tempfile, originals)  # tempfile's own references to them, taken when it was imported
     builtins.open = io.open = _audit_opened(io.open)  # the file each open opened, by its descriptor (F4)
     os.open = _audit_opened(os.open)
     accessor = getattr(pathlib, "_NormalAccessor", None)  # Python 3.10: pathlib's own reference to io.open
