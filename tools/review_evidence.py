@@ -42,6 +42,11 @@ def unique(pairs):
     return dict(pairs)
 
 
+def constant(name):
+    """json parse_constant: refuse NaN, Infinity and -Infinity, which json.load reads although they are not JSON."""
+    raise ValueError(name+" is not JSON")
+
+
 def gaps(pin, live, rows):
     for sha in (pin,live):
         if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
@@ -86,7 +91,7 @@ def main(argv, stdin, stdout):
     # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
     raw = getattr(stdin,"buffer",None)
     text = stdin.read() if raw is None else raw.read().decode("utf-8")
-    found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique))
+    found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant))
     report = json.dumps({"gaps":found})
     try:
         print(report,file=stdout,flush=True)

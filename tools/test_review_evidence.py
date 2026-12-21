@@ -314,6 +314,18 @@ class Cli(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"Duplicate key"):
                     main([PIN,PIN],Stdin(rows(**odd).decode()),io.StringIO())
 
+    def test_nan_and_infinity_are_refused_as_not_json(self):
+        # json.loads reads NaN, Infinity and -Infinity, which are not JSON (RFC 8259), so a clean record with one more
+        # key of such a value exited 0 (break test of 99bf8e1).
+        for value in ("NaN","Infinity","-Infinity"):
+            data = json.dumps(good_rows()).replace('"evidence": "test log"}','"evidence": "test log", "x": %s}' % value,1)
+            with self.subTest(value=value):
+                self.assertNotEqual(data,json.dumps(good_rows()))
+                with self.assertRaisesRegex(ValueError,"not JSON"):
+                    main([PIN,PIN],Stdin(data),io.StringIO())
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.encode(),capture_output=True)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+
     @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
     def test_a_broken_pipe_on_the_command_line_keeps_the_exit_status(self):
         # Buffered stdout is the case that failed (the interpreter's final flush of what could not be written
