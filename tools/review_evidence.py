@@ -153,10 +153,11 @@ def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
     If the report cannot be written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout
-    is set to None, and sys.stderr too if it is the same stream, so the interpreter's final flush cannot turn the exit
-    into 120: a caller running main() in its own process then finds them None, and its later print() writes nothing.
-    Another stream given as stdout is left as it is, also one over sys.stdout's buffer or descriptor: what could not be
-    written stays in it, for its owner to discard."""
+    is set to None, and sys.stderr too if it is the same stream, or another object over its buffer that then cannot be
+    flushed either, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
+    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it
+    is, also one over sys.stdout's buffer or descriptor: what could not be written stays in it, for its owner to
+    discard."""
     if len(argv)!=2:
         raise SystemExit(USAGE)
     if stdin is None:  # the interpreter sets sys.stdin to None when descriptor 0 is closed
@@ -188,8 +189,20 @@ def main(argv, stdin, stdout):
         # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
         # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
         if stdout is None or stdout is sys.stdout:  # print() reads None as sys.stdout
-            take_out(sys.stdout)
+            failed = sys.stdout
+            take_out(failed)
+            # Another object over the same buffer (sys.stdout.buffer set as sys.stderr, or a text stream over it)
+            # holds what could not be written too, and the final flush of it turned the exit into 120 (break test of
+            # 9c3779d). Flushed, it is taken out only if that fails: one that can still write stays.
+            if sys.stderr is not None and below(sys.stderr) is below(failed):
+                flushable("stderr")
     return 2 if found else 0
+
+
+def below(stream):
+    """The buffer that `stream` writes into: its .buffer for a text stream over a binary one, else `stream` itself."""
+    buffer = getattr(stream,"buffer",None)
+    return stream if buffer is None else buffer
 
 
 def take_out(stream):
