@@ -528,6 +528,33 @@ class Cli(unittest.TestCase):
         finally:
             stdin.buffer.raw.close()
 
+    def test_a_non_blocking_stdin_is_waited_for_where_select_takes_no_pipe(self):
+        # On Windows select() takes sockets only and raises OSError for a pipe, so a non-blocking stdin that was empty
+        # for a moment refused a whole, valid record (Codex on d063f21). Every platform: a stream that has nothing at
+        # first and between its parts, with select() raising as Windows' does.
+        class Chunks(io.RawIOBase):
+            def __init__(self, parts):
+                self.parts = list(parts)
+            def readable(self):
+                return True
+            def read(self, *size):
+                return self.parts.pop(0) if self.parts else b""
+        class Stdin:
+            def __init__(self, parts):
+                self.buffer = Chunks(parts)
+            def isatty(self):
+                return False
+        clean, gapped = json.dumps(good_rows()).encode(), json.dumps(good_rows()[1:]).encode()
+        windows = OSError(10038,"An operation was attempted on something that is not a socket")
+        for data,want in [(clean,0),(gapped,2)]:
+            with self.subTest(want=want), mock.patch("select.select",side_effect=windows) as wait, \
+                    mock.patch("time.sleep") as nap:
+                self.assertEqual(main([PIN,PIN],Stdin([None,data[:30],None,None,data[30:],None]),io.StringIO()),want)
+                self.assertEqual((wait.call_count,nap.call_count),(4,4))
+        with mock.patch("select.select",side_effect=windows), mock.patch("time.sleep"):
+            with self.assertRaisesRegex(ValueError,"Extra data"):
+                main([PIN,PIN],Stdin([clean,None,b" []"]),io.StringIO())
+
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
         # (break test of ca59bef).

@@ -4,6 +4,7 @@ import json
 import re
 import select
 import sys
+import time
 import unicodedata
 
 CHECKS = ("correctness", "coverage", "documentation", "verification", "independent")
@@ -96,7 +97,8 @@ def read_all(stream):
     """Everything on `stream` to its end. On a non-blocking stdin (O_NONBLOCK, which whoever shares the pipe can set),
     read() returns None before anything has arrived and only what has arrived so far after that: a clean record
     followed later by more text read clean although the whole is not JSON. Read on, waiting until there is more, to
-    the end (read() returns empty)."""
+    the end (read() returns empty). Wait in select() where it takes the stream; on Windows it takes sockets only and
+    raises OSError for a pipe, so there wait a moment instead and read again."""
     chunks = []
     while True:
         try:
@@ -104,7 +106,10 @@ def read_all(stream):
         except BlockingIOError:
             chunk = None
         if chunk is None:
-            select.select([stream],[],[])
+            try:
+                select.select([stream],[],[])
+            except OSError:
+                time.sleep(0.01)
         elif chunk:
             chunks.append(chunk)
         else:
