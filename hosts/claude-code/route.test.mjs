@@ -14008,7 +14008,11 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // under the task's latest decision before it: the fixture's default turned `under: undefined` into 1, so no row passed
 // undefined, and a lookup that tested the value for absence (`!== undefined`) in place of the key passed every row and
 // proposed demoting the route for such dispatches. The fixture now keeps an explicit undefined, and the rows set it
-// beside dispatches without the key, with either entry (GPT review of #193, round 65: R65-F1)
+// beside dispatches without the key, with either entry (GPT review of #193, round 65: R65-F1). And a hand-walked file
+// stands only for a dispatch written without decision-seq (section 'Difficulty tiers'): no row gave the decision files'
+// entry a hand-walked file, so decisionFileOf without its decision-seq guard passed the whole suite and counted, at the
+// hand-walked file's tier, the outcomes of dispatches whose decision-seq names a decision with no file. The rows with a
+// hand-walked file only set it beside dispatches without decision-seq (nineteenth break test of #193: F1)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
@@ -14021,6 +14025,9 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     ['"1"', '1'], ['" 1"', ' 1'], ['"01"', '01'], ['"1.0"', '1.0'], ['"1e0"', '1e0'], ['"0x1"', '0x1'],
     ['true', true], ['1.5', 1.5], ['null', null], ['[1]', [1]], ['["1"]', ['1']], ['1n', 1n], ['a Number object of 1', Object(1)]
   ];
+  // the decision files' entry with no file at seq 1 and a hand-walked file, which stands for decision 1 (it is the task's
+  // first and only decision, unfiled, and both name no Brief) for a dispatch written without decision-seq only
+  const handEntry = { r562: { categories: {}, tiers: {}, declared: {}, briefs: {}, hand: { category: 'fix', tier: 'T1', declared: null, brief: null } } };
   const lateEntry = { r562: { categories: { 6: 'fix' }, tiers: { 6: 'T1' }, declared: { 6: null }, briefs: { 6: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
   // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (1 when not
@@ -14076,7 +14083,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     proposed('a bare category, dispatches 2 and 4 under decision-seq undefined', { r562: 'fix' }, 2, 4, { under: undefined }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq undefined', entry, 2, 4, { under: undefined }),
     proposed('a bare category, decision 1, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: NONE }),
-    proposed('the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: NONE })
+    proposed('the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: NONE }),
+    // a hand-walked file stands for a dispatch without decision-seq, and not for one whose decision-seq names a decision
+    // with no file (F1 of the nineteenth break test)
+    proposed('a hand-walked file only, dispatches 2 and 4 under decision-seq 1', handEntry, 2, 4),
+    proposed('a hand-walked file only, decision 1, dispatches 2 and 4 without decision-seq', handEntry, 2, 4, { under: NONE })
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
@@ -14099,7 +14110,9 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     'a bare category, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
     'the decision files\' entry, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
     'a bare category, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
-    'the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
+    'the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    'a hand-walked file only, dispatches 2 and 4 under decision-seq 1: cc-opus-high, no proposal',
+    'a hand-walked file only, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
   ]);
 });
 
