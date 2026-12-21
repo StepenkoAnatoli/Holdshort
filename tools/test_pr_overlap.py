@@ -37,7 +37,12 @@ commits, so the stacking, diff and merge answers are git's own:
   * an unknown ref, a non-repository and fewer than two branches exit 3;
   * the run moves no ref and leaves the index and worktree as they were;
   * on git older than 2.38 the tests that need a real merge result are skipped,
-    and every merge is checked to come back UNKNOWN (exit 2), never clean.
+    and every merge is checked to come back UNKNOWN (exit 2), never clean. That
+    check skips on newer git, unless HOLDSHORT_REQUIRE_OLD_GIT=1 (CI's
+    gate-older-toolchain job, on Git 2.34) makes it fail there instead. Only an
+    old git's own answer to the probe counts as old: a probe that fails any other
+    way fails both kinds of test, and HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's
+    regression-gate job) fails the real-merge tests on an old git.
 """
 from __future__ import annotations
 
@@ -83,24 +88,79 @@ def _fs(name: str) -> str:
     return os.fsdecode(name.encode("utf-8", "surrogateescape"))
 
 
-def _merge_tree_works() -> bool:
-    """True when this git can simulate a merge (`git merge-tree --write-tree`, git
-    2.38+). Older git is supported: the tool then reports every merge as UNKNOWN."""
-    with tempfile.TemporaryDirectory() as tmp:
-        def git(*args: str) -> int:
-            return subprocess.run(["git", "-C", tmp, *args], capture_output=True).returncode
-        if git("init", "-q") != 0:
-            return False
-        git("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid",
-            "commit", "-q", "--allow-empty", "-m", "probe")
-        return git("merge-tree", "--write-tree", "HEAD", "HEAD") == 0
+def probe_merge_tree(git: str = "git") -> tuple[bool | None, str]:
+    """Whether `git` can simulate a merge (`git merge-tree --write-tree`, git 2.38+). Older git is supported: the
+    tool then reports every merge as UNKNOWN.
+
+    (True, "") when it can; (False, why) only when git answers as a git before 2.38 does (its merge-tree takes
+    `--write-tree` for a revision: "fatal: unknown rev --write-tree"); (None, why) when the probe failed any other
+    way. None never reads as an old git: the tests that need a real merge fail on it rather than skip (break test of
+    0a24e32, F2, the class of GPT's F1 there)."""
+    import shutil as _shutil
+    tmp = tempfile.mkdtemp()
+    # no GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY or the like from the caller: the probe's init and
+    # commit go to its own temp repository, never to one those name (break test of 715b753, H4). What the tests' own git
+    # reads stays: every GIT_CONFIG_* (the config isolation, a GIT_CONFIG_SYSTEM) and GIT_EXEC_PATH, so the probe meets
+    # the git the tests meet (break test of 527e39a, H-B)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") or k.startswith("GIT_CONFIG_") or k == "GIT_EXEC_PATH"}
+    env.update(LC_ALL="C", LANGUAGE="")  # untranslated errors
+    try:
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, errors="replace",
+                                  timeout=60)
+        for step in (("init", "-q"),
+                     ("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid",
+                      "commit", "-q", "--allow-empty", "-m", "probe")):
+            p = run(*step)
+            if p.returncode != 0:
+                return None, f"git {' '.join(step)} exit {p.returncode}: {(p.stdout + p.stderr).strip()}"
+        p = run("merge-tree", "--write-tree", "HEAD", "HEAD")
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"cannot run {git}: {e!r}"
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+    if p.returncode == 0:
+        return True, ""
+    why = f"git merge-tree --write-tree HEAD HEAD exit {p.returncode}: {(p.stdout + p.stderr).strip()}"
+    if "unknown rev --write-tree" in p.stderr:
+        return False, why
+    return None, why
 
 
-HAS_MERGE_TREE = _merge_tree_works()
-# Tests that check a real merge result need git 2.38+. On older git they are skipped,
-# and the test that runs only there checks the UNKNOWN fallback instead.
-needs_merge_tree = unittest.skipUnless(
-    HAS_MERGE_TREE, "git merge-tree --write-tree needs git 2.38 or later")
+MERGE_TREE, MERGE_TREE_WHY = probe_merge_tree()
+HAS_MERGE_TREE = MERGE_TREE is True
+NO_MERGE_TREE = "git merge-tree --write-tree needs git 2.38 or later"
+
+
+def merge_tree_verdict(found: bool | None, why: str, environ=None) -> str | None:
+    """What a test that needs a real merge does with a probe result: None to run, "skip: ..." or "fail: ..."."""
+    environ = os.environ if environ is None else environ
+    if found is True:
+        return None
+    if found is None:
+        return f"fail: the merge-tree probe failed, so it is unknown whether this git can merge: {why}"
+    if environ.get("HOLDSHORT_REQUIRE_MERGE_TREE") == "1":
+        return f"fail: HOLDSHORT_REQUIRE_MERGE_TREE=1, but {NO_MERGE_TREE}: {why}"
+    return f"skip: {NO_MERGE_TREE}"
+
+
+def needs_merge_tree(test):
+    """Tests that check a real merge result need git 2.38+. On older git they are skipped, and the test that runs
+    only there checks the UNKNOWN fallback instead. A failed probe, or HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's
+    regression-gate job) on an old git, fails them."""
+    import functools
+
+    @functools.wraps(test)
+    def wrapper(*args, **kwargs):
+        verdict = merge_tree_verdict(MERGE_TREE, MERGE_TREE_WHY)
+        if verdict is not None:
+            kind, _, message = verdict.partition(": ")
+            if kind == "skip":
+                raise unittest.SkipTest(message)
+            raise AssertionError(message)
+        return test(*args, **kwargs)
+    return wrapper
 
 
 class Repo:
@@ -556,7 +616,9 @@ class PrOverlapTests(unittest.TestCase):
         localedef into a temp dir. Linux only: macOS and Windows file names do not follow
         the locale. Skips where it cannot be built, unless HOLDSHORT_REQUIRE_LATIN1=1 (CI's
         Linux gate jobs), where it fails instead. Like the tests it reruns, it needs git
-        2.38+ (merge-tree) and skips on older git even under HOLDSHORT_REQUIRE_LATIN1."""
+        2.38+ (merge-tree): on older git it skips, even under HOLDSHORT_REQUIRE_LATIN1, unless
+        HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's regression-gate job) fails it, as a failed merge-tree
+        probe does."""
         if not sys.platform.startswith("linux"):
             self.skipTest("file names follow the locale only on Linux here")
         loc = Path(self._tmp.name) / "locale"
@@ -721,8 +783,14 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(code, po.EXIT_USAGE)
         self.assertIn("cannot count commits", err)
 
-    @unittest.skipIf(HAS_MERGE_TREE, "this git can merge; the fallback is not used")
     def test_without_merge_tree_every_merge_is_unknown_and_fails_the_check(self):
+        if MERGE_TREE is None:
+            self.fail(f"the merge-tree probe failed, so it is unknown whether this git can merge: {MERGE_TREE_WHY}")
+        if HAS_MERGE_TREE:
+            if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
+                self.fail("HOLDSHORT_REQUIRE_OLD_GIT=1, but this git can run "
+                          "`git merge-tree --write-tree`, so the fallback is not tested")
+            self.skipTest("this git can merge; the fallback is not used")
         r = self.repo
         r.branch("a"); r.write("a.txt", "a\n"); r.commit("a")
         r.branch("b", "main"); r.write("b.txt", "b\n"); r.commit("b"); r.done()
@@ -732,6 +800,131 @@ class PrOverlapTests(unittest.TestCase):
         code, out, _ = run(r.root, "a", "b", "--fail-on-conflict")
         self.assertEqual(code, po.EXIT_UNKNOWN)
         self.assertIn("merge result UNKNOWN", out)
+
+    @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
+    def test_only_git_answering_as_before_2_38_reads_as_an_old_git(self):
+        # break test of 0a24e32, F2: the probe read any failure as a git before 2.38, so on a new git whose merge-tree
+        # failed for another reason every real-merge test skipped and the suite passed. Now only an old git's own
+        # answer is an old git; every other failure is None, which those tests fail on
+        import shlex
+        import shutil
+        real = shutil.which("git")
+        self.assertIsNotNone(real)
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+
+        def fake(name: str, body: str) -> str:
+            path = root / name
+            path.write_text(f"#!/bin/bash\n{body}\nexec {shlex.quote(real)} \"$@\"\n", encoding="utf-8")
+            path.chmod(0o755)
+            return str(path)
+        on = 'for a in "$@"; do [ "$a" = {} ] && {{ echo "{}" >&2; exit {}; }}; done'
+        old = fake("old-git", on.format("merge-tree", "fatal: unknown rev --write-tree", 128))
+        broken = fake("broken-git", on.format("merge-tree", "fatal: something else", 128))
+        no_init = fake("no-init-git", on.format("init", "fatal: cannot init", 128))
+        no_commit = fake("no-commit-git", on.format("commit", "fatal: no commit", 128))
+        found, why = probe_merge_tree(old)
+        self.assertEqual(found, False, why)
+        self.assertIn("unknown rev --write-tree", why)
+        for git, said in ((broken, "something else"), (no_init, "cannot init"), (no_commit, "no commit")):
+            found, why = probe_merge_tree(git)
+            self.assertIsNone(found, f"{git}: {why}")
+            self.assertIn(said, why)
+        found, why = probe_merge_tree(str(root / "no-such-git"))
+        self.assertIsNone(found, why)
+        self.assertIsNone(merge_tree_verdict(True, "", {}))
+        self.assertTrue(merge_tree_verdict(None, "x", {}).startswith("fail: "))
+        self.assertTrue(merge_tree_verdict(False, "x", {}).startswith("skip: "))
+        self.assertTrue(merge_tree_verdict(False, "x", {"HOLDSHORT_REQUIRE_MERGE_TREE": "1"}).startswith("fail: "))
+
+    def test_the_merge_tree_probe_writes_to_no_repository_the_caller_names(self):
+        # break test of 715b753, H4: the probe inherited GIT_DIR, so `GIT_DIR=<a repository> python
+        # tools/test_pr_overlap.py` made its "probe" commit on that repository's branch
+        import unittest.mock as mock
+        r = self.repo
+        r.branch("a"); r.edit_line("shared.txt", 2, "a"); r.commit("a"); r.done()
+        git_dir = str(r.root / ".git")
+
+        def state() -> str:
+            return subprocess.run(["git", "--git-dir", git_dir, "for-each-ref", "--format=%(refname) %(objectname)"],
+                                  capture_output=True, text=True, check=True).stdout
+        def objects() -> str:
+            return subprocess.run(["git", "--git-dir", git_dir, "count-objects", "-v"], capture_output=True, text=True,
+                                  check=True).stdout
+        before, objects_before = state(), objects()
+        self.assertIn("refs/heads/a ", before)
+        # every variable that names a repository or its parts, not only the three that move HEAD: with
+        # GIT_OBJECT_DIRECTORY alone the probe's commit lands in the caller's object store (break test of 527e39a, H-A)
+        with mock.patch.dict(os.environ, {"GIT_DIR": git_dir, "GIT_WORK_TREE": str(r.root),
+                                          "GIT_INDEX_FILE": str(r.root / ".git" / "index"),
+                                          "GIT_OBJECT_DIRECTORY": str(r.root / ".git" / "objects"),
+                                          "GIT_COMMON_DIR": git_dir}):
+            found, why = probe_merge_tree()
+        self.assertEqual(found, MERGE_TREE, why)
+        self.assertEqual(state(), before)
+        self.assertEqual(objects(), objects_before)
+        with mock.patch.dict(os.environ, {"GIT_OBJECT_DIRECTORY": str(r.root / ".git" / "objects")}):
+            found, why = probe_merge_tree()
+        self.assertEqual(found, MERGE_TREE, why)
+        self.assertEqual(objects(), objects_before)
+
+    @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
+    def test_the_merge_tree_probe_keeps_what_the_tests_git_reads(self):
+        # break test of ed65670, H3: 4945744 made the probe keep every GIT_CONFIG_* and GIT_EXEC_PATH, as the tests' own
+        # git does, but no test held it there: back to keeping only GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM, the suite
+        # stayed green. A git standing in on PATH logs what reaches it; a repository variable must not
+        import shlex
+        import shutil
+        import unittest.mock as mock
+        real = shutil.which("git")
+        self.assertIsNotNone(real)
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        log = root / "env.log"
+        fake = root / "git"
+        fake.write_text("#!/bin/bash\n"
+                        f'printf "%s|%s|%s\\n" "${{GIT_CONFIG_SYSTEM-unset}}" "${{GIT_EXEC_PATH-unset}}" '
+                        f'"${{GIT_DIR-unset}}" >> {shlex.quote(str(log))}\n'
+                        f'exec {shlex.quote(real)} "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        exec_path = subprocess.run([real, "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+        system = root / "system.gitconfig"
+        system.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(system), "GIT_EXEC_PATH": exec_path,
+                                          "GIT_DIR": str(root / "not-a-repo")}):
+            found, why = probe_merge_tree(str(fake))
+        self.assertEqual(found, MERGE_TREE, why)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines, "the probe never ran the git standing in")
+        self.assertEqual(set(lines), {f"{system}|{exec_path}|unset"})
+
+    def test_a_failed_merge_tree_probe_fails_a_real_merge_test_never_skips_it(self):
+        # break test of 715b753, H3: the fake gits above check what the probe answers and what merge_tree_verdict makes
+        # of it, but not what a test marked needs_merge_tree does with it. Each answer, run through the decorator
+        # itself: a failed probe fails the test and runs none of it, never skips it
+        import unittest.mock as mock
+        ran = []
+        marked = needs_merge_tree(lambda: ran.append(1))
+
+        def outcome() -> str:
+            try:
+                marked()
+            except unittest.SkipTest:
+                return "skip"
+            except AssertionError:
+                return "fail"
+            return "ran"
+        for found, require, want in ((True, False, "ran"), (None, False, "fail"), (None, True, "fail"),
+                                     (False, True, "fail"), (False, False, "skip")):
+            ran.clear()
+            with self.subTest(found=found, require=require), \
+                    mock.patch.dict(needs_merge_tree.__globals__, {"MERGE_TREE": found, "MERGE_TREE_WHY": "the probe"}), \
+                    mock.patch.dict(os.environ):
+                os.environ.pop("HOLDSHORT_REQUIRE_MERGE_TREE", None)
+                if require:
+                    os.environ["HOLDSHORT_REQUIRE_MERGE_TREE"] = "1"
+                self.assertEqual(outcome(), want)
+                self.assertEqual(ran, [1] if want == "ran" else [])
 
     def test_an_unanswerable_merge_is_unknown_never_clean(self):
         r = self.repo
