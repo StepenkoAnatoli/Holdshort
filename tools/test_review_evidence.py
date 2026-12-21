@@ -283,6 +283,20 @@ class Cli(unittest.TestCase):
         code, out = self.run_main([PIN,"b"*40],good_rows())
         self.assertEqual((code,json.loads(out.getvalue())),(2,{"gaps":["SUPERSEDED"]}))
 
+    def test_a_live_sha_that_sorts_before_pin_is_superseded(self):
+        # Every mismatched head had PIN "a"*40 and LIVE "b"*40, so `live>pin` for `live!=pin` passed every test and
+        # read rows pinned to "b"*40 with LIVE "a"*40 as clean (Codex P3 on d187b1c). SUPERSEDED is the only gap in
+        # both orders, here and through the command line.
+        for pin,live in [("b"*40,"a"*40),("a"*40,"b"*40)]:
+            rows = [dict(r,sha=pin) for r in good_rows()]
+            with self.subTest(pin=pin[0],live=live[0]):
+                self.assertEqual(gaps(pin,live,rows),["SUPERSEDED"])
+                code, out = self.run_main([pin,live],rows)
+                self.assertEqual((code,json.loads(out.getvalue())),(2,{"gaps":["SUPERSEDED"]}))
+                done = subprocess.run([sys.executable,str(TOOL),pin,live],input=json.dumps(rows).encode(),
+                                      capture_output=True)
+                self.assertEqual((done.returncode,json.loads(done.stdout)),(2,{"gaps":["SUPERSEDED"]}))
+
     def test_wrong_argument_count_is_refused(self):
         for argv in ([],[PIN],[PIN,PIN,"checks.json"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as stop:
