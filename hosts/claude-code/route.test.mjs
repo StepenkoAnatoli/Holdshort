@@ -13996,24 +13996,31 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // files' entry. It now needs that decision too (seventeenth break test of #193: H1, by the owner's ruling of
 // 2026-12-20). The rows for dispatches without decision-seq passed `under: undefined`, which the fixture's default made
 // decision-seq 1, so they tested a decision-seq that names no decision a second time, and a bare category that skipped
-// the check for a dispatch without decision-seq passed every row (eighteenth break test of #193: F1)
+// the check for a dispatch without decision-seq passed every row (eighteenth break test of #193: F1). And a decision
+// the task recorded after the dispatches is none they were made under, whether their decision-seq names it or they
+// have none: a bare category that took any decision of the task, at any seq, passed every row but the last four
+// (eighteenth break test of #193: F2)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
+  const lateEntry = { r562: { categories: { 6: 'fix' }, tiers: { 6: 'T1' }, declared: { 6: null }, briefs: { 6: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
   // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when null:
-  // undefined is the default, 1), and `decision` whether the records hold the decision
-  const proposed = (label, catMap, o2, o4, { under = 1, decision = true } = {}) => {
+  // undefined is the default, 1), `decision` whether the records hold the decision, and `late` whether the task
+  // recorded it after the outcomes, at seq 6, and not before the dispatches, at seq 1
+  const proposed = (label, catMap, o2, o4, { under = 1, decision = true, late = false } = {}) => {
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
     const made = under === null ? {} : { 'decision-seq': under };
     assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${JSON.stringify(made)}`);
+    const dec = (seq) => (decision ? [{ 'task-id': 'r562', seq, kind: 'decision', ts: at(seq), profile: OPUS_TUPLE, detail: 'route delegate' }] : []);
     const records = [
-      ...(decision ? [{ 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' }] : []),
+      ...(late ? [] : dec(1)),
       { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
       { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', ...ds(o2) },
       { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
-      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', ...ds(o4) }
+      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', ...ds(o4) },
+      ...(late ? dec(6) : [])
     ];
     const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
@@ -14031,7 +14038,12 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     proposed('a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision', { r562: 'fix' }, 2, 4, { under: 9 }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision', entry, 2, 4, { under: 9 }),
     proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: null, decision: false }),
-    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: null, decision: false })
+    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: null, decision: false }),
+    // the task's only decision recorded after the dispatches: unknown with either entry (F2)
+    proposed('a bare category, dispatches 2 and 4 under decision-seq 6, a later decision', { r562: 'fix' }, 2, 4, { under: 6, late: true }),
+    proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 6, a later decision', lateEntry, 2, 4, { under: 6, late: true }),
+    proposed('a bare category, only a later decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: null, late: true }),
+    proposed('the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq', lateEntry, 2, 4, { under: null, late: true })
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
@@ -14042,7 +14054,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     'a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
     'the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
     'a bare category, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
-    'the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal'
+    'the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
+    'a bare category, dispatches 2 and 4 under decision-seq 6, a later decision: cc-opus-high, no proposal',
+    'the decision files\' entry, dispatches 2 and 4 under decision-seq 6, a later decision: cc-opus-high, no proposal',
+    'a bare category, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
+    'the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal'
   ]);
 });
 
