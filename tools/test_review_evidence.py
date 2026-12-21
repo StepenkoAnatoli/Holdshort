@@ -437,17 +437,23 @@ class Cli(unittest.TestCase):
                 self.assertEqual(main([PIN,PIN],Stdin(with_x(value)),io.StringIO()),0)
 
     def test_an_integer_longer_than_python_converts_is_refused(self):
-        # The README's limit: 4300 digits, unless PYTHONINTMAXSTRDIGITS sets another (0: none) (break test of ca59bef).
+        # The README's limit: 4300 digits, unless PYTHONINTMAXSTRDIGITS sets another (0: none) (break test of ca59bef),
+        # or the interpreter's -X int_max_str_digits option does, which the README did not say (break test of a6a16fb).
         base = {k:v for k,v in os.environ.items() if k!="PYTHONINTMAXSTRDIGITS"}
-        for digits,env,want in [(4300,base,0),(4301,base,1),(4301,dict(base,PYTHONINTMAXSTRDIGITS="0"),0)]:
+        for digits,env,opts,want in [(4300,base,[],0),(4301,base,[],1),(4301,dict(base,PYTHONINTMAXSTRDIGITS="0"),[],0),
+                                     (4301,base,["-X","int_max_str_digits=0"],0),
+                                     (4301,base,["-X","int_max_str_digits=5000"],0),
+                                     (5001,base,["-X","int_max_str_digits=5000"],1)]:
             data = json.dumps(good_rows()).replace('"evidence": "test log"}','"evidence": "test log", "x": %s}'
                                                    % ("9"*digits),1)
-            with self.subTest(digits=digits,limit=env.get("PYTHONINTMAXSTRDIGITS")):
-                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.encode(),capture_output=True,
+            with self.subTest(digits=digits,limit=env.get("PYTHONINTMAXSTRDIGITS"),opts=opts):
+                done = subprocess.run([sys.executable,*opts,str(TOOL),PIN,PIN],input=data.encode(),capture_output=True,
                                       env=env)
                 self.assertEqual(done.returncode,want)
                 self.assertEqual(done.stdout,b"" if want else b'{"gaps": []}\n')
-        self.assertIn("PYTHONINTMAXSTRDIGITS",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("PYTHONINTMAXSTRDIGITS",readme)
+        self.assertIn("-X int_max_str_digits",readme)
 
     def test_input_nested_more_than_500_deep_is_refused_not_crashed(self):
         # json.loads recurses once per level: on Python 3.12 and 3.13 with a stack of 1 MB or less, input nested 100000
