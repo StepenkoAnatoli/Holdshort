@@ -1277,7 +1277,27 @@ class Cli(unittest.TestCase):
             import codecs
             writer = codecs.getwriter("utf-8")
             self.assertIs(unbuffered(writer(raw)),raw)
-            self.assertIs(unbuffered(codecs.StreamReaderWriter(raw,codecs.getreader("utf-8"),writer)),raw)
+            # GPT on f1960e4: a subclass was taken on trust. Only an io.TextIOWrapper itself, or a codecs writer that
+            # uses codecs.StreamWriter's own write, writelines and flush, is a layer the check goes through.
+            class OwnText(io.TextIOWrapper):
+                pass
+            class OwnWriter(writer):
+                def write(self, text):  # might write again what raised
+                    return super().write(text)
+            class OwnFlush(writer):
+                def flush(self):
+                    return None
+            shadowed_text = made(io.TextIOWrapper(raw,write_through=True))
+            shadowed_text.write = lambda text: len(text)
+            shadowed_writer = writer(raw)
+            shadowed_writer.flush = lambda: None
+            not_plain = [("an io.TextIOWrapper subclass",made(OwnText(raw,write_through=True))),
+                         ("a codecs writer that writes by its own method",OwnWriter(raw)),
+                         ("a codecs writer that flushes by its own method",OwnFlush(raw)),
+                         ("a text stream with its own write",shadowed_text),
+                         ("a codecs writer with its own flush",shadowed_writer),
+                         ("a codecs.StreamReaderWriter",codecs.StreamReaderWriter(raw,codecs.getreader("utf-8"),writer)),
+                         ("a CJK codec's writer",codecs.getwriter("shift_jis")(raw))]
             class Through:  # a writer of another kind over the io.FileIO: it might write again what raised
                 def __init__(self, inner):
                     self.stream = inner
@@ -1285,13 +1305,22 @@ class Cli(unittest.TestCase):
                     return self.stream.write(text)
             for label,stream in [("buffered",made(open(write,"w",closefd=False))),("io.StringIO",io.StringIO()),
                                  ("a codecs writer over a buffered stream",writer(made(open(write,"wb",closefd=False)))),
-                                 ("a writer of another kind",Through(raw)),
+                                 ("a writer of another kind",Through(raw)),*not_plain,
                                  ("the io.FileIO itself",raw),("None",None),
                                  ("over an io.FileIO subclass",made(io.TextIOWrapper(Own(write,"w",closefd=False),
                                                                                      write_through=True)))]:
                 with self.subTest(stream=label):
                     self.assertIsNone(unbuffered(stream))
+            # GPT on f1960e4: a write another thread set after unbuffered() looked, before loud() set its own, was
+            # overwritten. loud() sets its write only if none is there, and then returns None: nothing is checked.
+            def theirs(data):
+                return len(data)
+            raw.write = theirs
+            self.assertIsNone(loud(raw))
+            self.assertIs(vars(raw)["write"],theirs)
+            del raw.write
             checked = loud(raw)
+            self.assertIs(vars(raw)["write"],checked)
             self.assertIsNone(unbuffered(text))  # its write is its own now
             with self.assertRaises(BlockingIOError) as caught:
                 raw.write(b"x")

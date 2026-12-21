@@ -286,23 +286,40 @@ def flushable(name):
 def unbuffered(stream):
     """The io.FileIO that `stream` writes straight through to, if it does: walked by layers(), an unbuffered text stream
     as python -u (PYTHONUNBUFFERED) makes sys.stdout, or a codecs writer over sys.stdout.buffer then (Codex on
-    ee3ce15), or a chain of such writers. Each layer above the io.FileIO must be one of these, which drop what a write
-    that raised did not take and never write it again; another may retry, and get the same bytes twice. On a
-    non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe can set) io.FileIO.write takes only what fits
-    and returns how much (None for nothing), and neither a text stream nor a codecs writer looks, so the report was
-    lost with exit 0 or 2 and nothing said (GPT on 8330d35, Codex on e300c0f). A buffered stream raises
-    BlockingIOError itself, and layers() stops at it: a raise from below it would make it write the same bytes twice.
+    ee3ce15), or a chain of such writers. On a non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe can
+    set) io.FileIO.write takes only what fits and returns how much (None for nothing), and neither a text stream nor a
+    codecs writer looks, so the report was lost with exit 0 or 2 and nothing said (GPT on 8330d35, Codex on e300c0f).
+    Each layer above the io.FileIO must be plain() (GPT on f1960e4: a subclass was taken on trust): one that may write
+    again what a write that raised did not take would write the same bytes twice. A buffered stream raises
+    BlockingIOError itself, and layers() stops at it, since a raise from below it would make it write the bytes twice.
     None for any other stream, for an io.FileIO subclass, for an io.FileIO whose write is already an attribute of its
     own, and for a stream whose layers cannot be read."""
     try:
         found = layers(stream)
         raw = found[-1] if len(found)>1 else None
-        writers = (io.TextIOWrapper,codecs.StreamWriter,codecs.StreamReaderWriter)
-        if type(raw) is not io.FileIO or "write" in vars(raw) or not all(isinstance(w,writers) for w in found[:-1]):
+        if type(raw) is not io.FileIO or "write" in vars(raw) or not all(map(plain,found[:-1])):
             return None
         return raw
     except Exception:
         return None
+
+
+def plain(layer):
+    """Whether `layer` is a writer whose write and flush are known to drop what a write below them that raised did not
+    take, never writing it again: an io.TextIOWrapper itself, or a codecs writer (codecs.getwriter()) that uses
+    codecs.StreamWriter's own write, writelines and flush, as the standard library's single-byte and UTF codecs do. A
+    subclass of the caller's own, one with any of these set on the instance, a codecs.StreamReaderWriter (its writer is
+    another object) and the CJK codecs' writers (a write of their own) are not."""
+    names = ("write","writelines","flush")
+    try:
+        if any(name in vars(layer) for name in names):
+            return False
+    except TypeError:  # no instance attributes at all
+        pass
+    if type(layer) is io.TextIOWrapper:
+        return True
+    return isinstance(layer,codecs.StreamWriter) and all(
+        getattr(type(layer),name,None) is getattr(codecs.StreamWriter,name,None) for name in names)
 
 
 def loud(raw):
@@ -311,7 +328,9 @@ def loud(raw):
     instance, where the text stream over it looks the method up, and returned for quiet(). The text stream still
     writes the bytes, in its own encoding, from its encoder's state and with its own line ends (Codex on 080a9df:
     written below it, they were not). The write waits for nothing, and another thread's write is io.FileIO's own
-    (GPT on 03787e5: a write that waited for room blocked another thread's)."""
+    (GPT on 03787e5: a write that waited for room blocked another thread's). It is set in one step, and only if no
+    write is there: one that another thread set after unbuffered() looked stays, and None is returned, so this write
+    is not checked (GPT on f1960e4: it was overwritten). One set after this one takes its place, unchecked."""
     write, ident = io.FileIO.write, threading.get_ident
     owner = ident()
     def checked(data):
@@ -321,8 +340,7 @@ def loud(raw):
             if taken is None or taken<size:
                 raise BlockingIOError(errno.EAGAIN,"the descriptor took %d of %d bytes" % (taken or 0,size),taken or 0)
         return taken
-    raw.write = checked
-    return checked
+    return checked if vars(raw).setdefault("write",checked) is checked else None
 
 
 def quiet(raw, checked):
