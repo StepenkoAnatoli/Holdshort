@@ -2976,5 +2976,59 @@ class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
         body = src[i:src.index("\nclass Chan", i)]
         self.assertNotIn(" in _PLAIN_TYPES", body)
 
+
+class S53_AnHonestMessageOverTheLimitIsNeverAViolation(unittest.TestCase):
+    """Break test of c32e045, F1: the runner refuses a message over MAX_MSG (16 MB) as a protocol violation, and the
+    executor sent whatever it encoded. So an honest program whose result or shared data encodes to more than that
+    was graded security-failure ("oversized message", "message too large"): a returned list(range(2500000)), the
+    same numbers added to an input, and fourteen fresh 1 MB bytearrays appended to a shared list over fourteen calls
+    (the N7 growth the codec states as ExecutorGone). Plain Python passes each. The executor now ends instead of
+    sending such a message (ExecutorGone, model-failure), as it does for SharedLimit; a forged oversized message is
+    still a violation."""
+
+    def grade(self, code, names, body):
+        tests = "import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n" + body
+        return _sg({"solution.py": code}, tests)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_honest_result_over_the_limit_is_a_model_failure(self):
+        r = self.grade("def big(n):\n    return list(range(n))\n", "big",
+                       "        self.assertEqual(len(big(2500000)), 2500000)\n")
+        self.assertEqual(r["violations"], [], r["detail"])
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_honest_shared_data_over_the_limit_is_a_model_failure(self):
+        for name, code, body in (
+                ("one call", "def fill(out, n):\n    out.extend(range(n))\n",
+                 "        out = []\n        fill(out, 2500000)\n        self.assertEqual(len(out), 2500000)\n"),
+                ("growth over calls", "def fill(store):\n    store.append(bytearray(1 << 20))\n",
+                 "        store = []\n        for i in range(14):\n            fill(store)\n"
+                 "        self.assertEqual(len(store), 14)\n")):
+            with self.subTest(case=name):
+                r = self.grade(code, "fill", body)
+                self.assertEqual(r["violations"], [], r["detail"])
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_controls_a_result_under_the_limit_passes_and_a_forged_oversized_message_is_a_violation(self):
+        r = self.grade("def big(n):\n    return list(range(n))\n", "big",
+                       "        self.assertEqual(len(big(1000000)), 1000000)\n")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        code = ("import sys\ndef run():\n    m = sys.modules['__main__']\n"
+                "    m.os.write(m.OUT_FD, b'{\"cb\": 1, \"x\": \"' + b'a' * (m.MAX_MSG + 8) + b'\"}\\n')\n"
+                "    return 1\n")
+        r = self.grade(code, "run", "        run()\n")
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+    def test_the_executor_checks_the_size_before_it_writes(self):
+        # in-process, so CI without bubblewrap covers it: Chan.send compares the encoded message with MAX_MSG and
+        # ends the process before os.write when it is over
+        src = SG.STUB if SG else ""
+        i = src.index("    def send(self, obj):")
+        body = src[i:src.index("    def recv(self):", i)]
+        self.assertIn("MAX_MSG", body)
+        self.assertLess(body.index("MAX_MSG"), body.index("os.write"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

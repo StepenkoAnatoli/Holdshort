@@ -1108,6 +1108,12 @@ class Chan:
                 self.out.seek(0)
                 self.out.truncate()
         data = (dumps(obj) + "\n").encode()
+        if len(data) > MAX_MSG + 1:
+            # the runner refuses a message over MAX_MSG as a protocol violation (security-failure), so an honest
+            # program whose result or shared data is that large ends here instead (ExecutorGone, model-failure), as
+            # for SharedLimit (break test of c32e045, F1: a returned list(range(2500000)) and fourteen 1 MB
+            # bytearrays added to a shared list were graded security-failure)
+            os._exit(1)
         while data:
             n = os.write(OUT_FD, data)
             data = data[n:]
