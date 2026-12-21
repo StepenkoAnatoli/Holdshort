@@ -265,6 +265,8 @@ jobs:
       # names are not UTF-8, or hold a carriage return), and its Latin-1 tests skip (file
       # names do not follow the locale); everything else runs as on Linux.
       - name: PR overlap tests on Windows
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
         run: python tools/test_pr_overlap.py
 
   # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
@@ -289,6 +291,8 @@ jobs:
       # tools/test_pr_overlap.py on macOS: APFS refuses its non-UTF-8 file names, so those
       # tests skip, and its Latin-1 tests skip (file names do not follow the locale).
       - name: PR overlap tests on macOS
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
         run: python tools/test_pr_overlap.py
 
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no

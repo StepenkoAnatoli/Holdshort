@@ -518,8 +518,10 @@ class PrOverlapTests(unittest.TestCase):
         helper method it calls (followed through further helpers), refers to
         _write_bytes_name (directly, through an alias, or as getattr's string), or holds a
         bytes literal with a byte that is not printable ASCII (a raw name written without
-        the helper). NOT_RAW_NAME_WRITERS names the tests that mention the writer for
-        other reasons. Not seen: a raw name built at run time from printable parts."""
+        the helper). NOT_RAW_NAME_WRITERS names the tests that mention the writer, or hold
+        such bytes, for other reasons: a new test that holds binary data for another
+        purpose fails this check loudly until it is added there. Not seen: a raw name
+        built at run time from printable parts."""
         def tree_of(method) -> ast.AST:
             return ast.parse(textwrap.dedent(inspect.getsource(method)))
 
@@ -676,8 +678,10 @@ class PrOverlapTests(unittest.TestCase):
             self.assertEqual(verdict(other), (1, dict(empty, started=[other], other=[other])))
         code, report = verdict("test_forge")  # the forged report comes last and wins,
         self.assertEqual((code, report["skipped"]), (1, {}))  # but the exit status holds
-        wrong = "utf-8" if sys.getfilesystemencoding() != "utf-8" else "iso8859-1"
-        self.assertEqual(verdict("test_pass", want=wrong), (1, None))
+        # A name no codec has: the child's encoding can differ from this process's (-X utf8
+        # is not passed on, and the C locale turns UTF-8 mode on), so one derived from
+        # sys.getfilesystemencoding() here could be the child's own.
+        self.assertEqual(verdict("test_pass", want="no-such-encoding"), (1, None))
 
     @needs_merge_tree
     def test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir(self):
