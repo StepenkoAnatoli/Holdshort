@@ -14131,7 +14131,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
 // tier k a fail for every higher tier, while learn counts an outcome at its decision's tier only: a profile's failures
 // at T1 and then at T2 proposed nothing at T2. The README now says that rule 4's block is the qualification table's and
 // the learning loop does not apply it, with the cases, which the test computes and reads (GPT review of #193, round 67:
-// R67-F1, GPT's ruling B on the nineteenth break test's H6)
+// R67-F1, GPT's ruling B on the nineteenth break test's H6).
+// The check read each sentence with includes, so a sentence added to the paragraph that contradicted them (an outcome
+// at T1 also counts at T2 and T3) passed it. It now takes the paragraph, the README's one block of text between blank
+// lines that holds "Rule 4's block", and asserts that it is these sentences in this order and nothing else, the
+// trailing follow-up sentence included (twentieth break test of #193: H1)
 test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
   const pol = loadPolicy(TIERED_PATH);
   const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
@@ -14218,8 +14222,10 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     [],
     ['demote cc-opus-high from fix@T2: 2 consecutive verification-failed (t0, t2)']
   ]);
-  const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
-  for (const sentence of [
+  const blocks = readFileSync(join(HERE, 'README.md'), 'utf8').split(/\n[ \t]*\n/).filter((b) => b.includes('Rule 4\'s block'));
+  assert.equal(blocks.length, 1, 'one paragraph of the README holds "Rule 4\'s block"');
+  const paragraph = blocks[0].replace(/\s+/g, ' ').trim();
+  assert.equal(paragraph, [
     'Rule 4\'s block (a fail at tier k is a fail for every higher tier, until two later passes at that tier) is for the qualification table, which the lead edits; the learning loop does not apply it.',
     'Under an enforced policy `rate`\'s demotion proposal is per (profile, category, tier), and an outcome counts at the tier of the decision its dispatch was made under and at no other tier: with the decision files\' entry, the tier read from that decision\'s file (section \'Difficulty tiers\').',
     'So an outcome at another tier neither adds to a tier\'s run of `verification-failed` outcomes nor breaks it: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose nothing, and at `T1`, `T2` and `T1`, or at `T1` and `T1` with an `accepted` one at `T2` between them, they propose `demote <profile> from <category>@T1`.',
@@ -14229,8 +14235,9 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     'So, under an enforced policy, take two consecutive `verification-failed` outcomes of a profile, for dispatches made under a `T3` decision in a category the profile holds.',
     'With a bare category they propose `demote <profile> from <category>@T1`, at whatever tier the profile holds the category.',
     'With the decision files\' entry they count at `T3`, and the lower tiers keep their standing: a profile that holds the category below `T3` is proposed nothing, and one that holds it at `T3` is proposed `demote <profile> from <category>@T3`.',
-    'In the tests\' enforced fixture, where `cc-opus-high` holds `fix@T2` and `build-core@T3`, the `fix` failures propose `fix@T1` with a bare category and nothing with the decision files\' entry, and the `build-core` failures propose `build-core@T1` with a bare category and `build-core@T3` with the decision files\' entry.'
-  ]) assert.ok(readme.includes(sentence), `the README says: ${sentence}`);
+    'In the tests\' enforced fixture, where `cc-opus-high` holds `fix@T2` and `build-core@T3`, the `fix` failures propose `fix@T1` with a bare category and nothing with the decision files\' entry, and the `build-core` failures propose `build-core@T1` with a bare category and `build-core@T3` with the decision files\' entry.',
+    'Reading the found decision\'s tier for a bare category is a follow-up, not this revision (eighteenth break test of #193: H1, kept as it is by the ruling of 2026-12-21; GPT review of #193, round 63: R63-F1; the bare category\'s provenance, GPT\'s answer of 2026-12-21; rule 4 in the learning loop, GPT review of #193, round 67: R67-F1).'
+  ].join(' '), 'the README\'s paragraph is these sentences and no other');
 });
 
 // twentieth break test of #193, H6: the README said that an outcome counts "in the category and at the tier of the
