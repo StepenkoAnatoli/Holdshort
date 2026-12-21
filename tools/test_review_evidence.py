@@ -139,6 +139,15 @@ class Record(unittest.TestCase):
                 same = with_row(with_row(rows,"coverage",reviewer="alice"),"independent",reviewer="al"+chr(c)+"ice"+chr(c))
                 self.assertEqual(gaps(PIN,PIN,same),["independent reviewer reused"])
 
+    def test_the_readme_names_the_unicode_that_compares_reviewers(self):
+        # Case and compatibility forms come from the running Python's Unicode database: U+A7F2 (modifier letter capital
+        # C, Unicode 14.0) is C on Python 3.11 and later and is not matched on 3.10 (break test of 13a1c36).
+        import unicodedata
+        self.assertIn("unicodedata.unidata_version",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+        newer = tuple(map(int,unicodedata.unidata_version.split(".")))>=(14,0,0)
+        rows = with_row(with_row(good_rows(),"coverage",reviewer="Codex"),"independent",reviewer="\ua7f2odex")
+        self.assertEqual(gaps(PIN,PIN,rows),["independent reviewer reused"] if newer else [])
+
     def test_input_that_is_not_an_array_of_check_objects_is_refused(self):
         for rows in ({},"",None,5,{"check":"coverage"},["correctness"],[None],[{}],[{"reviewer":"x"}]):
             with self.subTest(rows=rows):
