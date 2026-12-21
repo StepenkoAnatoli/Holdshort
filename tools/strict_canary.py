@@ -169,6 +169,12 @@ MARKER_PATH = "canary/strict-probe.md"
 #: How far behind `main` the throwaway head is cut from. Any ancestor works;
 #: going a couple of commits back makes the staleness unambiguous in the log.
 STALE_BASE_DEPTH = 2
+#: How far back the base may go to find a commit whose .github/workflows are main's
+#: tip's: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
+#: from main's (that needs the `workflows` permission, which such a token never
+#: has), so a workflow change within STALE_BASE_DEPTH would otherwise block every
+#: run (#293 on main, 2026-12-21).
+STALE_BASE_SCAN = 20
 
 #: Must equal the branch-protection required context, which is also the CI job's
 #: check-run name. Nothing here pins that name again — if it drifts, step 3's
@@ -829,18 +835,42 @@ class StrictCanary:
         self._require(is_commit_id(tip), "commits/main returned no commit id")
 
         status, listing = self._get(
-            f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}", "commits?sha=main"
+            f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_SCAN}", "commits?sha=main"
         )
         self._require(status == 200, f"GET commits?sha=main -> HTTP {status}")
         self._require(
             isinstance(listing, list) and len(listing) > STALE_BASE_DEPTH,
             f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)",
         )
-        base = _field(listing[STALE_BASE_DEPTH], "sha")
-        self._require(is_commit_id(base), "history entry carried no commit id")
-        self._require(base != tip, "picked base equals main's tip, so the head could not be stale")
-        self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]}")
-        return tip, base
+        # The newest commit at least STALE_BASE_DEPTH back whose workflow files are
+        # the tip's, else one nearer the tip: a branch whose .github/workflows differ
+        # from main's is refused to a job's token (STALE_BASE_SCAN).
+        tip_workflows = self._workflows(tip)
+        order = list(range(STALE_BASE_DEPTH, len(listing))) + list(range(STALE_BASE_DEPTH - 1, 0, -1))
+        for depth in order:
+            base = _field(listing[depth], "sha")
+            self._require(is_commit_id(base), "history entry carried no commit id")
+            self._require(base != tip, "picked base equals main's tip, so the head could not be stale")
+            if self._workflows(base) == tip_workflows:
+                self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]} ({depth} back, the "
+                                          "tip's workflow files)")
+                return tip, base
+        raise EnvironmentBlocked(
+            f"cannot probe: none of the {len(listing) - 1} commits behind main's tip {tip[:7]} has its "
+            ".github/workflows, and a branch whose workflow files differ from main's is refused to a job's "
+            "GITHUB_TOKEN (it needs the `workflows` permission, which only a CANARY_TOKEN with the workflow "
+            "scope can carry). Run again once main has a commit behind its tip after its last workflow change"
+        )
+
+    def _workflows(self, sha: str) -> tuple:
+        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none."""
+        status, listing = self._get(f"/repos/{self.repo}/contents/.github/workflows?ref={sha}",
+                                    f"contents/.github/workflows@{sha[:7]}")
+        if status == 404:
+            return ()
+        self._require(status == 200 and isinstance(listing, list),
+                      f"GET contents/.github/workflows@{sha[:7]} -> HTTP {status}")
+        return tuple(sorted((str(_field(e, "name")), str(_field(e, "sha"))) for e in listing))
 
     def _check_branch_free(self) -> None:
         """The name must not be taken before anything is written: a branch
@@ -873,8 +903,9 @@ class StrictCanary:
             self.branch_create_unknown = self.head
         if status in (401, 403):
             raise EnvironmentBlocked(
-                f"cannot create the throwaway branch (HTTP {status}): the token needs "
-                "`contents: write`"
+                f"cannot create the throwaway branch (HTTP {status}: {_field(payload, 'message')!r}): the "
+                "token needs `contents: write`, and the `workflows` permission if the branch's workflow files "
+                "differ from main's"
             )
         self._require(200 <= status < 300, f"POST git/refs -> HTTP {status}: {payload}")
         self.branch_created = True

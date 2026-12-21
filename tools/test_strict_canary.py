@@ -64,6 +64,8 @@ REPO = "o/r"
 TIP = "a" * 40
 BASE = "b" * 40
 HEAD1 = "1" * 40
+SAME_WORKFLOWS = [("regression-gate.yml", "9" * 40)]  # every commit's, unless a test sets its own
+OTHER_WORKFLOWS = [("regression-gate.yml", "8" * 40)]
 HEAD2 = "2" * 40
 
 
@@ -220,7 +222,14 @@ class FakeApi:
             return 200, {"sha": TIP}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/commits?sha=main"):
-            return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": BASE}]
+            return 200, [{"sha": sha} for sha in getattr(self, "history", [TIP, "f" * 40, BASE])]
+
+        if method == "GET" and path.startswith(f"{repo_prefix}/contents/.github/workflows?ref="):
+            ref = path.split("?ref=", 1)[1]
+            listing = getattr(self, "workflow_listing", {}).get(ref, SAME_WORKFLOWS)
+            if listing is None:
+                return 404, {"message": "Not Found"}
+            return 200, [{"name": name, "sha": sha, "type": "file"} for name, sha in listing]
 
         if method == "POST" and path == f"{repo_prefix}/git/refs":
             lost = self.lose_response.get("refs")
@@ -3813,6 +3822,52 @@ class HttpClient(unittest.TestCase):
         self.assertEqual(
             json.loads(request.data.decode("utf-8")), {"ref": "refs/heads/x", "sha": "1" * 40}
         )
+
+
+
+class WorkflowFilesOfTheStaleBase(unittest.TestCase):
+    """A job's GITHUB_TOKEN cannot create a branch whose .github/workflows differ from main's: that needs the
+    `workflows` permission, which such a token never has. The canary cut its stale base at a fixed depth, so once a
+    workflow change landed within that depth (#293 on main, 2026-12-21) every run ended CANNOT PROBE with "needs
+    `contents: write`". The base is now the newest commit behind the tip whose workflow files are the tip's."""
+
+    X, B1, B2 = "c" * 40, "d" * 40, "e" * 40
+
+    def parent_of_marker(self, api):
+        posts = api.calls_matching("POST", "/git/commits")
+        return posts[0][2]["parents"] if posts else None
+
+    def test_a_base_whose_workflow_files_differ_from_mains_tip_is_skipped(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS}  # the commit at the stale depth: before a workflow change
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+
+    def test_the_newest_commit_behind_the_tip_is_used_when_none_further_back_has_its_workflow_files(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.X])
+
+    def test_no_commit_behind_the_tip_with_its_workflow_files_cannot_probe(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS, self.B1: None}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("workflows", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits"), [], "a marker commit was built anyway")
+        self.assertEqual(api.calls_matching("POST", "/git/refs"), [], "a branch was attempted anyway")
+
+    def test_a_refused_branch_creation_reports_githubs_own_reason(self):
+        api = FakeApi(create_ref_status=403)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("Resource not accessible by integration", canary.failure)
 
 
 if __name__ == "__main__":
