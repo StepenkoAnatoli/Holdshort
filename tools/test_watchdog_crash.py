@@ -2151,7 +2151,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
     with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
     as no name, so a sweep that opened /proc through a descriptor of / saw the owner). A descriptor is taken as
     CPython takes one, an object with __index__ included, and a dir_fd of AT_FDCWD (-100) as the working directory
-    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). Each kind of read
+    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). A descriptor
+    whose name is past PATH_MAX, so that no name of it can be read, is answered as the hidden entry is (the break
+    test of e195b9a, H4: it was read as no name too). Each kind of read
     is shown
     answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
@@ -2163,7 +2165,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
-    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL, unless the name ends in "/", which follows it
+    os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL (open()'s "x" too: the break test of
+    e195b9a, H3), unless the name ends in "/", which follows it
     for every call; a descriptor given as the path names its own file, and open() with an opener is asked where the
     opener opens it), and it is hidden if any directory or link it passes through is.
     So a name into /proc through a link (/dev/fd/..,
@@ -2176,13 +2179,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
     A walk that reaches a name too long to ask about
     (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
     hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
-    short name through a link to a directory that deep reached the owner). The preflight reads through links it
-    makes, which must be answered so: one to /proc (followed, and passed through with ".."), one to the hidden entry
+    short name through a link to a directory that deep reached the owner); one part past NAME_MAX is not, but left
+    to the call, which the kernel refuses with its own ENAMETOOLONG (the break test of e195b9a, H5).
+    The preflight reads through links it makes, which must be answered so: one to /proc (followed, and passed
+    through with ".."), one to the hidden entry
     (by os.lstat, os.readlink, follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and
-    "/.."), a relative one whose target, pipe:[1], is a link to /proc, and one to a directory of 4094 bytes (its name
-    as os.fsencode gives it to the kernel, which counts bytes: Codex's eighty-ninth review, characters were counted,
-    so under a multibyte TMPDIR the fixture passed PATH_MAX and could not be made) that holds a link to /proc; and it
-    reads the first two as links (os.lstat, os.readlink,
+    "/.."), and a relative one whose target, pipe:[1], is a link to /proc; and, by a descriptor of it, a directory of
+    4094 bytes (its name as os.fsencode gives it to the kernel, which counts bytes: Codex's eighty-ninth review,
+    characters were counted, so under a multibyte TMPDIR the fixture passed PATH_MAX and could not be made) that holds
+    a link to /proc. No link names that directory: its target would be 4094 bytes, and a file system such as XFS
+    refuses one of 1024 or more (the break test of e195b9a, H1: the links could not be made there, and both hidden
+    rows failed). It reads the first two links as links (os.lstat, os.readlink,
     follow_symlinks=False, O_NOFOLLOW), which must not be refused. Outside the PID view it reads two pids
     relative to a descriptor of /proc (the owner not found, this process found), and in the "hidden" row one relative
     to a descriptor of /proc that the real os.open opened must be refused, so a stand-in that read such a path from
@@ -2211,25 +2218,36 @@ def hide_from_proc(mode: str, owner: int) -> None:
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
-    to_proc, to_entry, bracketed, alias, to_deep = (os.path.join(links, name)
-                                                    for name in ("proc", "entry", "pipe:[1]", "alias", "deep"))
-    deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX
+    to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
+                                           for name in ("proc", "entry", "pipe:[1]", "alias"))
+    past_name = "e" * 200  # under the deepest directory, one whose name is past PATH_MAX (H4)
+    deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX; read by
+    # a descriptor of it, never by a link, whose 4094-byte target XFS would refuse (the break test of e195b9a, H1)
 
     def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
-        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
-        try:  # the link in the deepest directory, by a descriptor of it: its name is past PATH_MAX
-            fd = real_open(deep[-1], by_path)
+        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5).
+        # Each step is tried whatever the others did: one that fails, or finds its entry never made (the fixture
+        # stopped part way), stops none of the rest (Codex's ninety-first review: where the link in the directory past
+        # PATH_MAX was never made, that directory was left, and with it every directory above)
+        def tried(step, *args, **kwargs):
             try:
-                os.unlink("p", dir_fd=fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-        for name in (to_proc, to_entry, bracketed, alias, to_deep, *reversed(deep)):
-            try:
-                (os.rmdir if name in deep else os.unlink)(name)
+                step(*args, **kwargs)
             except OSError:
                 pass
+
+        try:  # the links in the deepest directories, by a descriptor of the deepest: their names are past PATH_MAX
+            fd = real_open(deep[-1], by_path)
+        except OSError:  # never made, nor anything under it
+            fd = None
+        if fd is not None:
+            try:
+                tried(os.unlink, f"{past_name}/p", dir_fd=fd)
+                tried(os.rmdir, past_name, dir_fd=fd)
+                tried(os.unlink, "p", dir_fd=fd)
+            finally:
+                os.close(fd)
+        for name in (to_proc, to_entry, bracketed, alias, *reversed(deep)):
+            tried(os.rmdir if name in deep else os.unlink, name)
     atexit.register(unlinked)
     try:  # a filesystem that refuses links is said (the break test of 15e763d, H5: it raised without a cause)
         for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
@@ -2239,20 +2257,26 @@ def hide_from_proc(mode: str, owner: int) -> None:
             more = 4094 - len(os.fsencode(deep[-1]))
             deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
             os.mkdir(deep[-1])
-        os.symlink(deep[-1], to_deep)
         fd = real_open(deep[-1], by_path)
         try:
             os.symlink("/proc", "p", dir_fd=fd)
+            os.mkdir(past_name, dir_fd=fd)
+            past = real_open(past_name, by_path, dir_fd=fd)
+            try:
+                os.symlink("/proc", "p", dir_fd=past)
+            finally:
+                os.close(past)
         finally:
             os.close(fd)
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): the preflight's links could not be made in {links}: {e!r}")
 
-    def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
+    def described(fd: int) -> str | None:  # the file descriptor FD names, or "" where it names none this process
+        # can read, or None where its name is past PATH_MAX (it names one, which cannot be read: H4)
         try:
             return readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            return ""
+        except OSError as e:
+            return None if e.errno == errno.ENAMETOOLONG else ""
 
     def walked(name: str, follow: bool) -> tuple:
         """Each directory and link the kernel passes through for NAME (absolute), and the name it ends at: each link
@@ -2277,7 +2301,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 link = (bool(todo) or follow) and stat.S_ISLNK(real_lstat(there).st_mode)
                 target = readlink(there) if link else ""
             except OSError as e:  # absent, or not readable: walked on as written; past PATH_MAX: the hidden entry
-                if e.errno == errno.ENAMETOOLONG:
+                # (one part past NAME_MAX, ENAMETOOLONG too, is left to the call: H5)
+                if e.errno == errno.ENAMETOOLONG and len(os.fsencode(there)) >= 4096:
                     return passed | {f"/proc/{owner}"}, there
                 link, target = False, ""
             if link and hops < 40:
@@ -2299,11 +2324,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
             dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
+            if name is None:  # past PATH_MAX: the hidden entry (H4)
+                return {f"/proc/{owner}"}, ""
             return (walked(name, False)[0] if name.startswith("/") else set()), name  # its file itself, a link too
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
         if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
             # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
             base = described(dir_fd) if isinstance(dir_fd, int) and dir_fd != at_cwd else os.getcwd()
+            if base is None:  # past PATH_MAX: the hidden entry (H4)
+                return {f"/proc/{owner}"}, ""
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
@@ -2348,6 +2377,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
             if file_open and (args[7:8] or [kwargs.get("opener")])[0] is not None:  # asked where the opener
                 return real(*args, **kwargs)  # opens it, with its own flags (os.open, stood in)
             flags = (args[1] if len(args) > 1 else kwargs.get("flags", 0)) if opening else 0
+            if file_open and "x" in str(args[1] if len(args) > 1 else kwargs.get("mode", "r")):
+                flags = exclusive  # open()'s "x": O_CREAT | O_EXCL (the break test of e195b9a, H3)
             follow = not (as_link or not kwargs.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
                           or exclusive and flags & exclusive == exclusive)
             reached, end = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
@@ -2414,6 +2445,20 @@ def hide_from_proc(mode: str, owner: int) -> None:
     def relative(read):  # READ given a descriptor of /
         read(root)
 
+    def at_deep(read, past=False):  # READ given a descriptor of the 4094-byte directory, or of the one under it past
+        # PATH_MAX, opened with the real os.open
+        fd = real_open(deep[-1], by_path)
+        try:
+            if not past:
+                return read(fd)
+            under = real_open(past_name, by_path, dir_fd=fd)
+            try:
+                return read(under)
+            finally:
+                os.close(under)
+        finally:
+            os.close(fd)
+
     class Index:  # a descriptor as an object with __index__, which CPython's calls take as one (H2)
         def __init__(self, fd):
             self.fd = fd
@@ -2446,7 +2491,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  lambda: os.lstat(f"{to_entry}//"), lambda: os.lstat(f"{to_entry}/."),
                  lambda: os.lstat(f"{to_entry}/.."),
                  lambda: os.stat(f"{alias}/{entry}"),  # through a relative link whose target holds "[" (its second)
-                 lambda: os.stat(f"{to_deep}/p/{entry}")]  # a walk past PATH_MAX (the break test of 15e763d, H3)
+                 # a walk past PATH_MAX (the break test of 15e763d, H3), from a descriptor of the deep directory
+                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd)),
+                 # from a descriptor whose name is past PATH_MAX (the break test of e195b9a, H4)
+                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd), past=True)]
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
@@ -2463,6 +2511,12 @@ def hide_from_proc(mode: str, owner: int) -> None:
     try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
         # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
+        try:  # one part past NAME_MAX, no /proc: the kernel's own ENAMETOOLONG (the break test of e195b9a, H5)
+            os.stat(os.path.join(links, "n" * 300))
+        except OSError as e:
+            if e.errno != errno.ENAMETOOLONG:
+                raise
+
         def no_follow(name, flags):  # an opener that adds O_NOFOLLOW (the break test of 15e763d, H4)
             return os.open(name, flags | os.O_NOFOLLOW)
         for link in (to_proc, to_entry):
@@ -2476,7 +2530,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
             finally:
                 os.close(fd)
             for made in (lambda at: os.close(os.open(at, os.O_WRONLY | os.O_CREAT | os.O_EXCL)),
-                         lambda at: open(at, opener=no_follow).close()):
+                         lambda at: open(at, "x").close(), lambda at: open(at, opener=no_follow).close()):
                 try:  # the link not followed: the kernel's EEXIST and ELOOP, not the stand-in's answer
                     made(link)
                 except OSError as e:
