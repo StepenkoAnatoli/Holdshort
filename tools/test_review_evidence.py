@@ -530,6 +530,16 @@ class Cli(unittest.TestCase):
         for value in ("1e-400","1.5","-0.0"):
             with self.subTest(value=value):
                 self.assertEqual(main([PIN,PIN],Stdin(with_x(value)),io.StringIO()),0)
+        # An integer is read exactly, whatever float can hold: 1 followed by 400 zeros is too large for a float and is
+        # read, where the README said a number too large for a float is refused (break test of 4bfc168).
+        for value in ("1"+"0"*400,"-1"+"0"*400):
+            with self.subTest(value=value[:5]):
+                with self.assertRaises(OverflowError):
+                    float(int(value))
+                self.assertEqual(main([PIN,PIN],Stdin(with_x(value)),io.StringIO()),0)
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("a number with a fraction or an exponent too large for a float such as 1e400",readme)
+        self.assertIn("1 followed by 400 zeros is read",readme)
 
     def test_an_integer_longer_than_python_converts_is_refused(self):
         # The README's limit: 4300 digits, unless PYTHONINTMAXSTRDIGITS sets another (0: none) (break test of ca59bef),
