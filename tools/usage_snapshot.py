@@ -8,11 +8,25 @@ Missing counters remain null; cached input is a subset of input, not extra input
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sys
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
           "output_tokens", "reasoning_output_tokens", "total_tokens")
@@ -75,7 +89,7 @@ def snapshot(path: Path) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)

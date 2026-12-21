@@ -55,6 +55,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -63,6 +64,19 @@ import sys
 from dataclasses import dataclass, field
 from itertools import combinations
 from pathlib import Path
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 EXIT_OK, EXIT_CONFLICT, EXIT_UNKNOWN, EXIT_USAGE = 0, 1, 2, 3
 CLEAN, CONFLICT, UNKNOWN = "clean", "conflict", "unknown"
@@ -399,7 +413,7 @@ def _say(text: str, file=None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=_doc().split("\n\n")[0])
     ap.add_argument("refs", nargs="*", help="branches or commits to compare")
     ap.add_argument("--base", default="origin/main",
                     help="the branch they will merge into (default: origin/main)")

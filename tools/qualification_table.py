@@ -21,9 +21,23 @@ and no gate category is refused (host-policy-7 G2).
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import sys
 from pathlib import Path
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 ROOT = Path(__file__).resolve().parent.parent
 TABLE = ROOT / "docs" / "evidence" / "qualification-table.md"
@@ -218,7 +232,7 @@ def generate(folders: list[Path] | None = None, reports=None) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=_doc().split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="exit 1 when the table at --table differs from the generated one")
     ap.add_argument("--table", type=Path, default=TABLE)
     ap.add_argument("folders", nargs="*", type=Path)

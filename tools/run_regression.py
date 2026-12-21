@@ -177,6 +177,7 @@ CHECKS = [
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
+    ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
 
 

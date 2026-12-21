@@ -7,10 +7,24 @@ answer with wrong fields, and 2 for malformed or unreadable evidence.
 from __future__ import annotations
 
 import argparse
+import ast
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import sys
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/reservation-comparison"
 CASH_FIELDS = ("free_cash", "all_in_bound", "additional_cash")
@@ -91,7 +105,7 @@ def score(response, answer_key):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--responses", type=Path, required=True)
     parser.add_argument("--answer-key", type=Path, default=FIXTURES / "answer-key.json")
     args = parser.parse_args(argv)

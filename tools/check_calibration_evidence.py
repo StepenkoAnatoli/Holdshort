@@ -39,6 +39,7 @@ then one summary line. Exit 0 when no folder fails (a folder with limitations an
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -48,6 +49,19 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 ROOT = Path(__file__).resolve().parent.parent
 KIT = ROOT / "tools" / "calibration"
@@ -1161,7 +1175,7 @@ def discover(root: Path = ROOT) -> list[Path]:
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
-        print(__doc__)
+        print(_doc())
         return 0
     folders = [Path(a) for a in args] if args else discover()
     reports = check_folders(folders)

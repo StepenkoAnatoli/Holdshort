@@ -8,6 +8,7 @@ isolation before checking a model-produced workspace; this tool is not a sandbox
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -17,6 +18,19 @@ import secrets
 import subprocess
 import sys
 import tempfile
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 DEFAULT_POOL = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "prospective-eval" / "pool-v1.json"
 EXPECTED_MANIFEST_SHA256 = "c6efcd0a114c9a07c1a565f31a0ac5efa518fdd182c03b629168954aa55effd4"
@@ -258,7 +272,7 @@ def self_check(pool: dict) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--pool", type=Path, default=DEFAULT_POOL)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")

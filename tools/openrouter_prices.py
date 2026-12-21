@@ -77,6 +77,7 @@ changed endpoint, fails: that needs a new sheet revision and a new manifest.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -86,6 +87,19 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable, Optional
+
+
+def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""
+
 
 try:
     import comparison_manifest as cm
@@ -460,7 +474,7 @@ def _row_arg(value: str) -> tuple:
 
 
 def main(argv: Optional[list] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=_doc().splitlines()[0])
     parser.add_argument("--check", type=Path, help="re-read a pinned sheet and check that it bounds every rate")
     parser.add_argument("--revision")
     parser.add_argument("--row", action="append", type=_row_arg)
