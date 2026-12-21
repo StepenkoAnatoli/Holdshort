@@ -1,6 +1,7 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import atexit
 import json
+import os
 import re
 import sys
 import time
@@ -252,6 +253,29 @@ def take_out(stream):
             TAKEN.append(stream)
 
 
+def quiet_taken():
+    """On the command line, at exit: point the descriptor of each stream in TAKEN at os.devnull. Such a stream still
+    holds what could not be written, and closed at the interpreter's teardown its close() failed again: Python 3.13
+    and later printed "Exception ignored ... BrokenPipeError" to stderr, where the README promises a broken pipe is
+    silent (Codex P3 on 8330d35; a launcher's sys.stdout = os.fdopen(1, "w")). Over os.devnull the close succeeds and
+    says nothing. A stream with no descriptor is left as it is."""
+    for stream in TAKEN:
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):  # closed, detached, or no descriptor (io.StringIO, io.BytesIO)
+            continue
+        try:
+            null = os.open(os.devnull,os.O_WRONLY)
+        except OSError:
+            return
+        try:
+            os.dup2(null,fd)
+        except OSError:
+            pass
+        finally:
+            os.close(null)
+
+
 def flushable(name):
     """Flush sys.stdout or sys.stderr (`name`), and take it out if that fails: a pipe whose reader is gone, a closed
     descriptor, or a stream closed or detached. Otherwise the final flush would turn any exit, a refusal's 1 as well
@@ -269,6 +293,7 @@ if __name__=="__main__":
     # before its final flush: so stderr, which holds that message, is flushed there. stdout is flushed in the finally,
     # and in atexit again after stderr (atexit runs last what was registered first): two objects can hold one buffer
     # (sys.stderr.buffer set as sys.stdout), and taking out a failed sys.stderr left the message in sys.stdout.
+    atexit.register(quiet_taken)  # registered first, so it runs last: after both flushes, before teardown
     atexit.register(flushable,"stdout")
     atexit.register(flushable,"stderr")
     try:

@@ -55,6 +55,10 @@ class Record(unittest.TestCase):
                          ("reviewer","independent","independent reviewer reused"),
                          ("evidence"," ","correctness missing evidence")]+[
                          ("reviewer",v,"correctness missing reviewer") for v in (None,""," ",5)]+[
+                         # a value that is not a string, even one holding a string, is missing (Codex P3 on 8330d35:
+                         # isinstance(..., (str, list)) passed every test, and ["x"] read as present)
+                         (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
+                         for v in (["x"],["x","y"],{"x":"y"},[["x"]],True,5,1.5,None)]+[
                          # only invisible characters is no name and no evidence (break test of 13a1c36)
                          (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
                          for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b","\u0000","\u0007\t","\ufff9",
@@ -550,6 +554,38 @@ class Cli(unittest.TestCase):
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("one line on stderr says so and why",readme)
         self.assertIn("a broken pipe, as at the end of `| head`), which is silent",readme)
+
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_a_launchers_own_stdout_on_a_broken_pipe_says_nothing_at_exit(self):
+        # A launcher's sys.stdout = os.fdopen(1, "w"), or a text stream of its own over the buffer, taken out after a
+        # broken pipe: at the interpreter's teardown its close() failed again, and Python 3.13 and later printed
+        # "Exception ignored ... BrokenPipeError" on stderr, where the README promises a broken pipe is silent (Codex
+        # P3 on 8330d35). On /dev/full, the one line that says why stays the only one. Run under -X dev, where 3.10 to
+        # 3.12 print it too; ResourceWarning, about the launcher's own stream left open, is the launcher's.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for alias in ("sys.stdout=os.fdopen(1,'w')","sys.stdout=io.TextIOWrapper(sys.stdout.buffer)"):
+            call = "import io,os,runpy,sys;"+alias+";sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
+            for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+                for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                    data = json.dumps(rows).encode()
+                    with self.subTest(alias=alias,stdout=buffering,want=want,to="a pipe whose reader is gone"):
+                        read, write = os.pipe()
+                        os.close(read)
+                        try:
+                            done = subprocess.run([sys.executable,"-X","dev","-W","ignore::ResourceWarning","-c",call,str(TOOL),PIN,PIN],input=data,stdout=write,
+                                                  stderr=subprocess.PIPE,env=env)
+                        finally:
+                            os.close(write)
+                        self.assertEqual((done.returncode,done.stderr),(want,b""))
+                    if os.path.exists("/dev/full"):
+                        with self.subTest(alias=alias,stdout=buffering,want=want,to="/dev/full"):
+                            with open("/dev/full","wb") as full:
+                                done = subprocess.run([sys.executable,"-X","dev","-W","ignore::ResourceWarning","-c",call,str(TOOL),PIN,PIN],input=data,
+                                                      stdout=full,stderr=subprocess.PIPE,env=env)
+                            self.assertEqual(done.returncode,want)
+                            self.assertRegex(done.stderr,LOST_LINE % rb"OSError: \[Errno 28\]")
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("the broken pipe stays silent also when a launcher set its own `sys.stdout`",readme)
 
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
