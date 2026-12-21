@@ -151,9 +151,10 @@
 # override such as U+202E, CSI as C2 9B), and the escaping the gate gives such a
 # name is Python's (tools/run_regression.py, _shown()). Each refusal says which
 # condition failed instead; a temporary worktree left behind is named by its
-# directory's name in $TMPDIR, and its entry in the common git directory by its
-# name (break test of a324284, H1; of b4d4afe, H4: from a linked worktree, the
-# git directory is that worktree's own). Not by the directory's path: a relative TMPDIR is
+# directory's name in the directory $TMPDIR named as the hook started, and its
+# entry in the common git directory by its name (break test of a324284, H1; of
+# b4d4afe, H4: from a linked worktree, the git directory is that worktree's own;
+# of 060ba3e, H7). Not by the directory's path: a relative TMPDIR is
 # taken from the working tree's root, so that path can begin with the checkout's
 # (GPT's review of 586bd52, R53-F1).
 #
@@ -555,9 +556,13 @@ done
 
 TMPBASE="${TMPDIR:-/tmp}"
 # Where the hook's temporary directory is, as its refusals say it: by the
-# variable's name, not by its value (see the header).
-TMPWHERE='$TMPDIR'
-[ -n "${TMPDIR:-}" ] || TMPWHERE="/tmp"
+# variable's name, not by its value (see the header), and as it was read. The
+# directory is made where TMPDIR led as the hook started (TMPREAL, below), and
+# a link on TMPDIR's way can be removed or pointed elsewhere while the gate
+# runs: "in $TMPDIR" then led elsewhere, or nowhere (break test of 060ba3e, H7;
+# GPT's review of 060ba3e, R56-F2).
+TMPWHERE='the directory $TMPDIR named as the hook started'
+[ -n "${TMPDIR:-}" ] || TMPWHERE="the directory /tmp named as the hook started"
 # The directory is made in TMPDIR's physical path, which holds no link: removed
 # and judged gone by that path, it is the directory the hook made, even where a
 # link on TMPDIR's way is removed or pointed elsewhere while the gate runs, and

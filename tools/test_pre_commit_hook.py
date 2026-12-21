@@ -226,7 +226,7 @@ if mode == "break-gitfile":
     with open(".git", "r+", encoding="utf-8", newline="") as gitfile:
         gitfile.truncate()
         gitfile.write("gitdir: /nonexistent\n")
-if mode == "lock-parent":
+if mode in ("lock-parent", "unlink-tmpdir lock-parent"):
     locked = pathlib.Path("..", "locked")
     locked.mkdir()
     (locked / "f").write_text("x", encoding="utf-8")
@@ -234,7 +234,7 @@ if mode == "lock-parent":
 if mode == "lock-tmpdir":
     # The TMPDIR the hook made its temporary directory in; the gate inherits it.
     pathlib.Path(os.environ["TMPDIR"]).chmod(0)
-if mode == "unlink-tmpdir":
+if mode in ("unlink-tmpdir", "unlink-tmpdir lock-parent"):
     # The TMPDIR the hook was given is a link: it goes while the gate runs.
     os.unlink(os.environ["TMPDIR"])
 if mode == "deep-worktree":
@@ -273,6 +273,11 @@ if mode == "lock-entry":
 sys.exit(1 if mode in ("fail", "scratch-config fail") or any(MARKER in t for t in contents.values())
          else 0)
 '''
+
+
+# Where the hook says a temporary directory it left is: by TMPDIR's name, and as it was read
+# when the hook started (a link on its way may have gone since).
+TMP_WHERE = "in the directory $TMPDIR named as the hook started"
 
 
 # A DEBUG trap given to the hook's bash through BASH_ENV: it stalls the hook once in its
@@ -1979,7 +1984,7 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("ls-files", "-s"), staged)
         left = os.listdir(s.tmpdir)
         self.assertEqual(len(left), 1, "the temporary directory was really left behind")
-        self.assertIn(f"{left[0]} in $TMPDIR", output, "the message names what is left")
+        self.assertIn(f"{left[0]} {TMP_WHERE}", output, "the message names what is left")
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
         self.assert_no_leftovers(s)
@@ -2032,7 +2037,7 @@ class FailClosed(HookCase):
                 self.assertNotIn("rm: ", output, "precondition: rm said nothing of what it left")
                 self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
                 self.assertIn("was not removed — commit refused", output)
-                self.assertIn(f"{left[0]} in $TMPDIR", output, "the message names what is left")
+                self.assertIn(f"{left[0]} {TMP_WHERE}", output, "the message names what is left")
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
                 self.assertEqual(s.out("ls-files", "-s"), staged)
                 shutil.rmtree(s.tmpdir / left[0])
@@ -2063,6 +2068,37 @@ class FailClosed(HookCase):
         self.assert_no_leftovers(s)
         self.assertEqual(done.returncode, 0, output)
         self.assertNotEqual(s.out("rev-parse", "HEAD"), head, "the passing commit is made")
+
+    def test_a_directory_left_after_tmpdirs_link_is_removed_is_named_where_it_is(self):
+        """Break test of 060ba3e, H7 (GPT's review of 060ba3e, R56-F2): with TMPDIR a link the
+        gate removes, and a directory the removal cannot empty, the refusal named the directory
+        "in $TMPDIR", which led nowhere by then. It names it in the directory $TMPDIR named as the
+        hook started, where it is."""
+        self.skip_unless_permissions_bind()
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        link = s.root / "tmp-link"
+        link.symlink_to(os.path.realpath(s.tmpdir), target_is_directory=True)
+        s.env["TMPDIR"] = str(link)
+        s.set_gate("unlink-tmpdir lock-parent")
+        try:
+            done = s.through_hook("commit", "-m", "x")
+        finally:
+            for locked in s.tmpdir.glob("*/locked"):
+                locked.chmod(0o700)
+        output = done.stdout + done.stderr
+        self.assertFalse(os.path.lexists(link), "precondition: the gate removed TMPDIR's link")
+        left = os.listdir(s.tmpdir)
+        self.assertEqual(len(left), 1, "precondition: the temporary directory was left behind")
+        self.assertNotEqual(done.returncode, 0, "a cleanup failure must refuse the commit:\n" + output)
+        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} {TMP_WHERE}", output)
+        self.assertNotIn(f"{left[0]} in $TMPDIR", output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        shutil.rmtree(s.tmpdir / left[0])
+        s.git("worktree", "prune")
+        self.assert_no_leftovers(s)
 
     def test_a_worktree_entry_left_behind_is_named_by_its_name(self):
         """Break test of a324284, H1 (a): the entry of a worktree the hook cannot remove is in the
@@ -2143,7 +2179,7 @@ class FailClosed(HookCase):
         the root before it. So the refusals for a worktree it could not remove named that
         directory by a path that began with the checkout's, and a checkout whose name holds
         E2 80 AE (U+202E, a bidi override) reached the terminal raw, though TMPDIR holds no
-        control. They name the directory by its name in $TMPDIR now, as its entry is named. The
+        control. They name the directory by its name (in the directory $TMPDIR named as the hook started) now, as its entry is named. The
         lines checked are the hook's own. `rm`'s own complaint about the directory it could not
         remove is passed on as the utility writes it, and names its path (R53-F2: a known limit,
         left so by the owner's ruling): that it still reaches the terminal is checked too, so that
@@ -2169,7 +2205,7 @@ class FailClosed(HookCase):
         self.assertIn("was not removed — commit refused", own)
         self.assertNotIn("\u202e", own, "the refusals name no path in the checkout")
         self.assertNotIn(str(s.root), own, "the refusals name no path in the checkout")
-        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} in $TMPDIR,", own)
+        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} {TMP_WHERE},", own)
         theirs = [line for line in output.splitlines()
                   if line.startswith("rm: ") and left[0] in line]
         self.assertTrue(theirs, "rm's own complaint, naming the directory, is passed on:\n" + output)
@@ -2182,7 +2218,7 @@ class FailClosed(HookCase):
         """GPT's review of 586bd52, R53-F4: the refusal suggested `git worktree remove --force $WT;
         rm -rf $PARENT`, the paths unquoted, so under a TMPDIR whose name holds spaces a copied
         `rm -rf` would take each word for a path of its own. Since R53-F1 it names the directory by
-        its name in $TMPDIR and suggests no command that holds a path; this pins it."""
+        its name, in the directory $TMPDIR named as the hook started, and suggests no command that holds a path; this pins it."""
         self.skip_unless_permissions_bind()
         s = self.scratch()
         s.tmpdir = s.root / "my temporary files"
@@ -2205,7 +2241,7 @@ class FailClosed(HookCase):
         self.assertNotIn("rm -rf", own, "no command that removes a path")
         self.assertNotIn("git worktree remove", own, "no command that removes a path")
         self.assertNotIn("my temporary files", own, "the refusal names no path")
-        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} in $TMPDIR,", own)
+        self.assertIn(f"could not remove the gate's temporary worktree: {left[0]} {TMP_WHERE},", own)
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         shutil.rmtree(s.tmpdir / left[0])
         s.git("worktree", "prune")
@@ -2256,10 +2292,10 @@ class FailClosed(HookCase):
                 else:
                     self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left")
                 if left:
-                    self.assertIn(f"{left[0]} in $TMPDIR", own, "what is left is named:\n" + output)
+                    self.assertIn(f"{left[0]} {TMP_WHERE}", own, "what is left is named:\n" + output)
                     self.assertIn("(remove the directory; then", own)
                 else:
-                    self.assertNotIn(" in $TMPDIR", own, "the directory is gone, and not named:\n" + output)
+                    self.assertNotIn(TMP_WHERE, own, "the directory is gone, and not named:\n" + output)
                     self.assertNotIn("remove the directory", own, "no directory to remove:\n" + output)
                 if entries:
                     self.assertIn(f"its entry worktrees/{entries[0]}", own, "what is left is named:\n" + output)
@@ -2687,7 +2723,7 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         named = [line for line in output.splitlines() if "before it had removed" in line]
         self.assertEqual(len(named), 1, output)
-        self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ in \$TMPDIR, its entry worktrees/", output)
+        self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ " + re.escape(TMP_WHERE) + ", its entry worktrees/", output)
         self.assertIn("the gate's temporary worktree was removed after all", output)
         self.assert_no_leftovers(s)
 
@@ -2745,7 +2781,7 @@ class FailClosed(HookCase):
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
         named = [line for line in output.splitlines() if "before it had removed" in line]
         self.assertEqual(len(named), 1, output)
-        self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ in \$TMPDIR, its entry worktrees/", output)
+        self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ " + re.escape(TMP_WHERE) + ", its entry worktrees/", output)
         self.assertIn("the gate's temporary worktree was removed after all", output)
         self.assert_no_leftovers(s)
 
