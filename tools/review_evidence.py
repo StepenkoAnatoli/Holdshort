@@ -7,6 +7,7 @@ import unicodedata
 
 CHECKS = ("correctness", "coverage", "documentation", "verification", "independent")
 USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
+DEPTH = 500  # input whose arrays and objects nest deeper is refused before it is parsed (see too_deep())
 
 
 # Unicode's Default_Ignorable_Code_Point property: invisible, so a name written with one is still the same name. Taken
@@ -72,6 +73,24 @@ def finite(text):
     return value
 
 
+def too_deep(text):
+    """Whether arrays and objects nest more than DEPTH deep in `text`, the top level counting as one and brackets in
+    strings not counting (bytes are read as Latin-1, which keeps every ASCII byte in its place). json.loads recurses
+    once per level, and on Python 3.12 and 3.13 a stack of 1 MB or less overflows before its recursion limit is reached:
+    the interpreter crashed (exit 139, no message) instead of refusing. A string still open at the end of the text runs
+    to the end, so each character is scanned once."""
+    if isinstance(text,bytes):
+        text = text.decode("latin-1")
+    if text.count("[")+text.count("{")<=DEPTH:  # too few brackets to nest that deep
+        return False
+    level = 0
+    for token in re.finditer(r'(?s)"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]',text):
+        level += {"[":1,"{":1,"]":-1,"}":-1}.get(token.group(),0)
+        if level>DEPTH:
+            return True
+    return False
+
+
 def gaps(pin, live, rows):
     for sha in (pin,live):
         if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
@@ -119,6 +138,8 @@ def main(argv, stdin, stdout):
     # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
     raw = getattr(stdin,"buffer",None)
     text = stdin.read() if raw is None else raw.read().decode("utf-8")
+    if too_deep(text):
+        raise ValueError("Nested more than %d deep" % DEPTH)
     found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))
     report = json.dumps({"gaps":found})
     try:

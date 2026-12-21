@@ -449,6 +449,33 @@ class Cli(unittest.TestCase):
                 self.assertEqual(done.stdout,b"" if want else b'{"gaps": []}\n')
         self.assertIn("PYTHONINTMAXSTRDIGITS",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
 
+    def test_input_nested_more_than_500_deep_is_refused_not_crashed(self):
+        # json.loads recurses once per level: on Python 3.12 and 3.13 with a stack of 1 MB or less, input nested 100000
+        # deep crashed the interpreter (exit 139, no message) before its recursion limit, and how deeply a clean record
+        # could nest depended on the Python, 994 levels on 3.10 and about 10000 on 3.12 (break test of a6a16fb).
+        def nested(levels):  # the rows (two levels) with one more key in the first row, nested `levels` deep
+            x = "["*levels+"]"*levels
+            return json.dumps(good_rows()).replace('"evidence": "test log"}','"evidence": "test log", "x": %s}' % x,1)
+        self.assertEqual(main([PIN,PIN],Stdin(nested(498)),io.StringIO()),0)
+        with self.assertRaisesRegex(ValueError,"Nested more than 500 deep"):
+            main([PIN,PIN],Stdin(nested(499)),io.StringIO())
+        # brackets in a string, with escaped quotes among them, are not nesting
+        rows = [dict(r,evidence="["*600+'\\"{'*600) for r in good_rows()]
+        self.assertEqual(main([PIN,PIN],Stdin(json.dumps(rows)),io.StringIO()),0)
+        self.assertIn("more than 500 deep",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+        if os.name!="nt":
+            import resource
+            def small_stack():
+                hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+                if hard==resource.RLIM_INFINITY or hard>=1<<20:
+                    resource.setrlimit(resource.RLIMIT_STACK,(1<<20,hard))
+            for data in (b"["*100000+b"]"*100000,b'{"a":'*100000+b"1"+b"}"*100000,b"["*100000):
+                with self.subTest(data=data[:8]):
+                    done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True,
+                                          preexec_fn=small_stack)
+                    self.assertEqual((done.returncode,done.stdout),(1,b""))
+                    self.assertIn(b"Nested more than 500 deep",done.stderr)
+
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
         # (break test of ca59bef).
