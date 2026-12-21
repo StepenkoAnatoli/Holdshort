@@ -2113,11 +2113,22 @@ def hide_from_proc(mode: str, owner: int) -> None:
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
-    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Their pid is
-    taken as those two calls take it, any object with __index__ included, and one of 0 or below (a process group, or
-    every process) is left to them as it is: the owner's pid is hidden, not its place in a process group (Codex's
-    ninety-second review: an object with __index__ for the owner's pid was compared as it was, and found it). A name
-    is walked
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Each argument a
+    stand-in reads (a pid, a path or descriptor, dir_fd, os.open's flags, follow_symlinks, open()'s mode) is bound as
+    the real call binds it, by its own signature, and converted as it converts it, once: an object's __index__,
+    __fspath__ or __bool__ is asked here, and what it answered is both what is checked and what is passed on in its
+    place; a str or bytes is read by its own characters, not its methods, and on 3.10 a path given as a buffer
+    (bytearray), which it takes, is read too (Codex's ninety-second review: an object with __index__ for the owner's
+    pid was compared as it was, and found it; its ninety-third: it was converted to be checked and passed on as it
+    was, so that the real call converted it again, and an __index__ that answered a pid of no process first reached
+    the owner after). Arguments the real call refuses (a keyword it takes none of, a descriptor where it takes none,
+    a float) are passed to it to refuse. The owner's pid, and a name or descriptor the stand-in hides, are passed on
+    as a pid of no process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that
+    the real call converts, and refuses, the arguments the stand-in does not read (a signal, a mode, open()'s
+    buffering) as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL for flags it refuses); for a
+    name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A pid of 0 or below (a process group, or
+    every process) is left to the real call as it is: the owner's pid is hidden, not its place in a process group.
+    A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
     os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL (open()'s "x" too: the break test of
@@ -2153,8 +2164,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     its directory). The directories these reads are given (/, the interpreter's, and the "hidden" row's /proc) are
     opened first with the real os.open, with O_PATH, so that a refusal of one is said, never taken for the stand-in's
     answer (the break tests of 5768d51, H2, and of 722941b, H6); the descriptors of /proc the other reads list and
-    read by are opened through the stand-in, which is what they test (its H7). The real case is the test's PID
-    namespace row."""
+    read by are opened through the stand-in, which is what they test (its H7). It gives each argument the stand-ins
+    read by a hook that answers otherwise when asked again, which must be asked once and the call given what it
+    answered then, and makes calls the real call refuses (a keyword, a mode not a str, a float, a descriptor to
+    os.lstat), which must be refused so; outside the PID view each pid read must be answered as the real call answers
+    a pid of no process (Codex's ninety-third review). The real case is the test's PID namespace row."""
     import builtins
     import io
     import operator
@@ -2164,11 +2178,22 @@ def hide_from_proc(mode: str, owner: int) -> None:
     import atexit
     import stat
     import tempfile
+    import warnings
     readlink = os.readlink  # the real one, taken before any stand-in: the file a descriptor names, a link's target
     real_lstat = os.lstat  # the real one too: whether a part of a name is a link
     real_open = os.open  # the real one too: the preflight's directories opened
+    real_kill, real_pidfd = os.kill, getattr(os, "pidfd_open", None)  # and these: a pid of no process asked
     by_path = getattr(os, "O_PATH", 0) | getattr(os, "O_DIRECTORY", 0)  # a directory opened only to name it
     at_cwd = -100  # Linux's AT_FDCWD: a dir_fd that names the working directory
+    no_pid = no_fd = 2**31 - 1  # past any pid_max (2**22) and any descriptor (nr_open): no process, none open
+    no_name = f"/proc/{no_pid}/none"  # a name of nothing: its lookup fails (ENOENT), whatever the call asks of it
+    with warnings.catch_warnings():  # 3.10 takes a path given as a buffer (bytearray), deprecated; 3.12 takes none
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            os.stat(bytearray(b"/"))
+            buffers = True
+        except TypeError:
+            buffers = False
     exe = os.path.realpath(sys.executable)  # each asked before any stand-in
     dev_fd = os.path.islink("/dev/fd")  # a link (to /proc/self/fd), through which a name reaches /proc
     links = tempfile.mkdtemp(prefix="hide-from-proc-")  # the preflight's own links: to /proc, to the hidden entry,
@@ -2269,14 +2294,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
         return passed, here
 
     def absolute(path: object, listing: bool, dir_fd: object = None, follow: bool = True) -> tuple:
-        """Each name PATH reaches, walked (walked()) and normalised (//proc and /proc/../proc too), and the name it
-        ends at."""
+        """Each name PATH reaches (as the real call converts it: a str or bytes, a descriptor, or None for a listing
+        of the working directory), from DIR_FD (None, or a descriptor), walked (walked()) and normalised (//proc and
+        /proc/../proc too), and the name it ends at."""
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
-        if not isinstance(path, (str, bytes, os.PathLike)) and hasattr(type(path), "__index__"):
-            path = operator.index(path)  # a descriptor as CPython takes one: an int, or any object with __index__
-        if dir_fd is not None and hasattr(type(dir_fd), "__index__"):
-            dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
             if name is None:  # past PATH_MAX: the hidden entry (H4)
@@ -2321,48 +2343,159 @@ def hide_from_proc(mode: str, owner: int) -> None:
         def close(self):
             self.entries.close()
 
+    def binding(real) -> tuple:
+        """REAL's parameters, in order, and a function that binds arguments to them as REAL does, made from REAL's own
+        signature: it raises TypeError where REAL refuses them as given (a keyword it takes none of, too many, one
+        missing), before REAL converts any."""
+        text = getattr(real, "__text_signature__", None)
+        if not text:
+            raise SystemExit(f"hide_from_proc({mode!r}): {real.__name__}'s signature could not be read")
+        params = [part.strip() for part in text.strip()[1:-1].split(",")]
+        params = params[2:] if params[:2] == ["$module", "/"] else params[1:] if params[:1] == ["$module"] else params
+        order = [part.split("=")[0] for part in params if part not in ("/", "*")]
+        return order, eval(f"lambda {', '.join(params)}: locals()", {"locals": locals})  # REAL's own text
+
+    def passed_on(real, order, args, kwargs, values):  # REAL called with ARGS and KWARGS, each of VALUES in its own
+        # argument's place: by position where it was given so, else by keyword
+        args, kwargs = list(args), dict(kwargs)
+        for name, value in values.items():
+            if name not in kwargs and order.index(name) < len(args):
+                args[order.index(name)] = value
+            else:
+                kwargs[name] = value
+        return real(*args, **kwargs)
+
+    # Each argument a stand-in reads, as the real call converts it: (what the call uses, what is passed on to it), or
+    # None where it refuses it with no hook of its own to ask, which is then passed to it to refuse. A hook is asked
+    # once, here, and what it answered is passed on; a value that asks none (an int, a str) is passed on as it is.
+    def as_own(text):  # a str or bytes (a subclass too) by its own characters, as a str or bytes of its own
+        return (str if issubclass(type(text), str) else bytes).__getitem__(text, slice(None))
+
+    def as_number(value):  # a pid, a descriptor, os.open's flags: an int (a bool, an IntEnum), or by its __index__
+        if issubclass(type(value), int):
+            return operator.index(value), value
+        if hasattr(type(value), "__index__"):
+            value = operator.index(value)
+            return value, value
+        return None
+
+    def as_descriptor(value):  # dir_fd: None, or a descriptor
+        return (None, None) if value is None else as_number(value)
+
+    def as_truth(value):  # follow_symlinks: its truth (__bool__)
+        value = bool(value)
+        return value, value
+
+    def as_mode(value):  # open()'s mode: a str, by its own characters (not str(), which a subclass answers itself)
+        return (as_own(value), value) if issubclass(type(value), str) else None
+
+    def as_path(value, listing: bool, by_fd: bool):  # a path to os's calls, as their path_converter takes it: None
+        # for a listing (the working directory); a str or bytes; on 3.10 any buffer; a descriptor where the call
+        # takes one (by_fd), an __index__ before an __fspath__; else os.fspath's answer, as a str or bytes of its own
+        kind = type(value)
+        if value is None and listing:
+            return None, None
+        if issubclass(kind, (str, bytes)):
+            return as_own(value), value
+        if buffers:
+            try:
+                with memoryview(value) as view:
+                    return view.tobytes(), value  # its bytes, read as the call reads them (it says it is deprecated)
+            except TypeError:
+                pass
+        if by_fd and hasattr(kind, "__index__"):
+            return as_number(value)
+        if hasattr(kind, "__fspath__"):
+            value = as_own(os.fspath(value))
+            return value, value
+        return None
+
+    def as_file(value):  # open()'s file, as _io.open and FileIO take it: a float refused; a descriptor (an int, or
+        # any object with __index__, a str's subclass too) before a name; a name as as_path() takes it
+        kind, asked = type(value), False
+        if issubclass(kind, float):
+            return None
+        if issubclass(kind, int) or hasattr(kind, "__index__"):
+            try:
+                return as_number(value)
+            except TypeError:  # its __index__ refused: a name then, which FileIO takes without asking it again
+                asked = True
+        if issubclass(kind, (str, bytes)):
+            return as_own(value), as_own(value) if asked else value
+        if hasattr(kind, "__fspath__"):
+            value = as_own(os.fspath(value))
+            return value, value
+        if asked:
+            raise TypeError(f"expected str, bytes or os.PathLike object, not {kind.__name__}")
+        return None
+
     def standing_in(real):
         listing = real in (os.listdir, os.scandir)  # each asked here: once made, os.access and the rest are stand-ins
         access, scandir = real is os.access, real is os.scandir
         as_link, opening = real in (os.lstat, os.readlink), real is os.open  # the last part not followed; flags
         exclusive = getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)  # which follow no last link (EEXIST)
         file_open = real is io.open  # asked here too, before io.open is a stand-in
+        by_fd = real in getattr(os, "supports_fd", ())  # a descriptor taken as its path (listdir, scandir, stat)
+        order, bind = binding(real)
+        slot = order[0]  # its path ("file" for open())
+        reading = [(slot, as_file if file_open else lambda value: as_path(value, listing, by_fd))]  # in its order
+        reading += [("flags", as_number)] if opening else [("mode", as_mode)] if file_open else []
+        reading += [(name, convert) for name, convert in (("dir_fd", as_descriptor), ("follow_symlinks", as_truth))
+                    if name in order]
 
         def call(*args, **kwargs):
-            if file_open and (args[7:8] or [kwargs.get("opener")])[0] is not None:  # asked where the opener
-                return real(*args, **kwargs)  # opens it, with its own flags (os.open, stood in)
-            flags = (args[1] if len(args) > 1 else kwargs.get("flags", 0)) if opening else 0
-            if file_open and "x" in str(args[1] if len(args) > 1 else kwargs.get("mode", "r")):
+            try:
+                given = bind(*args, **kwargs)
+            except TypeError:  # arguments it refuses as given (a keyword it takes none of, too many): to it to refuse
+                return real(*args, **kwargs)
+            if file_open and given["opener"] is not None:  # asked where the opener opens it, with its own flags
+                return real(*args, **kwargs)  # (os.open, stood in)
+            read, passed = {}, {}  # each argument it reads, converted once (Codex's ninety-third review)
+            for name, convert in reading:
+                taken = convert(given[name])
+                if taken is None:  # one it refuses with no hook to ask (a float, a descriptor where it takes none)
+                    return passed_on(real, order, args, kwargs, passed)
+                read[name] = taken[0]
+                if taken[1] is not given[name]:
+                    passed[name] = taken[1]
+            flags = read.get("flags", 0)
+            if file_open and "x" in read["mode"]:
                 flags = exclusive  # open()'s "x": O_CREAT | O_EXCL (the break test of e195b9a, H3)
-            follow = not (as_link or not kwargs.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
+            follow = not (as_link or not read.get("follow_symlinks", True) or flags & getattr(os, "O_NOFOLLOW", 0)
                           or exclusive and flags & exclusive == exclusive)
-            reached, end = absolute(args[0] if args else kwargs.get("path", kwargs.get("file")),
-                                    listing, kwargs.get("dir_fd"), follow)
+            reached, end = absolute(read[slot], listing, read.get("dir_fd"), follow)
             name = min((n for n in reached if hidden(n)), default="")
-            if name:
+            if name:  # passed on as a name of nothing, or a descriptor not open, so that the real call converts and
+                # refuses the arguments not read here as it would; then answered as the condition answers
+                try:
+                    answer = passed_on(real, order, args, kwargs,
+                                       {**passed, slot: no_fd if isinstance(read[slot], int) else no_name})
+                except OSError:
+                    answer = False
                 if access:
-                    return False
+                    return answer
                 if refused:
                     raise PermissionError(errno.EACCES, "a stand-in: /proc refused", name)
                 raise FileNotFoundError(errno.ENOENT, "a stand-in: no such process in this PID view", name)
-            result = real(*args, **kwargs)
+            result = passed_on(real, order, args, kwargs, passed)
             if listing and end == "/proc":  # outside the PID view: the owner left out of /proc's listing
                 result = Listing(result) if scandir else [n for n in result if n not in names]
             return result
         return call
 
-    def gone(real):  # os.kill and os.pidfd_open of the owner's pid: no such process
-        by_name = real is not os.kill  # os.pidfd_open takes its pid as pid= too; os.kill takes no keyword
+    def gone(real):  # os.kill and os.pidfd_open: the owner's pid passed on as a pid of no process, which the real
+        # call answers (ESRCH), its other arguments converted and refused by it as they are
+        order, bind = binding(real)
 
         def call(*args, **kwargs):
-            pid = args[0] if args else kwargs.get("pid") if by_name else None
-            try:  # the pid as the real call converts it: an int, a bool, an IntEnum, any object with __index__
-                number = operator.index(pid)
-            except TypeError:  # none it takes (a float, a keyword to os.kill, none given): the real call refuses it
-                number = None
-            if number == owner:
-                raise ProcessLookupError(errno.ESRCH, "a stand-in: no such process in this PID view")
-            return real(*args, **kwargs)
+            try:
+                given = bind(*args, **kwargs)
+            except TypeError:  # arguments it refuses as given (os.kill takes no keyword): passed to it to refuse
+                return real(*args, **kwargs)
+            pid = as_number(given["pid"])  # as the real call converts it, once: an int, any object with __index__
+            if pid is None:  # one it refuses with no hook to ask (a float): passed to it to refuse
+                return real(*args, **kwargs)
+            return passed_on(real, order, args, kwargs, {"pid": no_pid if pid[0] == owner else pid[1]})
         return call
 
     reads = [io.open, os.open, os.listdir, os.scandir, os.stat, os.lstat, os.access, os.readlink]  # io.open: open too
@@ -2428,6 +2561,38 @@ def hide_from_proc(mode: str, owner: int) -> None:
         def __index__(self):
             return self.fd
 
+    class Twice:  # a conversion hook that answers FIRST when first asked and THEN after: the real call asks it once
+        def __init__(self, first, then):
+            self.first, self.then, self.asked = first, then, 0
+
+        def answer(self):
+            self.asked += 1
+            return self.first if self.asked == 1 else self.then
+
+    class ByIndex(Twice):
+        __index__ = Twice.answer
+
+    class ByFspath(Twice):
+        __fspath__ = Twice.answer
+
+    class ByBool(Twice):
+        __bool__ = Twice.answer
+
+    class Lying(str):  # open()'s mode "r", whose str() is "x"
+        def __str__(self):
+            return "x"
+
+    class Sly(str):  # a name whose own methods answer otherwise than its characters
+        def startswith(self, *args):
+            return False
+
+        def split(self, *args):
+            return []
+
+    def opened_stat(*args, **kwargs):  # open()'s file's own
+        with open(*args, **kwargs) as f:
+            return os.fstat(f.fileno())
+
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
                 lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
                 lambda: os.stat(target), lambda: os.lstat(target), lambda: os.readlink(f"{target}/exe"),
@@ -2461,6 +2626,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
         reads_of.append(lambda: os.stat(f"/dev/fd/../../{entry}"))
+    reads_of += [lambda: opened_stat(to_entry, Lying("r")),  # open()'s mode and a name by their own characters, not
+                 lambda: os.stat(Sly(target))]  # by what str() or the name's methods answer (Codex's 93rd review)
+    if buffers:  # 3.10: a name given as a buffer, which the real call takes (deprecated)
+        reads_of.append(lambda: os.stat(bytearray(target.encode())))
     for number, read in enumerate(reads_of):
         try:
             read()
@@ -2511,17 +2680,77 @@ def hide_from_proc(mode: str, owner: int) -> None:
                              "refused")
     if os.access(target, os.F_OK):
         raise SystemExit(f"hide_from_proc({mode!r}): os.access found {target}")
-    if not refused:  # the owner's pid not found, given as an int or as an object with __index__ (Codex's
-        # ninety-second review), and to os.pidfd_open by name too
-        pidfd_open = getattr(os, "pidfd_open", None)
-        for signalled in (lambda: os.kill(owner, 0), lambda: os.kill(Index(owner), 0),
-                          *((lambda: pidfd_open(owner), lambda: pidfd_open(Index(owner)),
-                             lambda: pidfd_open(pid=Index(owner))) if pidfd_open else ())):
+
+    def os_opened_stat(*args):  # os.open's
+        fd = os.open(*args)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+    exe_file = real_open(exe, os.O_RDONLY)
+    try:  # each argument a stand-in reads, by a hook that answers otherwise when asked again: asked once, and the
+        # call given what it answered then (Codex's ninety-third review)
+        exe_own, dir_own, link_own = os.stat(exe), os.stat(exe_dir), os.lstat(to_entry)
+        hook_flags = (getattr(os, "O_PATH", 0) | os.O_NOFOLLOW, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        for number, (hook, read, own) in enumerate((
+                (ByFspath(exe, target), lambda hook: os.stat(hook), exe_own),
+                (ByFspath(exe, f"{target}/stat"), lambda hook: opened_stat(hook, "rb"), exe_own),
+                (ByIndex(exe_dir, root), lambda hook: os.stat(hook), dir_own),
+                (ByIndex(exe_file, root), lambda hook: opened_stat(hook, "rb", closefd=False), exe_own),
+                (ByIndex(exe_dir, root), lambda hook: os.stat(os.path.basename(exe), dir_fd=hook), exe_own),
+                (ByIndex(*hook_flags), lambda hook: os_opened_stat(to_entry, hook), link_own),
+                (ByBool(False, True), lambda hook: os.stat(to_entry, follow_symlinks=hook), link_own))):
+            got = read(hook)
+            if (got.st_dev, got.st_ino) != (own.st_dev, own.st_ino) or hook.asked != 1:
+                raise SystemExit(f"hide_from_proc({mode!r}): read {number} by a hook was not given what the hook "
+                                 f"answered first (asked {hook.asked} times)")
+    except OSError as e:
+        raise SystemExit(f"hide_from_proc({mode!r}): a read by a hook was refused: {e!r}")
+    finally:
+        os.close(exe_file)
+    for number, made in enumerate((  # what the real call refuses, refused as it is, not answered as hidden
+            lambda: os.stat(file=target), lambda: os.listdir(f"{target[1:]}/fd", dir_fd=root),  # keywords
+            lambda: opened_stat(f"{target}/stat", 5), lambda: os.stat(os.path.relpath(target), dir_fd=1.5),
+            lambda: os.open(f"{target}/stat", os.O_RDONLY, 1.5), lambda: os.access(target, 1.5),  # not read here
+            lambda: at_deep(lambda fd: os.lstat(fd), past=True),  # a descriptor, which os.lstat takes none of
+            lambda: at_deep(lambda fd: os.stat(fd, follow_symlinks=False), past=True))):  # ValueError
+        try:
+            made()
+        except (TypeError, ValueError):
+            continue
+        except OSError as e:
+            raise SystemExit(f"hide_from_proc({mode!r}): call {number}, which the real call refuses, was answered "
+                             f"{e!r}")
+        raise SystemExit(f"hide_from_proc({mode!r}): call {number}, which the real call refuses, was not refused")
+    if not refused:  # the owner's pid answered as the real call answers a pid of no process: given as an int, as an
+        # object with __index__ (Codex's ninety-second review), by a hook that answers otherwise when asked again
+        # (its ninety-third), to os.pidfd_open by name too, and with arguments the real call refuses
+        def answer(call, *args):  # what CALL answers: its error's type and errno, or "found"
             try:
-                signalled()
-            except ProcessLookupError:
-                continue
-            raise SystemExit(f"hide_from_proc({mode!r}): pid {owner} was found by kill or pidfd_open")
+                got = call(*args)
+            except Exception as e:  # noqa: BLE001 - compared, not handled
+                return type(e).__name__, getattr(e, "errno", None)
+            if isinstance(got, int):  # os.pidfd_open's
+                os.close(got)
+            return "found"
+        none = answer(real_kill, no_pid, 0)
+        pids = [(none, lambda: os.kill(owner, 0)), (none, lambda: os.kill(Index(owner), 0)),
+                 (none, lambda: os.kill(ByIndex(no_pid, owner), 0)),
+                 (none, lambda: os.kill(ByIndex(owner, os.getpid()), 0)),
+                 (answer(real_kill, no_pid, 1.5), lambda: os.kill(owner, 1.5))]
+        if real_pidfd:
+            none = answer(real_pidfd, no_pid)
+            pids += [(none, lambda: os.pidfd_open(owner)), (none, lambda: os.pidfd_open(Index(owner))),
+                      (none, lambda: os.pidfd_open(pid=Index(owner))),
+                      (none, lambda: os.pidfd_open(ByIndex(no_pid, owner))),
+                      (none, lambda: os.pidfd_open(pid=ByIndex(no_pid, owner))),
+                      (none, lambda: os.pidfd_open(ByIndex(owner, os.getpid()))),
+                      (answer(real_pidfd, no_pid, 1 << 30), lambda: os.pidfd_open(owner, 1 << 30))]
+        for number, (expected, call) in enumerate(pids):
+            got = answer(call)
+            if got != expected:
+                raise SystemExit(f"hide_from_proc({mode!r}): pid {owner} was answered {got} by call {number}, not "
+                                 f"{expected}, as a pid of no process is")
         for taken in (lambda: os.kill(pid=owner, signal=0), lambda: os.kill(float(owner), 0)):  # what the real
             try:  # os.kill refuses (a keyword, a float), refused as it is, not answered for the owner
                 taken()
