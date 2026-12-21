@@ -105,7 +105,10 @@ class Record(unittest.TestCase):
                     if r["check"]=="independent" else r for r in rows]
         for other,same in [("rev correctness","REV Correctness"),("rev correctness"," rev correctness\t"),
                            ("rev correctness","rev  correctness"),("rev correctness","\uff52\uff45\uff56 correctness"),
-                           ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE")]:
+                           ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE"),
+                           # each needs one of the two NFKC passes: a letter with no case of its own until NFKC (bold
+                           # A), and a casefold whose output is not composed until NFKC again (Greek iota, F2 of d77090e)
+                           ("\U0001d400lice","alice"),("\u0390","\u0399\u0308\u0301")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
         for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2")]:
