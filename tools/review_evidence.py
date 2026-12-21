@@ -152,11 +152,11 @@ def gaps(pin, live, rows):
 def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
-    If the report cannot be written and stdout is sys.stdout, sys.stdout is set to None, and sys.stderr too if it is
-    the same stream, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
-    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it
-    is, also one over sys.stdout's buffer or descriptor: what could not be written stays in it, for its owner to
-    discard."""
+    If the report cannot be written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout
+    is set to None, and sys.stderr too if it is the same stream, so the interpreter's final flush cannot turn the exit
+    into 120: a caller running main() in its own process then finds them None, and its later print() writes nothing.
+    Another stream given as stdout is left as it is, also one over sys.stdout's buffer or descriptor: what could not be
+    written stays in it, for its owner to discard."""
     if len(argv)!=2:
         raise SystemExit(USAGE)
     if stdin is None:  # the interpreter sets sys.stdin to None when descriptor 0 is closed
@@ -187,8 +187,8 @@ def main(argv, stdin, stdout):
         # the result. What could not be written
         # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
         # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
-        if stdout is sys.stdout:
-            take_out(stdout)
+        if stdout is None or stdout is sys.stdout:  # print() reads None as sys.stdout
+            take_out(sys.stdout)
     return 2 if found else 0
 
 

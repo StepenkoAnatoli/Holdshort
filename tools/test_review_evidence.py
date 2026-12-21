@@ -318,14 +318,17 @@ class Cli(unittest.TestCase):
     @unittest.skipIf(os.name=="nt","RLIMIT_NOFILE and a pipe whose reader is gone are POSIX")
     def test_main_in_another_program_keeps_the_exit_status_with_no_descriptor_left(self):
         # The tool imported and main() called by another program, with no descriptor left (RLIMIT_NOFILE 3) and a
-        # pipe whose reader is gone: that program's exit status is main()'s, not 120, and nothing goes to stderr.
-        call = ("import resource,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"
-                "resource.setrlimit(resource.RLIMIT_NOFILE,(3,3));"
-                "sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,sys.stdout))")
+        # pipe whose reader is gone: that program's exit status is main()'s, not 120, and nothing goes to stderr. Also
+        # with None as stdout, which print() reads as sys.stdout: main() did not take it out, and the exit was 120
+        # (break test of 4bfc168).
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
-            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
-                with self.subTest(stdout=buffering,want=want):
+            for rows,want,given in [(good_rows(),0,"sys.stdout"),(good_rows()[1:],2,"sys.stdout"),
+                                    (good_rows(),0,"None"),(good_rows()[1:],2,"None")]:
+                call = ("import resource,sys;sys.path.insert(0,sys.argv[1]);import review_evidence;"
+                        "resource.setrlimit(resource.RLIMIT_NOFILE,(3,3));"
+                        "sys.exit(review_evidence.main(sys.argv[2:],sys.stdin,"+given+"))")
+                with self.subTest(stdout=buffering,want=want,given=given):
                     read, write = os.pipe()
                     os.close(read)
                     try:
