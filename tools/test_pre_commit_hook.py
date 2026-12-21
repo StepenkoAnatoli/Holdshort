@@ -95,6 +95,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -341,6 +342,52 @@ def hook_pids(leader: int) -> list:
         a == ".githooks/pre-commit" or a.endswith("/.githooks/pre-commit") for a in argv)}
     parent = {pid: ppid for pid, ppid, _ in procs}
     return sorted(pid for pid in hooks if parent.get(pid) not in hooks)
+
+
+class LineReader:
+    """The lines of a process's output, read in a thread of their own, so that a wait for one
+    has a deadline: a loop over the stream itself waits as long as the process keeps it open
+    (GPT's review of 060ba3e, R56-F1)."""
+
+    def __init__(self, stream):
+        self.lines: list = []
+        self._cond = threading.Condition()
+        self._ended = False
+        self._thread = threading.Thread(target=self._read, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _read(self, stream):
+        try:
+            for line in stream:
+                with self._cond:
+                    self.lines.append(line)
+                    self._cond.notify_all()
+        finally:
+            stream.close()
+            with self._cond:
+                self._ended = True
+                self._cond.notify_all()
+
+    def wait_for(self, pred, seconds: float) -> bool:
+        """True once a line read so far satisfies pred; False once `seconds` have passed, or
+        the stream has ended, without one."""
+        deadline = time.monotonic() + seconds
+        with self._cond:
+            while True:
+                if any(pred(line) for line in self.lines):
+                    return True
+                left = deadline - time.monotonic()
+                if self._ended or left <= 0:
+                    return False
+                self._cond.wait(left)
+
+    def text(self, seconds: float) -> str:
+        """Everything read, once the stream has ended (within `seconds`, else a failure)."""
+        self._thread.join(seconds)
+        if self._thread.is_alive():
+            raise AssertionError(f"the output was still open after {seconds} s")
+        with self._cond:
+            return "".join(self.lines)
 
 
 def git_version(env) -> tuple[int, int]:
@@ -2506,7 +2553,7 @@ class FailClosed(HookCase):
         started, go = s.root / "gate-started", s.root / "gate-go"
         proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True)
-        lines, rest, finished = [], "", False
+        reader, finished = LineReader(proc.stdout), False
         try:
             deadline = time.monotonic() + 120
             while not started.exists():
@@ -2517,16 +2564,14 @@ class FailClosed(HookCase):
             soft, hard = resource.prlimit(hooks[0], resource.RLIMIT_NPROC)
             resource.prlimit(hooks[0], resource.RLIMIT_NPROC, (1, hard))
             go.touch()
-            # bash retries a failed fork for about 15 s before it gives up.
-            for line in proc.stdout:
-                lines.append(line)
-                if "before it had removed the gate's temporary worktree" in line:
-                    break
+            # bash retries a failed fork for about 15 s before it gives up. The limit is lifted
+            # once the line is out, or after 60 s without it, so that the hook can end either way.
+            reader.wait_for(lambda line: "before it had removed the gate's temporary worktree" in line, 60)
             try:
                 resource.prlimit(hooks[0], resource.RLIMIT_NPROC, (soft, hard))
             except ProcessLookupError:
                 pass  # the hook is gone: the assertions below say what it left
-            rest, _ = proc.communicate(timeout=120)
+            proc.wait(timeout=120)
             finished = True
         finally:
             go.touch()
@@ -2535,8 +2580,8 @@ class FailClosed(HookCase):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.communicate(timeout=60)
-        output = "".join(lines) + rest
+                proc.wait(timeout=60)
+        output = reader.text(60)
         self.assertIn("fork", output, "precondition: a fork of the hook's failed")
         self.assertNotEqual(proc.returncode, 0, output)
         self.assertEqual(s.out("rev-parse", "HEAD"), head)
