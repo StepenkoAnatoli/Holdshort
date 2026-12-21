@@ -2498,23 +2498,34 @@ class FailClosed(HookCase):
                               check=True).stdout.strip()
         return "SIG" + name
 
+    # Every signal whose default action ends the process and that bash lets a script trap,
+    # but those the hook leaves to bash (the faults' signals, which bash ends the hook for
+    # itself, its EXIT trap run; QUIT; KILL and STOP), as this system has them: bash's own
+    # terminating list, those it has no handler for, and the real-time range.
+    TRAPPED_SIGNALS = ("SIGHUP", "SIGINT", "SIGTERM", "SIGPIPE", "SIGALRM", "SIGUSR1", "SIGUSR2",
+                       "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGPOLL", "SIGPWR",
+                       "SIGSTKFLT", "SIGLOST")
+
     @POSIX_SIGNALS
-    def test_a_signal_bash_has_no_handler_for_is_trapped(self):
-        """Break test of 060ba3e, H1: for a signal whose default action ends the process and
-        that bash has no handler of its own for (PROF, IO, PWR, STKFLT, the real-time range), bash
-        died at once, its EXIT trap not run: the gate's worktree and the hook's directory were
-        left, and nothing named them. The hook traps them now, and removes both."""
-        numbers = [int(getattr(signal, name)) for name in ("SIGPROF", "SIGIO", "SIGPWR", "SIGSTKFLT")
-                   if hasattr(signal, name)]
+    def test_every_signal_that_would_end_the_hook_is_trapped(self):
+        """Break test of 060ba3e, H1 and H6: for a signal whose default action ends the process
+        and that bash has no handler of its own for (PROF, IO, PWR, STKFLT, the real-time range),
+        bash died at once, its EXIT trap not run: the gate's worktree and the hook's directory were
+        left, and nothing named them. And the suite's tests passed with the hook trapping HUP, INT
+        and TERM alone. Each such signal, during the gate, is the hook's own now: it says so,
+        removes both, and refuses the commit with 128 + the signal's number. This fails if any one
+        of them is not trapped."""
+        numbers = sorted({int(getattr(signal, name)) for name in self.TRAPPED_SIGNALS
+                          if hasattr(signal, name)})
         if hasattr(signal, "SIGRTMIN"):
-            numbers += [signal.SIGRTMIN, signal.SIGRTMIN + 6, signal.SIGRTMAX - 3, signal.SIGRTMAX]
+            numbers += range(signal.SIGRTMIN, signal.SIGRTMAX + 1)
         for number in numbers:
             name = self.bash_signal_name(number)
             with self.subTest(signal=name):
                 s = self.scratch()
                 head = s.out("rev-parse", "HEAD")
                 code, output = self.signal_during_the_gate(s, number)
-                self.assertNotEqual(code, 0, output)
+                self.assertEqual(code, 1, output)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
                 self.assertIn(f"pre-commit: interrupted by {name} (exit {128 + number}) — commit refused",
                               output)
