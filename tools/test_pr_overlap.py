@@ -866,6 +866,36 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(found, MERGE_TREE, why)
         self.assertEqual(objects(), objects_before)
 
+    @unittest.skipIf(sys.platform == "win32", "a bash script standing in for git is a POSIX setup")
+    def test_the_merge_tree_probe_keeps_what_the_tests_git_reads(self):
+        # break test of ed65670, H3: 4945744 made the probe keep every GIT_CONFIG_* and GIT_EXEC_PATH, as the tests' own
+        # git does, but no test held it there: back to keeping only GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM, the suite
+        # stayed green. A git standing in on PATH logs what reaches it; a repository variable must not
+        import shlex
+        import shutil
+        import unittest.mock as mock
+        real = shutil.which("git")
+        self.assertIsNotNone(real)
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        log = root / "env.log"
+        fake = root / "git"
+        fake.write_text("#!/bin/bash\n"
+                        f'printf "%s|%s|%s\\n" "${{GIT_CONFIG_SYSTEM-unset}}" "${{GIT_EXEC_PATH-unset}}" '
+                        f'"${{GIT_DIR-unset}}" >> {shlex.quote(str(log))}\n'
+                        f'exec {shlex.quote(real)} "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        exec_path = subprocess.run([real, "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+        system = root / "system.gitconfig"
+        system.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(system), "GIT_EXEC_PATH": exec_path,
+                                          "GIT_DIR": str(root / "not-a-repo")}):
+            found, why = probe_merge_tree(str(fake))
+        self.assertEqual(found, MERGE_TREE, why)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines, "the probe never ran the git standing in")
+        self.assertEqual(set(lines), {f"{system}|{exec_path}|unset"})
+
     def test_a_failed_merge_tree_probe_fails_a_real_merge_test_never_skips_it(self):
         # break test of 715b753, H3: the fake gits above check what the probe answers and what merge_tree_verdict makes
         # of it, but not what a test marked needs_merge_tree does with it. Each answer, run through the decorator
