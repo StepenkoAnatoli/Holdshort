@@ -2720,10 +2720,17 @@ class FailClosed(HookCase):
         and TERM alone, so USR1 or PIPE (a broken pipe on stderr) began an exit that had not
         passed through leave(), and TERM as the EXIT trap's cleanup started then ran `exit` in it:
         the worktree was left, and nothing said so. The hook traps those signals as it traps
-        HUP, INT and TERM now. The control sends USR1 alone."""
+        HUP, INT and TERM now. The control sends USR1 alone.
+        A first signal the hook starts with ignored (PIPE, under Git 2.54 and later) ends nothing,
+        so the case would check TERM alone: it is skipped, and says so, where the hook git starts
+        is given it ignored, and each first signal must say it refused the commit (break test of
+        403d915, H4: with PIPE untrapped, the hook passed the PIPE case under such a git)."""
+        ignored = self.signals_a_hook_starts_with_ignored([int(signal.SIGUSR1), int(signal.SIGPIPE)])
         for first, then in ((signal.SIGUSR1, signal.SIGTERM), (signal.SIGPIPE, signal.SIGTERM),
                             (signal.SIGUSR1, None)):
             with self.subTest(first=first.name, then=then.name if then else "nothing (control)"):
+                if int(first) in ignored:
+                    self.skipTest(f"git starts its hooks with {first.name} ignored: it ends nothing")
                 s = self.scratch()
                 s.write("f.txt", "1\n2-x\n3\n")
                 s.git("add", "f.txt")
@@ -2769,6 +2776,7 @@ class FailClosed(HookCase):
                         proc.communicate(timeout=60)
                 self.assertNotEqual(proc.returncode, 0, output)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertIn(f"pre-commit: interrupted by {first.name} (exit {128 + first})", output)
                 # The gate, let go, exits on its own; the hook no longer waits for it.
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
