@@ -108,7 +108,11 @@ class Record(unittest.TestCase):
                            ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE"),
                            # each needs one of the two NFKC passes: a letter with no case of its own until NFKC (bold
                            # A), and a casefold whose output is not composed until NFKC again (Greek iota, F2 of d77090e)
-                           ("\U0001d400lice","alice"),("\u0390","\u0399\u0308\u0301")]:
+                           ("\U0001d400lice","alice"),("\u0390","\u0399\u0308\u0301"),
+                           # invisible characters (Unicode's default-ignorable code points): a zero-width space, a
+                           # byte order mark, a soft hyphen, a word joiner, a variation selector, a Hangul filler
+                           ("alice","alice\u200b"),("alice","\ufeffal\u00adice"),("alice","a\u2060lice\ufe0f"),
+                           ("alice","al\u3164ice")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
         for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2")]:

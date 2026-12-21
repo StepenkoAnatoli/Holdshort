@@ -8,12 +8,25 @@ CHECKS = ("correctness", "coverage", "documentation", "verification", "independe
 USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
 
 
+# Unicode's default-ignorable code points that are not format characters (category Cf, dropped by category):
+# invisible, so a name written with one is still the same name.
+IGNORABLE = ((0x034F,0x034F),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),(0x3164,0x3164),(0xFE00,0xFE0F),
+             (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0xE0000,0xE0FFF))
+
+
+def visible(c):
+    o = ord(c)
+    return unicodedata.category(c)!="Cf" and not any(a<=o<=b for a,b in IGNORABLE)
+
+
 def who(row):
-    """The row's reviewer as one identity for the reuse rule: case, spacing and Unicode compatibility forms ignored.
-    Matching two spellings only adds a gap; failing to match them would let a reused reviewer read clean."""
+    """The row's reviewer as one identity for the reuse rule: case, spacing, invisible characters and Unicode
+    compatibility forms ignored. Matching two spellings only adds a gap; failing to match them would let a reused
+    reviewer read clean."""
     v = row.get("reviewer")
     if not isinstance(v,str):
         return v
+    v = "".join(filter(visible,v))
     return " ".join(unicodedata.normalize("NFKC",unicodedata.normalize("NFKC",v).casefold()).split())
 
 
