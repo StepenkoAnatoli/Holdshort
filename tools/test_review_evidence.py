@@ -97,6 +97,27 @@ class Record(unittest.TestCase):
         self.assertEqual(gaps(PIN,PIN,rows),
                          ["verification failed or stale","missing documentation","independent reviewer reused"])
 
+    def test_each_field_rows_and_missing_checks_keep_their_rule_and_order(self):
+        # GPT's review of 4dbfe5b: five changes to gaps() passed every test. A missing sha read as PIN, a missing
+        # passed read as true, rows checked in reverse, missing checks named in reverse, and duplicate or unknown
+        # checks let through when LIVE differs: each case below fails one of them.
+        for field in ("sha","passed"):
+            with self.subTest(missing=field):
+                self.assertEqual(gaps(PIN,PIN,with_row(good_rows(),"coverage",**{field:...})),
+                                 ["coverage failed or stale"])
+        rows = with_row(with_row(good_rows(),"correctness",passed=False),"verification",sha="b"*40)
+        self.assertEqual(gaps(PIN,PIN,rows),["correctness failed or stale","verification failed or stale"])
+        self.assertEqual(gaps(PIN,PIN,rows[::-1]),["verification failed or stale","correctness failed or stale"])
+        rows = [r for r in good_rows() if r["check"] not in ("coverage","verification")]
+        self.assertEqual(gaps(PIN,PIN,rows),["missing coverage","missing verification"])
+        self.assertEqual(gaps(PIN,PIN,rows[::-1]),["missing coverage","missing verification"])  # in CHECKS order
+        for label,rows in [("duplicate",good_rows()+good_rows()[:1]),
+                           ("unknown",good_rows()+[dict(good_rows()[0],check="style")])]:
+            for live in (PIN,"b"*40):
+                with self.subTest(rows=label,superseded=live!=PIN):
+                    with self.assertRaisesRegex(ValueError,"Duplicate or unknown check"):
+                        gaps(PIN,live,rows)
+
     def test_reuse_is_found_on_any_other_check(self):
         for k in CHECKS[:-1]:
             with self.subTest(check=k):
