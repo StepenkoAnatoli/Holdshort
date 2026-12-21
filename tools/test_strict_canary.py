@@ -48,6 +48,7 @@ which the scripted fake could not reveal because it hands back parsed payloads.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import unittest
@@ -204,6 +205,9 @@ class FakeApi:
 
     # --- helpers -----------------------------------------------------------
 
+    def _history(self) -> list[str]:
+        return getattr(self, "history", [TIP, "f" * 40, BASE])
+
     def _branch_hidden(self) -> bool:
         if self.branch_lag is None:
             return True
@@ -222,7 +226,9 @@ class FakeApi:
             return 200, {"sha": TIP}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/commits?sha=main"):
-            return 200, [{"sha": sha} for sha in getattr(self, "history", [TIP, "f" * 40, BASE])]
+            # GitHub's listing is by date, so a merged branch's own commits sit among main's.
+            listing = getattr(self, "date_listing", None) or self._history()
+            return 200, [{"sha": sha} for sha in listing]
 
         if method == "GET" and path.startswith(f"{repo_prefix}/contents/.github/workflows?ref="):
             ref = path.split("?ref=", 1)[1]
@@ -259,6 +265,12 @@ class FakeApi:
 
         if method == "GET" and path.startswith(f"{repo_prefix}/git/commits/"):
             sha = path.rsplit("/", 1)[1]
+            history = self._history()
+            if sha in history:  # main's first-parent line, newest first; each commit its own tree
+                i = history.index(sha)
+                tree = getattr(self, "commit_trees", {}).get(sha, hashlib.sha1(sha.encode()).hexdigest())
+                return 200, {"sha": sha, "tree": {"sha": tree},
+                             "parents": [{"sha": history[i + 1]}] if i + 1 < len(history) else []}
             parents = {HEAD2: self.refresh_parents, HEAD1: [BASE]}.get(sha, [])
             raw = [{"sha": parent} for parent in parents]
             if sha == HEAD2 and self.refresh_parents_raw is not None:
@@ -2026,7 +2038,7 @@ class ReadRetry(unittest.TestCase):
 
     READS = (
         ("commits/main", "/commits/main"),
-        ("history", "/commits?sha=main"),
+        ("first-parent walk", f"/git/commits/{TIP}"),  # main's first-parent line, read for the stale base
         ("branch ref", "/git/ref/heads/"),
         ("base commit", "/git/commits/"),  # since #202: read before the marker tree
         ("compare", "/compare/"),
@@ -2585,9 +2597,9 @@ class BreakTestDa022c2(unittest.TestCase):
 
         class BaseShaNotText(FakeApi):
             def call(self, method, path, body=None):
-                if method == "GET" and path.startswith(f"/repos/{REPO}/commits?sha=main"):
+                if method == "GET" and path == f"/repos/{REPO}/git/commits/{TIP}":
                     self.calls.append((method, path, body))
-                    return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": ["b"]}]
+                    return 200, {"sha": TIP, "tree": {"sha": "1" * 40}, "parents": [{"sha": ["b"]}]}
                 return super().call(method, path, body)
 
         for api, text in ((TipNotText(), "commits/main returned no commit id"),
@@ -3862,6 +3874,29 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertIn("workflows", canary.failure)
         self.assertEqual(api.calls_matching("POST", "/git/commits"), [], "a marker commit was built anyway")
         self.assertEqual(api.calls_matching("POST", "/git/refs"), [], "a branch was attempted anyway")
+
+    def test_a_base_with_the_tips_own_tree_is_not_stale_and_is_skipped(self):
+        # Run 50849202747 (2026-12-21): main's tip 31e8775 merged #293, whose head c07733d already held the
+        # previous main, so the merge's tree is c07733d's. A head cut from c07733d lacks the merge commit but no
+        # file, and GitHub reported it `unstable` for the whole wait, never `behind`.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, self.X: "1" * 40}
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("workflows", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/refs"), [], "a branch was attempted anyway")
+
+    def test_the_base_is_cut_from_mains_first_parent_line(self):
+        # GitHub's commit listing is by date: a merged branch's commits sit among main's. One of them is not a
+        # state main was ever in; the base comes from following each commit's first parent.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.date_listing = [TIP, self.X, self.B2, BASE, self.B1]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [BASE])
 
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
