@@ -345,7 +345,9 @@ class Codec:
     run. So a test making thousands of calls with fresh lists or dicts (or a few with very large ones) can exhaust
     the executor's time or memory: the run ends with ExecutorGone, an honest candidate graded model-failure (no
     security-failure was seen). The executor's own shared containers, tracked since 6eb89d5's break test, add to
-    that growth.
+    that growth. Bounded since the break test of c32e045: each message the runner sends drops ("d") the tracked
+    containers that only its table references, and the executor forgets them; a container in a reference cycle is
+    never dropped.
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -360,6 +362,7 @@ class Codec:
         # message, and every pass (registration, the block itself, a nested callback's) adds to the same message,
         # so the count is reset only by announced(), never by a pass (Codex on 7a257a5, P2-B)
         self.new_shared = 0
+        self.drops = []        # runner: ids dropped since its last message, sent as "d" (O5/N7)
         self.own = {}
         self.own_id = {}
         self.next_h = 1
@@ -383,6 +386,34 @@ class Codec:
             return self.enc(x)
         finally:
             self.memo = saved
+
+    def prune(self):
+        """Runner: drop every tracked container that only this table references: the test can no longer reach
+        it, so no sync of it can be observed (N7: each one was sent in every message for the rest of the run).
+        Repeated, since dropping one can free the ones it held. A container in a reference cycle is kept."""
+        while True:
+            dead = [tid for tid in list(self.tracked) if _sys.getrefcount(self.tracked[tid]) <= 2]
+            if not dead:
+                return
+            for tid in dead:
+                del self.tid_of[id(self.tracked[tid])]
+                del self.tracked[tid]
+            self.drops.extend(dead)
+
+    def take_drops(self):
+        out, self.drops = self.drops, []
+        return out
+
+    def apply_drops(self, drops):
+        """Executor: forget the containers the runner dropped; the same object handed over again gets a new id."""
+        if drops is None:
+            return
+        if not (type(drops) is list and all(type(t) is int and t in self.tracked for t in drops)
+                and len(set(drops)) == len(drops)):
+            raise ProtocolError("bad drop list")
+        for tid in drops:
+            del self.tid_of[id(self.tracked[tid])]
+            del self.tracked[tid]
 
     def dec_value(self, v):
         saved = self.dmemo, self.dsize, self.dcount
@@ -536,6 +567,8 @@ class Codec:
         # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
         # must not end this one's sharing of new containers (Codex on 7a257a5)
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
+        if self.side == "runner":
+            self.prune()
         try:
             return self._sync_state()
         finally:
@@ -1127,6 +1160,7 @@ class Chan:
             self.buf += chunk
         line, _, self.buf = self.buf.partition(b"\n")
         m = loads(line)
+        CODEC.apply_drops(m.get("d"))   # what the runner dropped (O5/N7); its block below no longer names them
         CODEC.apply_sync(m.get("s"))
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
@@ -1762,6 +1796,9 @@ class Channel:
         candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
         never sent and writes none)."""
         obj["s"] = CODEC.sync_state()
+        drops = CODEC.take_drops()   # pruned while the block was made: the executor forgets them first (O5/N7)
+        if drops:
+            obj["d"] = drops
         cur = dict(os.environ)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},

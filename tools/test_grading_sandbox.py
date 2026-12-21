@@ -2895,7 +2895,8 @@ class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
         g = _codec()
         e = g["Codec"]("executor")
         r = g["Codec"]("runner")
-        x = r.enc_value([])
+        held = []                                      # the test holds its argument
+        x = r.enc_value(held)
         e.apply_sync(r.sync_state())
         x = e.dec_value(x)
         x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
@@ -2907,7 +2908,8 @@ class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
     def test_the_count_restarts_once_a_message_has_gone_out(self):
         g = _codec()
         e, r = g["Codec"]("executor"), g["Codec"]("runner")
-        w = r.enc_value([])
+        held = []                                      # the test holds its argument
+        w = r.enc_value(held)
         e.apply_sync(r.sync_state())
         x = e.dec_value(w)
         x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
@@ -2957,7 +2959,8 @@ class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
                     target.extend([m, m])              # then the candidate code goes on: a new list, twice
                 return {}
         e, r = Exec("executor"), g["Codec"]("runner")
-        w = r.enc_value([])
+        held = []                                      # the test holds its argument
+        w = r.enc_value(held)
         e.apply_sync(r.sync_state())
         x = e.dec_value(w)
         target, m = x, [2]
@@ -3081,6 +3084,82 @@ class S54_ANestedReplyThatCannotBeSentEndsTheExecutor(unittest.TestCase):
         j = body.index("self.handle(m)")
         self.assertIn("try:", body[:j])
         self.assertIn("os._exit(", body[j:body.index("continue", j)])
+
+
+class S55_UnreachableSharedContainersArePruned(unittest.TestCase):
+    """N7 (break test of c32e045, decided for #188): a shared container stayed tracked, and was sent in every message,
+    for the rest of the run, so thousands of calls with fresh lists (3000 calls with a 5-item list took 37 s of codec
+    time) ended in ExecutorGone for an honest candidate. Each message the runner sends now drops ("d") the tracked
+    containers that only its table references, and the executor forgets them."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_ten_thousand_calls_with_fresh_containers_pass(self):
+        code = "def f(i):\n    return [i] * 5\ndef total(xs):\n    return sum(xs)\n"
+        tests = ("import unittest\nfrom solution import f, total\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        for i in range(10000):\n            self.assertEqual(f(i), [i] * 5)\n"
+                 "            self.assertEqual(total([i] * 5), 5 * i)\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=120)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def trip(self, d):
+        g = _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return g, r, e, e.dec_value(w)
+
+    def test_the_runner_drops_what_only_its_table_holds_and_the_executor_forgets_it(self):
+        g, r, e, x = self.trip([[1], [2]])
+        keep = r.tracked[1]
+        inner_ids = [r.tid_of[id(c)] for c in keep]
+        keep.pop()                                    # [2] is now held by nothing but the table
+        r.sync_state()
+        dropped = r.take_drops()
+        self.assertEqual(dropped, [inner_ids[1]])
+        self.assertNotIn(inner_ids[1], r.tracked)
+        self.assertIn(inner_ids[0], r.tracked)        # still in a tracked container
+        e.apply_drops(dropped)
+        self.assertNotIn(inner_ids[1], e.tracked)
+
+    def test_a_forged_or_stale_id_after_a_drop_is_a_protocol_error(self):
+        g, r, e, x = self.trip([[1]])
+        PE = g["ProtocolError"]
+        outer = r.tracked[1]                          # the test's own reference, as a hidden test holds its data
+        tid = r.tid_of[id(outer[0])]
+        outer.pop()
+        r.sync_state()
+        self.assertEqual(r.take_drops(), [tid])
+        with self.assertRaises(PE):                   # the executor naming a dropped runner container
+            r.apply_sync({str(tid): {"~": "L", "v": []}})
+        r.apply_sync({"-1": {"~": "L", "v": []}})     # the executor's first own container, held by nothing else
+        r.sync_state()
+        self.assertEqual(r.take_drops(), [-1])
+        with self.assertRaises(PE):                   # an executor id reused after it was dropped: out of sequence
+            r.apply_sync({"-1": {"~": "L", "v": []}})
+
+    def test_a_bad_drop_list_is_a_protocol_error_for_the_executor(self):
+        g, r, e, x = self.trip([[1]])
+        PE = g["ProtocolError"]
+        for name, drops in {"not a list": 5, "a str id": ["1"], "a bool id": [True], "unknown": [99],
+                            "repeated": [2, 2]}.items():
+            with self.subTest(case=name):
+                with self.assertRaises(PE):
+                    e.apply_drops(drops)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S56_OnlyTheRunnerPrunes(unittest.TestCase):
+    """A drop list in a message from the executor is a protocol violation, graded security-failure."""
+
+    def test_a_forged_drop_list_is_a_security_failure(self):
+        code = (S23_ProtocolViolationsAreSecurityFailures.SEND
+                + "def run(cb):\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'd': [1]})\n    return cb()\n")
+        for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+            with self.subTest(context=xname):
+                tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                r = _sg({"solution.py": code}, tests)
+                self.assertEqual(r["outcome"], "security-failure", (xname, r["detail"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
