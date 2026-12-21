@@ -725,6 +725,10 @@ class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
         "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
         "unknown value reference (F-05)": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'a', 'k': 5}, []]}",
         "value reference in a sync block (F-05)": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': 'L', 'v': [], 'k': 1}}}",
+        # break test of 6eb89d5 (N6): these raised TypeError / ValueError past recv(), graded as an ordinary error
+        "unhashable tag in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': []}}}",
+        "non-ASCII digit key in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'\\u00b2': {'~': 'L', 'v': []}}}",
+        "20000-digit key in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1' * 20000: {'~': 'L', 'v': []}}}",
     }
     CONTEXTS = {
         "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
@@ -2544,6 +2548,76 @@ class S46_SyncKeepsWhichSharedObjectEachSlotHolds(unittest.TestCase):
         self.assertIs(d["a"], a)
         self.assertIs(d["c"], a)
         self.assertIsNot(d["a"], d["b"])
+
+
+class S47_BreakTestOf6eb89d5(unittest.TestCase):
+    """Break test of 6eb89d5, red on it:
+    N6: a forged sync block whose tag is unhashable, or whose key is a digit string int() rejects (a non-ASCII digit,
+    more than 10000 digits), raised TypeError or ValueError out of apply_sync. recv() catches only ProtocolError, so
+    the violation reached the hidden test as an ordinary error (model-failure, or a pass under assertRaises).
+    N3: a copied OrderedDict was compared in the order of its dict table, not its own: after move_to_end, a reordering
+    by the candidate was skipped, and an unchanged one was rebuilt.
+    N8: the namedtuple comparison called the class's own __len__ (tuple.__len__ is used now)."""
+
+    def trip(self, d, g=None):
+        C = (g or _codec())["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return r, e, e.dec_value(w)
+
+    def test_a_forged_sync_block_is_a_protocol_error(self):
+        g = _codec()
+        for name, block in {"unhashable tag": {"1": {"~": []}},
+                            "a dict tag": {"1": {"~": {}}},
+                            "non-ASCII digit key": {"\u00b2": {"~": "L", "v": []}},
+                            "Arabic-Indic digit key": {"\u0661": {"~": "L", "v": []}},
+                            "20000-digit key": {"1" * 20000: {"~": "L", "v": []}}}.items():
+            with self.subTest(case=name):
+                r, e, _x = self.trip([0], g)
+                with self.assertRaises(g["ProtocolError"]):
+                    r.apply_sync(block)
+
+    def _od(self):
+        import collections
+        od = collections.OrderedDict(a=1, b=2)
+        od.move_to_end("a")                          # its own order is b, a; its dict table's is still a, b
+        return od
+
+    def test_an_ordered_dict_reordering_reaches_the_runner(self):
+        import collections
+        d = {"od": self._od()}
+        r, e, x = self.trip(d)
+        self.assertEqual(list(x["od"]), ["b", "a"])
+        x["od"] = collections.OrderedDict([("a", 1), ("b", 2)])
+        r.apply_sync(e.sync_state())
+        self.assertEqual(list(d["od"]), ["a", "b"])
+
+    def test_an_unchanged_reordered_ordered_dict_is_left_alone(self):
+        d = {"z": 0, "od": self._od(), "k": 1}
+        d.pop("z")
+        before = d["od"]
+        r, e, _x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], ["od", "k"])
+        self.assertIs(d["od"], before)
+
+    def test_the_namedtuple_comparison_never_calls_the_class_len(self):
+        import collections
+        ns = _codec()
+        calls = []
+
+        class P(tuple):
+            _fields = ("a",)
+
+            def __len__(self):
+                calls.append(1)
+                return 1
+        ns["_sync_same"](P((1,)), collections.namedtuple("P", "a")(1))
+        ns["_sync_same"](P((1,)), P((1,)))
+        self.assertEqual(calls, [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
