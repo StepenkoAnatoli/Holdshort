@@ -1,6 +1,8 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import atexit
+import io
 import json
+import os
 import re
 import sys
 import time
@@ -153,13 +155,15 @@ def gaps(pin, live, rows):
 def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
-    If the report cannot be written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout
-    is set to None (and closed if it still cannot be flushed; see take_out()), and sys.stderr too if it is the same
-    stream, or another object over its buffer that then cannot be flushed either, so the interpreter's final flush
-    cannot turn the exit into 120: a caller running main() in its own process then finds them None, and its later
-    print() writes nothing. Another stream given as stdout is left as it is, also one over sys.stdout's buffer or
-    descriptor: what could not be written stays in it, for its owner to discard. LOST is then set to why, unless the
-    reader went away (a broken pipe); main() writes nothing about it to stderr, which the command line does."""
+    On a non-blocking descriptor the report is waited for, as stdin is (see write_line()). If the report cannot be
+    written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout is flushed, and if that
+    fails too, it holds what could not be written: it is set to None and closed (see take_out()), and sys.stderr too
+    if it is the same stream, or another object over its buffer that then cannot be flushed either, so the
+    interpreter's final flush cannot turn the exit into 120. A caller running main() in its own process then finds
+    them None, and its later print() writes nothing; one that can still be flushed stays, with nothing left in it.
+    Another stream given as stdout is left as it is, also one over sys.stdout's buffer or descriptor: what could not
+    be written stays in it, for its owner to discard. LOST is then set to why, unless the reader went away (a broken
+    pipe); main() writes nothing about it to stderr, which the command line does."""
     global LOST
     LOST = None
     if len(argv)!=2:
@@ -188,7 +192,7 @@ def main(argv, stdin, stdout):
         LOST = "stdout is closed"
         return 2 if found else 0
     try:
-        print(report,file=stdout,flush=True)
+        write_line(sys.stdout if stdout is None else stdout,report)
     except (OSError, ValueError, TypeError) as error:
         # A reader that went away (a broken pipe, `| head`) chose not to read: that loss is silent. Any other is
         # recorded, and the command line says so on stderr (GPT on 4dbfe5b: a full disk lost the report unsaid).
@@ -198,11 +202,13 @@ def main(argv, stdin, stdout):
         # is closed or detached (ValueError), or it takes only bytes (TypeError: sys.stdout.buffer set as sys.stdout,
         # or io.BytesIO given to main()), which exited 1 as if the rows were refused. The exit status still reports
         # the result. What could not be written
-        # stays in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
-        # exit into 120, so the failed stream is taken out of sys.stdout: that flush skips None.
+        # can stay in the stream, and the interpreter's final flush of sys.stdout would fail on it again and turn the
+        # exit into 120, so a failed stream that still cannot be flushed is taken out of sys.stdout: that flush skips
+        # None. One that can be flushed holds nothing and stays, so nothing keeps or closes it behind its owner's back
+        # (GPT on 8330d35: a list that kept each stream taken out open, descriptor and all, grew in a caller).
         if stdout is None or stdout is sys.stdout:  # print() reads None as sys.stdout
             failed = sys.stdout
-            take_out(failed)
+            flushable("stdout")
             # Another object over the same buffer (sys.stdout.buffer set as sys.stderr, or a text stream or a codecs
             # writer over it) holds what could not be written too, and the final flush of it turned the exit into 120
             # (break tests of 9c3779d and 5ecca54). Flushed, it is taken out only if that fails: one that can still
@@ -234,52 +240,94 @@ def shares_a_layer(one, other):
     return any(a is b for a in layers(one) for b in layers(other))
 
 
-TAKEN = []  # every stream take_out() set to None, kept referenced until the interpreter exits (see take_out())
-
-
 def take_out(stream):
-    """Set each of sys.stdout and sys.stderr that is `stream` to None. The interpreter's final flush skips None, and on
-    a stream that could not be written it would fail again and turn the exit into 120. Both names are checked, so a
-    stream that is both (a launcher's sys.stderr = sys.stdout, or the reverse) does not stay behind under the other.
-    sys.stdout may have been the last reference to a stream a caller made itself (sys.stdout =
-    io.TextIOWrapper(sys.stdout.buffer), or os.fdopen(1, "w")). Finalized when it was set to None, its close() failed
-    again on what could not be written, and Python 3.13 and later (3.10 to 3.12 in development mode) logged that to
-    sys.stderr: on a stderr that cannot take it either (2>&1 into the same dead pipe) the final flush of sys.stderr
-    turned the exit into 120 (break test of 7e5f599). So a stream that still cannot be flushed is closed here, by hand,
-    which raises nothing past this function and logs nothing; one that can still be flushed is kept in TAKEN, open,
-    so that dropping it closes nothing a caller or launcher still uses."""
-    taken = False
+    """Set each of sys.stdout and sys.stderr that is `stream`, a stream that cannot be flushed, to None, and close it.
+    The interpreter's final flush skips None, and on a stream that could not be written it would fail again and turn
+    the exit into 120. Both names are checked, so a stream that is both (a launcher's sys.stderr = sys.stdout, or the
+    reverse) does not stay behind under the other. Closed here, by hand, it stays closed whatever its close() raises
+    (its descriptor with it if the stream owns it, as os.fdopen(1, "w") does), and teardown finds nothing left to
+    fail: left open, sys.stdout may have been the last reference to a stream a caller made itself, and when it was
+    finalized its close() failed again on what could not be written; Python 3.13 and later (3.10 to 3.12 in
+    development mode) logged that to sys.stderr, where the README promises a broken pipe is silent (Codex P3 on
+    8330d35), and on a stderr that could not take it either (2>&1 into the same dead pipe) the final flush turned the
+    exit into 120 (break test of 7e5f599)."""
     for name in ("stdout","stderr"):
         if getattr(sys,name) is stream:
             setattr(sys,name,None)
-            taken = True
-    if taken:
-        TAKEN.append(stream)
-        # A stream that still cannot be flushed holds what could not be written. Closed now, by hand, it stays closed
-        # whatever its close() raises, and teardown finds nothing left to fail: kept open, its close() at teardown
-        # failed again and Python 3.13 and later printed "Exception ignored ... BrokenPipeError" on stderr, where the
-        # README promises a broken pipe is silent (Codex P3 on 8330d35), and the pending bytes could still go to a
-        # descriptor a launcher reused by then (Codex P2 on 9e925e7). A stream that can still be flushed, such as
-        # sys.stderr.buffer set as sys.stdout, stays open, with its descriptor, for whoever still writes to it.
-        try:
-            stream.flush()
-        except Exception:
-            try:
-                stream.close()
-            except Exception:
-                pass
+    try:
+        stream.close()
+    except Exception:
+        pass
 
 
 def flushable(name):
-    """Flush sys.stdout or sys.stderr (`name`), and take it out if that fails: a pipe whose reader is gone, a closed
-    descriptor, or a stream closed or detached. Otherwise the final flush would turn any exit, a refusal's 1 as well
-    as 0 or 2, into 120."""
+    """Flush sys.stdout or sys.stderr (`name`), waiting on a non-blocking descriptor until it takes what is pending
+    (see wait()), and take it out if that fails: a pipe whose reader is gone, a closed descriptor, or a stream closed
+    or detached. Otherwise the final flush would turn any exit, a refusal's 1 as well as 0 or 2, into 120. Taken out
+    on a full non-blocking pipe instead, a refusal's message in a buffered sys.stderr was lost and nothing said so."""
     stream = getattr(sys,name)
     if stream is not None:
         try:
-            stream.flush()
+            wait(stream.flush)
         except (OSError, ValueError):
             take_out(stream)
+
+
+def wait(flush):
+    """Call `flush` until it does not raise BlockingIOError, waiting a moment after each time it does: a buffered
+    stream keeps what a non-blocking descriptor has no room for yet, and flushing it again writes on from there. Not
+    in select(), for the reasons read_all() gives."""
+    while True:
+        try:
+            return flush()
+        except BlockingIOError:
+            time.sleep(0.01)
+
+
+def nonblocking(stream, text):
+    """The binary layer under `stream` that write_line() writes `text` through, or None for print(). It is the layer
+    under a text stream as the interpreter and open() make them, an io.TextIOWrapper over an io.BufferedWriter over an
+    io.FileIO, or over the io.FileIO itself (python -u, PYTHONUNBUFFERED), when the descriptor is non-blocking
+    (O_NONBLOCK, which whoever shares the pipe can set) and the stream's encoding writes `text`, which is ASCII, as
+    ASCII. A write there takes only what the descriptor has room for. The io.FileIO returns how much it took (None for
+    nothing), and the text stream over it never looks, so the rest of the report was lost under python -u with exit 0
+    or 2 and nothing on stderr (GPT and Codex on e300c0f). The io.BufferedWriter raises BlockingIOError, and the report
+    was lost too. Any other stream is written by print(): it may change what it is given (a compressing stream) or keep
+    it (io.StringIO), so nothing is written below it. A layer that cannot be read means print() too."""
+    try:
+        if type(stream) is not io.TextIOWrapper or not text.isascii():
+            return None
+        layer = stream.buffer
+        raw = layer.raw if type(layer) is io.BufferedWriter else layer
+        if type(raw) is not io.FileIO or os.get_blocking(raw.fileno()):
+            return None
+        line = text+os.linesep
+        return layer if line.encode(stream.encoding,stream.errors)==line.encode("ascii") else None
+    except Exception:
+        return None
+
+
+def write_line(stream, text):
+    """Write `text` and a line end to `stream` and flush it. On a non-blocking descriptor (see nonblocking()), what
+    the stream holds is flushed first, and then the line is written through the binary layer to its end, waiting a
+    moment whenever the descriptor has no room, as read_all() waits for stdin; the line ends in os.linesep, as
+    sys.stdout and a text stream made with the default newline end it. A reader that went away, a closed descriptor
+    or a closed stream raises, as from print()."""
+    layer = nonblocking(stream,text)
+    if layer is None:
+        print(text,file=stream,flush=True)
+        return
+    wait(stream.flush)
+    data = (text+os.linesep).encode("ascii")
+    while data:
+        try:
+            taken = layer.write(data)  # io.FileIO: None when there is no room; io.BufferedWriter raises
+        except BlockingIOError as error:
+            taken = getattr(error,"characters_written",0)
+        data = data[taken or 0:]
+        if data:
+            time.sleep(0.01)
+    wait(layer.flush)
 
 
 if __name__=="__main__":
@@ -293,10 +341,10 @@ if __name__=="__main__":
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
         if LOST is not None and sys.stderr is not None:
             try:  # one line, the exit status still the result; a stderr that cannot take it either is taken out
-                print("review_evidence: the report was not written (%s); the exit status is the result" % LOST,
-                      file=sys.stderr)
+                write_line(sys.stderr,"review_evidence: the report was not written (%s); the exit status is the result"
+                           % LOST)
             except (OSError, ValueError, TypeError):
-                take_out(sys.stderr)
+                flushable("stderr")
     finally:  # on every exit, refusals included
         flushable("stdout")
     sys.exit(status)

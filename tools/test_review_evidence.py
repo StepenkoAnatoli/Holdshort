@@ -117,7 +117,13 @@ class Record(unittest.TestCase):
         rows = [r for r in good_rows() if r["check"] not in ("coverage","verification")]
         self.assertEqual(gaps(PIN,PIN,rows),["missing coverage","missing verification"])
         self.assertEqual(gaps(PIN,PIN,rows[::-1]),["missing coverage","missing verification"])  # in CHECKS order
+        # in CHECKS order, not sorted: sorted(CHECKS) passed every test (GPT on 8330d35)
+        rows = [r for r in good_rows() if r["check"] not in ("verification","independent")]
+        self.assertEqual(gaps(PIN,PIN,rows),["missing verification","missing independent"])
+        # a check given twice is refused even when the two rows differ: refusing only a repeated row passed every
+        # test (Codex P3 on e300c0f)
         for label,rows in [("duplicate",good_rows()+good_rows()[:1]),
+                           ("duplicate, other fields",good_rows()+[dict(good_rows()[0],evidence="a different log")]),
                            ("unknown",good_rows()+[dict(good_rows()[0],check="style")])]:
             for live in (PIN,"b"*40):
                 with self.subTest(rows=label,superseded=live!=PIN):
@@ -274,6 +280,49 @@ class ClosedPipe(io.StringIO):
         raise BrokenPipeError(32, "Broken pipe")
 
 
+class DeadPipe(ClosedPipe):
+    """A pipe whose reader is gone, with what could not be written still held: flushing it fails too."""
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+def full_pipe():
+    """A pipe whose write end is non-blocking (O_NONBLOCK) and full: (read end, write end, bytes it holds)."""
+    read, write = os.pipe()
+    os.set_blocking(write,False)
+    held = 0
+    for size in (65536,1):
+        try:
+            while True:
+                held += os.write(write,b"x"*size)
+        except BlockingIOError:
+            pass
+    return read, write, held
+
+
+def drain_after(tool, read, data):
+    """Give the process `tool` `data` on stdin, let it run for up to a second, then read the pipe `read` to its end
+    while it runs on: (what was read, its stderr if piped). A tool that does not wait for room has ended by then."""
+    tool.stdin.write(data)
+    tool.stdin.close()
+    try:
+        tool.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    chunks = []
+    with open(read,"rb",buffering=0) as pipe:
+        while True:
+            chunk = pipe.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    err = b"" if tool.stderr is None else tool.stderr.read()
+    if tool.stderr is not None:
+        tool.stderr.close()
+    tool.wait(timeout=60)
+    return b"".join(chunks), err
+
+
 class Cli(unittest.TestCase):
     def run_main(self, argv, rows, stdout=None):
         stdout = io.StringIO() if stdout is None else stdout
@@ -323,20 +372,23 @@ class Cli(unittest.TestCase):
                 with self.subTest(output=output.__name__,want=want,live=live):
                     self.assertEqual(self.run_main([PIN,live],rows,output())[0],want)
 
-    def test_a_failed_stdout_is_taken_out_of_sys_stdout(self):
+    def test_a_failed_stdout_is_taken_out_of_sys_stdout_if_it_cannot_be_flushed(self):
         # The interpreter's final flush of sys.stdout would fail again on what could not be written and turn the
-        # exit into 120; it skips None. A stream that is not sys.stdout, or one that took the report, is left alone.
-        for output,taken in [(ClosedPipe(),True),(io.StringIO(),False)]:
+        # exit into 120; it skips None. Taken out, the stream is closed. A failed stream that can still be flushed
+        # holds nothing for that flush to fail on and stays, as does a stream that is not sys.stdout, or one that
+        # took the report (GPT on 8330d35: each stream taken out was kept open in a list for as long as the caller ran).
+        for output,taken in [(DeadPipe(),True),(ClosedPipe(),False),(io.StringIO(),False)]:
             with self.subTest(output=type(output).__name__), mock.patch.object(sys,"stdout",output):
                 self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),output),0)
                 self.assertIs(sys.stdout,None if taken else output)
+                self.assertEqual(output.closed,taken)
         with mock.patch.object(sys,"stdout",io.StringIO()) as kept:
-            self.assertEqual(self.run_main([PIN,PIN],good_rows(),ClosedPipe())[0],0)
+            self.assertEqual(self.run_main([PIN,PIN],good_rows(),DeadPipe())[0],0)
             self.assertIs(sys.stdout,kept)
         # sys.stderr goes with it when the two are one stream, which the final flush would also fail on (Codex on
         # 8684351); a sys.stderr of its own is left alone
         for shared in (True,False):
-            output, other = ClosedPipe(), io.StringIO()
+            output, other = DeadPipe(), io.StringIO()
             with self.subTest(shared=shared), mock.patch.object(sys,"stdout",output), \
                     mock.patch.object(sys,"stderr",output if shared else other):
                 self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),output),0)
@@ -412,7 +464,8 @@ class Cli(unittest.TestCase):
                             self.assertEqual(done.returncode,want)
         # In this process: a sys.stderr over the failed buffer goes with sys.stdout, a codecs writer over it too, and
         # a writer two layers over it; one over the same buffer that can still be flushed (stdout took only bytes, so
-        # nothing was written), one over a buffer of its own, and one whose .buffer cannot be read, stay.
+        # nothing was written, and that sys.stdout stays too), one over a buffer of its own, and one whose .buffer
+        # cannot be read, stay.
         class Gone(io.RawIOBase):
             broken = True
             def writable(self):
@@ -451,7 +504,7 @@ class Cli(unittest.TestCase):
             text = io.TextIOWrapper(binary)
             with mock.patch.object(sys,"stdout",binary), mock.patch.object(sys,"stderr",text):
                 self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),binary),0)
-                self.assertEqual((sys.stdout,sys.stderr),(None,text))
+                self.assertEqual((sys.stdout,sys.stderr),(binary,text))
         finally:
             gone.broken = apart.broken = False
             for stream in (out,err,own):
@@ -486,6 +539,41 @@ class Cli(unittest.TestCase):
                                 os.close(write)
                             self.assertEqual(done.returncode,want)
 
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_main_in_another_program_keeps_no_stream_open_behind_it(self):
+        # GPT on 8330d35: main() kept each stream it took out open in a list, its descriptor too, for as long as the
+        # caller ran (os.fstat() still saw the descriptor after main() returned). A failed sys.stdout that cannot be
+        # flushed (buffered, the report still held) is closed with its descriptor, which it owns; one that can be
+        # flushed (unbuffered, nothing held) stays the caller's sys.stdout. main() keeps a reference to neither.
+        import gc
+        import weakref
+        saved = sys.stdout
+        for label,make,taken in [("buffered",lambda fd: os.fdopen(fd,"w"),True),
+                                 ("unbuffered",lambda fd: io.TextIOWrapper(io.FileIO(fd,"w"),write_through=True),
+                                  False)]:
+            with self.subTest(stdout=label):
+                read, write = os.pipe()
+                os.close(read)
+                stream = make(write)
+                ref = weakref.ref(stream)
+                sys.stdout = stream
+                try:
+                    self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows()[1:])),None),2)
+                    self.assertIs(sys.stdout,None if taken else stream)
+                finally:
+                    sys.stdout = saved
+                self.assertEqual(stream.closed,taken)
+                if taken:
+                    with self.assertRaises(OSError):
+                        os.fstat(write)
+                else:
+                    stream.close()  # the caller's own, to close
+                del stream
+                gc.collect()
+                self.assertIsNone(ref())
+                with self.assertRaises(OSError):
+                    os.fstat(write)
+
     def test_a_stdout_that_takes_only_bytes_keeps_the_exit_status(self):
         # print() of the report to a binary stream raised TypeError, which nothing caught: io.BytesIO given to main(),
         # or sys.stdout.buffer set as sys.stdout by a launcher, exited 1 with a traceback and nothing on stdout, which
@@ -493,9 +581,9 @@ class Cli(unittest.TestCase):
         for rows,live,want in [(good_rows(),PIN,0),(good_rows()[1:],PIN,2),(good_rows(),"b"*40,2)]:
             with self.subTest(want=want,live=live):
                 self.assertEqual(self.run_main([PIN,live],rows,io.BytesIO())[0],want)
-        with mock.patch.object(sys,"stdout",io.BytesIO()) as binary:
+        with mock.patch.object(sys,"stdout",io.BytesIO()) as binary:  # nothing was written: it stays
             self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),binary),0)
-            self.assertIs(sys.stdout,None)
+            self.assertIs(sys.stdout,binary)
         call = ("import runpy,sys;sys.stdout=sys.stdout.buffer;sys.argv=sys.argv[1:];"
                 "runpy.run_path(sys.argv[0],run_name='__main__')")
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
@@ -561,7 +649,7 @@ class Cli(unittest.TestCase):
         # broken pipe: at the interpreter's teardown its close() failed again, and Python 3.13 and later printed
         # "Exception ignored ... BrokenPipeError" on stderr, where the README promises a broken pipe is silent (Codex
         # P3 on 8330d35). On /dev/full, the one line that says why stays the only one. Run under -X dev, where 3.10 to
-        # 3.12 print it too; ResourceWarning, about the launcher's own stream, is the launcher's.
+        # 3.12 print it too, and where a stream left open at teardown would print a ResourceWarning (GPT on 8330d35).
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for alias in ("sys.stdout=os.fdopen(1,'w')","sys.stdout=io.TextIOWrapper(sys.stdout.buffer)"):
             call = "import io,os,runpy,sys;"+alias+";sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
@@ -572,7 +660,7 @@ class Cli(unittest.TestCase):
                         read, write = os.pipe()
                         os.close(read)
                         try:
-                            done = subprocess.run([sys.executable,"-X","dev","-W","ignore::ResourceWarning","-c",call,str(TOOL),PIN,PIN],input=data,stdout=write,
+                            done = subprocess.run([sys.executable,"-X","dev","-c",call,str(TOOL),PIN,PIN],input=data,stdout=write,
                                                   stderr=subprocess.PIPE,env=env)
                         finally:
                             os.close(write)
@@ -580,13 +668,13 @@ class Cli(unittest.TestCase):
                     if os.path.exists("/dev/full"):
                         with self.subTest(alias=alias,stdout=buffering,want=want,to="/dev/full"):
                             with open("/dev/full","wb") as full:
-                                done = subprocess.run([sys.executable,"-X","dev","-W","ignore::ResourceWarning","-c",call,str(TOOL),PIN,PIN],input=data,
+                                done = subprocess.run([sys.executable,"-X","dev","-c",call,str(TOOL),PIN,PIN],input=data,
                                                       stdout=full,stderr=subprocess.PIPE,env=env)
                             self.assertEqual(done.returncode,want)
                             self.assertRegex(done.stderr,LOST_LINE % rb"OSError: \[Errno 28\]")
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("The broken pipe stays silent also when a launcher or a caller set its own `sys.stdout`",readme)
-        self.assertIn("a stream taken out that still cannot be flushed is closed then",readme)
+        self.assertIn("a failed stream that still cannot be flushed is taken out and closed",readme)
 
     def test_a_stream_taken_out_that_can_still_write_is_left_open_for_the_launcher(self):
         # sys.stdout = sys.stderr.buffer: the report raised TypeError and the stream was taken out, but descriptor 2
@@ -978,6 +1066,139 @@ class Cli(unittest.TestCase):
         finally:
             writer.join()
             stdin.buffer.close()
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_non_blocking_stdout_takes_the_whole_report(self):
+        # GPT and Codex on e300c0f: on a full stdout pipe with O_NONBLOCK (which whoever shares the pipe can set),
+        # python -u lost the report with exit 0 or 2 and nothing on stderr (the io.FileIO under sys.stdout takes what
+        # fits and returns how much, and the text stream over it never looks), and buffered the report was lost too,
+        # with a line on stderr. The tool waits until the reader makes room, as it waits for a non-blocking stdin.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want):
+                    read, write, held = full_pipe()
+                    try:
+                        tool = subprocess.Popen([sys.executable,str(TOOL),PIN,PIN],stdin=subprocess.PIPE,stdout=write,
+                                                stderr=subprocess.PIPE,env=env)
+                    finally:
+                        os.close(write)
+                    got, err = drain_after(tool,read,json.dumps(rows).encode())
+                    self.assertEqual((tool.returncode,err),(want,b""))
+                    self.assertEqual(got[:held],b"x"*held)
+                    self.assertEqual(got[held:],(json.dumps({"gaps":gaps(PIN,PIN,rows)})+os.linesep).encode())
+
+    @unittest.skipIf(not os.path.exists("/dev/full"),"/dev/full is Linux")
+    def test_a_non_blocking_stderr_takes_the_tools_own_lines(self):
+        # The line that says the report was lost (stdout on /dev/full) went the way of the report on a full
+        # non-blocking stderr under python -u; and a refusal's message, held in a buffered stderr, was taken out at
+        # exit with it and lost. Both are waited for. Under python -u the interpreter writes a refusal's message
+        # itself, and such a stderr can lose it, as the README says; the exit status still says 1.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want,to="/dev/full"):
+                    read, write, held = full_pipe()
+                    with open("/dev/full","wb") as full:
+                        try:
+                            tool = subprocess.Popen([sys.executable,str(TOOL),PIN,PIN],stdin=subprocess.PIPE,
+                                                    stdout=full,stderr=write,env=env)
+                        finally:
+                            os.close(write)
+                    got = drain_after(tool,read,json.dumps(rows).encode())[0]
+                    self.assertEqual(tool.returncode,want)
+                    self.assertRegex(got[held:],LOST_LINE % rb"OSError: \[Errno 28\]")
+            with self.subTest(stdout=buffering,refused="one argument"):
+                read, write, held = full_pipe()
+                try:
+                    tool = subprocess.Popen([sys.executable,str(TOOL),PIN],stdin=subprocess.PIPE,
+                                            stdout=subprocess.DEVNULL,stderr=write,env=env)
+                finally:
+                    os.close(write)
+                got = drain_after(tool,read,b"[]")[0]
+                self.assertEqual(tool.returncode,1)
+                if buffering=="buffered":
+                    self.assertEqual(got[held:].rstrip(b"\r\n"),
+                                     b"usage: python tools/review_evidence.py PIN LIVE < checks.json")
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("under `python -u` the interpreter writes a refusal's message itself",readme)
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_main_in_another_program_waits_on_a_non_blocking_stdout(self):
+        # The same in another program's process: a stream open() makes over the full pipe, buffered or unbuffered
+        # (the io.FileIO right under the text stream, as python -u makes sys.stdout), given to main() or set as
+        # sys.stdout. A reader drains the pipe half a second later; main() returns only when the report is written.
+        import threading
+        rows = good_rows()[1:]
+        for label,make in [("buffered",lambda fd: open(fd,"w",closefd=False)),
+                           ("unbuffered",lambda fd: io.TextIOWrapper(io.FileIO(fd,"w",closefd=False),
+                                                                    write_through=True))]:
+            for given in ("the stream","None"):
+                with self.subTest(stdout=label,given=given):
+                    read, write, held = full_pipe()
+                    stream, got = make(write), []
+                    def drain():
+                        time.sleep(0.5)
+                        with open(read,"rb",buffering=0) as pipe:
+                            while True:
+                                chunk = pipe.read(65536)
+                                if not chunk:
+                                    return
+                                got.append(chunk)
+                    reader = threading.Thread(target=drain)
+                    reader.start()
+                    saved = sys.stdout
+                    try:
+                        if given=="None":
+                            sys.stdout = stream
+                        self.assertEqual(main([PIN,PIN],Stdin(json.dumps(rows)),None if given=="None" else stream),2)
+                        self.assertIsNone(main.__globals__["LOST"])
+                    finally:
+                        sys.stdout = saved
+                        try:
+                            stream.close()
+                        finally:
+                            os.close(write)
+                            reader.join(60)
+                    self.assertEqual(b"".join(got)[held:],(json.dumps({"gaps":gaps(PIN,PIN,rows)})+os.linesep).encode())
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_only_a_text_stream_as_open_makes_it_is_written_below_its_text_layer(self):
+        # On a non-blocking descriptor the report is written through the binary layer of a text stream as the
+        # interpreter and open() make them. Any other stream may change what it is given or keep it, so print()
+        # writes to it; so too for text that is not ASCII, an encoding that does not write ASCII as ASCII, and a
+        # descriptor that blocks.
+        nonblocking = main.__globals__["nonblocking"]
+        class Own(io.TextIOWrapper):
+            pass
+        read, write = os.pipe()
+        os.set_blocking(write,False)
+        opened = []
+        def made(stream):
+            opened.append(stream)
+            return stream
+        try:
+            buffered = made(open(write,"w",closefd=False))
+            raw = io.FileIO(write,"w",closefd=False)
+            unbuffered = made(io.TextIOWrapper(raw,write_through=True))
+            self.assertIs(nonblocking(buffered,"{}"),buffered.buffer)
+            self.assertIs(nonblocking(unbuffered,"{}"),raw)
+            for label,stream in [("utf-16",made(open(write,"w",encoding="utf-16",closefd=False))),
+                                 ("utf-8-sig",made(open(write,"w",encoding="utf-8-sig",closefd=False))),
+                                 ("a subclass",made(Own(io.FileIO(write,"w",closefd=False)))),
+                                 ("over io.BufferedRandom",made(io.TextIOWrapper(io.BufferedRandom(
+                                     io.BytesIO())))),
+                                 ("io.StringIO",io.StringIO())]:
+                with self.subTest(stream=label):
+                    self.assertIsNone(nonblocking(stream,"{}"))
+            self.assertIsNone(nonblocking(buffered,"caf\u00e9"))
+            os.set_blocking(write,True)
+            self.assertIsNone(nonblocking(buffered,"{}"))
+        finally:
+            for stream in opened:
+                stream.close()
+            os.close(read)
+            os.close(write)
 
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
