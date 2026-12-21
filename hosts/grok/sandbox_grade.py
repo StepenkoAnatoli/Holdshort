@@ -356,6 +356,9 @@ class Codec:
         self.next_tid = 1
         self.next_neg = -1     # the executor's shared containers: -1, -2, ... in the order the executor defines them
         self.syncing = False   # executor: encoding a sync block, where a new container becomes shared
+        # executor: negative ids defined since the last message went out. The runner limits the new ids of ONE
+        # message, and every pass (registration, the block itself, a nested callback's) adds to the same message,
+        # so the count is reset only by announced(), never by a pass (Codex on 7a257a5, P2-B)
         self.new_shared = 0
         self.own = {}
         self.own_id = {}
@@ -530,12 +533,18 @@ class Codec:
 
     def sync_state(self):
         saved, self.memo = self.memo, None   # shared-container contents never use value-local references
-        self.syncing, self.new_shared = self.side == "executor", 0
+        # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
+        # must not end this one's sharing of new containers (Codex on 7a257a5)
+        saved_syncing, self.syncing = self.syncing, self.side == "executor"
         try:
             return self._sync_state()
         finally:
             self.memo = saved
-            self.syncing = False
+            self.syncing = saved_syncing
+
+    def announced(self):
+        """A message carrying every tracked container has gone out: its new ids are known to the runner."""
+        self.new_shared = 0
 
     def _sync_state(self):
         # encoding a container can register nested ones (runner side): repeat until every tracked one is in
@@ -1041,19 +1050,34 @@ def _warns(wlist):
 _PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
 
 
+def _register_shared_args(exc):
+    """_register_shared for an exception's args, read as _err reads them: an args that cannot be read is skipped,
+    never raised (Codex on 7a257a5, P2-A: it killed the executor, and the error was never forwarded)."""
+    try:
+        args = exc.args
+    except BaseException:
+        return
+    if type(args) is tuple:
+        _register_shared(*args)
+
+
 def _register_shared(*values):
     """Before a value is encoded: register every container placed in shared data, so a value that also holds one
     names it by its id and the runner gets the same object (break test of 6eb89d5, N4). Only registers: the sync
     block itself is encoded when the message is sent, after the value, so whatever candidate code does while the
     value is encoded (a change to shared data, a warning) belongs to this reply, inside the request (Codex on
     88b2750: encoding the value after the block and after the warning capture lost both). Skipped for plain values,
-    which cannot hold a container."""
-    if all(type(v) in _PLAIN_TYPES for v in values):
+    which cannot hold a container (by identity: `in` would ask a candidate metaclass).
+    Best effort: it never raises. Anything but SharedLimit is left to the block sent with the message, which meets
+    it as 6eb89d5 did (Codex on 7a257a5: the pass must never change how a reply fails)."""
+    if all(_sync_is_one_of(type(v), _PLAIN_TYPES) for v in values):
         return
     try:
         CODEC.sync_state()
     except SharedLimit:
         os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+    except BaseException:
+        pass
 
 
 class Chan:
@@ -1087,6 +1111,7 @@ class Chan:
         while data:
             n = os.write(OUT_FD, data)
             data = data[n:]
+        CODEC.announced()   # its block held every tracked container: the next message's new ids start from here
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -1196,7 +1221,7 @@ class Chan:
             except BaseException as exc:
                 if isinstance(exc, ProtocolError):
                     exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-                _register_shared(*(exc.args if type(exc.args) is tuple else ()))
+                _register_shared_args(exc)
                 reply = {"re": rid, "err": _err(exc)}
         finally:
             if self.depth == 1:

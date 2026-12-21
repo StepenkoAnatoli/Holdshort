@@ -2881,5 +2881,100 @@ class S51_EncodingTheReplyStaysInsideTheRequest(unittest.TestCase):
                              "                boom()\n", "boom")
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
+
+class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
+    """Codex on 7a257a5 (two P2s): the registration pass before a reply's value (_register_shared) must fail the way
+    6eb89d5 failed, never kill the executor or misgrade. P2-A: it read exc.args unguarded, so an exception whose args
+    property raises killed the executor and its error was never forwarded (_err guards the same read). P2-B: every
+    sync_state() reset the count of new shared ids, so registration and send together could put more than
+    MAX_NEW_SHARED new ids into one message: the runner refused it as a violation, an honest program graded
+    security-failure. The count is now of ids not yet announced, reset only when a message has gone out. And a
+    callback sent from candidate code during a sync ended the outer sync's registration (syncing was reset)."""
+
+    def test_the_cap_counts_every_id_not_yet_announced(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        r = g["Codec"]("runner")
+        x = r.enc_value([])
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(x)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
+        e.sync_state()                                 # a registration pass: exactly the cap, not yet announced
+        x.append([])
+        with self.assertRaises(g["SharedLimit"]):      # one more before any message went out: over the cap
+            e.sync_state()
+
+    def test_the_count_restarts_once_a_message_has_gone_out(self):
+        g = _codec()
+        e, r = g["Codec"]("executor"), g["Codec"]("runner")
+        w = r.enc_value([])
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
+        s = e.sync_state()
+        e.announced()                                  # what Chan.send does once the message is written
+        r.apply_sync(s)                                # the runner accepts exactly the cap
+        x.append([])
+        s2 = e.sync_state()
+        r.apply_sync(s2)
+        self.assertEqual(len(r.tracked[1]), g["MAX_NEW_SHARED"] + 1)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_exception_whose_args_cannot_be_read_is_forwarded(self):
+        code = ("class E(Exception):\n    @property\n    def args(self):\n        raise RuntimeError('args are unavailable')\n"
+                "def boom():\n    raise E('original')\ndef ok():\n    return 1\n")
+        tests = ("import unittest\nfrom solution import boom, ok\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        with self.assertRaises(Exception):\n            boom()\n        self.assertEqual(ok(), 1)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_honest_program_never_reaches_the_runners_limit(self):
+        n = _codec()["MAX_NEW_SHARED"]
+        code = ("class O:\n    def __init__(self, d):\n        self.d = d\n"
+                "    def __hash__(self):\n        self.d.append([])\n        return 0\n"
+                f"def fill(d):\n    d.extend([] for _ in range({n}))\n    return O(d)\n")
+        tests = ("import unittest\nfrom solution import fill\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        d = []\n        fill(d)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["violations"], [], r["detail"])
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])   # ExecutorGone, as SharedLimit promises
+
+    def test_a_nested_sync_during_a_sync_keeps_the_outer_one_registering(self):
+        # candidate code run while a sync block is encoded (a __hash__ asked for an object in shared data) can send
+        # a callback, whose message encodes a sync block of its own; the outer block must go on sharing new
+        # containers after it, not send them inline (which loses their aliases)
+        g = _codec()
+        marker = object()
+
+        class Exec(g["Codec"]):
+            nested = False
+
+            def ref_meta(self, x, d=0):
+                if x is marker and not self.nested:
+                    self.nested = True
+                    self.sync_state()                  # the callback's own message
+                    target.extend([m, m])              # then the candidate code goes on: a new list, twice
+                return {}
+        e, r = Exec("executor"), g["Codec"]("runner")
+        w = r.enc_value([])
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        target, m = x, [2]
+        x.append(marker)
+        s = e.sync_state()
+        self.assertTrue(e.nested)
+        entry = s["1"]["v"]
+        self.assertEqual(len(entry), 3)
+        self.assertEqual(entry[1], {"~": "t", "id": e.tid_of.get(id(m))})
+        self.assertEqual(entry[1], entry[2])
+
+    def test_the_plain_check_never_asks_a_candidate_metaclass(self):
+        # _register_shared runs in the executor: a metaclass __eq__ there must not make it raise or misjudge
+        src = SG.STUB if SG else ""
+        i = src.index("def _register_shared")
+        body = src[i:src.index("\nclass Chan", i)]
+        self.assertNotIn(" in _PLAIN_TYPES", body)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
