@@ -578,15 +578,15 @@ TMPWHERE='the directory $TMPDIR named as the hook started'
 # working tree's root, where the hook runs; `./` keeps it from CDPATH and from
 # being read as an option, and the dot keeps a newline that ends the path.
 #
-# A stated limit: where the gate moves the directory TMPDIR led to (renames it,
-# and makes another in its place), the hook's directory moves with it. The
-# removal by that path then finds nothing there, git drops the worktree's entry,
-# and gone() takes the directory for gone: the commit is made, and the moved
-# directory, the gate's checkout in it, is left with nothing naming it (break
-# test of 060ba3e, H4). It is not closed here: it takes the gate itself moving
-# that directory while it runs, and the commit it lets through is one whose gate
-# passed. Telling the moved directory from one removed would take a handle on it
-# held through the gate, which bash cannot hold and remove by.
+# Where the gate moves the directory TMPDIR led to, the hook's directory or the
+# worktree, the worktree is gone from its path once the gate has run, and the
+# commit is refused (see the gate's run below; break test of 060ba3e, H4, and of
+# 403d915, H2). A stated limit: a gate that moves it and makes a directory again
+# at the worktree's path is not told from one that did not move it. The removal
+# by that path removes the new directory, git drops the worktree's entry, and the
+# commit is made with the moved checkout left and nothing naming it. Telling the
+# two apart would take a handle on the worktree held through the gate, which bash
+# cannot hold and remove by.
 case "$TMPBASE" in
   /*) ;;
   *) TMPBASE="./$TMPBASE" ;;
@@ -672,6 +672,15 @@ echo "pre-commit: running the regression gate on the content being committed" \
      "(tree ${TREE:0:12} $ON) in a temporary worktree"
 GATE_EXIT=0
 (cd "$WT" && HOME="$WT" "$PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
+# The gate ran in the worktree the hook made. Shown gone from that path now, it
+# was moved or removed while the gate ran: the gate moved it, or the hook's
+# directory, or a directory on TMPDIR's way. The removal by that path would then
+# find nothing there, git would drop the worktree's entry, and gone() would take
+# the directory for gone, so the commit was made with the moved checkout left and
+# nothing naming it (break test of 403d915, H2). It is refused now, after the
+# removal, and the refusal says that what was moved is left where it was moved.
+WT_MOVED=""
+! gone "$WT" || WT_MOVED=1
 
 if ! cleanup; then
   echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
@@ -681,6 +690,12 @@ fi
 if [ -n "$SIGNALLED" ]; then
   echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
   leave "$SIGNALLED"
+fi
+if [ -n "$WT_MOVED" ]; then
+  echo "pre-commit: the gate's temporary worktree was moved or removed while the gate ran" \
+       "(gate exit $GATE_EXIT): what was moved is left where it was moved, the gate's checkout" \
+       "in it — commit refused" >&2
+  leave 1
 fi
 if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2

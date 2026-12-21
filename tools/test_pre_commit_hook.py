@@ -237,6 +237,21 @@ if mode == "lock-tmpdir":
 if mode in ("unlink-tmpdir", "unlink-tmpdir lock-parent"):
     # The TMPDIR the hook was given is a link: it goes while the gate runs.
     os.unlink(os.environ["TMPDIR"])
+if mode in ("move-parent", "move-worktree", "move-worktree remake"):
+    # The hook's directory, or the worktree, moved within TMPDIR's directory while the gate runs in it.
+    here = os.getcwd()
+    parent = os.path.dirname(here)
+    if mode == "move-parent":
+        os.rename(parent, os.path.join(os.path.dirname(parent), "moved-" + os.path.basename(parent)))
+    else:
+        os.rename(here, os.path.join(os.path.dirname(parent), "moved-worktree"))
+    if mode == "move-worktree remake":
+        os.mkdir(here)
+if mode in ("move-tmpdir", "move-tmpdir remake"):
+    # The directory TMPDIR names, moved while the gate runs in it, another made in its place or not.
+    os.rename(os.environ["TMPDIR"], os.environ["TMPDIR"] + "-moved")
+    if mode == "move-tmpdir remake":
+        os.mkdir(os.environ["TMPDIR"])
 if mode == "deep-worktree":
     # A tree deeper than the system's path limit in the gate's checkout, made by relative names:
     # git cannot delete it (it builds each path whole), rm can.
@@ -2068,6 +2083,61 @@ class FailClosed(HookCase):
         self.assert_no_leftovers(s)
         self.assertEqual(done.returncode, 0, output)
         self.assertNotEqual(s.out("rev-parse", "HEAD"), head, "the passing commit is made")
+
+    def moved_by_the_gate(self, mode: str):
+        """A commit through the hook whose passing gate moves something on the worktree's way
+        (`mode`, the stub gate's). Returns the result, the HEAD before it, and the directory what
+        was moved is left in; the scratch's TMPDIR is there again, empty, once the test ends."""
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        s.set_gate(mode)
+        moved = Path(str(s.tmpdir) + "-moved")
+        self.addCleanup(self.tidy_moved, s, moved)
+        done = s.through_hook("commit", "-m", "x")
+        self.assertTrue(s.record.exists(), "precondition: the gate ran")
+        return s, done, head, moved if mode.startswith("move-tmpdir") else s.tmpdir
+
+    @staticmethod
+    def tidy_moved(s: Scratch, moved: Path) -> None:
+        shutil.rmtree(moved, ignore_errors=True)
+        s.tmpdir.mkdir(exist_ok=True)
+        for p in s.tmpdir.iterdir():
+            shutil.rmtree(p, ignore_errors=True)
+        s.git("worktree", "prune", check=False)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
+    def test_a_gate_that_moves_its_worktree_refuses_the_commit(self):
+        """Break test of 403d915, H2: a passing gate that moved the hook's directory, the
+        worktree, or the directory TMPDIR names (another made in its place or not) left the
+        commit made, with the moved checkout left and nothing naming it: the removal by the
+        worktree's path found nothing there, git dropped the worktree's entry, and gone() took the
+        directory for gone. The stated limit named only TMPDIR's directory moved and remade. The
+        worktree is gone from its path once the gate has run, and the commit is refused now."""
+        for mode in ("move-parent", "move-worktree", "move-tmpdir", "move-tmpdir remake"):
+            with self.subTest(mode=mode):
+                s, done, head, where = self.moved_by_the_gate(mode)
+                output = done.stdout + done.stderr
+                self.assertEqual(done.returncode, 1, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
+                self.assertIn("pre-commit: the gate's temporary worktree was moved or removed while the gate "
+                              "ran (gate exit 0): what was moved is left where it was moved", output)
+                self.assertEqual(len(s.worktrees()), 1, "the worktree's entry is dropped")
+                self.assertTrue(where.is_dir() and any(where.iterdir()),
+                                "precondition: what the gate moved is left where it moved it")
+
+    @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
+    def test_a_gate_that_moves_its_worktree_and_remakes_its_path_is_a_stated_limit(self):
+        """Break test of 403d915, H2, the limit the hook states: a gate that moves the worktree and
+        makes a directory again at its path is not told from one that did not move it. The
+        removal by that path removes the new directory, and the commit, its gate passed, is made
+        with the moved checkout left. This pins the limit as the hook's header states it."""
+        s, done, head, where = self.moved_by_the_gate("move-worktree remake")
+        output = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, output)
+        self.assertNotEqual(s.out("rev-parse", "HEAD"), head, output)
+        self.assertEqual(sorted(os.listdir(where)), ["moved-worktree"], output)
 
     def test_a_directory_left_after_tmpdirs_link_is_removed_is_named_where_it_is(self):
         """Break test of 060ba3e, H7 (GPT's review of 060ba3e, R56-F2): with TMPDIR a link the
