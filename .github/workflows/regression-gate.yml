@@ -144,7 +144,11 @@ jobs:
   # a carriage return that ends core.worktree).
   # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
   # (pr_overlap's merge-tree UNKNOWN fallback, grade.sh's refusal with exit 2)
-  # fail instead of skip if a newer Git is found.
+  # fail instead of skip if a newer Git is found. A last step runs
+  # tools/test_pr_overlap.py and tools/test_calibration_kit.py again on the
+  # image's Git (asserted not to be the 2.34.1 build), with
+  # HOLDSHORT_REQUIRE_MERGE_TREE, _ATTR_SOURCE and _LATIN1, so the tests that
+  # skip on 2.34.1 still run on Python 3.10.
   # Not a required context: it exists so a newer-Git-only option fails on the
   # PR instead of in a contributor's clone.
   gate-older-toolchain:
@@ -187,6 +191,27 @@ jobs:
           HOLDSHORT_REQUIRE_OLD_GIT: "1"
           HOLDSHORT_REQUIRE_LATIN1: "1"  # as in the gate job above
         run: python tools/run_regression.py
+      # The tests that need a newer Git skip in the step above, and the gate job runs them on Python 3.12 only, so
+      # they run here once more on Python 3.10 with the image's Git, required not to skip for want of it.
+      - name: Newer-Git tests on the image's Git / Python 3.10
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"
+          HOLDSHORT_REQUIRE_ATTR_SOURCE: "1"
+          HOLDSHORT_REQUIRE_LATIN1: "1"
+        run: |
+          set -euo pipefail
+          image_git="${RUNNER_TEMP}/image-git"
+          mkdir -p "$image_git"
+          ln -sf /usr/bin/git "$image_git/git"
+          export PATH="$image_git:$PATH"
+          command -v git
+          git --version
+          test "$(command -v git)" = "$image_git/git"
+          test "$(git --version)" != "git version ${OLD_GIT_VERSION}"
+          python --version
+          python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 10))'
+          python tools/test_pr_overlap.py
+          python tools/test_calibration_kit.py
 
   watcher-once:
     name: watcher-once-proof
