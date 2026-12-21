@@ -442,9 +442,21 @@ class Cli(unittest.TestCase):
         plain = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True)
         decoded = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=data,capture_output=True)
         self.assertEqual((plain.returncode,decoded.returncode),(2,0))
+        # The same reader makes a reviewer or evidence with nothing that shows read as present: the UTF-8 bytes of a
+        # zero-width space are "\u00e2\x80\x8b" in Latin-1, and "\u00e2" shows, so a record with no independent
+        # reviewer, or no evidence, exited 0. The README named only the reviewer read as two (break test of b4806a8).
+        for key in ("reviewer","evidence"):
+            with self.subTest(key=key):
+                data = json.dumps(with_row(good_rows(),"independent",**{key:"\u200b"}),ensure_ascii=False).encode()
+                plain = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True)
+                decoded = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=data,capture_output=True)
+                want = ('{"gaps": ["independent missing %s"]}\n' % key).encode()
+                self.assertEqual((plain.returncode,plain.stdout),(2,want))
+                self.assertEqual((decoded.returncode,decoded.stdout),(0,b'{"gaps": []}\n'))
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("is read as already decoded",readme)
-        self.assertIn("can make one reviewer read as two",readme)
+        self.assertIn("can make one reviewer read as two, and a reviewer or evidence with nothing that shows",readme)
+        self.assertIn("read as present",readme)
 
     def test_the_rows_are_read_as_utf8_whatever_the_locale(self):
         # Decoded in the locale's encoding (C with coercion and UTF-8 mode off, or PYTHONIOENCODING), "Zoë" and "ZOË"
