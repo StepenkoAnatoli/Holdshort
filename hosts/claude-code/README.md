@@ -1472,25 +1472,31 @@ lead-direct `@T3` lines, reworded on 5-2. Every profile gained the entries of ea
    > (R01-R03) is unaffected: it runs under the original allowance before any outcome is recorded and is not a fresh
    > decision.
 
-   In the learning loop rule 4 holds for the decision files' entry: an outcome counts at the tier of the decision its
-   dispatch was made under, read from that decision's file (section 'Difficulty tiers'). A map entry that is a bare
-   category (a caller's own map) is that category at T1: given to `computeDecision` (`categoryMap()` never makes one, so
-   no command reads one), it counts every outcome of a dispatch made under a decision in the records at T1, whatever
-   tier that decision records. It reads no decision file, so its provenance is weaker than the file entry's: it counts
-   such an outcome where the decision has no file at its ledger seq (and no hand-walked file stands for it), or where
-   the decision's file names another Brief than the decision records, and the decision files' entry counts both as
-   `unknown`. A bare category stays a supported input; it is not refused. A demotion at tier k is proposed only for a
-   profile that holds the category at k or above. So, under an enforced policy, take two consecutive
-   `verification-failed` outcomes of a profile, for dispatches made under a `T3` decision in a category the profile
-   holds. With a bare category they propose `demote <profile> from <category>@T1`, at whatever tier the profile holds
-   the category. With the decision files' entry they count at `T3`, and the lower tiers keep their standing: a profile
-   that holds the category below `T3` is proposed nothing, and one that holds it at `T3` is proposed `demote <profile>
-   from <category>@T3`. In the tests' enforced fixture, where `cc-opus-high` holds `fix@T2` and `build-core@T3`, the
-   `fix` failures propose `fix@T1` with a bare category and nothing with the decision files' entry, and the `build-core`
-   failures propose `build-core@T1` with a bare category and `build-core@T3` with the decision files' entry. Reading the
-   found decision's tier for a bare category is a follow-up, not this revision (eighteenth break test of #193: H1, kept
-   as it is by the ruling of 2026-12-21; GPT review of #193, round 63: R63-F1; the bare category's provenance, GPT's
-   answer of 2026-12-21).
+   Rule 4's block (a fail at tier k is a fail for every higher tier, until two later passes at that tier) is for the
+   qualification table, which the lead edits; the learning loop does not apply it. Under an enforced policy `rate`'s
+   demotion proposal is per (profile, category, tier), and an outcome counts at the tier of the decision its dispatch
+   was made under and at no other tier: with the decision files' entry, the tier read from that decision's file (section
+   'Difficulty tiers'). So an outcome at another tier neither adds to a tier's run of `verification-failed` outcomes nor
+   breaks it: a profile's `verification-failed` outcomes at `T1` and then at `T2` propose nothing, and at `T1`, `T2` and
+   `T1`, or at `T1` and `T1` with an `accepted` one at `T2` between them, they propose `demote <profile> from
+   <category>@T1`. A map entry that is a bare category (a caller's own map) is that category at T1: given to
+   `computeDecision` (`categoryMap()` never makes one, so no command reads one), it counts every outcome of a dispatch
+   made under a decision in the records at T1, whatever tier that decision records. It reads no decision file, so its
+   provenance is weaker than the file entry's: it counts such an outcome where the decision has no file at its ledger
+   seq (and no hand-walked file stands for it), or where the decision's file names another Brief than the decision
+   records, and the decision files' entry counts both as `unknown`. A bare category stays a supported input; it is not
+   refused. A demotion at tier k is proposed only for a profile that holds the category at k or above. So, under an
+   enforced policy, take two consecutive `verification-failed` outcomes of a profile, for dispatches made under a `T3`
+   decision in a category the profile holds. With a bare category they propose `demote <profile> from <category>@T1`, at
+   whatever tier the profile holds the category. With the decision files' entry they count at `T3`, and the lower tiers
+   keep their standing: a profile that holds the category below `T3` is proposed nothing, and one that holds it at `T3`
+   is proposed `demote <profile> from <category>@T3`. In the tests' enforced fixture, where `cc-opus-high` holds
+   `fix@T2` and `build-core@T3`, the `fix` failures propose `fix@T1` with a bare category and nothing with the decision
+   files' entry, and the `build-core` failures propose `build-core@T1` with a bare category and `build-core@T3` with the
+   decision files' entry. Reading the found decision's tier for a bare category is a follow-up, not this revision
+   (eighteenth break test of #193: H1, kept as it is by the ruling of 2026-12-21; GPT review of #193, round 63: R63-F1;
+   the bare category's provenance, GPT's answer of 2026-12-21; rule 4 in the learning loop, GPT review of #193, round
+   67: R67-F1).
 
 So calibration run 1 (`trace/calibration-1/`, workflow run `wf_052c5f34-973`: twelve profiles, three graded tasks)
 qualifies every pin PASS for `pin-tests`, and nothing else: one `fix` or `review` PASS is one pass of a high-risk

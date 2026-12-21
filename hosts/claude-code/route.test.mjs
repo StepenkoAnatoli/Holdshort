@@ -14126,7 +14126,12 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
 // The README's check read five of the paragraph's sentences, and not the one that sets the example (a T3 decision) or
 // the one that says a bare category counts at T1, whatever the decision records: either could change (a T2 decision; at
 // the tier that decision records) and the test still passed. It now reads every sentence of the paragraph from the bare
-// category's to the fixture's (nineteenth break test of #193: F2)
+// category's to the fixture's (nineteenth break test of #193: F2).
+// The paragraph opened "In the learning loop rule 4 holds for the decision files' entry", and rule 4 makes a fail at
+// tier k a fail for every higher tier, while learn counts an outcome at its decision's tier only: a profile's failures
+// at T1 and then at T2 proposed nothing at T2. The README now says that rule 4's block is the qualification table's and
+// the learning loop does not apply it, with the cases, which the test computes and reads (GPT review of #193, round 67:
+// R67-F1, GPT's ruling B on the nineteenth break test's H6)
 test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
   const pol = loadPolicy(TIERED_PATH);
   const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
@@ -14170,8 +14175,49 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     [],
     []
   ]);
+  // R67-F1: an outcome counts at its decision's tier and at no other, so one at another tier neither adds to a tier's run
+  // of failures nor breaks it; an accepted outcome at the same tier breaks it (the control). Tasks t0, t1, ... in order,
+  // each a decision at the tier given, a dispatch under it and an outcome answering it, with the decision files' entry
+  const F = 'verification-failed';
+  const A = 'accepted';
+  const runs = (seqs) => {
+    const recs = [];
+    const map = {};
+    seqs.forEach(([tier, value], i) => {
+      const id = `t${i}`;
+      const b = 1 + 3 * i;
+      const ts = (n) => `2026-12-01T00:${String(n).padStart(2, '0')}:00Z`;
+      recs.push(
+        { 'task-id': id, seq: b, kind: 'decision', ts: ts(b), profile: OPUS_T, detail: 'route delegate', 'brief-fingerprint': null, 'difficulty-tier': tier },
+        { 'task-id': id, seq: b + 1, kind: 'dispatch', ts: ts(b + 1), profile: OPUS_T, detail: 'dispatch', 'decision-seq': b },
+        { 'task-id': id, seq: b + 2, kind: 'outcome', ts: ts(b + 2), profile: OPUS_T, detail: `outcome ${value} (dispatch seq ${b + 1})`, 'dispatch-seq': b + 1 }
+      );
+      map[id] = { categories: { [b]: 'fix' }, tiers: { [b]: tier }, declared: { [b]: tier }, briefs: { [b]: null }, hand: null };
+    });
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'tz-new', difficultyTier: 'T2' }), pol, recs, map);
+    assert.equal(d.profile, 'cc-opus-high');
+    return d['pending-proposals'].map(proposalLine);
+  };
+  assert.deepEqual([
+    runs([['T1', F], ['T2', F]]),
+    runs([['T2', F], ['T1', F]]),
+    runs([['T1', F], ['T2', F], ['T1', F]]),
+    runs([['T1', F], ['T2', A], ['T1', F]]),
+    runs([['T2', F], ['T1', F], ['T2', F]]),
+    runs([['T1', F], ['T1', A], ['T1', F]])
+  ], [
+    [],
+    [],
+    ['demote cc-opus-high from fix@T1: 2 consecutive verification-failed (t0, t2)'],
+    ['demote cc-opus-high from fix@T1: 2 consecutive verification-failed (t0, t2)'],
+    ['demote cc-opus-high from fix@T2: 2 consecutive verification-failed (t0, t2)'],
+    []
+  ]);
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
   for (const sentence of [
+    'Rule 4\'s block (a fail at tier k is a fail for every higher tier, until two later passes at that tier) is for the qualification table, which the lead edits; the learning loop does not apply it.',
+    'Under an enforced policy `rate`\'s demotion proposal is per (profile, category, tier), and an outcome counts at the tier of the decision its dispatch was made under and at no other tier: with the decision files\' entry, the tier read from that decision\'s file (section \'Difficulty tiers\').',
+    'So an outcome at another tier neither adds to a tier\'s run of `verification-failed` outcomes nor breaks it: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose nothing, and at `T1`, `T2` and `T1`, or at `T1` and `T1` with an `accepted` one at `T2` between them, they propose `demote <profile> from <category>@T1`.',
     'A map entry that is a bare category (a caller\'s own map) is that category at T1: given to `computeDecision` (`categoryMap()` never makes one, so no command reads one), it counts every outcome of a dispatch made under a decision in the records at T1, whatever tier that decision records.',
     'It reads no decision file, so its provenance is weaker than the file entry\'s: it counts such an outcome where the decision has no file at its ledger seq (and no hand-walked file stands for it), or where the decision\'s file names another Brief than the decision records, and the decision files\' entry counts both as `unknown`. A bare category stays a supported input; it is not refused.',
     'A demotion at tier k is proposed only for a profile that holds the category at k or above.',
