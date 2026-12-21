@@ -145,20 +145,20 @@ class Record(unittest.TestCase):
                            ("\U0001f468\u200d\U0001f469\u200d\U0001f467","\U0001f468\U0001f469\U0001f467"),
                            ("\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
                             "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"),
-                           # dropped before normalizing, so a combining mark after one still composes (break test of
-                           # 13a1c36)
+                           # dropped, so a combining mark after one is on the letter before it (break test of 13a1c36)
                            ("Zo\u00eb","Zoe\u200b\u0308"),
                            # a combining grapheme joiner blocks canonical reordering: two orders of the same marks
                            ("a\u0323\u0301","a\u0301\u034f\u0323"),
-                           # and only dropping it before NFD reorders U+0345 behind one before casefold makes it a starter,
-                           # which the final drop and NFKD cannot move back (mutant of ca59bef: no first drop)
+                           # and with U+0345 behind one, which casefold makes a starter: only ordering U+03B9 as U+0345
+                           # after the drop puts it back behind the other marks (break test of ca59bef)
                            ("\u1fb7","\u03b1\u0345\u034f\u0342"),("\u1fb7","\u03b1\u0345\u200b\u0342"),
                            # D145's reason for NFD before the first casefold: U+0345 out of canonical order casefolds to
                            # a starter that no later normalization moves back
                            ("\u1fb7","\u03b1\u0345\u0342"),
-                           # a compatibility form's space is dropped before NFD, as a written one is: U+00A8 is a space
-                           # and a diaeresis (Codex on 8684351)
-                           ("\u03b1\u0345\u00a8","\u03b1\u0345 \u0308"),("\u03b1\u0345\u00a8","\u03b1\u0345\u0308")]:
+                           # a compatibility form's space is dropped as a written one is: U+00A8 is a space and a
+                           # diaeresis (Codex on 8684351); and a capital iota is one too (Codex on 01eb47c)
+                           ("\u03b1\u0345\u00a8","\u03b1\u0345 \u0308"),("\u03b1\u0345\u00a8","\u03b1\u0345\u0308"),
+                           ("\u03b1\u0345\u00a8","\u0391\u0399\u00a8"),("\u03b1\u0308\u03b9","\u03b1\u03b9\u0308")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
         # punctuation shows, so it makes another name (mutant of ca59bef: punctuation dropped)
@@ -168,15 +168,18 @@ class Record(unittest.TestCase):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
 
     def test_a_spelling_and_its_normal_forms_are_one_reviewer(self):
-        # Every string of up to three of these characters against its NFC, NFD, NFKC and NFKD, and with a space, a
-        # zero-width space or a combining grapheme joiner put in at each position. U+00A8 brought its space only after
-        # the first casefold, so "\u03b1\u0345\u00a8" and its NFKD were two reviewers (Codex on 8684351).
+        # Every string of up to three of these characters against its NFC, NFD, NFKC and NFKD, its casefold, upper and
+        # lower case and its D146 form, and with a space, a zero-width space or a combining grapheme joiner put in at
+        # each position. "\u03b1\u0345\u00a8" and its NFKD were two reviewers (Codex on 8684351), and so were it and
+        # its upper case (Codex on 01eb47c).
         import itertools
         import unicodedata
-        chars = ["a","\u03b1","\u0391","\u03b9","\u0345","\u0308","\u0342","\u0301","\u0323","\u00a8","\u1fb7",
-                 "\u1fbe","\u0390"," ","\u200b","\u034f","\u00b4","\u1fc1","\u037a","\u1fbd"]
+        chars = ["a","\u03b1","\u0391","\u03b9","\u0399","\u0345","\u0308","\u0342","\u0301","\u0323","\u00a8",
+                 "\u1fb7","\u1fbe","\u0390"," ","\u200b","\u034f","\u00b4","\u1fc1","\u037a","\u1fbd","\u1fb3"]
+        n = unicodedata.normalize
         def spellings(x):
-            yield from (unicodedata.normalize(form,x) for form in ("NFC","NFD","NFKC","NFKD"))
+            yield from (n(form,x) for form in ("NFC","NFD","NFKC","NFKD"))
+            yield from (x.casefold(),x.upper(),x.lower(),n("NFKD",n("NFKD",n("NFD",x).casefold()).casefold()))
             for i in range(len(x)+1):
                 for c in (" ","\u200b","\u034f"):
                     yield x[:i]+c+x[i:]

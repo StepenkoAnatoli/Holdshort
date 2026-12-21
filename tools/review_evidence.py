@@ -34,20 +34,21 @@ def visible(c):
 
 def who(row):
     """The row's reviewer as one identity for the reuse rule: only what shows in the name, compared by Unicode's
-    compatibility caseless match (D146 in chapter 3 of the Unicode Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))).
-    Compatibility forms are decomposed first (NFKD), so a space or another character that does not show which one
-    brings (U+00A8 is a space and U+0308) is dropped with the rest. What does not show is dropped before NFD (a space or
-    a combining grapheme joiner blocks the canonical reordering that must put U+0345 last before casefold makes it a
-    starter) and again after D146, and NFKD then puts back in canonical order the marks it kept apart. So a spelling and
-    its NFKD are one identity. Matching two spellings only adds a gap; failing to match them would let a reused reviewer
-    read clean."""
+    compatibility caseless match (D146 in chapter 3 of the Unicode Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))),
+    taken on the name as written. What does not show is dropped after D146, where compatibility forms have decomposed
+    (U+00A8 is a space and U+0308), and NFKD then puts in canonical order the marks a dropped character kept apart.
+    U+0345 is the one combining mark whose case folding is a starter (U+03B9); D146's NFD puts it after the other marks
+    on its base before it folds. So that a dropped character, a compatibility form or a capital (U+0399) cannot leave a
+    folded iota on either side of those marks, every U+03B9 is ordered as U+0345 there. A name, its NFC, NFD, NFKC and
+    NFKD, any spelling D146 matches with it, and the name with a space or a joiner added are then one identity (D146
+    keeps U+0131 dotless i apart from I, as Unicode's default case folding does). Matching two spellings only adds a
+    gap; failing to match them would let a reused reviewer read clean."""
     v = row.get("reviewer")
     if not isinstance(v,str):
         return v
     n = unicodedata.normalize
-    v = "".join(filter(visible,n("NFKD",v)))
     v = n("NFKD",n("NFKD",n("NFD",v).casefold()).casefold())
-    return n("NFKD","".join(filter(visible,v)))
+    return n("NFKD","".join(filter(visible,v)).replace("\u03b9","\u0345"))
 
 
 def unique(pairs):
@@ -105,8 +106,9 @@ def main(argv, stdin, stdout):
 
     If the report cannot be written and stdout is sys.stdout, sys.stdout is set to None, and sys.stderr too if it is
     the same stream, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
-    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it is, also one over sys.stdout's
-    buffer or descriptor: what could not be written stays in it, for its owner to discard."""
+    process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it
+    is, also one over sys.stdout's buffer or descriptor: what could not be written stays in it, for its owner to
+    discard."""
     if len(argv)!=2:
         raise SystemExit(USAGE)
     if stdin is None:  # the interpreter sets sys.stdin to None when descriptor 0 is closed
