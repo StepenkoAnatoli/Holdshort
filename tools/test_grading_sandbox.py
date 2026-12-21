@@ -3029,7 +3029,7 @@ class S53_AnHonestMessageOverTheLimitIsNeverAViolation(unittest.TestCase):
         # in-process, so CI without bubblewrap covers it: Chan.send compares the encoded message with MAX_MSG and
         # ends the process before os.write when it is over
         src = SG.STUB if SG else ""
-        i = src.index("    def send(self, obj):")
+        i = src.index("    def send(self, obj")          # the executor's Chan.send, whatever its later parameters
         body = src[i:src.index("    def recv(self):", i)]
         self.assertIn("MAX_MSG", body)
         self.assertLess(body.index("MAX_MSG"), body.index("os.write"))
@@ -3080,7 +3080,7 @@ class S54_ANestedReplyThatCannotBeSentEndsTheExecutor(unittest.TestCase):
     def test_the_nested_handle_ends_the_process_when_it_raises(self):
         # in-process, so CI without bubblewrap covers it
         src = SG.STUB if SG else ""
-        i = src.index("    def cb(self, op, h, args):")
+        i = src.index("    def cb(self, op, h, args")
         body = src[i:src.index("    def handle(self, m):", i)]
         j = body.index("self.handle(m)")
         self.assertIn("try:", body[:j])
@@ -3424,6 +3424,150 @@ class S61_ReturnedContainersAreShared(unittest.TestCase):
                  "        feed(lambda xs: xs.append(5))\n        self.assertEqual(seen(), [5])\n")
         self.assertTrue(_plain_python({"solution.py": code}, tests))
         r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
+    """Codex on 87f0a2f (two P2s): 7511423 checked only the tuples in a value's own memo, so a cycle through a tuple
+    that spans two shared containers went unchecked when the value was itself shared (return [t, b] with b = [t],
+    t = (b,): t went once in each container's entry, and the runner built two tuples), and it re-walked the same
+    objects for each tuple (quadratic). The executor now checks every tuple and frozenset a message sends, in its
+    values (a result, a callback's arguments, an exception's arguments) and in the entries of every shared container,
+    in one linear pass (one strongly-connected-components pass by identity). A tuple that the message carries in two
+    or more places and that lies on a cycle through a shared container is an error, never two tuples; a tuple in two
+    places without a cycle is the stated one-copy-in-each limit."""
+
+    @staticmethod
+    def _counting(g):
+        calls = [0]
+        real = g["_sync_children"]
+
+        def counted(v):
+            calls[0] += 1
+            return real(v)
+        g["_sync_children"] = counted
+        return calls
+
+    def _send(self, g, e, v):
+        # what a reply does: the value, then the sync block, then (since this fix) the check over both
+        e.enc_value(v, share=True)
+        e.sync_state()
+        check = getattr(e, "check_tuple_cycles", None)
+        if check is not None:
+            check((v,))
+
+    def _tied(self):
+        b = []
+        t = (b,)
+        b.append(t)
+        return [t, b]
+
+    def test_a_cycle_spanning_two_shared_containers_in_a_result_is_an_error(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, self._tied())
+
+    @staticmethod
+    def _lines(fn):
+        """Python lines run inside the codec's own code while fn runs: a step count, not a clock, so it cannot flake."""
+        import sys as _s
+        n = [0]
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_filename != "<codec>":
+                return None
+            if event == "line":
+                n[0] += 1
+            return tracer
+        old = _s.gettrace()
+        _s.settrace(tracer)
+        try:
+            fn()
+        finally:
+            _s.settrace(old)
+        return n[0]
+
+    def test_the_check_is_linear_on_acyclic_values(self):
+        def steps(n):
+            g = _codec()
+            e = g["Codec"]("executor")
+            ts = [(i,) for i in range(n)]
+            v = tuple(([t], t) for t in ts)            # Codex's shape: each tuple in the value and in its own list
+            return self._lines(lambda: self._send(g, e, v))
+        small, large = steps(250), steps(1000)
+        self.assertLess(large, 6 * small, (small, large))       # quadratic would be about 16 times
+
+    def test_dense_aliasing_and_a_long_chain_are_linear_and_recursion_free(self):
+        g = _codec()
+        calls = self._counting(g)
+        e = g["Codec"]("executor")
+        lists = [[] for _ in range(2000)]
+        t = tuple(lists)
+        for lst in lists:
+            lst.append(t)                              # one tuple in 2000 shared lists, each in a cycle through it
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, lists)
+        self.assertLess(calls[0], 50 * 2000, calls[0])
+        g = _codec()
+        e = g["Codec"]("executor")
+        head = []
+        cur = head
+        for _ in range(5000):                          # a chain through 5000 shared lists back to the first tuple
+            nxt = []
+            cur.append((nxt,))
+            cur = nxt
+        cur.append(head[0])
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, [head, head[0]])
+
+    def test_a_tuple_in_two_containers_without_a_cycle_is_sent(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        t = (1, [2])
+        self._send(g, e, [[t], [t], t])               # the stated limit: one copy in each place, no error
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S63_CyclesAreErrorsWhereverTheMessageCarriesThem(unittest.TestCase):
+    """S62's check end to end: a result, shared data changed by a call, a callback's arguments and an exception's
+    arguments. Each cycle across shared containers is never silently changed."""
+
+    def grade(self, code, body, names):
+        tests = ("import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 + body)
+        return _sg({"solution.py": code}, tests)
+
+    TIE = "def tied():\n    b = []\n    t = (b,)\n    b.append(t)\n    return t, b\n"
+
+    def test_a_returned_list_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def f():\n    t, b = tied()\n    return [t, b]\n",
+                       "        try:\n            a = f()\n        except BaseException:\n            return\n"
+                       "        self.assertIs(a[0], a[1][0])\n", "f")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_shared_data_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def put(out):\n    t, b = tied()\n    out.extend([t, b])\n",
+                       "        out = []\n        try:\n            put(out)\n        except BaseException:\n            return\n"
+                       "        self.assertIs(out[0], out[1][0])\n", "put")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_callbacks_arguments_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def feed(cb):\n    t, b = tied()\n    cb([t, b])\n",
+                       "        seen = []\n        try:\n            feed(lambda a: seen.append(a[0] is a[1][0]))\n"
+                       "        except BaseException:\n            pass\n        self.assertNotIn(False, seen)\n", "feed")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_an_exceptions_arguments_holding_the_cycle(self):
+        r = self.grade("class E(Exception):\n    pass\ndef boom(b):\n    t = (b,)\n    b.append(t)\n    raise E(t)\n",
+                       "        b = []\n        try:\n            boom(b)\n        except BaseException as exc:\n"
+                       "            x = exc.args[0] if exc.args and type(exc.args[0]) is tuple else None\n"
+                       "            if x is not None:\n                self.assertIs(b[0], x)\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_tuple_in_two_shared_lists_without_a_cycle_passes(self):
+        r = self.grade("def put(out):\n    t = (1, 2)\n    out.extend([[t], [t]])\n",
+                       "        out = []\n        put(out)\n        self.assertEqual(out, [[(1, 2)], [(1, 2)]])\n", "put")
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
 if __name__ == "__main__":
