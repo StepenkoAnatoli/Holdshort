@@ -863,9 +863,8 @@ class LocalProxy:
         object.__setattr__(self, "_h", h)
 
     def __call__(self, *a, **k):
-        # the arguments are encoded after the sync block, so one that is also in shared data goes by its id (N4)
-        return CHAN.cb("call", self._h, None,
-                       lambda: {"a": [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]]})
+        _register_shared(*a, *k.values())   # an argument also in shared data then goes by its id (N4)
+        return CHAN.cb("call", self._h, [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]])
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -1039,45 +1038,41 @@ def _warns(wlist):
     return out
 
 
-def _late_ok(res):
-    """A reply's result, encoded after its sync block (see Chan.send); one that cannot be sent is an error reply."""
-    def late():
-        try:
-            return {"ok": CODEC.enc_value(res)}
-        except BaseException as exc:
-            if isinstance(exc, ProtocolError):
-                exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-            return {"err": _err(exc)}
-    return late
+_PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
+
+
+def _register_shared(*values):
+    """Before a value is encoded: register every container placed in shared data, so a value that also holds one
+    names it by its id and the runner gets the same object (break test of 6eb89d5, N4). Only registers: the sync
+    block itself is encoded when the message is sent, after the value, so whatever candidate code does while the
+    value is encoded (a change to shared data, a warning) belongs to this reply, inside the request (Codex on
+    88b2750: encoding the value after the block and after the warning capture lost both). Skipped for plain values,
+    which cannot hold a container."""
+    if all(type(v) in _PLAIN_TYPES for v in values):
+        return
+    try:
+        CODEC.sync_state()
+    except SharedLimit:
+        os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
 
 
 class Chan:
     def __init__(self):
         self.buf = b""
         self.seq = 0
-        self.sent = 0
         self.depth = 0
         self.out = io.StringIO()
         self.env_sent = dict(os.environ)
 
-    def send(self, obj, late=None):
-        """Write one message. Its sync block is encoded first, then `late()`'s fields (a result, an error, a
-        call's arguments): a container placed in shared data becomes shared while the sync block is encoded, so
-        a value that holds it names it by its id and arrives as the same object (break test of 6eb89d5, N4). A
-        value only ever names a container that is tracked, and a tracked one stays tracked, so it is always in
-        the block sent with it or in an earlier one. If encoding the value sent a message of its own (candidate
-        code calling back), the block is encoded again, so this message never carries an older state than that."""
-        sent = self.sent
+    def send(self, obj):
+        """Write one message. Its sync block is encoded last, after its value, so it holds every change made
+        before the message leaves, including changes candidate code made while the value was encoded. The value
+        names only tracked containers (see _register_shared), a tracked one stays tracked, and the block holds
+        every tracked one, so a value never names an id that no block has defined."""
         try:
-            s = CODEC.sync_state()
-            if late is not None:
-                obj.update(late())
-                if self.sent != sent:
-                    s = CODEC.sync_state()
+            obj["s"] = CODEC.sync_state()
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
-        obj["s"] = s
-        self.sent += 1
         env = dict(os.environ)
         if env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
             obj["env"] = env
@@ -1110,10 +1105,10 @@ class Chan:
                 os.environ.pop(str(k), None)
         return m
 
-    def cb(self, op, h, args, late=None):
+    def cb(self, op, h, args):
         self.seq += 1
         cid = self.seq
-        self.send({"cb": cid, "op": op, "h": h, "a": args} if late is None else {"cb": cid, "op": op, "h": h}, late)
+        self.send({"cb": cid, "op": op, "h": h, "a": args})
         while True:
             m = self.recv()
             if "op" in m and "id" in m:
@@ -1142,7 +1137,7 @@ class Chan:
             wctx = warnings.catch_warnings(record=True)
             wlist = wctx.__enter__()
             warnings.simplefilter("always")
-        reply = late = None
+        reply = None
         try:
             try:
                 obj = None if m.get("h") is None else CODEC.own[m["h"]]
@@ -1194,13 +1189,15 @@ class Chan:
                     raise ValueError("unknown op")
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
-                reply, late = {"re": rid}, _late_ok(res)
+                _register_shared(res)
+                reply = {"re": rid, "ok": CODEC.enc_value(res)}
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
                 if isinstance(exc, ProtocolError):
                     exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-                reply, late = {"re": rid}, (lambda e=exc: {"err": _err(e)})
+                _register_shared(*(exc.args if type(exc.args) is tuple else ()))
+                reply = {"re": rid, "err": _err(exc)}
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
@@ -1211,7 +1208,7 @@ class Chan:
                 if wlist and reply is not None:
                     reply["w"] = _warns(wlist)
             self.depth -= 1
-        self.send(reply, late)
+        self.send(reply)
 
 
 CHAN = Chan()

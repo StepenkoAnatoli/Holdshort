@@ -2831,5 +2831,55 @@ class S50_TheSandboxSourcesAreAscii(unittest.TestCase):
                 bad = sorted({c for c in src if ord(c) > 127})
                 self.assertEqual(bad, [], name)
 
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S51_EncodingTheReplyStaysInsideTheRequest(unittest.TestCase):
+    """Codex on 88b2750 (two P2s): 5d062c6 encoded a reply's value after its sync block and after the request's
+    warning capture had closed. So candidate code that runs while the value is encoded (a returned object's
+    __hash__, an exception's __str__) had its effects cut off from the reply: a change to shared data without a
+    callback arrived one message late or was overwritten by the runner's next request, and a warning it raised was
+    missing from the reply and escaped assertWarns. Each case passes on 6eb89d5. The value is encoded inside the
+    request again, and the sync block is encoded after it, every time."""
+    HASH = ("class O:\n    def __init__(self, d):\n        self.d = d\n"
+            "    def __hash__(self):\n        {body}\n        return 0\n"
+            "def make(d):\n    return O(d)\n")
+
+    def grade(self, code, test_body, names):
+        tests = ("import unittest, warnings\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n" + test_body)
+        return _sg({"solution.py": code}, tests)
+
+    def test_a_change_while_the_result_is_encoded_reaches_the_runner(self):
+        r = self.grade(self.HASH.format(body="self.d.append(1)"),
+                       "        d = []\n        make(d)\n        self.assertEqual(d, [1])\n", "make")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_that_change_is_not_undone_by_the_next_request(self):
+        code = self.HASH.format(body="self.d.append(1)") + "def size(d):\n    return len(d)\n"
+        r = self.grade(code, "        d = []\n        make(d)\n        self.assertEqual(size(d), 1)\n"
+                             "        self.assertEqual(d, [1])\n", "make, size")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_change_while_an_exception_is_encoded_reaches_the_runner(self):
+        code = ("class E(Exception):\n    def __init__(self, d):\n        super().__init__()\n        self.d = d\n"
+                "    def __str__(self):\n        self.d.append(1)\n        return 'e'\n"
+                "def boom(d):\n    raise E(d)\n")
+        r = self.grade(code, "        d = []\n        with self.assertRaises(Exception):\n            boom(d)\n"
+                             "        self.assertEqual(d, [1])\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_warning_while_the_result_is_encoded_is_part_of_the_reply(self):
+        code = "import warnings\n" + self.HASH.format(body="warnings.warn('w', UserWarning)")
+        r = self.grade(code, "        with self.assertWarns(UserWarning):\n            make([])\n", "make")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_warning_while_an_exception_is_encoded_is_part_of_the_reply(self):
+        code = ("import warnings\nclass E(Exception):\n    def __str__(self):\n"
+                "        warnings.warn('w', UserWarning)\n        return 'e'\n"
+                "def boom():\n    raise E()\n")
+        r = self.grade(code, "        with self.assertWarns(UserWarning):\n            with self.assertRaises(Exception):\n"
+                             "                boom()\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
