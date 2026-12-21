@@ -2008,17 +2008,24 @@ class FlakyReads(FakeApi):
     free), and a test of the reads after the create must not hit that one."""
 
     def __init__(self, needle: str, failures: int | None, failure="transport", *,
-                 after_create: bool = False, **kwargs):
+                 after_create: bool = False, skip: int = 0, **kwargs):
         super().__init__(**kwargs)
         self.needle = needle
         self.failures = failures
         self.failure = failure
         self.after_create = after_create
+        # The first `skip` matching GETs pass untouched and are not counted: the base commit is read once by the
+        # first-parent walk and once more before the marker tree, and a test of the second must not hit the first.
+        self.skip = skip
+        self.skipped = 0
         self.flaky_gets = 0
 
     def call(self, method, path, body=None):
         created = any(c[0] == "POST" and c[1].endswith("/git/refs") for c in self.calls)
         if method == "GET" and self.needle in path and (created or not self.after_create):
+            if self.skipped < self.skip:
+                self.skipped += 1
+                return super().call(method, path, body)
             self.flaky_gets += 1
             if self.failures is None or self.flaky_gets <= self.failures:
                 self.calls.append((method, path, body))
@@ -2036,21 +2043,25 @@ class ReadRetry(unittest.TestCase):
     and a read that never succeeds exits 3 (cannot probe). Writes, and the
     merge attempt above all, are never retried."""
 
+    # (label, needle, matching reads to let through first). Break test of 9dbd557, F2: with the walk in front of
+    # it, "/git/commits/" had come to match the walk's read of the tip, so the base commit's own read went untested.
     READS = (
-        ("commits/main", "/commits/main"),
-        ("first-parent walk", f"/git/commits/{TIP}"),  # main's first-parent line, read for the stale base
-        ("branch ref", "/git/ref/heads/"),
-        ("base commit", "/git/commits/"),  # since #202: read before the marker tree
-        ("compare", "/compare/"),
-        ("check-runs read-back", f"/commits/{HEAD1}/check-runs"),
-        ("pull request state", "/pulls/99"),
+        ("commits/main", "/commits/main", 0),
+        ("first-parent walk", f"/git/commits/{TIP}", 0),  # main's first-parent line, read for the stale base
+        ("first-parent walk past the tip", f"/git/commits/{'f' * 40}", 0),
+        ("workflow files", "/contents/.github/workflows?ref=", 0),  # the tip's, then each candidate's
+        ("branch ref", "/git/ref/heads/", 0),
+        ("base commit", f"/git/commits/{BASE}", 1),  # since #202: read before the marker tree, after the walk's
+        ("compare", "/compare/", 0),
+        ("check-runs read-back", f"/commits/{HEAD1}/check-runs", 0),
+        ("pull request state", "/pulls/99", 0),
     )
 
     def test_each_read_survives_transient_failures(self):
-        for label, needle in self.READS:
+        for label, needle, skip in self.READS:
             for failure in ("transport", 500, 502, 503):
                 with self.subTest(read=label, failure=failure):
-                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure)
+                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure, skip=skip)
                     # Retry delays are time spent waiting: a timeout above their
                     # sum leaves the poll room to go on after the read succeeds.
                     canary, code, clock = run_probe_clocked(
@@ -2063,10 +2074,10 @@ class ReadRetry(unittest.TestCase):
                     )
 
     def test_each_read_that_never_succeeds_exits_three(self):
-        for label, needle in self.READS:
+        for label, needle, skip in self.READS:
             for failure in ("transport", 500):
                 with self.subTest(read=label, failure=failure):
-                    api = FlakyReads(needle, None, failure)
+                    api = FlakyReads(needle, None, failure, skip=skip)
                     canary, code = run_probe(api)
                     self.assertEqual(code, 3, canary.failure)
                     self.assertTrue(canary.blocked)
