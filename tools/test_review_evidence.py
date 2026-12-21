@@ -301,10 +301,13 @@ class Cli(unittest.TestCase):
             with self.subTest(how=how):
                 done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True,env=env)
                 self.assertEqual((done.returncode,done.stdout),(2,b'{"gaps": ["independent reviewer reused"]}\n'))
-                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.replace(b"\xc3\x8b",b"\xcb"),
-                                      capture_output=True,env=env)
-                self.assertEqual((done.returncode,done.stdout),(1,b""))
-                self.assertIn(b"UnicodeDecodeError",done.stderr)
+                # a byte UTF-8 has no use for, and a surrogate encoded as UTF-8 bytes (CESU-8), which "surrogatepass"
+                # would read (break test of 99bf8e1)
+                for bad in (b"\xcb",b"\xed\xa0\x80"):
+                    done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.replace(b"\xc3\x8b",bad),
+                                          capture_output=True,env=env)
+                    self.assertEqual((done.returncode,done.stdout),(1,b""))
+                    self.assertIn(b"UnicodeDecodeError",done.stderr)
 
     def test_a_repeated_key_is_refused_not_read_last_wins(self):
         # json.load keeps the last of two equal keys, so a failed row could be read as passed.
