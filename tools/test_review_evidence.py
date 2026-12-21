@@ -289,6 +289,11 @@ class DeadPipe(ClosedPipe):
 def full_pipe():
     """A pipe whose write end is non-blocking (O_NONBLOCK) and full: (read end, write end, bytes it holds)."""
     read, write = os.pipe()
+    return read, write, fill(write)
+
+
+def fill(write):
+    """Make the pipe `write` non-blocking and fill it: how many bytes were written."""
     os.set_blocking(write,False)
     held = 0
     for size in (65536,1):
@@ -297,7 +302,7 @@ def full_pipe():
                 held += os.write(write,b"x"*size)
         except BlockingIOError:
             pass
-    return read, write, held
+    return held
 
 
 def drain_after(tool, read, data):
@@ -1091,9 +1096,9 @@ class Cli(unittest.TestCase):
     @unittest.skipIf(not os.path.exists("/dev/full"),"/dev/full is Linux")
     def test_a_non_blocking_stderr_takes_the_tools_own_lines(self):
         # The line that says the report was lost (stdout on /dev/full) went the way of the report on a full
-        # non-blocking stderr under python -u; and a refusal's message, held in a buffered stderr, was taken out at
-        # exit with it and lost. Both are waited for. Under python -u the interpreter writes a refusal's message
-        # itself, and such a stderr can lose it, as the README says; the exit status still says 1.
+        # non-blocking stderr under python -u, and a refusal's message, which the interpreter writes itself, was lost
+        # unbuffered and taken out at exit with a buffered stderr. On the command line every write to the descriptors
+        # under sys.stdout and sys.stderr waits, so both arrive.
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
             for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
@@ -1117,11 +1122,8 @@ class Cli(unittest.TestCase):
                     os.close(write)
                 got = drain_after(tool,read,b"[]")[0]
                 self.assertEqual(tool.returncode,1)
-                if buffering=="buffered":
-                    self.assertEqual(got[held:].rstrip(b"\r\n"),
-                                     b"usage: python tools/review_evidence.py PIN LIVE < checks.json")
-        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
-        self.assertIn("under `python -u` the interpreter writes a refusal's message itself",readme)
+                self.assertEqual(got[held:].rstrip(b"\r\n"),
+                                 b"usage: python tools/review_evidence.py PIN LIVE < checks.json")
 
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
     def test_main_in_another_program_waits_on_a_non_blocking_stdout(self):
@@ -1147,12 +1149,13 @@ class Cli(unittest.TestCase):
                                 got.append(chunk)
                     reader = threading.Thread(target=drain)
                     reader.start()
-                    saved = sys.stdout
+                    saved, raw = sys.stdout, stream.buffer if label=="unbuffered" else stream.buffer.raw
                     try:
                         if given=="None":
                             sys.stdout = stream
                         self.assertEqual(main([PIN,PIN],Stdin(json.dumps(rows)),None if given=="None" else stream),2)
                         self.assertIsNone(main.__globals__["LOST"])
+                        self.assertNotIn("write",vars(raw))  # the caller's io.FileIO is left as it was
                     finally:
                         sys.stdout = saved
                         try:
@@ -1163,39 +1166,91 @@ class Cli(unittest.TestCase):
                     self.assertEqual(b"".join(got)[held:],(json.dumps({"gaps":gaps(PIN,PIN,rows)})+os.linesep).encode())
 
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
-    def test_only_a_text_stream_as_open_makes_it_is_written_below_its_text_layer(self):
-        # On a non-blocking descriptor the report is written through the binary layer of a text stream as the
-        # interpreter and open() make them. Any other stream may change what it is given or keep it, so print()
-        # writes to it; so too for text that is not ASCII, an encoding that does not write ASCII as ASCII, and a
-        # descriptor that blocks.
-        nonblocking = main.__globals__["nonblocking"]
-        class Own(io.TextIOWrapper):
-            pass
+    def test_a_non_blocking_stdout_gets_what_print_would_write(self):
+        # Codex on 080a9df: written below the text stream, the report lost what the stream itself does. An
+        # ISO-2022-JP stream left in Japanese mode (Japanese text written and flushed, no line end yet) must write the
+        # escape back to ASCII first, and the report could not be decoded; a stream opened with newline="\r\n" got
+        # "\n". The stream now writes the report itself and only its io.FileIO waits, so the bytes after the full
+        # pipe's are print()'s, buffered or unbuffered.
+        import threading
+        rows = good_rows()[1:]
+        line = json.dumps({"gaps":gaps(PIN,PIN,rows)})
+        for label,options,before in [("ISO-2022-JP",dict(encoding="iso2022_jp"),"\u65e5\u672c"),
+                                     ("CRLF",dict(newline="\r\n"),"")]:
+            reference = io.TextIOWrapper(io.BytesIO(),**options)
+            reference.write(before)
+            reference.flush()
+            mark = reference.buffer.tell()
+            print(line,file=reference,flush=True)
+            want = reference.buffer.getvalue()[mark:]
+            self.assertTrue(want.endswith(b"\r\n" if label=="CRLF" else os.linesep.encode()))
+            for buffering in ("buffered","unbuffered"):
+                with self.subTest(stream=label,stdout=buffering):
+                    read, write = os.pipe()
+                    if buffering=="buffered":
+                        stream = open(write,"w",closefd=False,**options)
+                    else:
+                        stream = io.TextIOWrapper(io.FileIO(write,"w",closefd=False),write_through=True,**options)
+                    stream.write(before)
+                    stream.flush()
+                    first = os.read(read,65536) if before else b""
+                    held = fill(write)
+                    got = []
+                    def drain():
+                        time.sleep(0.5)
+                        with open(read,"rb",buffering=0) as pipe:
+                            while True:
+                                chunk = pipe.read(65536)
+                                if not chunk:
+                                    return
+                                got.append(chunk)
+                    reader = threading.Thread(target=drain)
+                    reader.start()
+                    try:
+                        self.assertEqual(main([PIN,PIN],Stdin(json.dumps(rows)),stream),2)
+                    finally:
+                        try:
+                            stream.close()
+                        finally:
+                            os.close(write)
+                            reader.join(60)
+                    self.assertEqual(b"".join(got)[held:],want)
+                    self.assertEqual((first+want).decode(options.get("encoding","utf-8")),
+                                     before+line+("\r\n" if label=="CRLF" else os.linesep))
+
+    def test_only_an_io_fileio_under_a_text_or_buffered_stream_is_made_to_wait(self):
+        # complete() is set on the io.FileIO under a text stream, or under a buffered one over it, as the interpreter
+        # and open() make them. Any other stream is written as it is, and an io.FileIO whose write is already its own
+        # is left alone.
+        bottom, complete, undo = (main.__globals__[name] for name in ("bottom","complete","undo"))
         read, write = os.pipe()
-        os.set_blocking(write,False)
-        opened = []
+        streams = []
         def made(stream):
-            opened.append(stream)
+            streams.append(stream)
             return stream
         try:
+            raw = made(io.FileIO(write,"w",closefd=False))
             buffered = made(open(write,"w",closefd=False))
-            raw = io.FileIO(write,"w",closefd=False)
-            unbuffered = made(io.TextIOWrapper(raw,write_through=True))
-            self.assertIs(nonblocking(buffered,"{}"),buffered.buffer)
-            self.assertIs(nonblocking(unbuffered,"{}"),raw)
-            for label,stream in [("utf-16",made(open(write,"w",encoding="utf-16",closefd=False))),
-                                 ("utf-8-sig",made(open(write,"w",encoding="utf-8-sig",closefd=False))),
-                                 ("a subclass",made(Own(io.FileIO(write,"w",closefd=False)))),
-                                 ("over io.BufferedRandom",made(io.TextIOWrapper(io.BufferedRandom(
-                                     io.BytesIO())))),
-                                 ("io.StringIO",io.StringIO())]:
+            self.assertIs(bottom(made(io.TextIOWrapper(raw))),raw)
+            self.assertIs(bottom(buffered),buffered.buffer.raw)
+            self.assertIs(bottom(buffered.buffer),buffered.buffer.raw)
+            self.assertIs(bottom(raw),raw)
+            class Own(io.FileIO):
+                pass
+            for label,stream in [("io.StringIO",io.StringIO()),("io.BytesIO",io.BytesIO()),
+                                 ("an io.FileIO subclass",made(Own(write,"w",closefd=False))),
+                                 ("a codecs writer",__import__("codecs").getwriter("utf-8")(raw)),("None",None)]:
                 with self.subTest(stream=label):
-                    self.assertIsNone(nonblocking(stream,"{}"))
-            self.assertIsNone(nonblocking(buffered,"caf\u00e9"))
-            os.set_blocking(write,True)
-            self.assertIsNone(nonblocking(buffered,"{}"))
+                    self.assertIsNone(bottom(stream))
+            complete(raw)
+            self.assertIsNone(bottom(raw))  # already its own: main() leaves it, and the command line's stays
+            self.assertEqual(raw.write(b"ab"),2)
+            self.assertEqual(os.read(read,2),b"ab")
+            undo(raw)
+            self.assertNotIn("write",vars(raw))
+            self.assertIs(bottom(raw),raw)
         finally:
-            for stream in opened:
+            for stream in streams:
                 stream.close()
             os.close(read)
             os.close(write)
