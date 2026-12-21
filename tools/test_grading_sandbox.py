@@ -2360,5 +2360,92 @@ class S44_UnchangedSharedContainersAreLeftAlone(unittest.TestCase):
         self.assertEqual([type(v) for v in d["a"]], [bool, int])
 
 
+class S45_SyncComparesEveryDecodedTypeExactly(unittest.TestCase):
+    """Break test of 81b2419 (K1-K3, K7): _sync_same knew only the builtin scalars, tuples and frozensets, so a
+    shared dict holding a Decimal, a date, a namedtuple or a copied OrderedDict / Counter / defaultdict / deque was
+    rebuilt on every sync even when nothing changed. A live iterator over it then lost its place, and the values
+    lost their identity on both sides; bd596b5 kept both for an unchanged container. Every type the decoder builds
+    now compares exactly (order, exact types, every number's bits). And `t in (...)` asked a candidate metaclass's
+    __eq__ on the executor side; the exact-type checks now use `is` only."""
+
+    def trip(self, d, mutate=lambda x: None):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        return r, e, x
+
+    def values(self):
+        import collections, datetime, decimal, fractions
+        nt = collections.namedtuple("P", "a b")
+        return {"dec": decimal.Decimal("1.50"), "fr": fractions.Fraction(1, 3), "dt": datetime.datetime(2020, 1, 2, 3, 4),
+                "date": datetime.date(2020, 1, 1), "tm": datetime.time(1, 2), "td": datetime.timedelta(seconds=5),
+                "rg": range(3), "nt": nt(1, 2), "od": collections.OrderedDict(a=1), "ct": collections.Counter(a=2),
+                "dd": collections.defaultdict(None, {"a": 1}), "dq": collections.deque([1, 2], maxlen=5)}
+
+    def test_a_live_iterator_over_an_unchanged_dict_of_decoded_types_goes_on(self):
+        d = {"a": 0, **self.values()}
+        d.pop("a")
+        r, e, _x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], list(self.values()))
+
+    def test_an_unchanged_container_keeps_its_values_identity_on_both_sides(self):
+        d = self.values()
+        before = {k: id(v) for k, v in d.items()}
+        r, e, x = self.trip(d)
+        r.apply_sync(e.sync_state())
+        self.assertEqual({k: id(v) for k, v in d.items()}, before)        # the runner's own objects
+        import collections
+        mine = collections.OrderedDict(z=1)
+        x["mine"] = mine                                                   # the candidate's alias, executor side
+        r.apply_sync(e.sync_state())
+        e.apply_sync(r.sync_state())
+        self.assertIs(x["mine"], mine)
+
+    def test_a_change_inside_a_decoded_value_still_reaches_the_runner(self):
+        import collections, decimal
+        cases = {"od order": ("od", lambda v: collections.OrderedDict([("b", 2), ("a", 1)]), {"a": 1, "b": 2}),
+                 "dq maxlen": ("dq", lambda v: collections.deque(v, maxlen=9), None),
+                 "dq item type": ("dq", lambda v: collections.deque([True, 2], maxlen=5), None),
+                 "dec digits": ("dec", lambda v: decimal.Decimal("1.5"), None),
+                 "nt item type": ("nt", lambda v: type(v)(True, 2), None),
+                 "ct order": ("ct", lambda v: collections.Counter({"b": 1, "a": 2}), {"a": 2, "b": 1})}
+        for name, (key, change, init) in cases.items():
+            with self.subTest(case=name):
+                d = self.values()
+                if init is not None:
+                    d[key] = type(d[key])(init)
+                want = change(d[key])
+                r, e, x = self.trip(d, lambda x: x.__setitem__(key, change(x[key])))
+                r.apply_sync(e.sync_state())
+                self.assertEqual(repr(d[key]), repr(want))
+
+    def test_the_exact_type_checks_never_ask_a_candidate_metaclass(self):
+        ns = _codec()
+        asked = []
+
+        class M(type):
+            def __eq__(cls, other):
+                asked.append(other)
+                return True
+            __hash__ = type.__hash__
+
+        class Cand(metaclass=M):
+            def __eq__(self, other):
+                asked.append("instance")
+                return True
+            __hash__ = object.__hash__
+
+        a, b = Cand(), Cand()
+        self.assertFalse(ns["_sync_same"](a, b))
+        self.assertFalse(ns["_sync_plain"](a))
+        self.assertEqual(asked, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

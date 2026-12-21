@@ -111,6 +111,8 @@ def count_assertions(src: str) -> int:
 
 
 MAX_ALIAS_PARTS = 8   # a qualified name deeper than this is not followed: the source is refused (alias propagation)
+MAX_ALIAS_CANDIDATES = 64   # a name that may refer to more imports than this: the source is refused, the propagation
+                            # stops (break test of 81b2419, K4: x = x.a<i> grew about k**7 names before the depth bound)
 
 
 def _qualnames(node, aliases: dict) -> set[str]:
@@ -137,7 +139,8 @@ def banned_uses(src: str) -> list[str]:
     (`o = os; o.system`, `from os import popen as p`, `f = os.system`); .now()/.today(), time.* and random.*
     calls. Module aliases propagate through plain assignments until nothing changes: a name holds every import it
     may refer to (a later assignment never replaces an earlier banned alias), so the propagation only grows and
-    always ends (Codex on b52502d); an alias chain deeper than MAX_ALIAS_PARTS is refused.
+    always ends (Codex on b52502d); an alias chain deeper than MAX_ALIAS_PARTS, or a name that may refer to more
+    than MAX_ALIAS_CANDIDATES imports, stops it at once and refuses the source (break test of 81b2419, K4).
 
     Review 4 F-04 (reflection hidden in strings): a string constant that is exactly a non-allowlisted dunder
     name ("__base__", "__subclasses__", "__globals__", "__builtins__", "__import__" ...) or an introspection
@@ -168,24 +171,29 @@ def banned_uses(src: str) -> list[str]:
                     aliases.setdefault(a.asname or a.name, set()).add(f"{node.module}.{a.name}")
                     if a.name in BANNED_NAMES:
                         hits.append(f"imports {a.name}")
-    changed, too_deep = True, set()
-    while changed:                       # alias propagation: m = os; f = m.system; g = f
-        changed = False                  # monotone: names only gain members, finitely many below MAX_ALIAS_PARTS
+    changed, stop = True, None
+    while changed and stop is None:      # alias propagation: m = os; f = m.system; g = f
+        changed = False                  # monotone: names only gain members, at most MAX_ALIAS_CANDIDATES each
         for node in nodes:
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                qs = _qualnames(node.value, aliases)
-                deep = {q for q in qs if q.count(".") + 1 > MAX_ALIAS_PARTS}
-                too_deep |= deep
-                qs -= deep
-                if not qs:
-                    continue
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for t in targets:
-                    if isinstance(t, ast.Name) and not qs <= aliases.get(t.id, set()):
-                        aliases.setdefault(t.id, set()).update(qs)
-                        changed = True
-    if too_deep:
-        hits.append(f"an alias chain deeper than {MAX_ALIAS_PARTS} attributes")
+            if not (isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None):
+                continue
+            qs = _qualnames(node.value, aliases)
+            if any(q.count(".") + 1 > MAX_ALIAS_PARTS for q in qs):
+                stop = f"an alias chain deeper than {MAX_ALIAS_PARTS} attributes"
+                break
+            if not qs:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and not qs <= aliases.get(t.id, set()):
+                    aliases.setdefault(t.id, set()).update(qs)
+                    changed = True
+                    if len(aliases[t.id]) > MAX_ALIAS_CANDIDATES:
+                        stop = f"a name that may refer to more than {MAX_ALIAS_CANDIDATES} imports"
+            if stop is not None:
+                break
+    if stop is not None:
+        hits.append(stop)
     call_funcs = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
     for node in nodes:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):

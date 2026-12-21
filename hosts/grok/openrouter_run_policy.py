@@ -150,10 +150,19 @@ def build(args) -> dict:
     rule = protocol["pass-rule"]
     # the request settings the calibration used: PROTOCOL-66 keeps them under "request" (temperature with them); an
     # older protocol kept reasoning in its pass-rule and sent temperature 0 (Codex on ba7a119, P2)
+    # a request block is taken only whole and well formed: a reasoning object, a finite number as temperature, and no
+    # pass-rule.reasoning that contradicts it (break test of 81b2419, K5)
     request = protocol.get("request")
-    if isinstance(request, dict) and "reasoning" in request:
-        req_params = {"reasoning": request["reasoning"], "temperature": request.get("temperature", 0)}
-    elif "reasoning" in rule:
+    if request is not None:
+        if not isinstance(request, dict) or not isinstance(request.get("reasoning"), dict):
+            raise SystemExit("refusing: protocol.json's request block has no reasoning object")
+        temp = request.get("temperature")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp):
+            raise SystemExit("refusing: protocol.json's request temperature is not a finite number")
+        if "reasoning" in rule and rule["reasoning"] != request["reasoning"]:
+            raise SystemExit("refusing: protocol.json's request.reasoning and pass-rule.reasoning differ")
+        req_params = {"reasoning": request["reasoning"], "temperature": temp}
+    elif isinstance(rule.get("reasoning"), dict):
         req_params = {"reasoning": rule["reasoning"], "temperature": 0}
     else:
         raise SystemExit("refusing: protocol.json names no reasoning setting (request.reasoning or pass-rule.reasoning)")

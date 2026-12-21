@@ -197,39 +197,93 @@ def _tag_text(tag):
     return repr(tag) if type(tag) is str and len(tag) <= 40 else "of type " + type(tag).__name__
 
 
-_SYNC_EXACT = (type(None), bool, int, str, bytes)
+_SYNC_EXACT = (type(None), bool, int, str, bytes)                     # compared with == (builtin, exact type)
+_SYNC_REPR = (_dec.Decimal, _fr.Fraction, _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)  # exact by repr
+_SYNC_MAPS = (dict, _co.OrderedDict, _co.Counter, _co.defaultdict)    # ordered pairs (a defaultdict's factory too)
+
+
+def _sync_is_one_of(t, types):
+    # identity only: `t in types` would ask a candidate metaclass's __eq__ (break test of 81b2419, K7)
+    for u in types:
+        if t is u:
+            return True
+    return False
+
+
+def _sync_is_namedtuple(t):
+    for c in _NT_CACHE.values():   # only the decoder's own namedtuple classes, never a candidate's
+        if t is c:
+            return True
+    return False
+
+
+_TYPE_MRO = type.__dict__["__mro__"].__get__
+_TYPE_DICT = type.__dict__["__dict__"].__get__
+_TYPE_NAME = type.__dict__["__name__"].__get__
+
+
+def _sync_nt_shape(t):
+    """(name, fields) of a plain namedtuple class, read through type's own descriptors (no metaclass code runs), or
+    None: a class made by collections.namedtuple is tuple's direct subclass with its _fields in its own dict."""
+    mro = _TYPE_MRO(t)
+    if len(mro) != 3 or mro[1] is not tuple or mro[2] is not object:
+        return None
+    fields = _TYPE_DICT(t).get("_fields")
+    if type(fields) is not tuple or not all(type(f) is str for f in fields):
+        return None
+    return _TYPE_NAME(t), fields
 
 
 def _sync_plain(v):
-    """A value whose equality is the builtin's own: no candidate code can run while it is compared or hashed."""
+    """A value whose equality and hash are the builtin's own: no candidate code can run while it is compared or
+    hashed."""
     t = type(v)
-    return t in _SYNC_EXACT or t in (float, complex) or (t in (tuple, frozenset) and all(_sync_plain(i) for i in v))
+    if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
+        return True
+    return (_sync_is_one_of(t, (tuple, frozenset)) or _sync_is_namedtuple(t)) and all(_sync_plain(i) for i in v)
 
 
 def _sync_same(a, b):
-    """True only when a and b are the same data: the same object, or plain values of the same exact types, in the same
-    order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0). Anything else is not the
-    same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are left untouched)."""
+    """True only when a and b are the same data: the same object, or values of the same exact type that the decoder
+    builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
+    Anything else is not the same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are
+    left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__)."""
     if a is b:
         return True
     t = type(a)
     if t is not type(b):
-        return False
-    if t in _SYNC_EXACT:
+        # a namedtuple of the hidden test's own class and the decoder's copy of it: the same name, fields and items
+        sa, sb = _sync_nt_shape(t), _sync_nt_shape(type(b))
+        return sa is not None and sa == sb and len(a) == len(b) and all(
+            _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+    if _sync_is_one_of(t, _SYNC_EXACT):
         return a == b
     if t is float:
         return a.hex() == b.hex()
     if t is complex:
         return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
-    if t is tuple:
-        return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(a, b))
+    if _sync_is_one_of(t, _SYNC_REPR):
+        return repr(a) == repr(b)
+    if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
+        return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
     if t is frozenset:
         return _sync_same_members(a, b)
+    if t is list:
+        return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(a, b))
+    if t is _co.deque:
+        return a.maxlen == b.maxlen and len(a) == len(b) and all(
+            _sync_same(x, y) for x, y in zip(_co.deque.__iter__(a), _co.deque.__iter__(b)))
+    if _sync_is_one_of(t, _SYNC_MAPS):
+        if t is _co.defaultdict and not (a.default_factory is None and b.default_factory is None):
+            return False
+        return len(a) == len(b) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
+                                        for (k1, v1), (k2, v2) in zip(dict.items(a), dict.items(b)))
     return False
 
 
 def _sync_same_members(a, b):
-    # members of plain sets: each one found in the other (builtin hashing only) and the very same data
+    # members of plain sets: each one found in the other (builtin hashing only) and the very same data; a set with a
+    # member that is not plain (a proxy, a candidate object) or a NaN is not the same, so it is rebuilt
     if len(a) != len(b) or not all(_sync_plain(m) for m in a) or not all(_sync_plain(m) for m in b):
         return False
     other = {m: m for m in b}
@@ -240,14 +294,11 @@ def _sync_same_members(a, b):
 def _sync_same_contents(obj, new):
     """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
     iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec)."""
-    if type(obj) is list:
-        return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(obj, new))
-    if type(obj) is dict:
-        return len(obj) == len(new) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
-                                            for (k1, v1), (k2, v2) in zip(obj.items(), new.items()))
     if type(obj) is set:
         return _sync_same_members(obj, new)
-    return obj == new   # a bytearray: bytes compare exactly
+    if type(obj) is bytearray:
+        return obj == new   # bytes compare exactly
+    return _sync_same(obj, new)   # a list or a dict: pairwise, in order
 
 
 class Codec:

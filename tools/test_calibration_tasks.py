@@ -1799,7 +1799,7 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
             ledger = C.OR.spend_ledger_path()
             C.OR.spent_usd(ledger)   # the ledger still verifies
             # the ledger ends an entry with LF only (it writes U+0085, U+2028 and U+2029 raw): never splitlines()
-            settled = [e for e in map(json.loads, ledger.read_text().split("\n")[:-1]) if e["entry"] == "settle"]
+            settled = [e for e in map(json.loads, ledger.read_text(encoding="utf-8").split("\n")[:-1]) if e["entry"] == "settle"]
         return rc, published, responses, settled
 
     def records(self, published):
@@ -2145,6 +2145,36 @@ class T22_ThePolicyIsBuiltFromTheShippedProtocol(unittest.TestCase):
         self.assertEqual(prof[0]["request-params"], {"reasoning": proto["request"]["reasoning"],
                                                      "temperature": proto["request"]["temperature"]})
 
+    def test_a_request_block_the_policy_cannot_vouch_for_is_refused(self):
+        # break test of 81b2419 (K5): a request block without reasoning fell back to pass-rule.reasoning and claimed
+        # temperature 0 whatever it said; a None reasoning, a temperature that is not a finite number, and a request
+        # reasoning that contradicts pass-rule's were taken as they came
+        G = load("grok_run_policy_t22k5", GROK / "openrouter_run_policy.py")
+        base = json.loads((TASKS / "PROTOCOL-66.json").read_bytes())
+        bad = {"no reasoning": {"temperature": 0.7},
+               "None reasoning": {"reasoning": None, "temperature": 0},
+               "string temperature": {"reasoning": {"effort": "low"}, "temperature": "0"},
+               "bool temperature": {"reasoning": {"effort": "low"}, "temperature": True},
+               "NaN temperature": {"reasoning": {"effort": "low"}, "temperature": float("nan")}}
+        cases = {n: (dict(base, request=dict(base["request"], **r) if "reasoning" in r else
+                          {k: v for k, v in dict(base["request"], **r).items() if k != "reasoning"}), False)
+                 for n, r in bad.items()}
+        cases["contradicting pass-rule"] = (dict(base, **{"pass-rule": dict(base["pass-rule"],
+                                                                            reasoning={"effort": "high"})}), False)
+        cases["shipped"] = (base, True)
+        for name, (proto, ok) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                cal = self._cal(td, json.dumps(proto).encode())
+                args = T14_RunPolicyHashesActualFilesAndProviderLimit._args(None, cal, td)
+                with mock.patch.object(G.OR, "live_prices", return_value={
+                        self.MID: {"input-per-mtok": 1.0, "output-per-mtok": 2.0}}):
+                    if ok:
+                        G.build(args)
+                    else:
+                        with self.assertRaises(SystemExit) as cm:
+                            G.build(args)
+                        self.assertIn("refusing", str(cm.exception))
+
     def test_calibration_sends_the_request_the_protocol_declares(self):
         C = load("cal_request_t22", GROK / "openrouter_calibrate.py")
         proto = json.loads((TASKS / "PROTOCOL-66.json").read_bytes())
@@ -2185,6 +2215,18 @@ class T23_AliasAnalysisConverges(unittest.TestCase):
         self.assertIn("uses os.system", hits)
         hits = self.banned("import json\nimport os\nx = json\nx = os\nf = x.popen\n")
         self.assertIn("uses os.popen", hits)
+
+    def test_many_self_referential_assignments_end_quickly_and_are_refused(self):
+        # break test of 81b2419 (K4): the sets were bounded by depth only, about k**7 names for k assignments of
+        # x = x.a<i> (k = 6 took 12 s, k = 8 hours); now a name holding more than MAX_ALIAS_CANDIDATES members, or
+        # any name deeper than MAX_ALIAS_PARTS, stops the propagation and refuses the source
+        for k in (6, 12):
+            with self.subTest(k=k):
+                src = "import json\nx = json\n" + "".join(f"x = x.a{i}\n" for i in range(k))
+                hits = self.banned(src, within=2.0)
+                self.assertTrue(hits, src)
+        src = "import json\nx = json\ny = json\n" + "".join(f"x = y.a{i}\ny = x.b{i}\n" for i in range(8))
+        self.assertTrue(self.banned(src, within=2.0))
 
     def test_a_self_referential_alias_chain_ends(self):
         self.banned("import json\nx = json\nx = x.decoder\n")
