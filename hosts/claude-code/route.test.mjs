@@ -13993,17 +13993,21 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // file's entry also needs the decision the dispatch was made under, and a bare category, the task's and no decision's,
 // did not: two failures of dispatches made under no decision in the records (a decision-seq that names none, or no
 // decision of the task before them) proposed demoting the route with a bare category and nothing with the decision
-// files' entry. It now needs that decision too (seventeenth break test of #193: H1, by the owner's ruling of 2026-12-20)
+// files' entry. It now needs that decision too (seventeenth break test of #193: H1, by the owner's ruling of
+// 2026-12-20). The rows for dispatches without decision-seq passed `under: undefined`, which the fixture's default made
+// decision-seq 1, so they tested a decision-seq that names no decision a second time, and a bare category that skipped
+// the check for a dispatch without decision-seq passed every row (eighteenth break test of #193: F1)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
   // R58-F1's fixture: a decision of task r562, dispatches 2 and 4 under it, each answered verification-failed by an outcome
-  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when
-  // undefined), and `decision` whether the records hold the decision
+  // whose dispatch-seq is `o2` and `o4` (none when undefined); `under` is the dispatches' decision-seq (none when null:
+  // undefined is the default, 1), and `decision` whether the records hold the decision
   const proposed = (label, catMap, o2, o4, { under = 1, decision = true } = {}) => {
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
-    const made = under === undefined ? {} : { 'decision-seq': under };
+    const made = under === null ? {} : { 'decision-seq': under };
+    assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${JSON.stringify(made)}`);
     const records = [
       ...(decision ? [{ 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' }] : []),
       { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
@@ -14026,8 +14030,8 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     // dispatches made under no decision in the records: unknown with either entry (H1)
     proposed('a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision', { r562: 'fix' }, 2, 4, { under: 9 }),
     proposed('the decision files\' entry, dispatches 2 and 4 under decision-seq 9, which names no decision', entry, 2, 4, { under: 9 }),
-    proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: undefined, decision: false }),
-    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: undefined, decision: false })
+    proposed('a bare category, no decision, dispatches 2 and 4 without decision-seq', { r562: 'fix' }, 2, 4, { under: null, decision: false }),
+    proposed('the decision files\' entry, no decision, dispatches 2 and 4 without decision-seq', entry, 2, 4, { under: null, decision: false })
   ], [
     'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
