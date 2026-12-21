@@ -2130,8 +2130,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
     A walk that reaches a name too long to ask about
     (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
     hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
-    short name through a link to a directory that deep reached the owner). The preflight reads through links it
-    makes, which must be answered so: one to /proc (followed, and passed through with ".."), one to the hidden entry
+    short name through a link to a directory that deep reached the owner); one part past NAME_MAX is not, but left
+    to the call, which the kernel refuses with its own ENAMETOOLONG (the break test of e195b9a, H5).
+    The preflight reads through links it makes, which must be answered so: one to /proc (followed, and passed
+    through with ".."), one to the hidden entry
     (by os.lstat, os.readlink, follow_symlinks=False and O_NOFOLLOW with a trailing slash, and with "//", "/." and
     "/.."), and a relative one whose target, pipe:[1], is a link to /proc; and, by a descriptor of it, a directory of
     4094 bytes (its name as os.fsencode gives it to the kernel, which counts bytes: Codex's eighty-ninth review,
@@ -2250,7 +2252,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 link = (bool(todo) or follow) and stat.S_ISLNK(real_lstat(there).st_mode)
                 target = readlink(there) if link else ""
             except OSError as e:  # absent, or not readable: walked on as written; past PATH_MAX: the hidden entry
-                if e.errno == errno.ENAMETOOLONG:
+                # (one part past NAME_MAX, ENAMETOOLONG too, is left to the call: H5)
+                if e.errno == errno.ENAMETOOLONG and len(os.fsencode(there)) >= 4096:
                     return passed | {f"/proc/{owner}"}, there
                 link, target = False, ""
             if link and hops < 40:
@@ -2459,6 +2462,12 @@ def hide_from_proc(mode: str, owner: int) -> None:
     try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
         # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
+        try:  # one part past NAME_MAX, no /proc: the kernel's own ENAMETOOLONG (the break test of e195b9a, H5)
+            os.stat(os.path.join(links, "n" * 300))
+        except OSError as e:
+            if e.errno != errno.ENAMETOOLONG:
+                raise
+
         def no_follow(name, flags):  # an opener that adds O_NOFOLLOW (the break test of 15e763d, H4)
             return os.open(name, flags | os.O_NOFOLLOW)
         for link in (to_proc, to_entry):
