@@ -261,6 +261,11 @@ jobs:
         run: python tools/test_run_regression.py
       - name: A git-using test on its own
         run: python tools/test_task_ids.py
+      # tools/test_pr_overlap.py on Windows: its raw-byte file name tests skip here (the
+      # names are not UTF-8, or hold a carriage return), and its Latin-1 tests skip (file
+      # names do not follow the locale); everything else runs as on Linux.
+      - name: PR overlap tests on Windows
+        run: python tools/test_pr_overlap.py
 
   # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
   # shows: there "x.CSV" and its CSV "x.csv" are one directory entry, and pilot_close must refuse the pair before
@@ -281,6 +286,10 @@ jobs:
         env:
           HOLDSHORT_REQUIRE_CASEFOLD: "1"
         run: python tools/test_pilot_close.py -v PilotCloseSheetMode.test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet
+      # tools/test_pr_overlap.py on macOS: APFS refuses its non-UTF-8 file names, so those
+      # tests skip, and its Latin-1 tests skip (file names do not follow the locale).
+      - name: PR overlap tests on macOS
+        run: python tools/test_pr_overlap.py
 
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no
   # descendant running, the watchdog returns, its memory stays bounded, and the reason states the cleanup it verified.

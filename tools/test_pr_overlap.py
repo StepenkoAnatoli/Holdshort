@@ -107,7 +107,7 @@ def probe_merge_tree(git: str = "git") -> tuple[bool | None, str]:
     env.update(LC_ALL="C", LANGUAGE="")  # untranslated errors
     try:
         def run(*args: str) -> subprocess.CompletedProcess:
-            return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, errors="replace",
+            return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=60)
         for step in (("init", "-q"),
                      ("-c", "user.name=Probe", "-c", "user.email=probe@example.invalid",
@@ -507,39 +507,92 @@ class PrOverlapTests(unittest.TestCase):
             return "raised" if exc is failure else f"raised another error: {exc!r}"
         return "swallowed"
 
+    # Tests that mention the writer without writing a raw name: the skip-policy test mocks
+    # the write, and the list check below names it while looking for writers.
+    NOT_RAW_NAME_WRITERS = ("test_raw_name_writes_skip_only_when_the_name_is_refused",
+                            "test_every_raw_name_test_is_rerun_under_latin1")
+
     def test_every_raw_name_test_is_rerun_under_latin1(self):
         """RAW_NAME_TESTS lists every test that writes a raw-byte name, so none is left
-        out of the Latin-1 rerun. A test counts as a writer if its source refers to
-        ._write_bytes_name at all, called directly or through an alias; the skip-policy
-        test, which only mocks the write, is the one known exception. Not seen: a writer
-        reached by getattr with a string or from a helper method, and a test that writes a
-        raw-byte name without the helper at all; write raw names through it."""
-        def refers_to_writer(method) -> bool:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
-            return any(isinstance(node, ast.Attribute) and node.attr == "_write_bytes_name"
-                       for node in ast.walk(tree))
+        out of the Latin-1 rerun. A test counts as a writer if its source, or that of a
+        helper method it calls (followed through further helpers), refers to
+        _write_bytes_name (directly, through an alias, or as getattr's string), or holds a
+        bytes literal with a byte that is not printable ASCII (a raw name written without
+        the helper). NOT_RAW_NAME_WRITERS names the tests that mention the writer for
+        other reasons. Not seen: a raw name built at run time from printable parts."""
+        def tree_of(method) -> ast.AST:
+            return ast.parse(textwrap.dedent(inspect.getsource(method)))
 
-        writers = {name for name, method in vars(PrOverlapTests).items()
-                   if name.startswith("test_") and refers_to_writer(method)}
-        writers.discard("test_raw_name_writes_skip_only_when_the_name_is_refused")
-        self.assertTrue(writers, "no test refers to self._write_bytes_name")
+        def writes_directly(tree: ast.AST) -> bool:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "_write_bytes_name":
+                    return True
+                if isinstance(node, ast.Constant):
+                    if node.value == "_write_bytes_name":
+                        return True
+                    if isinstance(node.value, bytes) and any(
+                            b < 0x20 or b > 0x7e for b in node.value):
+                        return True
+            return False
+
+        def helpers_called(tree: ast.AST) -> set[str]:
+            return {node.attr for node in ast.walk(tree)
+                    if isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name) and node.value.id == "self"}
+
+        methods = {name: method for name, method in vars(PrOverlapTests).items()
+                   if inspect.isfunction(method) and name != "_write_bytes_name"}
+        trees = {name: tree_of(method) for name, method in methods.items()}
+        writing = {name for name, tree in trees.items() if writes_directly(tree)}
+        while True:  # a method that calls a writing helper writes too
+            more = {name for name, tree in trees.items()
+                    if name not in writing and helpers_called(tree) & writing}
+            if not more:
+                break
+            writing |= more
+        writers = {name for name in writing if name.startswith("test_")}
+        writers -= set(self.NOT_RAW_NAME_WRITERS)
+        self.assertTrue(writers, "no test writes a raw-byte name")
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
         self.assertEqual(len(self.RAW_NAME_TESTS), len(writers), "a test is listed twice")
 
-    # The child asserts its own file system encoding before it runs anything: the probe
-    # runs in another process, and a child that drifted to UTF-8 or ASCII would pass. It
-    # reports the tests it started and each one's outcome as one JSON line on stdout, after
-    # a sentinel and on a line of its own, so the verdict rests neither on unittest's
-    # verbose log, whose lines colour (FORCE_COLOR on Python 3.14+), a warning or a
-    # docstring can change, nor on what a test may have written to stdout before it.
-    _LATIN1_CHILD = (
-        "import json, runpy, sys, unittest\n"
-        "REPORT = 'LATIN1-CHILD-REPORT '\n"
+    # Interpreter settings a child Python must not inherit: each changes what the child
+    # imports or prints, not what the tests check (a shadowing PYTHONPATH, no safe-path or
+    # a forced one, an interactive prompt, import timing, colour, warnings as errors).
+    CHILD_ENV_CLEARED = ("PYTHONPATH", "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHONINSPECT",
+                         "PYTHONVERBOSE", "PYTHONWARNINGS", "PYTHONWARNDEFAULTENCODING",
+                         "PYTHONPROFILEIMPORTTIME", "PYTHONDEVMODE", "FORCE_COLOR")
+
+    @classmethod
+    def _child_env(cls, **extra: str) -> dict:
+        env = {k: v for k, v in os.environ.items() if k not in cls.CHILD_ENV_CLEARED}
+        env.update(NO_COLOR="1", PYTHON_COLORS="0", PYTHONIOENCODING="utf-8")
+        env.update(extra)
+        return env
+
+    # The runner every child Python uses to run tests from this file: `python -s -c
+    # _TEST_RUNNER <file> <expected fs encoding, or -> <test names...>`. It drops its working
+    # directory from sys.path (`-c` puts it first, and a random.py there once broke the
+    # child), checks its own file system encoding before running anything when one is
+    # given (the probe runs in another process), and reports the tests it started and each
+    # one's outcome as one JSON line on stdout after a sentinel, on a line of its own, so
+    # the verdict rests neither on unittest's log (colour, warnings, hooks writing to
+    # stderr) nor on what a test wrote to stdout before it. Only a plain pass exits 0: a
+    # skip or an expected failure, which unittest counts as success, exits 1, so a forged
+    # report printed later (an exit hook, say) cannot hide one; `-s` keeps user-site .pth
+    # hooks out. What it cannot stop: a test that prints a forged report and then calls
+    # os._exit(0) runs in the same process and can forge anything.
+    _TEST_RUNNER = (
+        "import sys\n"
+        "if sys.path and sys.path[0] in ('', '.'):\n"
+        "    del sys.path[0]\n"
+        "import json, runpy, unittest\n"
+        "REPORT = 'TEST-RUNNER-REPORT '\n"
+        "path, want, names = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
         "enc = sys.getfilesystemencoding()\n"
-        "if enc != 'iso8859-1':\n"
-        "    sys.exit(f'child file system encoding is {enc!r}, not iso8859-1')\n"
-        "path, names = sys.argv[1], sys.argv[2:]\n"
-        "tests = runpy.run_path(path, run_name='latin1_child')['PrOverlapTests']\n"
+        "if want != '-' and enc != want:\n"
+        "    sys.exit(f'child file system encoding is {enc!r}, not {want}')\n"
+        "tests = runpy.run_path(path, run_name='test_runner_child')['PrOverlapTests']\n"
         "started = []\n"
         "class Result(unittest.TextTestResult):\n"
         "    def startTest(self, test):\n"
@@ -557,9 +610,74 @@ class PrOverlapTests(unittest.TestCase):
         "    'skipped': {name(t): str(why) for t, why in result.skipped},\n"
         "    'other': sorted({name(t) for t, _ in result.expectedFailures}\n"
         "                    | {name(t) for t in result.unexpectedSuccesses})}))\n"
-        "# unittest counts a skip as success; a skip is not a pass here, so the exit status\n"
-        "# says so too, and a second, forged report line cannot hide it.\n"
-        "sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)\n")
+        "plain = result.wasSuccessful() and not (result.skipped or result.expectedFailures)\n"
+        "sys.exit(0 if plain else 1)\n")
+
+    def _run_tests(self, path: Path, names, *, cwd, env: dict, want: str = "-",
+                   timeout: int = 900) -> tuple[int, dict | None, str]:
+        """Run `names` from the test file at `path` through _TEST_RUNNER: (exit status,
+        the report or None if there was none, the child's stderr)."""
+        encoding = env.get("PYTHONIOENCODING", "utf-8")
+        run = subprocess.run([sys.executable, "-s", "-c", self._TEST_RUNNER, str(path), want,
+                              *names], stdin=subprocess.DEVNULL, capture_output=True,
+                             cwd=cwd, env=env, timeout=timeout)
+        sentinel = "TEST-RUNNER-REPORT "
+        reports = [line[len(sentinel):] for line in
+                   run.stdout.decode(encoding, "replace").splitlines()
+                   if line.startswith(sentinel)]
+        try:
+            report = json.loads(reports[-1])
+        except (IndexError, ValueError):
+            report = None
+        return run.returncode, report, run.stderr.decode(encoding, "replace")
+
+    def test_the_test_runner_reports_what_ran_and_fails_a_skip(self):
+        """_TEST_RUNNER's verdict, on a small test file of its own: a pass exits 0; a skip,
+        a failure, an error, a failing subTest, an expected failure and an unexpected
+        success each exit 1 and are reported; a forged report printed at exit cannot hide
+        a skip; a wrong file system encoding stops it before any test runs; and a
+        random.py in its working directory does not shadow the stdlib."""
+        tmp = Path(self._tmp.name)
+        sample = tmp / "sample_tests.py"
+        sample.write_text(textwrap.dedent("""\
+            import atexit, unittest
+            class PrOverlapTests(unittest.TestCase):
+                def test_pass(self): pass
+                def test_skip(self): self.skipTest("why")
+                def test_fail(self): self.fail("no")
+                def test_error(self): raise RuntimeError("boom")
+                def test_sub(self):
+                    with self.subTest(i=1): self.fail("sub")
+                @unittest.expectedFailure
+                def test_xfail(self): self.fail("expected")
+                @unittest.expectedFailure
+                def test_xpass(self): pass
+                def test_forge(self):
+                    atexit.register(print, 'TEST-RUNNER-REPORT {"started": ["test_forge"], '
+                                    '"failed": [], "skipped": {}, "other": []}')
+                    self.skipTest("hidden")
+            """), encoding="utf-8")
+        (tmp / "random.py").write_text("raise SystemExit('shadowed random')\n",
+                                       encoding="utf-8")
+        env = self._child_env()
+
+        def verdict(*names: str, want: str = "-"):
+            code, report, log = self._run_tests(sample, names, cwd=tmp, env=env, want=want)
+            return code, report
+
+        empty = {"failed": [], "skipped": {}, "other": []}
+        self.assertEqual(verdict("test_pass"), (0, dict(empty, started=["test_pass"])))
+        self.assertEqual(verdict("test_skip"),
+                         (1, dict(empty, started=["test_skip"], skipped={"test_skip": "why"})))
+        for failing in ("test_fail", "test_error", "test_sub"):
+            self.assertEqual(verdict(failing),
+                             (1, dict(empty, started=[failing], failed=[failing])))
+        for other in ("test_xfail", "test_xpass"):
+            self.assertEqual(verdict(other), (1, dict(empty, started=[other], other=[other])))
+        code, report = verdict("test_forge")  # the forged report comes last and wins,
+        self.assertEqual((code, report["skipped"]), (1, {}))  # but the exit status holds
+        wrong = "utf-8" if sys.getfilesystemencoding() != "utf-8" else "iso8859-1"
+        self.assertEqual(verdict("test_pass", want=wrong), (1, None))
 
     @needs_merge_tree
     def test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir(self):
@@ -567,44 +685,30 @@ class PrOverlapTests(unittest.TestCase):
         BOM-writing, non-ASCII encoding and runs from a directory holding a module that
         shadows the standard library: both once made it fail with nothing wrong. It needs
         Latin-1, so it skips where the rerun skips (or fails under HOLDSHORT_REQUIRE_LATIN1,
-        through the rerun itself). Interpreter settings that only change how the nested
-        runs report (PYTHONPATH, PYTHONVERBOSE, colour, warning filters) are cleared, so
-        the verdict rests on the rerun alone."""
+        through the rerun itself). Each rerun goes through _TEST_RUNNER, so its verdict is
+        the runner's report and exit status, not unittest's log."""
         if not sys.platform.startswith("linux"):
             self.skipTest("the Latin-1 rerun runs only on Linux")
         hostile = Path(self._tmp.name) / "caller"
         hostile.mkdir()
         (hostile / "random.py").write_text("raise SystemExit('shadowed random')\n",
                                            encoding="utf-8")
-        test = "PrOverlapTests.test_raw_byte_names_hold_under_a_latin1_locale"
-        cleared = {"PYTHONPATH", "PYTHONVERBOSE", "PYTHONWARNINGS", "PYTHONSAFEPATH",
-                   "PYTHONSTARTUP", "FORCE_COLOR", "PYTHONWARNDEFAULTENCODING"}
-        base = {k: v for k, v in os.environ.items() if k not in cleared}
-        base.update(NO_COLOR="1", PYTHON_COLORS="0")
-
-        def run_rerun(cwd: Path, encoding: str) -> tuple[int, str, str]:
-            """(exit status, unittest's summary line, the run's stderr) for one rerun. The
-            summary is the line right after unittest's "Ran N test(s) in" line, so text a
-            startup or exit hook writes to stderr afterwards is not taken for it."""
-            run = subprocess.run([sys.executable, str(TOOLS / "test_pr_overlap.py"), "-v",
-                                  test], stdin=subprocess.DEVNULL, capture_output=True,
-                                 cwd=cwd, env=dict(base, PYTHONIOENCODING=encoding),
-                                 timeout=1500)
-            log = run.stderr.decode(encoding, "replace")
-            lines = log.splitlines()
-            ran = [i for i, line in enumerate(lines)
-                   if line.startswith("Ran ") and " in " in line]
-            after = [line for line in lines[ran[-1] + 1:] if line.strip()] if ran else []
-            return run.returncode, after[0] if after else "", log
-
-        code, summary, log = run_rerun(Path(self._tmp.name), "utf-8")
+        test = "test_raw_byte_names_hold_under_a_latin1_locale"
+        here = TOOLS / "test_pr_overlap.py"
+        code, report, log = self._run_tests(here, [test], cwd=Path(self._tmp.name),
+                                            env=self._child_env(), timeout=1500)
+        self.assertIsNotNone(report, log[-3000:])
+        self.assertEqual((report["started"], report["failed"], report["other"]),
+                         ([test], [], []), log[-3000:])
+        if report["skipped"]:  # the rerun did not run its tests here
+            self._no_latin1(f"the Latin-1 rerun skipped: {report['skipped'][test]}")
         self.assertEqual(code, 0, log[-3000:])
-        if summary != "OK":  # the rerun skipped: Latin-1 is not available here
-            why = [line for line in log.splitlines() if "... skipped" in line]
-            self._no_latin1(f"the Latin-1 rerun did not run ({summary or 'no summary'}): "
-                            f"{why[-1].split('... skipped', 1)[1].strip() if why else log[-300:]}")
-        code, summary, log = run_rerun(hostile, "utf-16")
-        self.assertEqual((code, summary), (0, "OK"), log[-3000:])
+        code, report, log = self._run_tests(
+            here, [test], cwd=hostile, env=self._child_env(PYTHONIOENCODING="utf-16"),
+            timeout=1500)
+        self.assertEqual((code, report),
+                         (0, {"started": [test], "failed": [], "skipped": {}, "other": []}),
+                         log[-3000:])
 
     @needs_merge_tree
     def test_raw_byte_names_hold_under_a_latin1_locale(self):
@@ -631,15 +735,13 @@ class PrOverlapTests(unittest.TestCase):
                                     str(loc / locale_name)], capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             self._no_latin1(f"localedef cannot run: {exc}")
-        # PYTHONIOENCODING is pinned so an inherited one (utf-16, utf-8-sig) cannot garble
-        # the probe's answer or the report. The child runs in the test's own temp dir,
-        # because `python -c` imports from its working directory first and the child
-        # imports much of the stdlib (a random.py there broke it); the probe, which
-        # imports only sys, runs there too so the two stay alike.
-        env = dict(os.environ, LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
-                   PYTHONCOERCECLOCALE="0", PYTHONIOENCODING="utf-8")
+        # The probe and the child get _child_env (PYTHONIOENCODING pinned, so an inherited
+        # utf-16 cannot garble their output, and import-changing settings cleared), run
+        # with -s, and run in the test's own temp dir.
+        env = self._child_env(LOCPATH=str(loc), LC_ALL=locale_name, PYTHONUTF8="0",
+                              PYTHONCOERCECLOCALE="0")
         workdir = self._tmp.name
-        probe = subprocess.run([sys.executable, "-c",
+        probe = subprocess.run([sys.executable, "-s", "-c",
                                 "import sys; print(sys.getfilesystemencoding())"],
                                stdin=subprocess.DEVNULL, capture_output=True, env=env,
                                cwd=workdir, timeout=120)
@@ -650,25 +752,16 @@ class PrOverlapTests(unittest.TestCase):
             self._no_latin1(f"a Latin-1 locale gave file system encoding {encoding!r}; "
                             f"localedef exited {built.returncode}: "
                             f"{built.stderr.decode('utf-8', 'replace').strip()[-300:]}")
-        child = subprocess.run([sys.executable, "-c", self._LATIN1_CHILD,
-                                str(TOOLS / "test_pr_overlap.py"), *self.RAW_NAME_TESTS],
-                               stdin=subprocess.DEVNULL, capture_output=True, env=env,
-                               cwd=workdir, timeout=900)
-        log = child.stderr.decode("utf-8", "replace")  # PYTHONIOENCODING above
-        sentinel = "LATIN1-CHILD-REPORT "
-        reports = [line[len(sentinel):] for line in
-                   child.stdout.decode("ascii", "replace").splitlines()
-                   if line.startswith(sentinel)]
-        try:
-            report = json.loads(reports[-1])
-        except (IndexError, ValueError):
-            self.fail(f"the Latin-1 child gave no report (exit {child.returncode}): {log[-3000:]}")
+        code, report, log = self._run_tests(TOOLS / "test_pr_overlap.py", self.RAW_NAME_TESTS,
+                                            cwd=workdir, env=env, want="iso8859-1")
+        if report is None:
+            self.fail(f"the Latin-1 child gave no report (exit {code}): {log[-3000:]}")
         # Each named test started exactly once, and none failed or ended otherwise.
         self.assertEqual((sorted(report["started"]), report["failed"], report["other"]),
                          (sorted(self.RAW_NAME_TESTS), [], []), log[-3000:])
         if report["skipped"]:  # the file system refused the names, as it would elsewhere
             self._no_latin1(f"the raw-name tests skipped under Latin-1: {report['skipped']}")
-        self.assertEqual(child.returncode, 0, log[-3000:])
+        self.assertEqual(code, 0, log[-3000:])
 
     @needs_merge_tree
     def test_a_carriage_return_in_a_name_keeps_its_identity(self):
@@ -847,9 +940,9 @@ class PrOverlapTests(unittest.TestCase):
 
         def state() -> str:
             return subprocess.run(["git", "--git-dir", git_dir, "for-each-ref", "--format=%(refname) %(objectname)"],
-                                  capture_output=True, text=True, check=True).stdout
+                                  capture_output=True, text=True, encoding="utf-8", check=True).stdout
         def objects() -> str:
-            return subprocess.run(["git", "--git-dir", git_dir, "count-objects", "-v"], capture_output=True, text=True,
+            return subprocess.run(["git", "--git-dir", git_dir, "count-objects", "-v"], capture_output=True, text=True, encoding="utf-8",
                                   check=True).stdout
         before, objects_before = state(), objects()
         self.assertIn("refs/heads/a ", before)
@@ -887,7 +980,7 @@ class PrOverlapTests(unittest.TestCase):
                         f'"${{GIT_DIR-unset}}" >> {shlex.quote(str(log))}\n'
                         f'exec {shlex.quote(real)} "$@"\n', encoding="utf-8")
         fake.chmod(0o755)
-        exec_path = subprocess.run([real, "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+        exec_path = subprocess.run([real, "--exec-path"], capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
         system = root / "system.gitconfig"
         system.write_text("", encoding="utf-8")
         with mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(system), "GIT_EXEC_PATH": exec_path,
