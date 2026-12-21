@@ -874,7 +874,9 @@ class StrictCanary:
         self._require(status == 200, f"GET git/commits/{sha[:7]} -> HTTP {status}")
         tree = _field(_field(commit, "tree", {}) or {}, "sha")
         self._require(is_commit_id(tree), f"git/commits/{sha[:7]} carried no tree id")
-        parents = _field(commit, "parents", [])
+        # Checked on the raw value: GitHub sends "parents": [] for a root commit, so an answer without the key
+        # is malformed, not the end of main's history (which would end the walk and exit 3 as "none qualifies").
+        parents = _field(commit, "parents")
         self._require(isinstance(parents, list), f"git/commits/{sha[:7]} carried no parent list")
         if not parents:
             return tree, None

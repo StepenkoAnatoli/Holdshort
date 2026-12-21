@@ -3898,6 +3898,27 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertEqual(code, 0, canary.failure)
         self.assertEqual(self.parent_of_marker(api), [BASE])
 
+    def test_a_commit_answer_with_no_parent_list_fails_rather_than_ending_the_walk(self):
+        # Break test of 9dbd557, F1: GitHub sends "parents": [] for a root commit. An answer without the key was
+        # read as one, so the walk ended there: exit 3, "none of the 1 commits ... has the tip's .github/workflows",
+        # for a malformed answer (and "main history is too short" when it was the tip's).
+        for missing in (TIP, self.X):
+            with self.subTest(missing=missing[:7]):
+                class NoParentList(FakeApi):
+                    def call(self, method, path, body=None):
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and path.endswith(f"/git/commits/{missing}"):
+                            payload = {k: v for k, v in payload.items() if k != "parents"}
+                        return status, payload
+
+                api = NoParentList()
+                api.history = [TIP, self.X, BASE, self.B1]
+                api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn(f"git/commits/{missing[:7]} carried no parent list", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
         canary, code = run_probe(api)
