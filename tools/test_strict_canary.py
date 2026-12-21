@@ -2052,7 +2052,10 @@ class ReadRetry(unittest.TestCase):
         ("commits/main", "/commits/main", 0),
         ("first-parent walk", f"/git/commits/{TIP}", 0),  # main's first-parent line, read for the stale base
         ("first-parent walk past the tip", f"/git/commits/{'f' * 40}", 0),
-        ("workflow files", "/contents/.github/workflows?ref=", 0),  # the tip's, then each candidate's
+        ("workflow files", "/contents/.github/workflows?ref=", 0),  # the tip's: the first listing read
+        # Break test of 9dde98c, F1: the needle above is used up by the tip's listing, so a candidate's own listing
+        # read (in the walk's loop) was never failed.
+        ("workflow files past the tip", f"/contents/.github/workflows?ref={'f' * 40}", 0),
         ("branch ref", "/git/ref/heads/", 0),
         ("base commit", f"/git/commits/{BASE}", 1),  # since #202: read before the marker tree, after the walk's
         ("compare", "/compare/", 0),
