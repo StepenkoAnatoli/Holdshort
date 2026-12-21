@@ -464,6 +464,13 @@ left_behind() {
 # before, git's "died of signal" line went with the trap (break test of
 # 060ba3e, H5). EXITING is set before the line, so that a broken pipe on stderr
 # as it is written is recorded, not exited for again.
+#
+# A signal pending as bash ends the hook itself (a fork that failed after bash's
+# retries) has its trap run as the EXIT trap starts, before on_exit() has marked
+# the exit: the trap's `exit` ended the hook there, nothing removed or named
+# (break test of 060ba3e, H3). leave() removes first now. Left: where a fork
+# fails again for that removal, bash ends the hook in its EXIT trap, and nothing
+# names what is left.
 on_signal() {
   SIGNALLED=$1
   [ -z "$CLEANING" ] && [ -z "$EXITING" ] || return 0

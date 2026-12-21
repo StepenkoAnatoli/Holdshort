@@ -300,6 +300,14 @@ trap __hook_stall DEBUG
 """
 
 
+# A DEBUG trap given to the hook's bash through BASH_ENV: it stalls the hook's own shell once,
+# before the line HOOK_STALL_LINE runs, until the test's go file exists. The wait forks
+# nothing (bash's `read` times out on a FIFO it holds open both ways), so a process limit set
+# while it waits binds the hook's next command first.
+LINE_STALL_SHIM = r"""trap '[ "$LINENO" = "$HOOK_STALL_LINE" ] && [ "$BASH_SUBSHELL" -eq 0 ] && [ ! -e "$HOOK_STALL_MARK" ] && { : > "$HOOK_STALL_MARK"; exec 9<>"$HOOK_STALL_FIFO"; while [ ! -e "$HOOK_STALL_GO" ]; do read -t 0.1 -u 9 __hook_stall || :; done; exec 9>&-; }' DEBUG
+"""
+
+
 def processes() -> list:
     """(pid, parent pid, argv) of every process visible here: from /proc on Linux (the Git 2.34
     CI container has no ps), else from ps (macOS)."""
@@ -2740,6 +2748,76 @@ class FailClosed(HookCase):
         self.assertRegex(named[0], r"holdshort-pre-commit\.\w+ in \$TMPDIR, its entry worktrees/", output)
         self.assertIn("the gate's temporary worktree was removed after all", output)
         self.assert_no_leftovers(s)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() != 0,
+                         "a process limit set on the running hook (prlimit, Linux), which binds a user "
+                         "other than root")
+    def test_a_signal_pending_as_bash_ends_the_hook_has_the_removal_done(self):
+        """Break test of 060ba3e, H3: the gate's subshell cannot fork (the hook's process limit,
+        lowered while the hook stands at the line before it), and TERM comes during bash's
+        retries. Once bash gives the fork up, it runs the signal's trap as its EXIT trap starts,
+        before the hook has marked its exit: the trap's `exit` ended the hook there, nothing
+        removed or named. leave() removes first now. The test lifts the limit once bash has
+        given up, so that the removal can fork."""
+        import resource
+        s = self.scratch()
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        head = s.out("rev-parse", "HEAD")
+        lines = HOOK.read_text(encoding="utf-8").splitlines()
+        at = [i for i, line in enumerate(lines, 1) if line == "GATE_EXIT=0"]
+        self.assertEqual(len(at), 1, "the hook has one GATE_EXIT=0 line, before the gate's")
+        mark, go, fifo, shim = (s.root / "stalled", s.root / "stall-go", s.root / "stall-fifo",
+                                s.root / "stall.bash")
+        shim.write_text(LINE_STALL_SHIM, encoding="utf-8", newline="")
+        os.mkfifo(fifo)
+        env = dict(s.env, BASH_ENV=str(shim), HOOK_STALL_LINE=str(at[0]), HOOK_STALL_MARK=str(mark),
+                   HOOK_STALL_GO=str(go), HOOK_STALL_FIFO=str(fifo))
+        proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True)
+        reader, finished, hook, limits = LineReader(proc.stdout), False, None, None
+        try:
+            deadline = time.monotonic() + 120
+            while not mark.exists():
+                self.assertLess(time.monotonic(), deadline, "the hook never stood at GATE_EXIT=0")
+                time.sleep(0.05)
+            hooks = hook_pids(proc.pid)
+            self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+            hook = hooks[0]
+            limits = resource.prlimit(hook, resource.RLIMIT_NPROC)
+            resource.prlimit(hook, resource.RLIMIT_NPROC, (1, limits[1]))
+            go.touch()
+            self.assertTrue(reader.wait_for(lambda line: "fork: retry" in line, 30),
+                            "precondition: bash retried the gate's fork")
+            time.sleep(1.0)
+            os.kill(hook, signal.SIGTERM)
+            self.assertTrue(reader.wait_for(lambda line: "fork:" in line and "retry" not in line, 60),
+                            "precondition: bash gave the fork up")
+            try:
+                resource.prlimit(hook, resource.RLIMIT_NPROC, limits)
+            except ProcessLookupError:
+                pass  # the hook is gone: the assertions below say what it left
+            limits = None
+            proc.wait(timeout=120)
+            finished = True
+        finally:
+            go.touch()
+            if limits is not None:
+                try:
+                    resource.prlimit(hook, resource.RLIMIT_NPROC, limits)
+                except ProcessLookupError:
+                    pass
+            if not finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=60)
+        output = reader.text(60)
+        self.assertNotEqual(proc.returncode, 0, output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assertIn("pre-commit: interrupted by SIGTERM (exit 143) — commit refused", output)
+        self.assert_no_leftovers(s, output=output)
 
 class RepositoryEnvironment(HookCase):
     """10. No variable that points git at a repository reaches the gate."""
