@@ -2471,12 +2471,8 @@ class FailClosed(HookCase):
                 except ProcessLookupError:
                     pass
                 proc.wait(timeout=60)
-        output = reader.text(60)
-        # The gate, let go, exits on its own; the hook no longer waits for it.
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
-            time.sleep(0.1)
-        return proc.returncode, output
+        # The output ends once the gate, let go, has exited too, where the hook did not wait for it.
+        return proc.returncode, reader.text(60)
 
     @POSIX_SIGNALS
     def test_a_signal_during_the_gate_says_why_the_commit_is_refused(self):
@@ -2494,6 +2490,35 @@ class FailClosed(HookCase):
                 self.assertIn(f"pre-commit: interrupted by {sig.name} (exit {128 + sig}) — commit refused",
                               output)
                 self.assert_no_leftovers(s)
+
+    @staticmethod
+    def bash_signal_name(number: int) -> str:
+        """The name bash's `kill -l` gives a signal's number (RTMIN+6, say), with SIG before it."""
+        name = subprocess.run(["bash", "-c", f"kill -l {number}"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        return "SIG" + name
+
+    @POSIX_SIGNALS
+    def test_a_signal_bash_has_no_handler_for_is_trapped(self):
+        """Break test of 060ba3e, H1: for a signal whose default action ends the process and
+        that bash has no handler of its own for (PROF, IO, PWR, STKFLT, the real-time range), bash
+        died at once, its EXIT trap not run: the gate's worktree and the hook's directory were
+        left, and nothing named them. The hook traps them now, and removes both."""
+        numbers = [int(getattr(signal, name)) for name in ("SIGPROF", "SIGIO", "SIGPWR", "SIGSTKFLT")
+                   if hasattr(signal, name)]
+        if hasattr(signal, "SIGRTMIN"):
+            numbers += [signal.SIGRTMIN, signal.SIGRTMIN + 6, signal.SIGRTMAX - 3, signal.SIGRTMAX]
+        for number in numbers:
+            name = self.bash_signal_name(number)
+            with self.subTest(signal=name):
+                s = self.scratch()
+                head = s.out("rev-parse", "HEAD")
+                code, output = self.signal_during_the_gate(s, number)
+                self.assertNotEqual(code, 0, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertIn(f"pre-commit: interrupted by {name} (exit {128 + number}) — commit refused",
+                              output)
+                self.assert_no_leftovers(s, output=output)
 
     @POSIX_SIGNALS
     def test_a_signal_bash_would_exit_for_itself_is_recorded_too(self):

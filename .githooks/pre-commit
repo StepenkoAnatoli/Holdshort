@@ -414,16 +414,28 @@ left_behind() {
 # b4d4afe, H1 (b)). So every exit but the last goes through leave(), which marks
 # it first.
 #
-# That takes every signal that would end the hook and that bash lets it trap, not
-# HUP, INT and TERM alone. Once an EXIT trap is set, bash ends the shell itself
-# for one it has no trap for (PIPE, ALRM, USR1, USR2, XCPU, XFSZ or VTALRM, a
-# broken pipe on stderr among them): it runs the EXIT trap, then dies of the
-# signal. That exit had not passed through leave(), so a second signal as the
-# EXIT trap's cleanup started ran `exit` in it again (break test of cf4614c, H1).
+# That takes every signal whose default action ends the process and that bash
+# lets the hook trap, but those below, not HUP, INT and TERM alone. Once an EXIT
+# trap is set, bash ends the shell itself for one of its own list it has no trap
+# for (PIPE, ALRM, USR1, USR2, XCPU, XFSZ or VTALRM, a broken pipe on stderr
+# among them): it runs the EXIT trap, then dies of the signal. That exit had not
+# passed through leave(), so a second signal as the EXIT trap's cleanup started
+# ran `exit` in it again (break test of cf4614c, H1). For one bash has no
+# handler of its own for (PROF, IO, PWR, STKFLT, LOST and the real-time range,
+# RTMIN to RTMAX), bash died at once, its EXIT trap not run: the worktree was
+# left, and nothing named it (break test of 060ba3e, H1). Those are trapped by
+# number, the real-time range from RTMIN's to RTMAX's, and said by the name
+# `kill -l` gives the number (RTMIN+3, say).
+# IO is trapped also where its default action ignores it (macOS): there, such
+# a signal refuses the commit as the others do.
 # The signals the kernel sends a process for its own fault (SEGV, BUS, ILL, FPE,
-# TRAP, ABRT, SYS) are left to bash: a trap would have the faulting instruction
-# run again and again. A signal this system lacks is skipped; its number, which
-# the exit status holds (128 + n), is the system's.
+# TRAP, ABRT, SYS, EMT) are left to bash: a trap would have the faulting
+# instruction run again and again. Sent by another process, each runs the EXIT
+# trap as bash ends the hook, which removes the worktree, or names it first. QUIT
+# is left alone: bash running a script went on after it (bash 5.2.21). KILL and
+# STOP cannot be trapped.
+# A signal this system lacks is skipped; its number, which the exit status holds
+# (128 + n), is the system's.
 #
 # A signal the hook exits for is said, by its name and the status it gives: the
 # refusal it causes said nothing, and for one bash had ended the hook for itself
@@ -434,7 +446,7 @@ on_signal() {
   SIGNALLED=$1
   [ -z "$CLEANING" ] && [ -z "$EXITING" ] || return 0
   EXITING=1
-  echo "pre-commit: interrupted by SIG$2 (exit $1) — commit refused" >&2
+  echo "pre-commit: interrupted by $2 (exit $1) — commit refused" >&2
   leave "$1"
 }
 # The EXIT trap: cleanup, then the status the hook exits with. A signal recorded
@@ -477,13 +489,38 @@ on_exit() {
 trap on_exit EXIT
 TRAPPED=""
 SIGNAL_EXITS=" "
-for SIG in HUP INT TERM PIPE ALRM USR1 USR2 XCPU XFSZ VTALRM; do
+NUMS=""
+for SIG in HUP INT TERM PIPE ALRM USR1 USR2 XCPU XFSZ VTALRM PROF IO POLL PWR \
+           STKFLT LOST; do
   NUM="$(kill -l "$SIG" 2>/dev/null)" || continue
   case "$NUM" in
     "" | *[!0-9]*) continue ;;
   esac
-  trap "on_signal $((128 + NUM)) $SIG" "$SIG"
-  TRAPPED="$TRAPPED $SIG"
+  NUMS="$NUMS $NUM"
+done
+if RTMIN="$(kill -l RTMIN 2>/dev/null)" && RTMAX="$(kill -l RTMAX 2>/dev/null)"; then
+  case "$RTMIN/$RTMAX" in
+    /* | */ | *[!0-9/]* | */*/*) ;;
+    *)
+      NUM=$RTMIN
+      while [ "$NUM" -le "$RTMAX" ]; do
+        NUMS="$NUMS $NUM"
+        NUM=$((NUM + 1))
+      done
+      ;;
+  esac
+fi
+for NUM in $NUMS; do
+  case "$SIGNAL_EXITS" in
+    *" $((128 + NUM)) "*) continue ;;
+  esac
+  NAME="$(kill -l "$NUM" 2>/dev/null)" || NAME=""
+  case "$NAME" in
+    "" | *[!A-Z0-9+-]*) NAME="signal $NUM" ;;
+    *) NAME="SIG$NAME" ;;
+  esac
+  trap "on_signal $((128 + NUM)) '$NAME'" "$NUM"
+  TRAPPED="$TRAPPED $NUM"
   SIGNAL_EXITS="$SIGNAL_EXITS$((128 + NUM)) "
 done
 
