@@ -238,6 +238,20 @@ class Cli(unittest.TestCase):
             self.assertEqual(self.run_main([PIN,PIN],good_rows(),ClosedPipe())[0],0)
             self.assertIs(sys.stdout,kept)
 
+    def test_a_refusal_keeps_exit_status_1_with_stdout_detached(self):
+        # A refusal writes nothing to stdout, but the interpreter's final flush of a detached sys.stdout still failed and
+        # turned exit 1 into 120 (Codex on d6db205): wrong argument count, not JSON, not an array, NaN.
+        call = ("import runpy,sys;_kept=sys.stdout.detach();sys.argv=sys.argv[1:];"
+                "runpy.run_path(sys.argv[0],run_name='__main__')")
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for argv,data in [([PIN],b"[]"),([PIN,PIN],b"not json"),([PIN,PIN],b"{}"),([PIN,PIN],b"[NaN]")]:
+                with self.subTest(stdout=buffering,argv=len(argv),data=data):
+                    done = subprocess.run([sys.executable,"-c",call,str(TOOL),*argv],input=data,capture_output=True,env=env)
+                    self.assertEqual((done.returncode,done.stdout),(1,b""))
+                    self.assertTrue(done.stderr.strip())
+                    self.assertNotIn(b"detached",done.stderr)
+
     @unittest.skipIf(os.name=="nt","RLIMIT_NOFILE and a pipe whose reader is gone are POSIX")
     def test_main_in_another_program_keeps_the_exit_status_with_no_descriptor_left(self):
         # The tool imported and main() called by another program, with no descriptor left (RLIMIT_NOFILE 3) and a

@@ -110,5 +110,19 @@ def main(argv, stdin, stdout):
     return 2 if found else 0
 
 
+def flushable_stdout():
+    """Take sys.stdout out (None) if it cannot be flushed, closed under a stream or detached: the interpreter's final
+    flush would fail on it and turn any exit, a refusal's 1 as well as 0 or 2, into 120. That flush skips None."""
+    if sys.stdout is not None:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            sys.stdout = None
+
+
 if __name__=="__main__":
-    sys.exit(main(sys.argv[1:],sys.stdin,sys.stdout))
+    try:
+        status = main(sys.argv[1:],sys.stdin,sys.stdout)
+    finally:  # on every exit, refusals included
+        flushable_stdout()
+    sys.exit(status)
