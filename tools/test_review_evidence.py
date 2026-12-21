@@ -513,6 +513,13 @@ class Cli(unittest.TestCase):
         # brackets in a string, with escaped quotes among them, are not nesting
         rows = [dict(r,evidence="["*600+'\\"{'*600) for r in good_rows()]
         self.assertEqual(main([PIN,PIN],Stdin(json.dumps(rows)),io.StringIO()),0)
+        # siblings do not nest: 600 empty arrays and 600 empty objects side by side; and exactly 501 brackets, all
+        # nested, are refused, so the bracket count that skips the scan cannot let them through (break test of
+        # 75efa76: a scan that never closed an object, or never an array, and a count that skipped 501, passed)
+        siblings = with_row(good_rows(),"coverage",x=[[]]*600,y=[{}]*600)
+        self.assertEqual(main([PIN,PIN],Stdin(json.dumps(siblings)),io.StringIO()),0)
+        with self.assertRaisesRegex(ValueError,"Nested more than 500 deep"):
+            main([PIN,PIN],Stdin("["*501+"]"*501),io.StringIO())
         self.assertIn("more than 500 deep",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
         if os.name!="nt":
             import resource
