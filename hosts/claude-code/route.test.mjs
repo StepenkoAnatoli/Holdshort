@@ -14062,6 +14062,53 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
   ]);
 });
 
+// GPT review of #193, round 63 (R63-F1): the README's example said that two verification-failed outcomes of dispatches
+// made under a T3 decision propose nothing with the decision files' entry, which holds only for a profile that holds
+// the category below T3: one that holds it at T3 is proposed `<category>@T3`. The README now gives both cases, on the
+// tests' enforced fixture (TIERED_PATH, where cc-opus-high holds fix@T2 and build-core@T3), and this test computes each
+// and reads the README's sentences, so neither can move without the other
+test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
+  const pol = loadPolicy(TIERED_PATH);
+  const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
+  const at = (m) => `2026-12-01T00:0${m}:00Z`;
+  const OPUS_T = tuple('cc-opus-high');
+  assert.deepEqual(['fix', 'build-core'].map((c) => pol.profiles.find((p) => p.id === 'cc-opus-high')['qualified-for'].find((e) => e.startsWith(`${c}@`))), ['fix@T2', 'build-core@T3']);
+  // a T3 decision of task t3 routed to cc-opus-high, and dispatches 2 and 4 under it, each answered verification-failed
+  const records = [
+    { 'task-id': 't3', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_T, detail: 'route delegate', 'brief-fingerprint': null, 'difficulty-tier': 'T3' },
+    { 'task-id': 't3', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_T, detail: 'dispatch', 'decision-seq': 1 },
+    { 'task-id': 't3', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_T, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': 2 },
+    { 'task-id': 't3', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_T, detail: 'dispatch', 'decision-seq': 1 },
+    { 'task-id': 't3', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_T, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
+  ];
+  const file = (c) => ({ t3: { categories: { 1: c }, tiers: { 1: 'T3' }, declared: { 1: 'T3' }, briefs: { 1: null }, hand: null } });
+  // pending proposals are the routed profile's: a fix at T2 routes to cc-opus-high (tiers D4)
+  const proposed = (catMap) => {
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 't3-new', difficultyTier: 'T2' }), pol, records, catMap);
+    assert.equal(d.profile, 'cc-opus-high');
+    return d['pending-proposals'].map(proposalLine);
+  };
+  const failed = '2 consecutive verification-failed (t3, t3)';
+  assert.deepEqual([
+    proposed({ t3: 'fix' }),
+    proposed(file('fix')),
+    proposed({ t3: 'build-core' }),
+    proposed(file('build-core'))
+  ], [
+    [`demote cc-opus-high from fix@T1: ${failed}`],
+    [],
+    [`demote cc-opus-high from build-core@T1: ${failed}`],
+    [`demote cc-opus-high from build-core@T3: ${failed}`]
+  ]);
+  const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
+  for (const sentence of [
+    'A demotion at tier k is proposed only for a profile that holds the category at k or above.',
+    'With a bare category they propose `demote <profile> from <category>@T1`, at whatever tier the profile holds the category.',
+    'With the decision files\' entry they count at `T3`, and the lower tiers keep their standing: a profile that holds the category below `T3` is proposed nothing, and one that holds it at `T3` is proposed `demote <profile> from <category>@T3`.',
+    'In the tests\' enforced fixture, where `cc-opus-high` holds `fix@T2` and `build-core@T3`, the `fix` failures propose `fix@T1` with a bare category and nothing with the decision files\' entry, and the `build-core` failures propose `build-core@T1` with a bare category and `build-core@T3` with the decision files\' entry.'
+  ]) assert.ok(readme.includes(sentence), `the README says: ${sentence}`);
+});
+
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
 // tables (Object.hasOwn(entry.declared, seq), entry.categories[seq]), which reads the seq as text, so in records
 // computeDecision is given a decision whose seq was "1", with dispatches whose decision-seq was "1", or [1] or "1" with
