@@ -261,9 +261,10 @@ jobs:
         run: python tools/test_run_regression.py
       - name: A git-using test on its own
         run: python tools/test_task_ids.py
-      # tools/test_pr_overlap.py on Windows: its raw-byte file name tests skip here (the
-      # names are not UTF-8, or hold a carriage return), and its Latin-1 tests skip (file
-      # names do not follow the locale); everything else runs as on Linux.
+      # tools/test_pr_overlap.py on Windows: 8 of its tests skip here. The 3 raw-byte file
+      # name tests (the names are not UTF-8, or hold a carriage return), the 2 Latin-1
+      # tests (file names do not follow the locale), the 2 that stand a bash script in for
+      # git (POSIX only), and the old-git fallback test (this git has merge-tree).
       - name: PR overlap tests on Windows
         env:
           HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
@@ -288,8 +289,9 @@ jobs:
         env:
           HOLDSHORT_REQUIRE_CASEFOLD: "1"
         run: python tools/test_pilot_close.py -v PilotCloseSheetMode.test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet
-      # tools/test_pr_overlap.py on macOS: APFS refuses its non-UTF-8 file names, so those
-      # tests skip, and its Latin-1 tests skip (file names do not follow the locale).
+      # tools/test_pr_overlap.py on macOS: 5 of its tests skip here. The 2 non-UTF-8 file
+      # name tests (APFS refuses the names), the 2 Latin-1 tests (file names do not follow
+      # the locale), and the old-git fallback test (this git has merge-tree).
       - name: PR overlap tests on macOS
         env:
           HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it

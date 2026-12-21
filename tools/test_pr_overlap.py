@@ -163,6 +163,78 @@ def needs_merge_tree(test):
     return wrapper
 
 
+def _is_raw_literal(node: ast.AST) -> bool:
+    """A literal that spells a raw file name: bytes with a byte that is not printable
+    ASCII, or a str holding a surrogate escape (what os.fsdecode makes of such bytes)."""
+    if not isinstance(node, ast.Constant):
+        return False
+    if isinstance(node.value, bytes):
+        return any(b < 0x20 or b > 0x7e for b in node.value)
+    return isinstance(node.value, str) and any("\ud800" <= c <= "\udfff" for c in node.value)
+
+
+def raw_name_writers(source: str, class_name: str, writer: str = "_write_bytes_name") -> set:
+    """The test methods of class `class_name` in `source` that write a raw-byte name.
+
+    Parsed from the whole file, not method by method, so no method's source has to dedent
+    on its own. A method writes if it refers to `writer` (as an attribute on anything, an
+    alias, or getattr's string), holds a raw literal, or names a class or module constant
+    whose value holds one; or if it refers to another method of the class that writes,
+    followed through any number of helpers, whatever they are reached through (self,
+    cls, type(self), the class, super()) and whether static, class or plain methods. A
+    writing setUp or setUpClass makes every test a writer. Not seen: a raw name built at
+    run time from printable parts, or written outside the class."""
+    tree = ast.parse(source)
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == class_name)
+
+    def holds_raw(node: ast.AST) -> bool:
+        return any(_is_raw_literal(n) for n in ast.walk(node))
+
+    def assigned(body) -> set:
+        names = set()
+        for stmt in body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None \
+                    and holds_raw(stmt.value):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                names |= {t.id for t in targets if isinstance(t, ast.Name)}
+        return names
+
+    raw_globals, raw_attrs = assigned(tree.body), assigned(cls.body)
+    methods = {node.name: node for node in cls.body
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and node.name != writer}
+
+    def writes_directly(fn: ast.AST) -> bool:
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Attribute) and node.attr in raw_attrs | {writer}:
+                return True
+            if isinstance(node, ast.Name) and node.id in raw_globals:
+                return True
+            if isinstance(node, ast.Constant) and node.value == writer:
+                return True
+            if _is_raw_literal(node):
+                return True
+        return False
+
+    def referred(fn: ast.AST) -> set:
+        return {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)} | \
+               {n.value for n in ast.walk(fn)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+    writing = {name for name, fn in methods.items() if writes_directly(fn)}
+    while True:  # a method that refers to a writing method writes too
+        more = {name for name, fn in methods.items()
+                if name not in writing and referred(fn) & writing}
+        if not more:
+            break
+        writing |= more
+    tests = {name for name in methods if name.startswith("test_")}
+    if writing & {"setUp", "setUpClass"}:
+        return tests
+    return writing & tests
+
+
 class Repo:
     """A temp repository with a main branch and helpers to grow branches on it."""
 
@@ -513,57 +585,73 @@ class PrOverlapTests(unittest.TestCase):
                             "test_every_raw_name_test_is_rerun_under_latin1")
 
     def test_every_raw_name_test_is_rerun_under_latin1(self):
-        """RAW_NAME_TESTS lists every test that writes a raw-byte name, so none is left
-        out of the Latin-1 rerun. A test counts as a writer if its source, or that of a
-        helper method it calls (followed through further helpers), refers to
-        _write_bytes_name (directly, through an alias, or as getattr's string), or holds a
-        bytes literal with a byte that is not printable ASCII (a raw name written without
-        the helper). NOT_RAW_NAME_WRITERS names the tests that mention the writer, or hold
-        such bytes, for other reasons: a new test that holds binary data for another
-        purpose fails this check loudly until it is added there. Not seen: a raw name
-        built at run time from printable parts."""
-        def tree_of(method) -> ast.AST:
-            return ast.parse(textwrap.dedent(inspect.getsource(method)))
-
-        def writes_directly(tree: ast.AST) -> bool:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Attribute) and node.attr == "_write_bytes_name":
-                    return True
-                if isinstance(node, ast.Constant):
-                    if node.value == "_write_bytes_name":
-                        return True
-                    if isinstance(node.value, bytes) and any(
-                            b < 0x20 or b > 0x7e for b in node.value):
-                        return True
-            return False
-
-        def helpers_called(tree: ast.AST) -> set[str]:
-            return {node.attr for node in ast.walk(tree)
-                    if isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name) and node.value.id == "self"}
-
-        methods = {name: method for name, method in vars(PrOverlapTests).items()
-                   if inspect.isfunction(method) and name != "_write_bytes_name"}
-        trees = {name: tree_of(method) for name, method in methods.items()}
-        writing = {name for name, tree in trees.items() if writes_directly(tree)}
-        while True:  # a method that calls a writing helper writes too
-            more = {name for name, tree in trees.items()
-                    if name not in writing and helpers_called(tree) & writing}
-            if not more:
-                break
-            writing |= more
-        writers = {name for name in writing if name.startswith("test_")}
-        writers -= set(self.NOT_RAW_NAME_WRITERS)
+        """RAW_NAME_TESTS lists every test that writes a raw-byte name (raw_name_writers,
+        run on this file), so none is left out of the Latin-1 rerun. NOT_RAW_NAME_WRITERS
+        names the tests that mention the writer, or hold such bytes, for other reasons: a
+        new test that holds binary data for another purpose fails this check loudly until
+        it is added there."""
+        source = Path(__file__).read_text(encoding="utf-8")
+        writers = raw_name_writers(source, "PrOverlapTests") - set(self.NOT_RAW_NAME_WRITERS)
         self.assertTrue(writers, "no test writes a raw-byte name")
         self.assertEqual(writers, set(self.RAW_NAME_TESTS))
         self.assertEqual(len(self.RAW_NAME_TESTS), len(writers), "a test is listed twice")
 
+    def test_raw_name_writer_detection_sees_every_path(self):
+        """raw_name_writers on a class of its own, one test per way a raw name can be
+        written, so each detection path is tested even when no real test takes it, and
+        a method whose own source does not dedent (a column-0 line in a string) is read."""
+        source = textwrap.dedent(r"""
+            import os
+            RAW_GLOBAL = b"caf\xe9.txt"
+            class K:
+                RAW = b"caf\xe9.txt"
+                def _write_bytes_name(self, raw): pass
+                def _helper(self): self._write_bytes_name(b"x", "y")
+                def _helper2(self): self._helper()
+                @staticmethod
+                def _static(root): (root / os.fsdecode(b"caf\xe9.txt")).write_text("x")
+                @classmethod
+                def _klass(cls): cls._helper
+                def test_direct(self): self._write_bytes_name(b"x", "y")
+                def test_alias(self):
+                    w = self._write_bytes_name
+                    w(b"x", "y")
+                def test_getattr(self): getattr(self, "_write_bytes_name")(b"x", "y")
+                def test_helper(self): self._helper()
+                def test_helper_of_helper(self): self._helper2()
+                def test_static_helper(self): K._static(self.root)
+                def test_classmethod_helper(self): type(self)._klass()
+                def test_super(self): super()._helper()
+                def test_bytes_literal(self): os.fsdecode(b"cr\rname")
+                def test_surrogate_str(self): open("caf\udce9.txt", "w")
+                def test_class_constant(self): os.fsdecode(self.RAW)
+                def test_module_constant(self): os.fsdecode(RAW_GLOBAL)
+                def test_col0(self):
+                    note = 'COL0'
+                    return note
+                def test_plain(self): self.assertEqual(1, 1)
+                def test_printable_bytes(self): os.fsdecode(b"plain.txt")
+        """).replace("'COL0'", "'''\nat column 0\n'''")
+        found = raw_name_writers(source, "K")
+        self.assertEqual(found, {"test_direct", "test_alias", "test_getattr", "test_helper",
+                                 "test_helper_of_helper", "test_static_helper",
+                                 "test_classmethod_helper", "test_super",
+                                 "test_bytes_literal", "test_surrogate_str",
+                                 "test_class_constant", "test_module_constant"})
+        with_setup = source.replace("    def test_plain(self):",
+                                    "    def setUp(self): self._helper()\n"
+                                    "    def test_plain(self):")
+        self.assertIn("test_plain", raw_name_writers(with_setup, "K"))
+
     # Interpreter settings a child Python must not inherit: each changes what the child
-    # imports or prints, not what the tests check (a shadowing PYTHONPATH, no safe-path or
-    # a forced one, an interactive prompt, import timing, colour, warnings as errors).
+    # imports, prints or runs, not what the tests check (a shadowing PYTHONPATH, no
+    # safe-path or a forced one, an interactive prompt, import timing, colour, warnings as
+    # errors, asserts stripped, Windows file names in the ANSI code page). PYTHONHOME and
+    # PYTHONPLATLIBDIR stay: an installation can need them to start at all.
     CHILD_ENV_CLEARED = ("PYTHONPATH", "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHONINSPECT",
                          "PYTHONVERBOSE", "PYTHONWARNINGS", "PYTHONWARNDEFAULTENCODING",
-                         "PYTHONPROFILEIMPORTTIME", "PYTHONDEVMODE", "FORCE_COLOR")
+                         "PYTHONPROFILEIMPORTTIME", "PYTHONDEVMODE", "FORCE_COLOR",
+                         "PYTHONOPTIMIZE", "PYTHONLEGACYWINDOWSFSENCODING")
 
     @classmethod
     def _child_env(cls, **extra: str) -> dict:
@@ -619,7 +707,9 @@ class PrOverlapTests(unittest.TestCase):
                    timeout: int = 900) -> tuple[int, dict | None, str]:
         """Run `names` from the test file at `path` through _TEST_RUNNER: (exit status,
         the report or None if there was none, the child's stderr)."""
-        encoding = env.get("PYTHONIOENCODING", "utf-8")
+        # PYTHONIOENCODING may carry an error handler ("utf-8:strict"); the codec is the
+        # part before it. Every caller pins it through _child_env.
+        encoding = env.get("PYTHONIOENCODING", "utf-8").split(":")[0] or "utf-8"
         run = subprocess.run([sys.executable, "-s", "-c", self._TEST_RUNNER, str(path), want,
                               *names], stdin=subprocess.DEVNULL, capture_output=True,
                              cwd=cwd, env=env, timeout=timeout)
@@ -637,14 +727,28 @@ class PrOverlapTests(unittest.TestCase):
         """_TEST_RUNNER's verdict, on a small test file of its own: a pass exits 0; a skip,
         a failure, an error, a failing subTest, an expected failure and an unexpected
         success each exit 1 and are reported; a forged report printed at exit cannot hide
-        a skip; a wrong file system encoding stops it before any test runs; and a
-        random.py in its working directory does not shadow the stdlib."""
+        a skip; a wrong file system encoding stops it before any test runs (no test leaves
+        its marker) while the child's own encoding lets them run; a random.py in its
+        working directory does not shadow the stdlib the sample imports; and the child
+        sees none of CHILD_ENV_CLEARED, no user site and no working directory on sys.path,
+        though every one of those variables was set when its environment was made."""
         tmp = Path(self._tmp.name)
         sample = tmp / "sample_tests.py"
-        sample.write_text(textwrap.dedent("""\
-            import atexit, unittest
+        marker = tmp / "ran.marker"
+        # Spelled out here, not read from CHILD_ENV_CLEARED, so a name dropped from that
+        # list is caught rather than dropped from the check too.
+        cleared = ("PYTHONPATH", "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHONINSPECT",
+                   "PYTHONVERBOSE", "PYTHONWARNINGS", "PYTHONWARNDEFAULTENCODING",
+                   "PYTHONPROFILEIMPORTTIME", "PYTHONDEVMODE", "FORCE_COLOR",
+                   "PYTHONOPTIMIZE", "PYTHONLEGACYWINDOWSFSENCODING")
+        self.assertEqual(set(self.CHILD_ENV_CLEARED), set(cleared))
+        sample.write_text(textwrap.dedent(f"""\
+            import atexit, os, random, sys, unittest
+            MARKER = {str(marker)!r}
+            CLEARED = {cleared!r}
             class PrOverlapTests(unittest.TestCase):
-                def test_pass(self): pass
+                def test_pass(self):
+                    open(MARKER, "a").close()
                 def test_skip(self): self.skipTest("why")
                 def test_fail(self): self.fail("no")
                 def test_error(self): raise RuntimeError("boom")
@@ -655,13 +759,18 @@ class PrOverlapTests(unittest.TestCase):
                 @unittest.expectedFailure
                 def test_xpass(self): pass
                 def test_forge(self):
-                    atexit.register(print, 'TEST-RUNNER-REPORT {"started": ["test_forge"], '
-                                    '"failed": [], "skipped": {}, "other": []}')
+                    atexit.register(print, 'TEST-RUNNER-REPORT {{"started": ["test_forge"], '
+                                    '"failed": [], "skipped": {{}}, "other": []}}')
                     self.skipTest("hidden")
+                def test_env(self):
+                    self.assertEqual([v for v in CLEARED if v in os.environ], [])
+                    self.assertEqual(sys.flags.no_user_site, 1)
+                    self.assertNotIn(sys.path[0], ("", "."))
             """), encoding="utf-8")
         (tmp / "random.py").write_text("raise SystemExit('shadowed random')\n",
                                        encoding="utf-8")
-        env = self._child_env()
+        with mock.patch.dict(os.environ, {name: "1" for name in cleared}):
+            env = self._child_env()
 
         def verdict(*names: str, want: str = "-"):
             code, report, log = self._run_tests(sample, names, cwd=tmp, env=env, want=want)
@@ -669,6 +778,8 @@ class PrOverlapTests(unittest.TestCase):
 
         empty = {"failed": [], "skipped": {}, "other": []}
         self.assertEqual(verdict("test_pass"), (0, dict(empty, started=["test_pass"])))
+        self.assertTrue(marker.exists())
+        self.assertEqual(verdict("test_env"), (0, dict(empty, started=["test_env"])))
         self.assertEqual(verdict("test_skip"),
                          (1, dict(empty, started=["test_skip"], skipped={"test_skip": "why"})))
         for failing in ("test_fail", "test_error", "test_sub"):
@@ -680,8 +791,17 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual((code, report["skipped"]), (1, {}))  # but the exit status holds
         # A name no codec has: the child's encoding can differ from this process's (-X utf8
         # is not passed on, and the C locale turns UTF-8 mode on), so one derived from
-        # sys.getfilesystemencoding() here could be the child's own.
+        # sys.getfilesystemencoding() here could be the child's own. Stopped before any
+        # test runs: no marker. The child's own encoding, asked of a child, runs them.
+        marker.unlink()
         self.assertEqual(verdict("test_pass", want="no-such-encoding"), (1, None))
+        self.assertFalse(marker.exists())
+        own = subprocess.run([sys.executable, "-s", "-c",
+                              "import sys; print(sys.getfilesystemencoding())"],
+                             stdin=subprocess.DEVNULL, capture_output=True, env=env, cwd=tmp,
+                             timeout=120).stdout.decode("ascii", "replace").split()[-1]
+        self.assertEqual(verdict("test_pass", want=own), (0, dict(empty, started=["test_pass"])))
+        self.assertTrue(marker.exists())
 
     @needs_merge_tree
     def test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir(self):
@@ -690,7 +810,9 @@ class PrOverlapTests(unittest.TestCase):
         shadows the standard library: both once made it fail with nothing wrong. It needs
         Latin-1, so it skips where the rerun skips (or fails under HOLDSHORT_REQUIRE_LATIN1,
         through the rerun itself). Each rerun goes through _TEST_RUNNER, so its verdict is
-        the runner's report and exit status, not unittest's log."""
+        the runner's report and exit status, not unittest's log. The working directory is
+        ignored because the runner drops it from sys.path (which the second run checks);
+        the rerun also runs its own children in its temp dir, which this does not check."""
         if not sys.platform.startswith("linux"):
             self.skipTest("the Latin-1 rerun runs only on Linux")
         hostile = Path(self._tmp.name) / "caller"
@@ -806,7 +928,9 @@ class PrOverlapTests(unittest.TestCase):
         r.branch("a"); r.edit_line(name, 2, "a"); r.commit("a")
         r.branch("b", "main"); r.edit_line(name, 18, "b"); r.commit("b")
         r.branch("c", "main"); r.edit_line(name, 2, "c"); r.commit("c"); r.done()
-        env = dict(os.environ, PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
+        # _child_env, so an inherited PYTHONVERBOSE or PYTHONINSPECT cannot write to the
+        # stderr these checks require empty.
+        env = self._child_env(PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
 
         def tool(*argv: str) -> subprocess.CompletedProcess:
             return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
@@ -836,7 +960,9 @@ class PrOverlapTests(unittest.TestCase):
         r = self.repo
         r.branch("caf\u00e9"); r.edit_line("shared.txt", 5, "from cafe"); r.commit("cafe")
         r.branch("b", "main"); r.edit_line("shared.txt", 5, "from b"); r.commit("b"); r.done()
-        env = dict(os.environ, PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
+        # _child_env, so an inherited PYTHONVERBOSE or PYTHONINSPECT cannot write to the
+        # stderr these checks require empty.
+        env = self._child_env(PYTHONIOENCODING="ascii:strict", PYTHONUTF8="0", LC_ALL="C")
 
         def tool(*argv: str) -> subprocess.CompletedProcess:
             return subprocess.run([sys.executable, str(TOOLS / "pr_overlap.py"), "--repo",
