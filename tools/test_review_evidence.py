@@ -14,6 +14,8 @@ else:
 
 TOOL = Path(__file__).resolve().parent / "review_evidence.py"
 PIN = "a"*40
+# The one line the command line writes when the report could not be written; %s is why
+LOST_LINE = rb"\Areview_evidence: the report was not written \(%s[^\n]*\); the exit status is the result\r?\n\Z"
 
 
 def good_rows():
@@ -457,8 +459,56 @@ class Cli(unittest.TestCase):
                 with self.subTest(stdout=buffering,want=want):
                     done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
                                           capture_output=True,env=env)
-                    self.assertEqual((done.returncode,done.stderr),(want,b""))
+                    self.assertEqual(done.returncode,want)
+                    self.assertRegex(done.stderr,LOST_LINE % b"TypeError: ")
         self.assertIn("a stdout that takes only bytes",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+
+    @unittest.skipIf(not os.path.exists("/dev/full"),"/dev/full is Linux")
+    def test_a_report_that_cannot_be_written_is_said_on_stderr_unless_the_reader_went_away(self):
+        # A full disk lost the report with exit 0 or 2 and nothing on stderr, as a reader that went away does (GPT on
+        # 4dbfe5b, F2). The exit status is still the result; one line on stderr says why, and a broken pipe stays
+        # silent. With stderr on the full disk too, the exit holds.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                data = json.dumps(rows).encode()
+                with self.subTest(stdout=buffering,want=want,to="/dev/full"):
+                    with open("/dev/full","wb") as full:
+                        done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,stdout=full,
+                                              stderr=subprocess.PIPE,env=env)
+                    self.assertEqual(done.returncode,want)
+                    self.assertRegex(done.stderr,LOST_LINE % rb"OSError: \[Errno 28\]")
+                with self.subTest(stdout=buffering,want=want,to="/dev/full 2>&1"):
+                    with open("/dev/full","wb") as full:
+                        done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,stdout=full,stderr=full,
+                                              env=env)
+                    self.assertEqual(done.returncode,want)
+                with self.subTest(stdout=buffering,want=want,to="a pipe whose reader is gone"):
+                    read, write = os.pipe()
+                    os.close(read)
+                    try:
+                        done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,stdout=write,
+                                              stderr=subprocess.PIPE,env=env)
+                    finally:
+                        os.close(write)
+                    self.assertEqual((done.returncode,done.stderr),(want,b""))
+        # In another program's process main() writes nothing to stderr and sets LOST, reset by every call.
+        class Full(io.StringIO):
+            def write(self, s):
+                raise OSError(28,"No space left on device")
+        lost = lambda: main.__globals__["LOST"]
+        with mock.patch.object(sys,"stderr",io.StringIO()) as err:
+            self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),Full()),0)
+            self.assertRegex(lost(),r"\AOSError: \[Errno 28\]")
+            self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows()[1:])),ClosedPipe()),2)
+            self.assertIsNone(lost())
+            main([PIN,PIN],Stdin(json.dumps(good_rows())),Full())
+            self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows())),io.StringIO()),0)
+            self.assertIsNone(lost())
+            self.assertEqual(err.getvalue(),"")
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("one line on stderr says so and why",readme)
+        self.assertIn("a broken pipe, as at the end of `| head`), which is silent",readme)
 
     @unittest.skipIf(os.name=="nt","closes descriptor 1 through a POSIX shell")
     def test_a_closed_stdout_on_the_command_line_keeps_the_exit_status(self):
@@ -472,13 +522,17 @@ class Cli(unittest.TestCase):
                 ("sys.stdout detached",through("_kept=sys.stdout.detach()")),
                 ("descriptor 1 closed",through("os.close(1)")),
                 ("shell >&-",["sh","-c",'"$0" "$1" "$2" "$2" >&-',sys.executable,str(TOOL),PIN])]
+        # each says on stderr why the report was not written (GPT on 4dbfe5b)
+        why = {"sys.stdout closed":b"ValueError: ","sys.stdout detached":b"ValueError: ",
+               "descriptor 1 closed":rb"OSError: \[Errno 9\]","shell >&-":b"stdout is closed"}
         base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
         for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
             for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
                 for how,cmd in ways:
                     with self.subTest(how=how,stdout=buffering,want=want):
                         done = subprocess.run(cmd,input=json.dumps(rows).encode(),capture_output=True,env=env)
-                        self.assertEqual((done.returncode,done.stderr),(want,b""))
+                        self.assertEqual(done.returncode,want)
+                        self.assertRegex(done.stderr,LOST_LINE % why[how])
 
     def test_the_command_line_exit_codes(self):
         # The README's exit codes, through the real interpreter: 0, 2, and 1 with a message.

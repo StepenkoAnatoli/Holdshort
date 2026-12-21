@@ -9,6 +9,7 @@ import unicodedata
 CHECKS = ("correctness", "coverage", "documentation", "verification", "independent")
 USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
 DEPTH = 500  # input whose arrays and objects nest deeper is refused before it is parsed (see too_deep())
+LOST = None  # why the last main() could not write its report; None when it did, or when the reader went away
 
 
 # Unicode's Default_Ignorable_Code_Point property: invisible, so a name written with one is still the same name. Taken
@@ -157,7 +158,10 @@ def main(argv, stdin, stdout):
     flushed either, so the interpreter's final flush cannot turn the exit into 120: a caller running main() in its own
     process then finds them None, and its later print() writes nothing. Another stream given as stdout is left as it
     is, also one over sys.stdout's buffer or descriptor: what could not be written stays in it, for its owner to
-    discard."""
+    discard. LOST is then set to why, unless the reader went away (a broken pipe); main() writes nothing about it to
+    stderr, which the command line does."""
+    global LOST
+    LOST = None
     if len(argv)!=2:
         raise SystemExit(USAGE)
     if stdin is None:  # the interpreter sets sys.stdin to None when descriptor 0 is closed
@@ -179,9 +183,17 @@ def main(argv, stdin, stdout):
         raise ValueError("Nested more than %d deep" % DEPTH)
     found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))
     report = json.dumps({"gaps":found})
+    if stdout is None and sys.stdout is None:
+        # Descriptor 1 closed before the interpreter started: print() to no stream writes nothing, and says nothing.
+        LOST = "stdout is closed"
+        return 2 if found else 0
     try:
         print(report,file=stdout,flush=True)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as error:
+        # A reader that went away (a broken pipe, `| head`) chose not to read: that loss is silent. Any other is
+        # recorded, and the command line says so on stderr (GPT on 4dbfe5b: a full disk lost the report unsaid).
+        if not isinstance(error,BrokenPipeError):
+            LOST = "%s: %s" % (type(error).__name__,error)
         # The report could not be written: the reader went away or the descriptor is closed (OSError), the stream
         # is closed or detached (ValueError), or it takes only bytes (TypeError: sys.stdout.buffer set as sys.stdout,
         # or io.BytesIO given to main()), which exited 1 as if the rows were refused. The exit status still reports
@@ -252,6 +264,12 @@ if __name__=="__main__":
     atexit.register(flushable,"stderr")
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
+        if LOST is not None and sys.stderr is not None:
+            try:  # one line, the exit status still the result; a stderr that cannot take it either is taken out
+                print("review_evidence: the report was not written (%s); the exit status is the result" % LOST,
+                      file=sys.stderr)
+            except (OSError, ValueError, TypeError):
+                take_out(sys.stderr)
     finally:  # on every exit, refusals included
         flushable("stdout")
     sys.exit(status)
