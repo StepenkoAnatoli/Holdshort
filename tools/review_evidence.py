@@ -17,21 +17,26 @@ DEFAULT_IGNORABLE = ((0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1
 
 
 def visible(c):
+    """A character that shows in a name: a letter, mark, number, punctuation or symbol (general category L, M, N, P or
+    S) that is not default-ignorable. Spaces and other separators (Z), and control, format, surrogate, private-use and
+    unassigned code points (C), do not."""
     o = ord(c)
-    return not any(a<=o<=b for a,b in DEFAULT_IGNORABLE)
+    return unicodedata.category(c)[0] in "LMNPS" and not any(a<=o<=b for a,b in DEFAULT_IGNORABLE)
 
 
 def who(row):
-    """The row's reviewer as one identity for the reuse rule: invisible characters dropped first (a combining grapheme
-    joiner blocks canonical reordering), then Unicode's compatibility caseless match (D146 in chapter 3 of the Unicode
-    Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))), then spacing collapsed. Matching two spellings only adds a
-    gap; failing to match them would let a reused reviewer read clean."""
+    """The row's reviewer as one identity for the reuse rule: only what shows in the name, compared by Unicode's
+    compatibility caseless match (D146 in chapter 3 of the Unicode Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))).
+    What does not show is dropped before NFD (a combining grapheme joiner blocks canonical reordering) and again after
+    D146 (compatibility forms such as U+00A8 decompose to a space and a mark), and NFKD then puts back in canonical order
+    the marks it kept apart. Matching two spellings only adds a gap; failing to match them would let a reused reviewer
+    read clean."""
     v = row.get("reviewer")
     if not isinstance(v,str):
         return v
     n = unicodedata.normalize
     v = n("NFKD",n("NFKD",n("NFD","".join(filter(visible,v))).casefold()).casefold())
-    return " ".join(v.split())
+    return n("NFKD","".join(filter(visible,v)))
 
 
 def unique(pairs):
@@ -64,8 +69,8 @@ def gaps(pin, live, rows):
         by[name] = row
         if row.get("sha")!=pin or row.get("passed") is not True:
             issues.append(name+" failed or stale")
-        for key in ("evidence","reviewer"):  # only spaces and invisible characters is missing too
-            if not isinstance(row.get(key),str) or not "".join(filter(visible,row[key])).strip():
+        for key in ("evidence","reviewer"):  # nothing that shows is missing too
+            if not isinstance(row.get(key),str) or not any(map(visible,row[key])):
                 issues.append(name+" missing "+key)
     issues.extend("missing "+k for k in CHECKS if k not in by)
     if "independent" in by:

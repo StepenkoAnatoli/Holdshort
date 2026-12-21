@@ -54,7 +54,7 @@ class Record(unittest.TestCase):
                          ("reviewer",v,"correctness missing reviewer") for v in (None,""," ",5)]+[
                          # only invisible characters is no name and no evidence (break test of 13a1c36)
                          (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
-                         for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b")]:
+                         for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b","\u0000","\u0007\t","\ufff9")]:
             self.assertEqual(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]),[want])
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+[dict(rows[0],check="style")])
@@ -108,6 +108,11 @@ class Record(unittest.TestCase):
                     if r["check"]=="independent" else r for r in rows]
         for other,same in [("rev correctness","REV Correctness"),("rev correctness"," rev correctness\t"),
                            ("rev correctness","rev  correctness"),("rev correctness","\uff52\uff45\uff56 correctness"),
+                           # only what shows counts (break test of 99bf8e1): a space inside the name, marks a space kept
+                           # apart (canonical order once it is gone), a control character, and a format character that
+                           # is not default-ignorable (interlinear annotation anchor)
+                           ("Claude Code","ClaudeCode"),("GPT 5","GPT5"),("a\u0323\u0301","a\u0301 \u0323"),
+                           ("alice","al\u0000ice\u001f"),("alice","\ufff9alice\ufffb"),
                            ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE"),
                            # D146's steps: a letter with no case of its own until NFKD (bold A), a casefold whose output
                            # needs normalizing again (Greek iota, F2 of d77090e), and a title case that composes otherwise
