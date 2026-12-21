@@ -395,18 +395,18 @@ class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
     travel as {"~": "t", "id": n} and their contents are re-synchronised in both directions on every message.
-    A list, dict, set or bytearray the executor places in shared data is shared the same way, under a negative id
-    the executor assigns in sequence (-1, -2, ...) while it encodes a sync block; the runner accepts a new negative
-    id only as the next in that sequence, at most MAX_NEW_SHARED per message, and the executor encodes a message's
-    sync block before its value, so a value names such a container only once it is defined (break test of
-    6eb89d5, N1/N2/N4: it travelled as a copy, which lost its identity, its aliases and its cycles).
-    Limit (N7, a follow-up): a shared container stays tracked, and is sent in every message, for the rest of the
-    run. So a test making thousands of calls with fresh lists or dicts (or a few with very large ones) can exhaust
-    the executor's time or memory: the run ends with ExecutorGone, an honest candidate graded model-failure (no
-    security-failure was seen). The executor's own shared containers, tracked since 6eb89d5's break test, add to
-    that growth. Bounded since the break test of c32e045: each message the runner sends drops ("d") the tracked
-    containers that only its table references, and the executor forgets them; a container in a reference cycle is
-    never dropped.
+    A list, dict, set or bytearray the executor places in shared data, returns, or passes to a runner callable is
+    shared the same way, under a negative id the executor assigns in sequence (-1, -2, ...); the runner accepts a
+    new negative id only as the next in that sequence, at most MAX_NEW_SHARED (65,536) per message. A message's
+    value is encoded first and its sync block after it, so the block defines every id the value names (break test
+    of 6eb89d5, N1/N2/N4, and O5: such a container travelled as a copy, which lost its identity, its aliases and
+    its cycles, and let a candidate hand out its internal list).
+    Each message the runner sends drops ("d") the tracked containers that only its table references, and the
+    executor forgets them (N7: each was sent in every message for the rest of the run). Each sync entry has its own
+    value references, and none reach across entries (O5 (b)). Limits: a container in a reference cycle is never
+    dropped; more than 65,536 (MAX_NEW_SHARED) new shared containers in one message end the run (ExecutorGone,
+    model-failure; never a violation); a tuple or frozenset that appears both in a value and in a shared container,
+    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)).
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -439,8 +439,14 @@ class Codec:
         self.next_k = 1
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
-    def enc_value(self, x):
+    def enc_value(self, x, share=False):
+        """One value. With share (the executor's result or a call's arguments): a list, dict, set or bytearray in it
+        is shared, as the runner's arguments are, so the runner sees the very object the candidate handed over
+        (break test of c32e045, O5: a copy let audit.entries() hand out its internal list); tuples and frozensets
+        keep value references."""
         saved, self.memo = self.memo, {}
+        saved_syncing = self.syncing
+        self.syncing = saved_syncing or (share and self.side == "executor")
         try:
             out = self.enc(x)
             if self.side == "executor":
@@ -448,6 +454,7 @@ class Codec:
             return out
         finally:
             self.memo = saved
+            self.syncing = saved_syncing
 
     def _tuple_cycle(self, memo):
         """Executor, after a value is encoded: refuse a reference cycle through one of its tuples or frozensets that
@@ -1027,8 +1034,9 @@ class LocalProxy:
         object.__setattr__(self, "_h", h)
 
     def __call__(self, *a, **k):
-        _register_shared(*a, *k.values())   # an argument also in shared data then goes by its id (N4)
-        return CHAN.cb("call", self._h, [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]])
+        # the arguments are shared, as the runner's are (O5): one also in shared data is the same object (N4)
+        return CHAN.cb("call", self._h, [CODEC.enc_value(a, share=True),
+                                         [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]])
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -1217,14 +1225,15 @@ def _register_shared_args(exc):
 
 
 def _register_shared(*values):
-    """Before a value is encoded: register every container placed in shared data, so a value that also holds one
-    names it by its id and the runner gets the same object (break test of 6eb89d5, N4). Only registers: the sync
-    block itself is encoded when the message is sent, after the value, so whatever candidate code does while the
-    value is encoded (a change to shared data, a warning) belongs to this reply, inside the request (Codex on
-    88b2750: encoding the value after the block and after the warning capture lost both). Skipped for plain values,
-    which cannot hold a container (by identity: `in` would ask a candidate metaclass).
-    Best effort: it never raises. Anything but SharedLimit is left to the block sent with the message, which meets
-    it as 6eb89d5 did (Codex on 7a257a5: the pass must never change how a reply fails)."""
+    """Before an error's arguments are encoded (they travel as copies): register every container placed in shared
+    data, so an argument that also holds one names it by its id and the runner gets the same object (break test of
+    6eb89d5, N4; a result and a call's arguments are shared themselves, see enc_value). Only registers: the sync
+    block is encoded when the message is sent, after the value, so whatever candidate code does while the value is
+    encoded (a change to shared data, a warning) belongs to this reply, inside the request (Codex on 88b2750).
+    Skipped for plain values, which cannot hold a container (by identity: `in` would ask a candidate metaclass).
+    Best effort: an error the pass meets (other than SharedLimit) is swallowed and left to the block sent with the
+    message, which meets it as 6eb89d5 did (Codex on 7a257a5). At the interpreter's frame limit the call itself can
+    still raise RecursionError, which the handler meets as any error there."""
     if all(_sync_is_one_of(type(v), _PLAIN_TYPES) for v in values):
         return
     try:
@@ -1383,8 +1392,7 @@ class Chan:
                     raise ValueError("unknown op")
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
-                _register_shared(res)
-                reply = {"re": rid, "ok": CODEC.enc_value(res)}
+                reply = {"re": rid, "ok": CODEC.enc_value(res, share=True)}   # a returned container is shared (O5)
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:

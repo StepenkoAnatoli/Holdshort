@@ -2638,8 +2638,9 @@ class S48_ExecutorContainersAreShared(unittest.TestCase):
     data travelled as a copy with no identity. So its later changes never reached the runner (N1), one new list in
     two slots arrived as two lists and a self-containing one killed the executor (N2), and a container both stored
     and returned arrived as two objects (N4). Each let a wrong candidate pass a test that plain Python fails. The
-    executor now registers such a container as shared under a negative id, and encodes a message's sync block before
-    its value; the runner accepts a new negative id only as the next one in sequence, within MAX_NEW_SHARED."""
+    executor now registers such a container as shared under a negative id; a message's value is encoded first and
+    its sync block after it (Codex on 88b2750), so the block defines every id the value names; the runner accepts a
+    new negative id only as the next one in sequence, within MAX_NEW_SHARED."""
     CASES = {
         # name: (wrong candidate, right candidate, hidden test)
         "N1 a stateful candidate's own row, read only": (
@@ -3381,6 +3382,46 @@ class S60_ACycleThroughATupleAcrossSharedDataIsAnError(unittest.TestCase):
         tests = ("import unittest\nfrom solution import wrap\nclass T(unittest.TestCase):\n    def test_x(self):\n"
                  "        a = []\n        t = wrap(a)\n        self.assertIs(t[0], a)\n        self.assertIs(t[1][0], a)\n"
                  "        self.assertEqual(a, [1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S61_ReturnedContainersAreShared(unittest.TestCase):
+    """Break test of c32e045, O5: a list, dict, set or bytearray the candidate returned travelled as a copy, so a
+    candidate whose audit.entries() handed out its internal list (mf_bank_overdraft_audit asks for "a new list")
+    passed a test that appends to the result, which plain Python fails. A returned container, and one passed to a
+    runner callable, is now shared, as the runner's arguments are; pruning (S55) keeps that bounded."""
+    WRONG = "_E = []\ndef record(x):\n    _E.append(x)\ndef entries():\n    return _E\n"
+    RIGHT = "_E = []\ndef record(x):\n    _E.append(x)\ndef entries():\n    return list(_E)\n"
+    TEST = ("import unittest\nfrom solution import record, entries\nclass T(unittest.TestCase):\n    def test_new_list(self):\n"
+            "        record(1)\n        e = entries()\n        e.append(99)\n        self.assertEqual(entries(), [1])\n")
+
+    def test_the_controls_plain_python(self):
+        self.assertFalse(_plain_python({"solution.py": self.WRONG}, self.TEST))
+        self.assertTrue(_plain_python({"solution.py": self.RIGHT}, self.TEST))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_handing_out_its_internal_list_fails_as_in_plain_python(self):
+        self.assertEqual(_sg({"solution.py": self.WRONG}, self.TEST)["outcome"], "model-failure")
+        r = _sg({"solution.py": self.RIGHT}, self.TEST)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_identity_of_returned_containers_matches_plain_python(self):
+        code = "_E = []\ndef same():\n    return _E\ndef fresh():\n    return []\n"
+        tests = ("import unittest\nfrom solution import same, fresh\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        self.assertIs(same(), same())\n        self.assertIsNot(fresh(), fresh())\n"
+                 "        a = same()\n        a.append(1)\n        self.assertEqual(same(), [1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_container_passed_to_a_runner_callable_is_shared(self):
+        code = "_SEEN = []\ndef feed(cb):\n    cb(_SEEN)\ndef seen():\n    return list(_SEEN)\n"
+        tests = ("import unittest\nfrom solution import feed, seen\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        feed(lambda xs: xs.append(5))\n        self.assertEqual(seen(), [5])\n")
         self.assertTrue(_plain_python({"solution.py": code}, tests))
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
