@@ -2,7 +2,6 @@
 import atexit
 import json
 import re
-import select
 import sys
 import time
 import unicodedata
@@ -97,8 +96,9 @@ def read_all(stream):
     """Everything on `stream` to its end. On a non-blocking stdin (O_NONBLOCK, which whoever shares the pipe can set),
     read() returns None before anything has arrived and only what has arrived so far after that: a clean record
     followed later by more text read clean although the whole is not JSON. Read on, waiting until there is more, to
-    the end (read() returns empty). Wait in select() where it takes the stream; on Windows it takes sockets only and
-    raises OSError for a pipe, so there wait a moment instead and read again."""
+    the end (read() returns empty), waiting a moment whenever there is nothing yet. Not in select(), which takes no
+    pipe on Windows (OSError) and no descriptor from FD_SETSIZE (1024) up elsewhere (ValueError), so a stream it
+    could not take refused a whole, valid record."""
     chunks = []
     while True:
         try:
@@ -106,10 +106,7 @@ def read_all(stream):
         except BlockingIOError:
             chunk = None
         if chunk is None:
-            try:
-                select.select([stream],[],[])
-            except OSError:
-                time.sleep(0.01)
+            time.sleep(0.01)
         elif chunk:
             chunks.append(chunk)
         else:

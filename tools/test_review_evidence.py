@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -528,10 +529,10 @@ class Cli(unittest.TestCase):
         finally:
             stdin.buffer.raw.close()
 
-    def test_a_non_blocking_stdin_is_waited_for_where_select_takes_no_pipe(self):
-        # On Windows select() takes sockets only and raises OSError for a pipe, so a non-blocking stdin that was empty
-        # for a moment refused a whole, valid record (Codex on d063f21). Every platform: a stream that has nothing at
-        # first and between its parts, with select() raising as Windows' does.
+    def test_a_non_blocking_stdin_is_waited_for_without_select(self):
+        # select() takes no pipe on Windows (OSError, Codex on d063f21) and no descriptor from FD_SETSIZE up elsewhere
+        # (ValueError, Codex on 0f1f61b), so a non-blocking stdin that was empty for a moment refused a whole, valid
+        # record. Every platform: a stream with nothing at first and between its parts; select() is never called.
         class Chunks(io.RawIOBase):
             def __init__(self, parts):
                 self.parts = list(parts)
@@ -545,15 +546,49 @@ class Cli(unittest.TestCase):
             def isatty(self):
                 return False
         clean, gapped = json.dumps(good_rows()).encode(), json.dumps(good_rows()[1:]).encode()
-        windows = OSError(10038,"An operation was attempted on something that is not a socket")
+        unusable = AssertionError("select() was called")
         for data,want in [(clean,0),(gapped,2)]:
-            with self.subTest(want=want), mock.patch("select.select",side_effect=windows) as wait, \
+            with self.subTest(want=want), mock.patch("select.select",side_effect=unusable), \
                     mock.patch("time.sleep") as nap:
                 self.assertEqual(main([PIN,PIN],Stdin([None,data[:30],None,None,data[30:],None]),io.StringIO()),want)
-                self.assertEqual((wait.call_count,nap.call_count),(4,4))
-        with mock.patch("select.select",side_effect=windows), mock.patch("time.sleep"):
+                self.assertEqual(nap.call_count,4)
+        with mock.patch("select.select",side_effect=unusable), mock.patch("time.sleep"):
             with self.assertRaisesRegex(ValueError,"Extra data"):
                 main([PIN,PIN],Stdin([clean,None,b" []"]),io.StringIO())
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe and descriptor numbers past FD_SETSIZE are POSIX")
+    def test_a_non_blocking_stdin_past_fd_setsize_is_read(self):
+        # Codex's case on 0f1f61b: a non-blocking pipe on descriptor 1024, its writer closing a moment after the rows.
+        import resource
+        import threading
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1100:
+            self.skipTest("descriptor 1024 needs RLIMIT_NOFILE above 1024")
+        resource.setrlimit(resource.RLIMIT_NOFILE,(max(soft,1100),hard))
+        self.addCleanup(resource.setrlimit,resource.RLIMIT_NOFILE,(soft,hard))
+        read, write = os.pipe()
+        high = os.dup2(read,1024)
+        os.close(read)
+        os.set_blocking(high,False)
+        data = json.dumps(good_rows()).encode()
+        os.write(write,data[:30])
+        def rest():
+            time.sleep(0.05)
+            os.write(write,data[30:])
+            os.close(write)
+        writer = threading.Thread(target=rest)
+        class Stdin:
+            def __init__(self):
+                self.buffer = os.fdopen(high,"rb")
+            def isatty(self):
+                return False
+        stdin = Stdin()
+        try:
+            writer.start()
+            self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),0)
+        finally:
+            writer.join()
+            stdin.buffer.close()
 
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
