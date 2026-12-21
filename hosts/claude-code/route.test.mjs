@@ -14018,7 +14018,8 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   const entry = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
   // the forms of 1 that are not the number 1 (R63-F2), each taken for 1 by a lookup that coerces: Number() and == take
-  // every one but 1.5 and null, parseInt every one but "0x1", true and null, Math.trunc(Number()) every one but null, a
+  // every one but 1.5 and null, parseInt with radix 10 every one but "0x1", true and null (with no radix "0x1" too, read
+  // as hex), Math.trunc(Number()) every one but null, a
   // key made from text "1", [1], ["1"], 1n and the Number object, and a test of null for absence null, which then finds
   // the task's decision before the dispatch
   const ONE_FORMS = [
