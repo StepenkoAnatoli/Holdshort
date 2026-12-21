@@ -15,14 +15,21 @@ USAGE = "usage: python tools/review_evidence.py PIN LIVE < checks.json"
 DEFAULT_IGNORABLE = ((0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),
                      (0x200B,0x200F),(0x202A,0x202E),(0x2060,0x206F),(0x3164,0x3164),(0xFE00,0xFE0F),(0xFEFF,0xFEFF),
                      (0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF))
+# Characters the Unicode Standard describes as blank or as having no appearance of their own, which no property marks
+# and which are not default-ignorable, so the table above keeps them: U+2800 braille pattern blank ("imaged as a
+# fixed-width blank in many fonts", NamesList.txt), U+13441 and U+13442 Egyptian hieroglyph full and half blank
+# ("rendered as whitespace", section 11.4 of the Unicode 15.0 core specification), U+16FE4 Khitan small script filler
+# (a format control, 18.12) and U+1D159 musical symbol null notehead ("no distinct visual appearance of its own", 21.2).
+# A font may draw others blank; those still show.
+BLANK = (0x2800,0x13441,0x13442,0x16FE4,0x1D159)
 
 
 def visible(c):
     """A character that shows in a name: a letter, mark, number, punctuation or symbol (general category L, M, N, P or
-    S) that is not default-ignorable. Spaces and other separators (Z), and control, format, surrogate, private-use and
-    unassigned code points (C), do not."""
+    S) that is not default-ignorable or BLANK. Spaces and other separators (Z), and control, format, surrogate,
+    private-use and unassigned code points (C), do not."""
     o = ord(c)
-    return unicodedata.category(c)[0] in "LMNPS" and not any(a<=o<=b for a,b in DEFAULT_IGNORABLE)
+    return unicodedata.category(c)[0] in "LMNPS" and o not in BLANK and not any(a<=o<=b for a,b in DEFAULT_IGNORABLE)
 
 
 def who(row):

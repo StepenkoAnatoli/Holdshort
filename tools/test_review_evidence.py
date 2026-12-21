@@ -54,7 +54,9 @@ class Record(unittest.TestCase):
                          ("reviewer",v,"correctness missing reviewer") for v in (None,""," ",5)]+[
                          # only invisible characters is no name and no evidence (break test of 13a1c36)
                          (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
-                         for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b","\u0000","\u0007\t","\ufff9")]:
+                         for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b","\u0000","\u0007\t","\ufff9",
+                                   # characters the Unicode Standard describes as blank (break test of ca59bef)
+                                   "\u2800","\u2800 \U0001d159","\U00013441","\U00013442","\U00016fe4")]:
             self.assertEqual(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]),[want])
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+[dict(rows[0],check="style")])
@@ -131,6 +133,10 @@ class Record(unittest.TestCase):
                            # byte order mark, a soft hyphen, a word joiner, a variation selector, a Hangul filler
                            ("alice","alice\u200b"),("alice","\ufeffal\u00adice"),("alice","a\u2060lice\ufe0f"),
                            ("alice","al\u3164ice"),
+                           # characters the Unicode Standard describes as blank: a braille cell with no dots, a null
+                           # notehead, the Egyptian full and half blank, the Khitan filler (break test of ca59bef)
+                           ("alice","alice\u2800"),("alice","al\U0001d159ice"),("alice","\U00013441alice"),
+                           ("alice","ali\U00013442ce"),("alice","a\U00016fe4lice"),
                            # dropped before normalizing, so a combining mark after one still composes (break test of
                            # 13a1c36)
                            ("Zo\u00eb","Zoe\u200b\u0308"),
