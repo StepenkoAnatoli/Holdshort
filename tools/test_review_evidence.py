@@ -140,9 +140,11 @@ class Record(unittest.TestCase):
                            # dropped before normalizing, so a combining mark after one still composes (break test of
                            # 13a1c36)
                            ("Zo\u00eb","Zoe\u200b\u0308"),
-                           # a combining grapheme joiner blocks canonical reordering, so only dropping it before NFD lets
-                           # two orders of the same marks compare equal
+                           # a combining grapheme joiner blocks canonical reordering: two orders of the same marks
                            ("a\u0323\u0301","a\u0301\u034f\u0323"),
+                           # and only dropping it before NFD reorders U+0345 behind one before casefold makes it a starter,
+                           # which the final drop and NFKD cannot move back (mutant of ca59bef: no first drop)
+                           ("\u1fb7","\u03b1\u0345\u034f\u0342"),("\u1fb7","\u03b1\u0345\u200b\u0342"),
                            # D145's reason for NFD before the first casefold: U+0345 out of canonical order casefolds to
                            # a starter that no later normalization moves back
                            ("\u1fb7","\u03b1\u0345\u0342")]:
