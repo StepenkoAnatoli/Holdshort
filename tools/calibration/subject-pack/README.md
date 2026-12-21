@@ -131,7 +131,7 @@ grader to read, so they say what the module must do, never how the accepted fix 
       checkout stands before the command runs (committed or not); a file added or removed under a directory breaks it
       (an added file the base's `.gitignore` rules ignore does not, unless the candidate committed it). The grade reads
       the checkout with a git of its own that applies the base tree's attributes and ignore rules and nothing in the
-      candidate's `.git` (git 2.40+); no git runs on the candidate's `.git` as a repository, so no setting or program
+      candidate's `.git` (git 2.41+); no git runs on the candidate's `.git` as a repository, so no setting or program
       its `.git/config` names applies in the grade. Each must exist at the base and hold only regular files there:
       the grade reads an invariant as regular files, so one whose base entries include a symlink (mode 120000) or a
       gitlink (160000) could never read as intact, and the grade refuses the manifest (exit 2) when it loads it. Off
