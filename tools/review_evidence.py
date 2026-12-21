@@ -1,4 +1,5 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
+import atexit
 import json
 import re
 import sys
@@ -120,7 +121,19 @@ def flushable_stdout():
             sys.stdout = None
 
 
+def flushable_stderr():
+    """The same for sys.stderr, run by atexit: the interpreter writes a refusal's message after main() has returned,
+    and on a pipe whose reader is gone (`2>&1` into one too) the message stays in the stream, so the final flush, which
+    comes after atexit, would fail on it and turn exit 1 into 120; a detached sys.stderr fails that flush on any exit."""
+    if sys.stderr is not None:
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            sys.stderr = None
+
+
 if __name__=="__main__":
+    atexit.register(flushable_stderr)
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
     finally:  # on every exit, refusals included

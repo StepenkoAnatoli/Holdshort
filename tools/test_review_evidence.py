@@ -377,6 +377,40 @@ class Cli(unittest.TestCase):
                         os.close(write)
                     self.assertEqual((done.returncode,done.stderr),(want,b""))
 
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_a_refusal_keeps_exit_status_1_when_stderr_cannot_take_its_message(self):
+        # The interpreter writes a refusal's message after main() has returned; on a pipe whose reader is gone it stayed
+        # in buffered stderr, and the final flush turned exit 1 into 120 (break test of ca59bef). Alone, and with stdout
+        # on the same pipe (`2>&1`); stderr closed or detached before the tool runs too.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for argv,data in [([PIN],b"[]"),([PIN,PIN],b"not json"),([PIN,PIN],b"{}")]:
+                for same in (False,True):
+                    with self.subTest(stdout=buffering,argv=len(argv),data=data,same_pipe=same):
+                        read, write = os.pipe()
+                        os.close(read)
+                        try:
+                            done = subprocess.run([sys.executable,str(TOOL),*argv],input=data,
+                                                  stdout=write if same else subprocess.PIPE,stderr=write,env=env)
+                        finally:
+                            os.close(write)
+                        self.assertEqual((done.returncode,done.stdout),(1,None if same else b""))
+                for close in ("sys.stderr.close()","_kept=sys.stderr.detach()"):
+                    with self.subTest(stdout=buffering,argv=len(argv),data=data,stderr=close):
+                        call = ("import runpy,sys;"+close+";sys.argv=sys.argv[1:];"
+                                "runpy.run_path(sys.argv[0],run_name='__main__')")
+                        done = subprocess.run([sys.executable,"-c",call,str(TOOL),*argv],input=data,capture_output=True,
+                                              env=env)
+                        self.assertEqual((done.returncode,done.stdout),(1,b""))
+            # a detached stderr failed the final flush on a clean or gapped run as well
+            for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                with self.subTest(stdout=buffering,want=want,stderr="detached"):
+                    call = ("import runpy,sys;_kept=sys.stderr.detach();sys.argv=sys.argv[1:];"
+                            "runpy.run_path(sys.argv[0],run_name='__main__')")
+                    done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=json.dumps(rows).encode(),
+                                          capture_output=True,env=env)
+                    self.assertEqual(done.returncode,want)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
