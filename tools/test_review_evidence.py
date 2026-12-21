@@ -130,6 +130,16 @@ class Record(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,"Duplicate or unknown check"):
                         gaps(PIN,live,rows)
 
+    def test_a_row_is_pinned_only_by_pin_itself(self):
+        # An abbreviated SHA that PIN starts with, or one that differs from PIN only in its last character, is stale:
+        # a rule that took a prefix of PIN, or its first 39 characters, as pinned passed every test (break test of
+        # 54cc902, still so on 4af12f1).
+        pin = "0123456789abcdef0123456789abcdef01234567"
+        rows = [dict(r,sha=pin) for r in good_rows()]
+        for sha in (pin[:7],pin[:12],pin[:39],pin[:39]+"8"):
+            with self.subTest(sha=sha):
+                self.assertEqual(gaps(pin,pin,with_row(rows,"coverage",sha=sha)),["coverage failed or stale"])
+
     def test_a_reviewer_reused_on_a_failed_or_stale_row_is_still_reused(self):
         # GPT on 03787e5: comparing the independent reviewer only with rows that passed passed every test. Reuse is
         # found whatever either row's result, and named after the row's own gaps.
@@ -1226,6 +1236,42 @@ class Cli(unittest.TestCase):
                     line = (json.dumps({"gaps":gaps(PIN,PIN,rows)})+os.linesep).encode()
                     self.assertTrue(line.startswith(got[held:]),got[held:])
 
+    @unittest.skipIf(os.name=="nt","RLIMIT_FSIZE is POSIX")
+    def test_a_report_a_full_disk_takes_part_of_is_said_to_be_lost_for_the_disk(self):
+        # A disk that fills up during the write, or a file size limit (RLIMIT_FSIZE, whose SIGXFSZ Python ignores),
+        # takes part of the report, and the next write fails (ENOSPC, EFBIG). Buffered, the stream writes the rest and
+        # the line says why. Under python -u, and with a codecs writer over an io.FileIO, the check raised
+        # BlockingIOError at the short count, so the line said "[Errno 11] the descriptor took 10 of 33 bytes", a
+        # non-blocking descriptor's reason, for a full disk (break test of 4af12f1).
+        import errno
+        import resource
+        import tempfile
+        def small_file():
+            resource.setrlimit(resource.RLIMIT_FSIZE,(10,10))
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        base["PYTHONDONTWRITEBYTECODE"] = "1"  # the limit holds for a .pyc too
+        codecs_stdout = ("import codecs,runpy,sys;sys.stdout=codecs.getwriter('utf-8')(sys.stdout.buffer);"
+                         "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for launcher,command in [("none",[str(TOOL)]),("a codecs writer",["-c",codecs_stdout,str(TOOL)])]:
+                for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+                    with self.subTest(stdout=buffering,launcher=launcher,want=want), tempfile.TemporaryFile() as out:
+                        done = subprocess.run([sys.executable,*command,PIN,PIN],input=json.dumps(rows).encode(),
+                                              stdout=out,stderr=subprocess.PIPE,env=env,preexec_fn=small_file)
+                        out.seek(0)
+                        self.assertEqual(done.returncode,want)
+                        self.assertRegex(done.stderr,LOST_LINE % (rb"OSError: \[Errno %d\]" % errno.EFBIG))
+                        self.assertEqual(out.read(),json.dumps({"gaps":gaps(PIN,PIN,rows)}).encode()[:10])
+        # loud() itself on a short count: the rest is written and the descriptor's own error raised. A check that let
+        # a short count pass, raising only for a write that took nothing, passed every other test.
+        call = ("import io,resource,sys,tempfile;sys.path.insert(0,sys.argv[1]);import review_evidence as r\n"
+                "f=tempfile.TemporaryFile();raw=io.FileIO(f.fileno(),'w',closefd=False)\n"
+                "resource.setrlimit(resource.RLIMIT_FSIZE,(10,10));checked=r.loud(raw)\n"
+                "try:\n    raw.write(b'x'*12)\nexcept OSError as e:\n    print(type(e).__name__,e.errno)\n"
+                "else:\n    print('no error')\nr.quiet(raw,checked);f.seek(0);print(len(f.read()))")
+        done = subprocess.run([sys.executable,"-c",call,str(TOOL.parent)],capture_output=True)
+        self.assertEqual(done.stdout.split(),[b"OSError",str(errno.EFBIG).encode(),b"10"],done.stderr)
+
     @unittest.skipIf(not os.path.exists("/dev/full"),"/dev/full is Linux")
     def test_a_full_non_blocking_stderr_keeps_the_exit_status(self):
         # When stderr is a full non-blocking pipe too, the line about a lost report (stdout on /dev/full) and a
@@ -1478,6 +1524,140 @@ class Cli(unittest.TestCase):
                     stream.close()
                 except OSError:
                     pass
+            os.close(read)
+            os.close(write)
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_codecs_reader_over_a_stdin_made_non_blocking_during_the_read_is_waited_for(self):
+        # Whoever shares the pipe can set O_NONBLOCK at any moment. read_all() asked waits() once, before the first
+        # read: a codecs reader over a stdin that was blocking then and non-blocking from its first read on raised
+        # TypeError when nothing had arrived yet, and valid rows were refused, where a stdin of bytes is waited for
+        # (break test of 4af12f1). A stand-in for the other end sets O_NONBLOCK at the stream's first read, and
+        # writes the rest of the rows only once a read has found nothing.
+        import codecs
+        waits = main.__globals__["waits"]
+        for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
+            with self.subTest(want=want):
+                read, write = os.pipe()
+                os.write(write,data[:30])
+                class Switching(io.BufferedReader):
+                    calls = 0
+                    def read(self, *size):
+                        self.calls += 1
+                        if self.calls==1:
+                            os.set_blocking(self.fileno(),False)
+                        elif self.calls==3:  # the second found nothing
+                            os.write(write,data[30:])
+                            os.close(write)
+                        return super().read(*size)
+                binary = Switching(io.FileIO(read,"r"))
+                stdin = codecs.getreader("utf-8")(binary)
+                try:
+                    self.assertFalse(waits(stdin))  # blocking when it looks
+                    with mock.patch("time.sleep"):
+                        self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),want)
+                    self.assertGreaterEqual(binary.calls,4)
+                finally:
+                    binary.close()
+                    if binary.calls<3:
+                        os.close(write)
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_codecs_reader_over_a_stdin_made_blocking_after_an_empty_read_is_waited_for(self):
+        # The other way round: the read finds nothing on a non-blocking pipe, and whoever shares it makes it blocking
+        # before the TypeError is looked at. waits() asked only then says False, and valid rows were refused.
+        import codecs
+        for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
+            with self.subTest(want=want):
+                read, write = os.pipe()
+                os.set_blocking(read,False)
+                class Switching(io.BufferedReader):
+                    switched = False
+                    def read(self, *size):
+                        found = super().read(*size)
+                        if found is None and not self.switched:
+                            self.switched = True
+                            os.set_blocking(self.fileno(),True)
+                            os.write(write,data)
+                            os.close(write)
+                        return found
+                binary = Switching(io.FileIO(read,"r"))
+                try:
+                    with mock.patch("time.sleep"):
+                        self.assertEqual(main([PIN,PIN],codecs.getreader("utf-8")(binary),io.StringIO()),want)
+                    self.assertTrue(binary.switched)
+                finally:
+                    binary.close()
+                    if not binary.switched:
+                        os.close(write)
+
+    def test_a_stdin_whose_read_raises_blocking_io_error_is_waited_for(self):
+        # A stream may say "nothing yet" by raising BlockingIOError instead of returning None: read_all() reads again.
+        # No test had one (break test of 4af12f1, O1).
+        for rows,want in [(good_rows(),0),(good_rows()[1:],2)]:
+            with self.subTest(want=want):
+                parts = [BlockingIOError(11,"nothing yet"),json.dumps(rows).encode(),b""]
+                class Raising(io.BytesIO):
+                    def read(self, *size):
+                        part = parts.pop(0)
+                        if isinstance(part,Exception):
+                            raise part
+                        return part
+                with mock.patch("time.sleep"):
+                    self.assertEqual(main([PIN,PIN],Raising(),io.StringIO()),want)
+                self.assertEqual(parts,[])
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_reader_over_a_text_stream_or_with_a_read_on_the_instance_is_not_waited_for(self):
+        # The README refuses a reader over a text stream and a reader with a read of its own. The tests' text stream
+        # was io.StringIO, which has no descriptor, so waits() without its check for a binary stream still said
+        # False; over a text stream on a non-blocking pipe it said True, and read_all() would read such a reader, whose
+        # str raises TypeError every time, again for ever. A read set on the instance was not tried at all, and waits()
+        # without that check passed every test too (break test of 4af12f1).
+        import codecs
+        waits = main.__globals__["waits"]
+        reader = codecs.getreader("utf-8")
+        read, write = os.pipe()
+        os.set_blocking(read,False)
+        binary = os.fdopen(read,"rb")
+        text = io.TextIOWrapper(binary)
+        try:
+            self.assertTrue(waits(reader(binary)))  # the same pipe, read as bytes, is waited for
+            self.assertFalse(waits(reader(text)))
+            shadowed = reader(binary)
+            shadowed.read = lambda *args, **kwargs: ""
+            self.assertFalse(waits(shadowed))
+        finally:
+            text.detach()
+            binary.close()
+            os.close(write)
+
+    def test_a_writer_of_the_callers_own_under_a_codecs_writer_is_a_layer(self):
+        # A codecs writer hands an attribute it lacks on to its .stream, so layers() read the .buffer of the writer
+        # under it and went from the codecs writer straight to the io.FileIO: plain() never saw a writer of the
+        # caller's own that names the io.FileIO .buffer, as a text stream names its own, and the report was checked
+        # through it, though the README says such a writer is not checked. One that waits for room on
+        # BlockingIOError then made main() wait (break test of 4af12f1). A codecs writer's .stream is read first.
+        import codecs
+        unbuffered, layers = (main.__globals__[name] for name in ("unbuffered","layers"))
+        class Mine:  # the caller's writer, naming the io.FileIO as a text stream names its buffer
+            def __init__(self, inner):
+                self.buffer = inner
+            def write(self, data):
+                return self.buffer.write(data)
+        read, write = os.pipe()
+        raw = io.FileIO(write,"w",closefd=False)
+        text = io.TextIOWrapper(raw,write_through=True)
+        try:
+            mine = Mine(raw)
+            writer = codecs.getwriter("utf-8")(mine)
+            self.assertEqual(layers(writer),[writer,mine,raw])
+            self.assertIsNone(unbuffered(writer))
+            over = codecs.getwriter("utf-8")(text)  # over a text stream: every layer, and each is plain()
+            self.assertEqual(layers(over),[over,text,raw])
+            self.assertIs(unbuffered(codecs.getwriter("utf-8")(raw)),raw)
+        finally:
+            text.close()
             os.close(read)
             os.close(write)
 

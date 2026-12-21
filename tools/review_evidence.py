@@ -113,16 +113,18 @@ def read_all(stream):
     pipe on Windows (OSError) and no descriptor from FD_SETSIZE (1024) up elsewhere (ValueError), so a stream it
     could not take refused a whole, valid record. A codecs reader over such a stdin raises TypeError instead when its
     stream has nothing yet (it adds the None to the bytes it holds), and the input was refused (Codex on cb8a341);
-    waits() says when that TypeError means nothing yet, and then it is waited for too."""
+    waits() says when that TypeError means nothing yet, and then it is waited for too. It is asked before each read and
+    again at its TypeError: whoever shares the pipe can turn O_NONBLOCK on or off in between (break test of 4af12f1:
+    asked once, before the first read, it refused a stdin made non-blocking since)."""
     chunks = []
-    wait = waits(stream)
     while True:
+        wait = waits(stream)
         try:
             chunk = stream.read()
         except BlockingIOError:
             chunk = None
         except TypeError:
-            if not wait:
+            if not wait and not waits(stream):
                 raise
             chunk = None
         if chunk is None:
@@ -262,13 +264,16 @@ def layers(stream):
     """`stream` and each object it writes through, down to the bottom: a text stream's .buffer (io.TextIOWrapper), a
     codecs writer's .stream (codecs.getwriter(), codecs.StreamReaderWriter), and so on, at most 8 deep. With .buffer
     alone, a codecs writer over sys.stdout's buffer set as sys.stderr stayed, and the final flush of it turned the exit
-    into 120 (break test of 5ecca54). An attribute that cannot be read (a detached stream, or a property that raises)
-    ends the walk there, so it cannot turn a result into a refusal."""
+    into 120 (break test of 5ecca54). A codecs writer hands an attribute it lacks on to its .stream, so its .buffer is
+    the .buffer of the layer under it: its .stream is read first, or that layer is skipped (break test of 4af12f1: a
+    writer of the caller's own under it was never seen by plain()). An attribute that cannot be read (a detached
+    stream, or a property that raises) ends the walk there, so it cannot turn a result into a refusal."""
     found = []
     while stream is not None and len(found)<8 and all(stream is not seen for seen in found):
         found.append(stream)
         try:
-            inner = getattr(stream,"buffer",None)
+            codec = isinstance(stream,(codecs.StreamWriter,codecs.StreamReaderWriter))
+            inner = None if codec else getattr(stream,"buffer",None)
             stream = getattr(stream,"stream",None) if inner is None else inner
         except Exception:
             break
@@ -352,9 +357,13 @@ def plain(layer):
 
 
 def loud(raw):
-    """Set on the io.FileIO `raw` a write that raises BlockingIOError, as an io.BufferedWriter's does, when the
-    descriptor does not take a write of this thread's whole, so that main() records the report as lost. It is set on the
-    instance, where the text stream over it looks the method up, and returned for quiet(). The text stream still
+    """Set on the io.FileIO `raw` a write that raises, as an io.BufferedWriter's does, when the descriptor does not
+    take a write of this thread's whole, so that main() records the report as lost. After a short count it writes the
+    rest, as an io.BufferedWriter does, so that a descriptor that blocks raises its own error (a disk that filled up,
+    ENOSPC; a file size limit, EFBIG), and BlockingIOError only when the descriptor takes nothing more (None, as a
+    non-blocking one does, or 0): the short count itself raised BlockingIOError, and the line said "[Errno 11]" for
+    a full disk (break test of 4af12f1). It is set on the instance, where the text stream over it looks the method
+    up, and returned for quiet(). The text stream still
     writes the bytes, in its own encoding, from its encoder's state and with its own line ends (Codex on 080a9df:
     written below it, they were not). The write waits for nothing, and another thread's write is io.FileIO's own
     (GPT on 03787e5: a write that waited for room blocked another thread's). It is set in one step, and only if no
@@ -365,11 +374,16 @@ def loud(raw):
     owners = [ident()]  # emptied by quiet()
     def checked(data):
         taken = write(raw,data)
-        if ident() in owners:
-            size = memoryview(data).nbytes
-            if taken is None or taken<size:
-                raise BlockingIOError(errno.EAGAIN,"the descriptor took %d of %d bytes" % (taken or 0,size),taken or 0)
-        return taken
+        if ident() not in owners:
+            return taken
+        view = memoryview(data).cast("B")
+        done, size = taken or 0, view.nbytes
+        while taken and done<size:
+            taken = write(raw,view[done:])
+            done += taken or 0
+        if done<size:
+            raise BlockingIOError(errno.EAGAIN,"the descriptor took %d of %d bytes" % (done,size),done)
+        return done
     checked.owners = owners
     return checked if vars(raw).setdefault("write",checked) is checked else None
 
