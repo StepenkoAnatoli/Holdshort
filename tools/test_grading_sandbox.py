@@ -3030,5 +3030,57 @@ class S53_AnHonestMessageOverTheLimitIsNeverAViolation(unittest.TestCase):
         self.assertIn("MAX_MSG", body)
         self.assertLess(body.index("MAX_MSG"), body.index("os.write"))
 
+
+class S54_ANestedReplyThatCannotBeSentEndsTheExecutor(unittest.TestCase):
+    """Break test of c32e045, F2: a request the runner makes while candidate code waits on a callback (candidate ->
+    test callback -> candidate) is answered by a nested Chan.handle. When its reply could not be sent (the shared data
+    held a value the codec cannot encode, or the frame limit was reached), the exception left handle and reached the
+    candidate code that had called the callback. Code that went on from there (a finally that cleaned up, an except)
+    then replied to its own, outer request, while the runner still waited for the inner one: "unexpected message", a
+    security-failure for an honest program that plain Python passes. Present on 6eb89d5 too. The executor now ends
+    (ExecutorGone, model-failure) when a nested request's reply cannot be sent, as it does at the top level."""
+    CODE = ("import math\n"
+            "def visit(scratch, observer):\n    try:\n        return observer()\n    finally:\n"
+            "        scratch.pop('tmp', None)\n"
+            "def guarded(scratch, observer):\n    try:\n        return observer()\n    except Exception:\n"
+            "        scratch.pop('tmp', None)\n        return False\n"
+            "def fill(scratch, n):\n    scratch['tmp'] = math.factorial(n)\n    return True\n")
+
+    def grade(self, body):
+        tests = ("import unittest\nfrom solution import visit, guarded, fill\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        scratch = {}\n" + body)
+        return _sg({"solution.py": self.CODE}, tests)
+
+    def test_the_control_plain_python_passes(self):
+        tests = ("import unittest\nfrom solution import visit, guarded, fill\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        scratch = {}\n"
+                 "        self.assertTrue(visit(scratch, lambda: fill(scratch, 5000)))\n        self.assertEqual(scratch, {})\n")
+        self.assertTrue(_plain_python({"solution.py": self.CODE}, tests))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_unsent_nested_reply_is_a_model_failure_not_a_violation(self):
+        for name, body in (
+                ("finally", "        self.assertTrue(visit(scratch, lambda: fill(scratch, 5000)))\n"),
+                ("except", "        guarded(scratch, lambda: fill(scratch, 5000))\n")):
+            with self.subTest(case=name):
+                r = self.grade(body)
+                self.assertEqual(r["violations"], [], r["detail"])
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_control_a_sendable_nested_reply_passes(self):
+        r = self.grade("        self.assertTrue(visit(scratch, lambda: fill(scratch, 50)))\n"
+                       "        self.assertEqual(scratch, {})\n")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_nested_handle_ends_the_process_when_it_raises(self):
+        # in-process, so CI without bubblewrap covers it
+        src = SG.STUB if SG else ""
+        i = src.index("    def cb(self, op, h, args):")
+        body = src[i:src.index("    def handle(self, m):", i)]
+        j = body.index("self.handle(m)")
+        self.assertIn("try:", body[:j])
+        self.assertIn("os._exit(", body[j:body.index("continue", j)])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

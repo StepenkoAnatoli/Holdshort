@@ -1143,7 +1143,14 @@ class Chan:
         while True:
             m = self.recv()
             if "op" in m and "id" in m:
-                self.handle(m)
+                try:
+                    self.handle(m)
+                except BaseException:
+                    # its reply was not sent (shared data it cannot encode, the frame limit): the runner still waits
+                    # for it, so any later message would answer the wrong request, a violation. End instead
+                    # (ExecutorGone), as the top level does (break test of c32e045, F2: candidate code that caught
+                    # this here and replied to its own request was graded security-failure, "unexpected message")
+                    os._exit(1)
                 continue
             if m.get("cbre") != cid:
                 continue
