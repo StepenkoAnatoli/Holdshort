@@ -161,11 +161,16 @@ class Record(unittest.TestCase):
                            ("\u03b1\u0345\u00a8","\u0391\u0399\u00a8"),("\u03b1\u0308\u03b9","\u03b1\u03b9\u0308")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),["independent reviewer reused"])
-        # punctuation shows, so it makes another name (mutant of ca59bef: punctuation dropped)
+        # punctuation shows, so it makes another name (mutant of ca59bef: punctuation dropped); and iota moves only
+        # across marks of a nonzero combining class, so with an enclosing circle (class 0) before or after it the two
+        # orders are two names, as the README now says (break test of a6a16fb: it said "the marks around it")
         for other,same in [("Zo\u00eb","Zo\u00e9"),("rev correctness","rev correctness 2"),
-                           ("rev correctness","rev-correctness")]:
+                           ("rev correctness","rev-correctness"),("\u03b1\u20dd\u03b9","\u03b1\u03b9\u20dd")]:
             with self.subTest(other=other,same=same):
                 self.assertEqual(gaps(PIN,PIN,pair(other,same)),[])
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("nonzero combining class",readme)
+        self.assertIn("`\\u03b1\\u20dd\\u03b9` and `\\u03b1\\u03b9\\u20dd` are two names",readme)
 
     def test_a_spelling_and_its_normal_forms_are_one_reviewer(self):
         # Every string of up to three of these characters against its NFC, NFD, NFKC and NFKD, its casefold, upper and
