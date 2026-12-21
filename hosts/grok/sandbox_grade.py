@@ -563,8 +563,10 @@ class Codec:
         kinds = {"L": list, "D": dict, "S": set, "BA": bytearray}
         for k, v in state.items():
             # the tag a str before it is looked up (a list is unhashable), and the key a short ASCII decimal in its
-            # canonical form before int() reads it: "²" and 20000 digits raised ValueError and a list tag TypeError,
-            # past recv(), so a forged block was graded as an ordinary error, and "١" or "01" named container 1
+            # canonical form before int() reads it: "\u00b2" (superscript two) and 20000 digits raised ValueError and a
+            # list tag TypeError, past recv(), so a forged block was graded as an ordinary error, and "\u0661" (an
+            # Arabic-Indic one) or "01" named container 1. (This source runs in the sandbox from its command line,
+            # which the locale encodes: keep it ASCII, S50.)
             # (break test of 6eb89d5, N6)
             # a negative id is the executor's (break test of 6eb89d5): "-" and the same canonical digits; never "-0"
             digits = k[1:] if type(k) is str and k[:1] == "-" else k

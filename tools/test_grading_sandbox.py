@@ -2816,5 +2816,20 @@ class S49_ForgedSharedIdsAreSecurityFailures(unittest.TestCase):
                     r = _sg({"solution.py": code}, tests)
                     self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
 
+
+class S50_TheSandboxSourcesAreAscii(unittest.TestCase):
+    """Break test of 6eb89d5, follow-up: 646d4e5 wrote "\u00b2" and "\u0661" literally in a comment inside the codec
+    source. That source is passed to the sandboxed interpreters on their command line, which the locale encodes, so
+    under LANG=C every grade crashed in fork_exec (UnicodeEncodeError) before the candidate ran."""
+
+    def test_the_sources_handed_to_the_sandbox_are_ascii(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        for name in ("CODEC", "STUB", "RUNNER"):
+            with self.subTest(source=name):
+                src = getattr(SG, name)
+                bad = sorted({c for c in src if ord(c) > 127})
+                self.assertEqual(bad, [], name)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
