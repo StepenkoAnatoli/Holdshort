@@ -616,7 +616,9 @@ class PrOverlapTests(unittest.TestCase):
         localedef into a temp dir. Linux only: macOS and Windows file names do not follow
         the locale. Skips where it cannot be built, unless HOLDSHORT_REQUIRE_LATIN1=1 (CI's
         Linux gate jobs), where it fails instead. Like the tests it reruns, it needs git
-        2.38+ (merge-tree) and skips on older git even under HOLDSHORT_REQUIRE_LATIN1."""
+        2.38+ (merge-tree): on older git it skips, even under HOLDSHORT_REQUIRE_LATIN1, unless
+        HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's regression-gate job) fails it, as a failed merge-tree
+        probe does."""
         if not sys.platform.startswith("linux"):
             self.skipTest("file names follow the locale only on Linux here")
         loc = Path(self._tmp.name) / "locale"
