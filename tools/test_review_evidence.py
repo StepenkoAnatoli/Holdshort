@@ -235,6 +235,23 @@ class Cli(unittest.TestCase):
                 self.assertEqual((done.returncode,done.stdout),(1,b""))
                 self.assertTrue(done.stderr.strip())
 
+    def test_the_rows_are_read_as_utf8_whatever_the_locale(self):
+        # Decoded in the locale's encoding (C with coercion and UTF-8 mode off, or PYTHONIOENCODING), "Zoë" and "ZOË"
+        # became two reviewers and invalid UTF-8 was read as text, so a reused reviewer read clean (break test of d77090e).
+        rows = [dict(r,reviewer="Zo\u00eb") if r["check"]=="coverage" else dict(r,reviewer="ZO\u00cb")
+                if r["check"]=="independent" else r for r in good_rows()]
+        data = json.dumps(rows,ensure_ascii=False).encode("utf-8")
+        base = {k:v for k,v in os.environ.items() if k not in ("PYTHONIOENCODING","PYTHONUTF8","LC_ALL","LC_CTYPE","LANG")}
+        for how,env in [("C locale",dict(base,LC_ALL="C",LANG="C",PYTHONCOERCECLOCALE="0",PYTHONUTF8="0")),
+                        ("PYTHONIOENCODING",dict(base,PYTHONIOENCODING="latin-1"))]:
+            with self.subTest(how=how):
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True,env=env)
+                self.assertEqual((done.returncode,done.stdout),(2,b'{"gaps": ["independent reviewer reused"]}\n'))
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.replace(b"\xc3\x8b",b"\xcb"),
+                                      capture_output=True,env=env)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertIn(b"UnicodeDecodeError",done.stderr)
+
     def test_a_repeated_key_is_refused_not_read_last_wins(self):
         # json.load keeps the last of two equal keys, so a failed row could be read as passed.
         row = '{"sha":"%s","check":"%s","reviewer":"%s","evidence":"test log",%s}'

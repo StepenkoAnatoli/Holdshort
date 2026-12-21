@@ -60,7 +60,11 @@ def main(argv, stdin, stdout):
         raise SystemExit(USAGE)
     if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
         raise SystemExit("pipe the rows on stdin: "+USAGE)
-    found = gaps(argv[0],argv[1],json.load(stdin,object_pairs_hook=unique))
+    # JSON is UTF-8 whatever the locale: decoded in the locale's encoding, a non-ASCII reviewer spelled otherwise would
+    # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
+    raw = getattr(stdin,"buffer",None)
+    text = stdin.read() if raw is None else raw.read().decode("utf-8")
+    found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique))
     report = json.dumps({"gaps":found})
     try:
         print(report,file=stdout,flush=True)
