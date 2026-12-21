@@ -121,6 +121,9 @@ class Record(unittest.TestCase):
                            # the Unicode Standard's own example for D146's second cycle: square MHz is "MHz" only after
                            # NFKD, and must be case folded again
                            ("\u3392","MHZ"),
+                           # and folded, not lowered: lunate sigma is final sigma after NFKD, which lower() keeps and
+                           # casefold makes sigma (break test of 99bf8e1)
+                           ("\u03f2","\u03a3"),
                            # invisible characters (Unicode's default-ignorable code points): a zero-width space, a
                            # byte order mark, a soft hyphen, a word joiner, a variation selector, a Hangul filler
                            ("alice","alice\u200b"),("alice","\ufeffal\u00adice"),("alice","a\u2060lice\ufe0f"),
