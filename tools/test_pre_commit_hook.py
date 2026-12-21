@@ -2667,7 +2667,9 @@ class FailClosed(HookCase):
         One that a hook starts with ignored (PIPE, under Git 2.54 and later) ends nothing, and the
         hook goes on: CI on 992d18d, whose Git is 2.56.1, failed here for PIPE as a hook with no
         trap for it would have. Such a signal is sent all the same, and the commit, its gate
-        passed, is made with nothing left."""
+        passed, is made with nothing left.
+        The real-time range is Python's, SIGRTMIN to SIGRTMAX: on Linux, 32 and 33 below it cannot
+        be trapped, a limit the hook states (test_a_signal_bash_cannot_trap_is_a_stated_limit)."""
         numbers = sorted({int(getattr(signal, name)) for name in self.TRAPPED_SIGNALS
                           if hasattr(signal, name)})
         if hasattr(signal, "SIGRTMIN"):
@@ -2690,6 +2692,26 @@ class FailClosed(HookCase):
                 self.assertIn(f"pre-commit: interrupted by {name} (exit {128 + number}) — commit refused",
                               output)
                 self.assert_no_leftovers(s, output=output)
+
+    @unittest.skipUnless(hasattr(signal, "SIGRTMIN") and sys.platform.startswith("linux"),
+                         "the numbers below Python's SIGRTMIN that the C library keeps are Linux's")
+    def test_a_signal_bash_cannot_trap_is_a_stated_limit(self):
+        """Break test of 403d915, H1: on Linux, signals 32 and 33, below the SIGRTMIN the C
+        library gives programs, end the hook at once with the worktree left and nothing naming it:
+        a trap for one is set unsaid and never runs. The hook's comment named only KILL and STOP
+        as signals it cannot trap. This fails if the numbers from 32 to below SIGRTMIN that a bash
+        script's trap does not catch are not the ones the hook names."""
+        uncaught = set()
+        for number in range(32, int(signal.SIGRTMIN)):
+            done = subprocess.run(["bash", "-c", f"trap 'echo caught' {number}; kill -{number} $$; echo alive"],
+                                  capture_output=True, text=True)
+            if "caught" not in done.stdout.split():
+                self.assertNotEqual(done.returncode, 0, f"signal {number}: {done.stdout}{done.stderr}")
+                uncaught.add(number)
+        text = " ".join(HOOK.read_text(encoding="utf-8").replace("#", " ").split())
+        stated = re.search(r"KILL and STOP cannot be trapped, nor, on Linux, signals (\d+) and (\d+),", text)
+        self.assertIsNotNone(stated, "the hook names the signals below RTMIN it cannot trap")
+        self.assertEqual(uncaught, {int(n) for n in stated.groups()})
 
     @POSIX_SIGNALS
     def test_a_signal_bash_would_exit_for_itself_is_recorded_too(self):
