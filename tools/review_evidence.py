@@ -1,9 +1,11 @@
 """Summarize independent checks for one pinned revision. Never issues a verdict."""
 import atexit
+import errno
 import io
 import json
 import re
 import sys
+import threading
 import time
 import unicodedata
 
@@ -154,8 +156,8 @@ def gaps(pin, live, rows):
 def main(argv, stdin, stdout):
     """Exit status for one run: 0 no gaps, 2 gaps. Refused input raises (exit 1).
 
-    On a non-blocking descriptor the report is waited for, as stdin is: while main() writes it, the io.FileIO under
-    the stream, if there is one, is made to write to its end (see complete()), and is then left as it was. If the
+    A report that a non-blocking descriptor cannot take whole is not written, as when the disk is full: while main()
+    writes it to an unbuffered text stream, its own writes to the io.FileIO under it are checked (see loud()). If the
     report cannot be written and stdout is sys.stdout (or None, which print() reads as sys.stdout), sys.stdout is
     flushed, and if that fails too, it holds what could not be written: it is set to None and closed (see take_out()),
     and sys.stderr too
@@ -193,15 +195,14 @@ def main(argv, stdin, stdout):
         LOST = "stdout is closed"
         return 2 if found else 0
     out = sys.stdout if stdout is None else stdout
-    raw = bottom(out)
+    raw = unbuffered(out)
     try:
-        if raw is not None:
-            complete(raw)
+        checked = None if raw is None else loud(raw)
         try:
             print(report,file=out,flush=True)
         finally:
-            if raw is not None:
-                undo(raw)
+            if checked is not None:
+                quiet(raw,checked)
     except (OSError, ValueError, TypeError) as error:
         # A reader that went away (a broken pipe, `| head`) chose not to read: that loss is silent. Any other is
         # recorded, and the command line says so on stderr (GPT on 4dbfe5b: a full disk lost the report unsaid).
@@ -281,50 +282,47 @@ def flushable(name):
             take_out(stream)
 
 
-def bottom(stream):
-    """The io.FileIO under `stream`, a text stream over it or over a buffered stream over it, as the interpreter and
-    open() make them, that complete() can make write to its end; None for any other stream, for one whose layers
-    cannot be read, and for an io.FileIO whose write is already an attribute of its own (complete() has made it so, or
-    someone else has)."""
+def unbuffered(stream):
+    """The io.FileIO right under `stream` when `stream` is a text stream that writes straight through to it, as python
+    -u (PYTHONUNBUFFERED) makes sys.stdout. On a non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe can
+    set) io.FileIO.write takes only what fits and returns how much (None for nothing), and the text stream never looks,
+    so the report was lost with exit 0 or 2 and nothing said (GPT on 8330d35, Codex on e300c0f). A buffered stream
+    raises BlockingIOError itself. None for any other stream, for an io.FileIO subclass, for an io.FileIO whose write
+    is already an attribute of its own, and for a stream whose layers cannot be read."""
     try:
-        layer = stream.buffer if isinstance(stream,io.TextIOWrapper) else stream
-        if isinstance(layer,(io.BufferedWriter,io.BufferedRandom)):
-            layer = layer.raw
-        return layer if type(layer) is io.FileIO and "write" not in vars(layer) else None
+        raw = stream.buffer if isinstance(stream,io.TextIOWrapper) else None
+        return raw if type(raw) is io.FileIO and "write" not in vars(raw) else None
     except Exception:
         return None
 
 
-def complete(raw):
-    """Make each write to the io.FileIO `raw` go to its end, waiting a moment whenever its descriptor has no room, as
-    read_all() waits for stdin, not in select(). On a non-blocking descriptor (O_NONBLOCK, which whoever shares the pipe
-    can set) io.FileIO.write takes only what fits and returns how much (None for nothing), and the text stream over it
-    never looks: under python -u the report was lost with exit 0 or 2 and nothing on stderr (GPT on 8330d35, Codex on
-    e300c0f). A buffered stream raised BlockingIOError, and the report was lost too. The streams above still do the
-    writing, so what reaches the descriptor is what print() writes: the stream's own encoding, from the state its
-    encoder is in, and its own line ends (Codex on 080a9df: written below the text stream, a stateful encoding lost the
-    escape back to ASCII, and newline="\r\n" was not kept). The method is set on the instance, where a text or
-    buffered stream looks it up; undo() deletes it. A write that takes nothing at all is waited on too, so a
-    descriptor that never takes more waits as a blocking one would."""
-    write, sleep = io.FileIO.write, time.sleep  # held here: at teardown this module's globals may already be gone
-    def whole(data):
-        view = memoryview(memoryview(data).tobytes())  # a copy: a buffered stream releases its own view on return
-        done = 0
-        while done<len(view):
-            taken = write(raw,view[done:])
-            if taken:
-                done += taken
-            else:
-                sleep(0.01)
-        return done
-    raw.write = whole
+def loud(raw):
+    """Set on the io.FileIO `raw` a write that raises BlockingIOError, as an io.BufferedWriter's does, when the
+    descriptor does not take a write of this thread's whole, so that main() records the report as lost. It is set on the
+    instance, where the text stream over it looks the method up, and returned for quiet(). The text stream still
+    writes the bytes, in its own encoding, from its encoder's state and with its own line ends (Codex on 080a9df:
+    written below it, they were not). The write waits for nothing, and another thread's write is io.FileIO's own
+    (GPT on 03787e5: a write that waited for room blocked another thread's)."""
+    write, ident = io.FileIO.write, threading.get_ident
+    owner = ident()
+    def checked(data):
+        taken = write(raw,data)
+        if ident()==owner:
+            size = memoryview(data).nbytes
+            if taken is None or taken<size:
+                raise BlockingIOError(errno.EAGAIN,"the descriptor took %d of %d bytes" % (taken or 0,size),taken or 0)
+        return taken
+    raw.write = checked
+    return checked
 
 
-def undo(raw):
-    """Delete the write that complete() set on `raw`, so the caller's io.FileIO is as it was."""
+def quiet(raw, checked):
+    """Delete loud()'s write, `checked`, from `raw` if it is still the one set there. A write someone else set
+    meanwhile stays (GPT and Codex on 03787e5)."""
     try:
-        del raw.write
-    except AttributeError:
+        if vars(raw).get("write") is checked:
+            del raw.write
+    except Exception:
         pass
 
 
@@ -335,12 +333,6 @@ if __name__=="__main__":
     # (sys.stderr.buffer set as sys.stdout), and taking out a failed sys.stderr left the message in sys.stdout.
     atexit.register(flushable,"stdout")
     atexit.register(flushable,"stderr")
-    # For the whole run, so that what the interpreter writes itself (a refusal's message) waits on a non-blocking
-    # descriptor too; main() then finds the write already set and leaves it.
-    for stream in (sys.stdout,sys.stderr):
-        raw = bottom(stream)
-        if raw is not None:
-            complete(raw)
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
         if LOST is not None and sys.stderr is not None:
