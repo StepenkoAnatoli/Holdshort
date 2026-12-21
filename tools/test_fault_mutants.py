@@ -7692,6 +7692,44 @@ class Matcher(unittest.TestCase):
             ends = {r.get("op") for r in records if r.get("event") == "done"}
             self.assertTrue(all(r.get("op") in ends for r in changes), records)  # each completed
 
+    def test_a_tempfile_alias_of_rmtree_is_wrapped_too(self):
+        """Ubuntu's and Debian's system Pythons (3.11, 3.12) patch tempfile to bind _rmtree = shutil.rmtree at import,
+        so TemporaryDirectory's cleanup called the unwrapped rmtree: its removal had no op, never a "done" record, and
+        stayed live to the run's end (r44_f4 failed on them; upstream builds, CI's among them, look _shutil.rmtree up
+        at each call). The hook now rebinds tempfile._rmtree when it is shutil's own rmtree, and nothing else: a
+        module-level _rmtree that is some other function stays as it is."""
+        with tempfile.TemporaryDirectory() as raw:
+            td = os.path.realpath(raw)
+            out = Path(td) / "trace"
+            out.mkdir()
+            run = textwrap.dedent(f"""
+                import importlib.util, json, os, shutil, sys, tempfile
+                original = shutil.rmtree
+                tempfile._rmtree = original  # as the distribution's patch binds it
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                print(json.dumps([tempfile._rmtree is shutil.rmtree, shutil.rmtree is not original]))
+                """)
+            r = subprocess.run([sys.executable, "-I", "-c", run], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), [True, True], r.stdout)
+            other = textwrap.dedent(f"""
+                import importlib.util, json, shutil, tempfile
+                def mine(path, **kw):
+                    pass
+                tempfile._rmtree = mine  # a module-level _rmtree that is not shutil's: left alone
+                spec = importlib.util.spec_from_file_location("fm", {str(TOOLS / "fault_mutants.py")!r})
+                fm = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fm)
+                fm.audit_install({str(out)!r}, {td!r}, [], False)
+                print(json.dumps(tempfile._rmtree is mine))
+                """)
+            r = subprocess.run([sys.executable, "-I", "-c", other], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIs(json.loads(r.stdout.strip().splitlines()[-1]), True, r.stdout)
+
     def test_r44_f3_a_moves_source_is_named_by_the_process_that_moved_it(self):
         """GPT on 7f43e1a, F3: a process whose working directory is the tree renames "tools" to an unrelated name while
         a keeper launch relies on <tree>/tools/host_keeper.py; the matcher, in another directory, expanded "tools" in
