@@ -14121,7 +14121,11 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
 // the category below T3: one that holds it at T3 is proposed `<category>@T3`. The README now gives both cases, on the
 // tests' enforced fixture (TIERED_PATH, where cc-opus-high holds fix@T2 and build-core@T3), and this test computes each
 // and reads the README's sentences, so neither can move without the other. The README also says that a bare category
-// reads no decision file, and the test shows the two cases where that counts what the decision files' entry does not
+// reads no decision file, and the test shows the two cases where that counts what the decision files' entry does not.
+// The README's check read five of the paragraph's sentences, and not the one that sets the example (a T3 decision) or
+// the one that says a bare category counts at T1, whatever the decision records: either could change (a T2 decision; at
+// the tier that decision records) and the test still passed. It now reads every sentence of the paragraph from the bare
+// category's to the fixture's (nineteenth break test of #193: F2)
 test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
   const pol = loadPolicy(TIERED_PATH);
   const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
@@ -14167,8 +14171,10 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
   ]);
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
   for (const sentence of [
+    'A map entry that is a bare category (a caller\'s own map) is that category at T1: given to `computeDecision` (`categoryMap()` never makes one, so no command reads one), it counts every outcome of a dispatch made under a decision in the records at T1, whatever tier that decision records.',
     'It reads no decision file, so its provenance is weaker than the file entry\'s: it counts such an outcome where the decision has no file at its ledger seq (and no hand-walked file stands for it), or where the decision\'s file names another Brief than the decision records, and the decision files\' entry counts both as `unknown`. A bare category stays a supported input; it is not refused.',
     'A demotion at tier k is proposed only for a profile that holds the category at k or above.',
+    'So, under an enforced policy, take two consecutive `verification-failed` outcomes of a profile, for dispatches made under a `T3` decision in a category the profile holds.',
     'With a bare category they propose `demote <profile> from <category>@T1`, at whatever tier the profile holds the category.',
     'With the decision files\' entry they count at `T3`, and the lower tiers keep their standing: a profile that holds the category below `T3` is proposed nothing, and one that holds it at `T3` is proposed `demote <profile> from <category>@T3`.',
     'In the tests\' enforced fixture, where `cc-opus-high` holds `fix@T2` and `build-core@T3`, the `fix` failures propose `fix@T1` with a bare category and nothing with the decision files\' entry, and the `build-core` failures propose `build-core@T1` with a bare category and `build-core@T3` with the decision files\' entry.'
