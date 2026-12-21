@@ -359,30 +359,37 @@ def loud(raw):
     written below it, they were not). The write waits for nothing, and another thread's write is io.FileIO's own
     (GPT on 03787e5: a write that waited for room blocked another thread's). It is set in one step, and only if no
     write is there: one that another thread set after unbuffered() looked stays, and None is returned, so this write
-    is not checked (GPT on f1960e4: it was overwritten). One set after this one takes its place, unchecked."""
+    is not checked (GPT on f1960e4: it was overwritten). One set after this one takes its place, unchecked. Once
+    quiet() has run it checks no thread's write, so set back on `raw` by anyone it is io.FileIO's own write."""
     write, ident = io.FileIO.write, threading.get_ident
-    owner = ident()
+    owners = [ident()]  # emptied by quiet()
     def checked(data):
         taken = write(raw,data)
-        if ident()==owner:
+        if ident() in owners:
             size = memoryview(data).nbytes
             if taken is None or taken<size:
                 raise BlockingIOError(errno.EAGAIN,"the descriptor took %d of %d bytes" % (taken or 0,size),taken or 0)
         return taken
+    checked.owners = owners
     return checked if vars(raw).setdefault("write",checked) is checked else None
 
 
 def quiet(raw, checked):
-    """Take loud()'s write, `checked`, off `raw`, and leave a write someone else set there. It is taken out of the
+    """Stop loud()'s write, `checked`, checking, and take it off `raw` if it is still there. A write that someone else
+    set there is left alone, untouched: its owner can take it off at any moment (Codex on b1bac19: it was taken out
+    and put back, so one its owner took off meanwhile came back). While it is loud()'s, it is taken out of the
     instance's attributes in one step, and what was taken is put back unless it is loud()'s, and only if no write has
-    been set since: so a write that another thread sets at any moment stays, the latest one if there were two (GPT on
-    ee3ce15: a write set between a check and a delete was deleted). Another thread's write made in that instant
-    reaches io.FileIO.write itself."""
+    been set since: so a write that another thread sets in the instant after the look stays, the latest one if there
+    were two (GPT on ee3ce15: a write set between a check and a delete was deleted). Python has no step that takes an
+    attribute out only if it is a given one, so that write is missing for that instant (another thread's write made
+    then reaches io.FileIO.write itself) and comes back even if its owner took it off within it."""
+    checked.owners.clear()
     try:
         found = vars(raw)
-        taken = found.pop("write",None)
-        if taken is not None and taken is not checked:
-            found.setdefault("write",taken)
+        if found.get("write") is checked:
+            taken = found.pop("write",None)
+            if taken is not None and taken is not checked:
+                found.setdefault("write",taken)
     except Exception:
         pass
 

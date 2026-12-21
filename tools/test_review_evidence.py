@@ -1404,6 +1404,13 @@ class Cli(unittest.TestCase):
             del raw.write
             quiet(raw,loud(raw))
             self.assertNotIn("write",vars(raw))
+            # Once quiet() has run, loud()'s write checks nothing: set back on the io.FileIO (by a thread that kept it
+            # and puts it back), a write the full descriptor does not take returns None, as io.FileIO's own does.
+            checked = loud(raw)
+            quiet(raw,checked)
+            raw.write = checked
+            self.assertIsNone(raw.write(b"x"))
+            del raw.write
             # GPT on ee3ce15: another thread's write set while quiet() runs, between a look and a delete, was deleted.
             # A stand-in whose attributes set a replacement at quiet()'s first look or take, as that thread would:
             # the replacement stays.
@@ -1424,13 +1431,47 @@ class Cli(unittest.TestCase):
                     return dict.pop(self,*args)
             class Stand:
                 pass
+            def hook(data):  # a stand-in for loud()'s write
+                return len(data)
+            hook.owners = []
             for when in ("before quiet()","during quiet()"):
                 with self.subTest(replacement=when):
                     stand = Stand()
-                    hook = object()
                     stand.__dict__ = Racing(replacement if when=="before quiet()" else hook)
                     quiet(stand,hook)
                     self.assertIs(dict.get(vars(stand),"write"),replacement)
+            # Codex on b1bac19: a write set before quiet() ran, which its owner took off while quiet() ran, was taken
+            # out and put back by quiet(). quiet() leaves another's write alone, so it stays off whenever its owner
+            # takes it off: at quiet()'s look, at a take or a put quiet() would make, or after quiet() returns.
+            class Owned(dict):
+                def __init__(self, at):
+                    super().__init__(write=replacement)
+                    self.at = at
+                def off(self, at):
+                    if self.at==at:
+                        self.at = None
+                        dict.pop(self,"write",None)  # its owner takes it off
+                def get(self, *args):
+                    found = dict.get(self,*args)
+                    self.off("look")
+                    return found
+                def pop(self, *args):
+                    self.off("take")
+                    found = dict.pop(self,*args)
+                    self.off("put")
+                    return found
+                def setdefault(self, *args):
+                    self.off("put")
+                    return dict.setdefault(self,*args)
+            for at in ("look","take","put","after"):
+                with self.subTest(taken_off_at=at):
+                    stand = Stand()
+                    owned = Owned(at)
+                    stand.__dict__ = owned
+                    quiet(stand,hook)
+                    if owned.at is not None:  # not yet: its owner takes it off now
+                        owned.off(owned.at)
+                    self.assertNotIn("write",owned)
         finally:
             for stream in streams:
                 try:
