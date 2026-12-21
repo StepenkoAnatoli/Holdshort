@@ -196,6 +196,8 @@ def main(argv, stdin, stdout):
     if it is the same stream, or another object over its buffer that then cannot be flushed either, so the
     interpreter's final flush cannot turn the exit into 120. A caller running main() in its own process then finds
     them None, and its later print() writes nothing; one that can still be flushed stays, with nothing left in it.
+    That flush can write the report after all, if the descriptor takes it by then (a full pipe whose reader made room):
+    LOST still says that it was not written, since whether the stream held all of it is not known here.
     Another stream given as stdout is left as it is, also one over sys.stdout's buffer or descriptor: what could not
     be written stays in it, for its owner to discard. LOST is then set to why, unless the reader went away (a broken
     pipe); main() writes nothing about it to stderr, which the command line does."""

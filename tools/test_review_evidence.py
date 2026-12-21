@@ -131,12 +131,13 @@ class Record(unittest.TestCase):
                         gaps(PIN,live,rows)
 
     def test_a_row_is_pinned_only_by_pin_itself(self):
-        # An abbreviated SHA that PIN starts with, or one that differs from PIN only in its last character, is stale:
+        # An abbreviated SHA that PIN starts with, one that differs from PIN only in its last character, or PIN in
+        # uppercase, is stale:
         # a rule that took a prefix of PIN, or its first 39 characters, as pinned passed every test (break test of
         # 54cc902, still so on 4af12f1).
         pin = "0123456789abcdef0123456789abcdef01234567"
         rows = [dict(r,sha=pin) for r in good_rows()]
-        for sha in (pin[:7],pin[:12],pin[:39],pin[:39]+"8"):
+        for sha in (pin[:7],pin[:12],pin[:39],pin[:39]+"8",pin.upper()):
             with self.subTest(sha=sha):
                 self.assertEqual(gaps(pin,pin,with_row(rows,"coverage",sha=sha)),["coverage failed or stale"])
 
@@ -1660,6 +1661,146 @@ class Cli(unittest.TestCase):
             text.close()
             os.close(read)
             os.close(write)
+
+    def test_a_report_the_second_flush_still_writes_is_a_limit_the_readme_states(self):
+        # A buffered sys.stdout on a full non-blocking pipe: print() raises BlockingIOError with the report held in the
+        # buffer, main() flushes once more, and if the reader made room in between, that flush writes the whole report,
+        # while the line and LOST say that it was not written. The README said that at most its start is there (break
+        # test of 287d99e: 8 of 42 losses on a busy pipe). A disk that has space again is the same.
+        for label,first in [("a pipe that has room again",None),("a disk that has space again",OSError(28,"No space"))]:
+            class Once(io.RawIOBase):  # the descriptor takes nothing once, and everything after that
+                fail, got = True, b""
+                def writable(self):
+                    return True
+                def write(self, data):
+                    if self.fail:
+                        self.fail = False
+                        if first is not None:
+                            raise first
+                        return None
+                    self.got += bytes(data)
+                    return len(data)
+            raw = Once()
+            with self.subTest(label), mock.patch.object(sys,"stdout",io.TextIOWrapper(io.BufferedWriter(raw))) as out:
+                self.assertEqual(main([PIN,PIN],Stdin(json.dumps(good_rows()[1:])),None),2)
+                self.assertIs(sys.stdout,out)
+                self.assertRegex(main.__globals__["LOST"],r"\A(BlockingIOError|OSError): ")
+                self.assertEqual(json.loads(raw.got),{"gaps":["missing correctness"]})
+        self.assertIn("the whole report can be there although the line and `LOST` say that it was not written",
+                      TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+
+    def test_a_descriptor_that_takes_the_report_in_parts_gets_each_byte_once(self):
+        # loud() writes the rest after a short count. In the only tests of that, nothing more was taken after the first
+        # part, so a loop that wrote the whole report again, skipped a byte, or tried only once passed every test
+        # (break test of 287d99e). A stand-in for a descriptor that takes 7 bytes at a time, and one that then takes
+        # nothing more (None, as a non-blocking one, or 0).
+        import tempfile
+        loud, quiet, own = main.__globals__["loud"], main.__globals__["quiet"], io.FileIO.write
+        data = bytes(range(33))
+        for label,last,want in [("in parts to the end",...,data),("nothing more, None",None,data[:14]),
+                                ("nothing more, 0",0,data[:14])]:
+            calls = []
+            def parts(raw, view):
+                calls.append(len(view))
+                if len(calls)>20:
+                    raise AssertionError("loud() writes on for ever")
+                return own(raw,memoryview(view)[:7]) if last is ... or len(calls)<=2 else last
+            class Raw:  # stands for io.FileIO where loud() takes its write
+                write = parts
+            with self.subTest(label), tempfile.TemporaryFile() as out:
+                raw = io.FileIO(out.fileno(),"w",closefd=False)
+                with mock.patch.dict(main.__globals__,io=mock.Mock(FileIO=Raw)):
+                    checked = loud(raw)
+                try:
+                    if last is ...:
+                        self.assertEqual(raw.write(data),len(data))
+                    else:
+                        with self.assertRaises(BlockingIOError) as caught:
+                            raw.write(data)
+                        self.assertEqual(caught.exception.characters_written,14)
+                finally:
+                    quiet(raw,checked)
+                out.seek(0)
+                self.assertEqual(out.read(),want)
+                self.assertEqual(calls,[33,26,19,12,5] if last is ... else [33,26,19])
+
+    def test_a_failed_stream_of_the_callers_own_leaves_sys_stdout_alone(self):
+        # The README: main() keeps the exit status only for sys.stdout itself. Given another stream that fails, it
+        # neither flushes nor takes out sys.stdout, also one that could not be flushed, or that has the same buffer: a
+        # main() that did passed every test, whose sys.stdout could always be flushed (break test of 287d99e).
+        class Gone(io.RawIOBase):
+            broken = True
+            def writable(self):
+                return True
+            def write(self, data):
+                if self.broken:
+                    raise BrokenPipeError(32,"Broken pipe")
+                return len(data)
+        gone = Gone()
+        shared = io.BufferedWriter(gone)
+        over = io.TextIOWrapper(shared)
+        for label,given,own in [("a stream of its own",DeadPipe(),DeadPipe()),("the same buffer",io.TextIOWrapper(shared),over)]:
+            with self.subTest(label), mock.patch.object(sys,"stdout",own), mock.patch.object(sys,"stderr",own):
+                self.assertEqual(self.run_main([PIN,PIN],good_rows(),given)[0],0)
+                self.assertEqual((sys.stdout,sys.stderr,own.closed),(own,own,False))
+        gone.broken = False
+        over.close()
+
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_each_part_of_the_rule_for_a_codecs_reader_is_needed(self):
+        # Four changes to waits() and read_all() passed every test (break test of 287d99e): only a buffered stream
+        # waited for, though a raw one (io.FileIO) is a binary stream too, and valid rows were refused; a read set on a
+        # codecs.StreamReaderWriter, or on its reader, not seen; and waits() asked once and at the TypeError, not
+        # before each read.
+        import codecs
+        waits = main.__globals__["waits"]
+        reader = codecs.getreader("utf-8")
+        def through_rw(binary):
+            return codecs.StreamReaderWriter(binary,reader,codecs.getwriter("utf-8"))
+        read, write = os.pipe()
+        os.set_blocking(read,False)
+        with io.FileIO(read,"r") as raw:
+            self.assertTrue(waits(reader(raw)))
+            self.assertTrue(waits(through_rw(raw)))
+            for label,shadow in [("the pair",lambda both: both),("its reader",lambda both: both.reader)]:
+                with self.subTest(read_set_on=label):
+                    both = through_rw(raw)
+                    shadow(both).read = lambda *args: ""
+                    self.assertFalse(waits(both))
+        os.close(write)
+        # blocking at first; non-blocking from the second read on; blocking again once a later read has found nothing
+        for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
+            with self.subTest(want=want):
+                read, write = os.pipe()
+                os.write(write,data[:30])
+                class Switching(io.RawIOBase):
+                    calls = 0
+                    def readable(self):
+                        return True
+                    def fileno(self):
+                        return read
+                    def read(self, *size):
+                        self.calls += 1
+                        if self.calls==1:
+                            os.set_blocking(read,False)
+                        elif self.calls==4:
+                            os.set_blocking(read,True)
+                            os.write(write,data[30:])
+                            os.close(write)
+                            return None  # it looked before the rest came
+                        try:
+                            return os.read(read,65536)
+                        except BlockingIOError:
+                            return None
+                binary = Switching()
+                try:
+                    with mock.patch("time.sleep"):
+                        self.assertEqual(main([PIN,PIN],codecs.getreader("utf-8")(binary),io.StringIO()),want)
+                    self.assertGreaterEqual(binary.calls,6)
+                finally:
+                    os.close(read)
+                    if binary.calls<4:
+                        os.close(write)
 
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
