@@ -572,6 +572,16 @@ TMPWHERE='the directory $TMPDIR named as the hook started'
 # entry alone (break test of cf4614c, H3). A relative TMPDIR is taken from the
 # working tree's root, where the hook runs; `./` keeps it from CDPATH and from
 # being read as an option, and the dot keeps a newline that ends the path.
+#
+# A stated limit: where the gate moves the directory TMPDIR led to (renames it,
+# and makes another in its place), the hook's directory moves with it. The
+# removal by that path then finds nothing there, git drops the worktree's entry,
+# and gone() takes the directory for gone: the commit is made, and the moved
+# directory, the gate's checkout in it, is left with nothing naming it (break
+# test of 060ba3e, H4). It is not closed here: it takes the gate itself moving
+# that directory while it runs, and the commit it lets through is one whose gate
+# passed. Telling the moved directory from one removed would take a handle on it
+# held through the gate, which bash cannot hold and remove by.
 case "$TMPBASE" in
   /*) ;;
   *) TMPBASE="./$TMPBASE" ;;
