@@ -14012,7 +14012,10 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
 // stands only for a dispatch written without decision-seq (section 'Difficulty tiers'): no row gave the decision files'
 // entry a hand-walked file, so decisionFileOf without its decision-seq guard passed the whole suite and counted, at the
 // hand-walked file's tier, the outcomes of dispatches whose decision-seq names a decision with no file. The rows with a
-// hand-walked file only set it beside dispatches without decision-seq (nineteenth break test of #193: F1)
+// hand-walked file only set it beside dispatches under decision-seq 1, a decision with no file, which it does not stand
+// for (no proposal: this row fails without the guard), and beside dispatches without decision-seq, which it does stand
+// for (a proposal) (nineteenth break test of #193: F1; the comment said the rows set it only beside dispatches without
+// decision-seq, twentieth break test of #193: H5)
 test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts only an outcome that answers a dispatch', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
