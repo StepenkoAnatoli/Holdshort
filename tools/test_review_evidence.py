@@ -369,6 +369,27 @@ class Cli(unittest.TestCase):
                 self.assertEqual((done.returncode,done.stdout),(1,b""))
                 self.assertTrue(done.stderr.strip())
 
+    def test_the_rows_are_read_as_utf8_whatever_the_stream(self):
+        # A binary stream given as stdin has no .buffer: io.BytesIO from a caller of main(), or sys.stdin.buffer set as
+        # sys.stdin by a launcher. Its bytes went to json.loads, which reads UTF-16 and UTF-32 too, so a record in
+        # either read clean although the README refuses anything but UTF-8 (Codex on 68dbe09). Read as UTF-8, a byte
+        # order mark is invalid UTF-8 and ASCII without one holds NULs, which are not JSON: refused either way.
+        class Binary(io.BytesIO):
+            def isatty(self):
+                return False
+        rows = json.dumps(good_rows(),ensure_ascii=False)
+        self.assertEqual(main([PIN,PIN],Binary(rows.encode("utf-8")),io.StringIO()),0)
+        for codec in ("utf-16","utf-16-le","utf-16-be","utf-32","utf-32-le","utf-32-be"):
+            with self.subTest(codec=codec):
+                with self.assertRaises(ValueError):  # UnicodeDecodeError or JSONDecodeError
+                    main([PIN,PIN],Binary(rows.encode(codec)),io.StringIO())
+                call = ("import runpy,sys;sys.stdin=sys.stdin.buffer;sys.argv=sys.argv[1:];"
+                        "runpy.run_path(sys.argv[0],run_name='__main__')")
+                done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=rows.encode(codec),
+                                      capture_output=True)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertRegex(done.stderr,rb"UnicodeDecodeError|JSONDecodeError")
+
     def test_the_rows_are_read_as_utf8_whatever_the_locale(self):
         # Decoded in the locale's encoding (C with coercion and UTF-8 mode off, or PYTHONIOENCODING), "Zoë" and "ZOË"
         # became two reviewers and invalid UTF-8 was read as text, so a reused reviewer read clean (break test of d77090e).

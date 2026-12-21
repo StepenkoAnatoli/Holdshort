@@ -157,9 +157,13 @@ def main(argv, stdin, stdout):
     if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
         raise SystemExit("pipe the rows on stdin: "+USAGE)
     # JSON is UTF-8 whatever the locale: decoded in the locale's encoding, a non-ASCII reviewer spelled otherwise would
-    # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
+    # not compare equal, and invalid UTF-8 would be read as text. Bytes are decoded as UTF-8 whichever stream gave them,
+    # its buffer or a binary stream given as stdin itself (io.BytesIO, sys.stdin.buffer): json.loads would otherwise
+    # read UTF-16 and UTF-32 too. A stream that gives text is read as it is.
     raw = getattr(stdin,"buffer",None)
-    text = read_all(stdin) if raw is None else read_all(raw).decode("utf-8")
+    text = read_all(stdin if raw is None else raw)
+    if isinstance(text,(bytes,bytearray)):
+        text = bytes(text).decode("utf-8")
     if too_deep(text):
         raise ValueError("Nested more than %d deep" % DEPTH)
     found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))
