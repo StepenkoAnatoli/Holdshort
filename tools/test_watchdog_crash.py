@@ -2102,7 +2102,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
     with the real os.readlink (the break test of e40e7c2, H1: they were read as relative to the working directory, or
     as no name, so a sweep that opened /proc through a descriptor of / saw the owner). A descriptor is taken as
     CPython takes one, an object with __index__ included, and a dir_fd of AT_FDCWD (-100) as the working directory
-    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). Each kind of read
+    (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). A descriptor
+    whose name is past PATH_MAX, so that no name of it can be read, is answered as the hidden entry is (the break
+    test of e195b9a, H4: it was read as no name too). Each kind of read
     is shown
     answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
@@ -2167,14 +2169,24 @@ def hide_from_proc(mode: str, owner: int) -> None:
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
     to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
                                            for name in ("proc", "entry", "pipe:[1]", "alias"))
+    past_name = "e" * 200  # under the deepest directory, one whose name is past PATH_MAX (H4)
     deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX; read by
     # a descriptor of it, never by a link, whose 4094-byte target XFS would refuse (the break test of e195b9a, H1)
 
     def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
         # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
-        try:  # the link in the deepest directory, by a descriptor of it: its name is past PATH_MAX
+        try:  # the links in the deepest directories, by descriptors of them: their names are past PATH_MAX
             fd = real_open(deep[-1], by_path)
             try:
+                try:
+                    past = real_open(past_name, by_path, dir_fd=fd)
+                    try:
+                        os.unlink("p", dir_fd=past)
+                    finally:
+                        os.close(past)
+                    os.rmdir(past_name, dir_fd=fd)
+                except OSError:
+                    pass
                 os.unlink("p", dir_fd=fd)
             finally:
                 os.close(fd)
@@ -2197,16 +2209,23 @@ def hide_from_proc(mode: str, owner: int) -> None:
         fd = real_open(deep[-1], by_path)
         try:
             os.symlink("/proc", "p", dir_fd=fd)
+            os.mkdir(past_name, dir_fd=fd)
+            past = real_open(past_name, by_path, dir_fd=fd)
+            try:
+                os.symlink("/proc", "p", dir_fd=past)
+            finally:
+                os.close(past)
         finally:
             os.close(fd)
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): the preflight's links could not be made in {links}: {e!r}")
 
-    def described(fd: int) -> str:  # the file descriptor FD names, or "" where it names none this process can read
+    def described(fd: int) -> str | None:  # the file descriptor FD names, or "" where it names none this process
+        # can read, or None where its name is past PATH_MAX (it names one, which cannot be read: H4)
         try:
             return readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            return ""
+        except OSError as e:
+            return None if e.errno == errno.ENAMETOOLONG else ""
 
     def walked(name: str, follow: bool) -> tuple:
         """Each directory and link the kernel passes through for NAME (absolute), and the name it ends at: each link
@@ -2253,11 +2272,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
             dir_fd = operator.index(dir_fd)
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
+            if name is None:  # past PATH_MAX: the hidden entry (H4)
+                return {f"/proc/{owner}"}, ""
             return (walked(name, False)[0] if name.startswith("/") else set()), name  # its file itself, a link too
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
         if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
             # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
             base = described(dir_fd) if isinstance(dir_fd, int) and dir_fd != at_cwd else os.getcwd()
+            if base is None:  # past PATH_MAX: the hidden entry (H4)
+                return {f"/proc/{owner}"}, ""
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
@@ -2370,10 +2393,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
     def relative(read):  # READ given a descriptor of /
         read(root)
 
-    def at_deep(read):  # READ given a descriptor of the 4094-byte directory, opened with the real os.open
+    def at_deep(read, past=False):  # READ given a descriptor of the 4094-byte directory, or of the one under it past
+        # PATH_MAX, opened with the real os.open
         fd = real_open(deep[-1], by_path)
         try:
-            read(fd)
+            if not past:
+                return read(fd)
+            under = real_open(past_name, by_path, dir_fd=fd)
+            try:
+                return read(under)
+            finally:
+                os.close(under)
         finally:
             os.close(fd)
 
@@ -2410,7 +2440,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  lambda: os.lstat(f"{to_entry}/.."),
                  lambda: os.stat(f"{alias}/{entry}"),  # through a relative link whose target holds "[" (its second)
                  # a walk past PATH_MAX (the break test of 15e763d, H3), from a descriptor of the deep directory
-                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd))]
+                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd)),
+                 # from a descriptor whose name is past PATH_MAX (the break test of e195b9a, H4)
+                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd), past=True)]
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
