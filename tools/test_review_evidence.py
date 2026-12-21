@@ -805,6 +805,36 @@ class Cli(unittest.TestCase):
                             os.close(write)
                         self.assertEqual(done.returncode,want)
 
+    @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
+    def test_two_objects_over_one_buffer_keep_the_exit_status(self):
+        # sys.stderr's buffer set as sys.stdout (a stdout that takes only bytes), or a text stream over it, with stderr
+        # on a pipe whose reader is gone: a refusal's message stayed in the one buffer, the atexit flush took out only
+        # sys.stderr, and the final flush of sys.stdout failed on the message and turned exit 1 into 120 (break test
+        # of 4bfc168). The reverse too, with the launcher keeping its stderr so that nothing closes the buffer.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        cases = [([PIN],b"[]",1),([PIN,PIN],b"not json",1),([PIN,PIN],json.dumps(good_rows()).encode(),0),
+                 ([PIN,PIN],json.dumps(good_rows()[1:]).encode(),2)]
+        for buffering,env in [("buffered",base),("unbuffered",dict(base,PYTHONUNBUFFERED="1"))]:
+            for alias,fd in [("sys.stdout=sys.stderr.buffer","stderr"),
+                             ("sys.stdout=io.TextIOWrapper(sys.stderr.buffer)","stderr"),
+                             ("_kept=sys.stderr=io.TextIOWrapper(sys.stdout.buffer)","stdout")]:
+                for argv,data,want in cases:
+                    with self.subTest(stdout=buffering,alias=alias,argv=len(argv),want=want):
+                        read, write = os.pipe()
+                        os.close(read)
+                        streams = dict(stdout=write,stderr=subprocess.DEVNULL) if fd=="stdout" else dict(
+                            stdout=subprocess.DEVNULL,stderr=write)
+                        call = ("import io,runpy,sys;"+alias+";sys.argv=sys.argv[1:];"
+                                "runpy.run_path(sys.argv[0],run_name='__main__')")
+                        try:
+                            done = subprocess.run([sys.executable,"-c",call,str(TOOL),*argv],input=data,env=env,
+                                                  **streams)
+                        finally:
+                            os.close(write)
+                        self.assertEqual(done.returncode,want)
+        readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
+        self.assertIn("also two objects over one buffer",readme)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

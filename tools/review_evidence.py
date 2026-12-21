@@ -215,7 +215,10 @@ def flushable(name):
 
 if __name__=="__main__":
     # The interpreter writes a refusal's message to stderr after main() has returned, and runs atexit after that and
-    # before its final flush: so stderr, which holds that message, is flushed there. stdout is flushed in the finally.
+    # before its final flush: so stderr, which holds that message, is flushed there. stdout is flushed in the finally,
+    # and in atexit again after stderr (atexit runs last what was registered first): two objects can hold one buffer
+    # (sys.stderr.buffer set as sys.stdout), and taking out a failed sys.stderr left the message in sys.stdout.
+    atexit.register(flushable,"stdout")
     atexit.register(flushable,"stderr")
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
