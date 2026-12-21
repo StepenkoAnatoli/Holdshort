@@ -537,6 +537,16 @@ class Cli(unittest.TestCase):
         self.assertEqual(main([PIN,PIN],Stdin(json.dumps(siblings)),io.StringIO()),0)
         with self.assertRaisesRegex(ValueError,"Nested more than 500 deep"):
             main([PIN,PIN],Stdin("["*501+"]"*501),io.StringIO())
+        # an escaped backslash ends a string at the quote after it: a scan that took only \" as an escape read the
+        # closing quote of "C:\logs\" as escaped, counted none of the brackets after it, and read 501 levels clean
+        # (break test of b4806a8: that mutant passed every test, and crashed 3.12 and 3.13 on the input below)
+        windows = with_row(good_rows(),"coverage",evidence="C:\\logs\\")
+        self.assertEqual(main([PIN,PIN],Stdin(json.dumps(windows)),io.StringIO()),0)
+        deeper = json.dumps(windows).replace('"evidence": "C:\\\\logs\\\\"}',
+                                             '"evidence": "C:\\\\logs\\\\", "x": %s}' % ("["*499+"]"*499),1)
+        self.assertIn('\\\\", "x": [[',deeper)
+        with self.assertRaisesRegex(ValueError,"Nested more than 500 deep"):
+            main([PIN,PIN],Stdin(deeper),io.StringIO())
         self.assertIn("more than 500 deep",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
         if os.name!="nt":
             import resource
@@ -544,7 +554,8 @@ class Cli(unittest.TestCase):
                 hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
                 if hard==resource.RLIM_INFINITY or hard>=1<<20:
                     resource.setrlimit(resource.RLIMIT_STACK,(1<<20,hard))
-            for data in (b"["*100000+b"]"*100000,b'{"a":'*100000+b"1"+b"}"*100000,b"["*100000):
+            for data in (b"["*100000+b"]"*100000,b'{"a":'*100000+b"1"+b"}"*100000,b"["*100000,
+                         b'["\\\\",'+b"["*100000+b"]"*100000+b"]"):
                 with self.subTest(data=data[:8]):
                     done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data,capture_output=True,
                                           preexec_fn=small_stack)
