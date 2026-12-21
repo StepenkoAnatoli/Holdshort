@@ -56,7 +56,10 @@ class Record(unittest.TestCase):
                          (k,v,"correctness missing "+k) for k in ("reviewer","evidence")
                          for v in ("\u200b","\u3164","\u00ad\u2060","\ufeff \u200b","\u0000","\u0007\t","\ufff9",
                                    # characters the Unicode Standard describes as blank (break test of ca59bef)
-                                   "\u2800","\u2800 \U0001d159","\U00013441","\U00013442","\U00016fe4")]:
+                                   "\u2800","\u2800 \U0001d159","\U00013441","\U00013442","\U00016fe4",
+                                   # private-use, surrogate and unassigned code points (break test of ca59bef: the
+                                   # README did not list them)
+                                   "\ue000","\U0010fffd","\ud800","\U0001fffe")]:
             self.assertEqual(gaps(pin,pin,[dict(rows[0],**{k:v})]+rows[1:]),[want])
         with self.assertRaises(ValueError):
             gaps(pin,pin,rows+[dict(rows[0],check="style")])
@@ -137,6 +140,11 @@ class Record(unittest.TestCase):
                            # notehead, the Egyptian full and half blank, the Khitan filler (break test of ca59bef)
                            ("alice","alice\u2800"),("alice","al\U0001d159ice"),("alice","\U00013441alice"),
                            ("alice","ali\U00013442ce"),("alice","a\U00016fe4lice"),
+                           # joiners, variation selectors and tags are default-ignorable, so two emoji sequences that
+                           # differ only in them are one name: a family with and without joiners, two subdivision flags
+                           ("\U0001f468\u200d\U0001f469\u200d\U0001f467","\U0001f468\U0001f469\U0001f467"),
+                           ("\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+                            "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"),
                            # dropped before normalizing, so a combining mark after one still composes (break test of
                            # 13a1c36)
                            ("Zo\u00eb","Zoe\u200b\u0308"),
@@ -178,6 +186,11 @@ class Record(unittest.TestCase):
         newer = tuple(map(int,unicodedata.unidata_version.split(".")))>=(14,0,0)
         rows = with_row(with_row(good_rows(),"coverage",reviewer="Codex"),"independent",reviewer="\ua7f2odex")
         self.assertEqual(gaps(PIN,PIN,rows),["independent reviewer reused"] if newer else [])
+        # What shows comes from it too: U+1E290 (a Toto letter, Unicode 14.0) is unassigned on Python 3.10, so a
+        # reviewer of only that letter is missing there and a name on 3.11 and later (break test of ca59bef).
+        self.assertIn("U+1E290",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+        rows = with_row(good_rows(),"coverage",reviewer="\U0001e290")
+        self.assertEqual(gaps(PIN,PIN,rows),[] if newer else ["coverage missing reviewer"])
 
     def test_input_that_is_not_an_array_of_check_objects_is_refused(self):
         for rows in ({},"",None,5,{"check":"coverage"},["correctness"],[None],[{}],[{"reviewer":"x"}]):
@@ -369,6 +382,50 @@ class Cli(unittest.TestCase):
                     main([PIN,PIN],Stdin(data),io.StringIO())
                 done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.encode(),capture_output=True)
                 self.assertEqual((done.returncode,done.stdout),(1,b""))
+
+    def test_a_number_too_large_for_a_float_is_refused(self):
+        # json.loads reads 1e400 as infinity, the value the README says is refused, so a clean record with one more key
+        # of such a value exited 0 (break test of ca59bef). A number that underflows to 0, and an ordinary one, are
+        # read.
+        def with_x(value):
+            row = '"evidence": "test log", "x": %s}' % value
+            return json.dumps(good_rows()).replace('"evidence": "test log"}',row,1)
+        for value in ("1e400","-1e400","1E+999","123456789e999"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError,"too large for a float"):
+                    main([PIN,PIN],Stdin(with_x(value)),io.StringIO())
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=with_x(value).encode(),
+                                      capture_output=True)
+                self.assertEqual((done.returncode,done.stdout),(1,b""))
+                self.assertIn(b"too large for a float",done.stderr)
+        for value in ("1e-400","1.5","-0.0"):
+            with self.subTest(value=value):
+                self.assertEqual(main([PIN,PIN],Stdin(with_x(value)),io.StringIO()),0)
+
+    def test_an_integer_longer_than_python_converts_is_refused(self):
+        # The README's limit: 4300 digits, unless PYTHONINTMAXSTRDIGITS sets another (0: none) (break test of ca59bef).
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONINTMAXSTRDIGITS"}
+        for digits,env,want in [(4300,base,0),(4301,base,1),(4301,dict(base,PYTHONINTMAXSTRDIGITS="0"),0)]:
+            data = json.dumps(good_rows()).replace('"evidence": "test log"}','"evidence": "test log", "x": %s}'
+                                                   % ("9"*digits),1)
+            with self.subTest(digits=digits,limit=env.get("PYTHONINTMAXSTRDIGITS")):
+                done = subprocess.run([sys.executable,str(TOOL),PIN,PIN],input=data.encode(),capture_output=True,
+                                      env=env)
+                self.assertEqual(done.returncode,want)
+                self.assertEqual(done.stdout,b"" if want else b'{"gaps": []}\n')
+        self.assertIn("PYTHONINTMAXSTRDIGITS",TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
+
+    def test_a_closed_stdin_is_refused_with_a_message(self):
+        # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
+        # (break test of ca59bef).
+        with self.assertRaises(SystemExit) as stop:
+            main([PIN,PIN],None,io.StringIO())
+        self.assertIn("stdin is closed",str(stop.exception.code))
+        if os.name!="nt":
+            done = subprocess.run(["sh","-c",'exec "$0" "$@" <&-',sys.executable,str(TOOL),PIN,PIN],capture_output=True)
+            self.assertEqual((done.returncode,done.stdout),(1,b""))
+            self.assertIn(b"stdin is closed",done.stderr)
+            self.assertNotIn(b"Traceback",done.stderr)
 
     @unittest.skipIf(os.name=="nt","a pipe whose reader is gone raises EPIPE on POSIX only")
     def test_a_broken_pipe_on_the_command_line_keeps_the_exit_status(self):

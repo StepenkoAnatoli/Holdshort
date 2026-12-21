@@ -60,6 +60,14 @@ def constant(name):
     raise ValueError(name+" is not JSON")
 
 
+def finite(text):
+    """json parse_float: refuse a number too large for a float, such as 1e400, which json.load reads as infinity."""
+    value = float(text)
+    if value in (float("inf"),float("-inf")):
+        raise ValueError(text+" is too large for a float")
+    return value
+
+
 def gaps(pin, live, rows):
     for sha in (pin,live):
         if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
@@ -98,13 +106,15 @@ def main(argv, stdin, stdout):
     buffer or descriptor: what could not be written stays in it, for its owner to discard."""
     if len(argv)!=2:
         raise SystemExit(USAGE)
+    if stdin is None:  # the interpreter sets sys.stdin to None when descriptor 0 is closed
+        raise SystemExit("stdin is closed: "+USAGE)
     if stdin.isatty():  # a file named as an argument would otherwise wait on the terminal
         raise SystemExit("pipe the rows on stdin: "+USAGE)
     # JSON is UTF-8 whatever the locale: decoded in the locale's encoding, a non-ASCII reviewer spelled otherwise would
     # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
     raw = getattr(stdin,"buffer",None)
     text = stdin.read() if raw is None else raw.read().decode("utf-8")
-    found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant))
+    found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))
     report = json.dumps({"gaps":found})
     try:
         print(report,file=stdout,flush=True)
