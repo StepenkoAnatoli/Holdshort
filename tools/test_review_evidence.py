@@ -109,9 +109,13 @@ class Record(unittest.TestCase):
         for other,same in [("rev correctness","REV Correctness"),("rev correctness"," rev correctness\t"),
                            ("rev correctness","rev  correctness"),("rev correctness","\uff52\uff45\uff56 correctness"),
                            ("Zo\u00eb","zoe\u0308"),("Stra\u00dfe","STRASSE"),
-                           # each needs one of the two NFKC passes: a letter with no case of its own until NFKC (bold
-                           # A), and a casefold whose output is not composed until NFKC again (Greek iota, F2 of d77090e)
-                           ("\U0001d400lice","alice"),("\u0390","\u0399\u0308\u0301"),
+                           # D146's steps: a letter with no case of its own until NFKD (bold A), a casefold whose output
+                           # needs normalizing again (Greek iota, F2 of d77090e), and a title case that composes otherwise
+                           # unless decomposed (NFD) before the casefold (break test of 13a1c36)
+                           ("\U0001d400lice","alice"),("\u0390","\u0399\u0308\u0301"),("\u1fb7","\u0391\u0342\u0345"),
+                           # the Unicode Standard's own example for D146's second cycle: square MHz is "MHz" only after
+                           # NFKD, and must be case folded again
+                           ("\u3392","MHZ"),
                            # invisible characters (Unicode's default-ignorable code points): a zero-width space, a
                            # byte order mark, a soft hyphen, a word joiner, a variation selector, a Hangul filler
                            ("alice","alice\u200b"),("alice","\ufeffal\u00adice"),("alice","a\u2060lice\ufe0f"),

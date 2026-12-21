@@ -22,14 +22,16 @@ def visible(c):
 
 
 def who(row):
-    """The row's reviewer as one identity for the reuse rule: case, spacing, invisible characters and Unicode
-    compatibility forms ignored. Matching two spellings only adds a gap; failing to match them would let a reused
-    reviewer read clean."""
+    """The row's reviewer as one identity for the reuse rule: invisible characters dropped first (a combining grapheme
+    joiner blocks canonical reordering), then Unicode's compatibility caseless match (D146 in chapter 3 of the Unicode
+    Standard: NFKD(casefold(NFKD(casefold(NFD(name)))))), then spacing collapsed. Matching two spellings only adds a
+    gap; failing to match them would let a reused reviewer read clean."""
     v = row.get("reviewer")
     if not isinstance(v,str):
         return v
-    v = "".join(filter(visible,v))
-    return " ".join(unicodedata.normalize("NFKC",unicodedata.normalize("NFKC",v).casefold()).split())
+    n = unicodedata.normalize
+    v = n("NFKD",n("NFKD",n("NFD","".join(filter(visible,v))).casefold()).casefold())
+    return " ".join(v.split())
 
 
 def unique(pairs):
