@@ -390,6 +390,24 @@ class Cli(unittest.TestCase):
                 self.assertEqual((done.returncode,done.stdout),(1,b""))
                 self.assertRegex(done.stderr,rb"UnicodeDecodeError|JSONDecodeError")
 
+    def test_text_that_utf8_cannot_hold_is_refused(self):
+        # A stream that gives text has no bytes to decode: io.StringIO from a caller of main(), or a codecs reader a
+        # launcher sets as sys.stdin (it has no .buffer either). Such text was read as it was, so a lone surrogate, which
+        # errors="surrogateescape" makes of a byte that is not UTF-8, read clean although the README refuses stdin that
+        # is not JSON in UTF-8 whether it gives text or bytes (break test of 75efa76). Escaped in the JSON (\udcff, ASCII)
+        # it is JSON in UTF-8, and is read.
+        rows = json.dumps(with_row(good_rows(),"coverage",evidence="test \udcff log"))
+        self.assertIn("\\udcff",rows)
+        self.assertEqual(main([PIN,PIN],Stdin(rows),io.StringIO()),0)
+        with self.assertRaises(ValueError):  # UnicodeEncodeError
+            main([PIN,PIN],Stdin(rows.replace("\\udcff","\udcff")),io.StringIO())
+        call = ("import codecs,runpy,sys;sys.stdin=codecs.getreader('utf-8')(sys.stdin.buffer,errors='surrogateescape');"
+                "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
+        data = rows.replace("\\udcff","\u00ff").encode("utf-8").replace(b"\xc3\xbf",b"\xff")
+        done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=data,capture_output=True)
+        self.assertEqual((done.returncode,done.stdout),(1,b""))
+        self.assertIn(b"UnicodeEncodeError",done.stderr)
+
     def test_the_rows_are_read_as_utf8_whatever_the_locale(self):
         # Decoded in the locale's encoding (C with coercion and UTF-8 mode off, or PYTHONIOENCODING), "Zoë" and "ZOË"
         # became two reviewers and invalid UTF-8 was read as text, so a reused reviewer read clean (break test of d77090e).

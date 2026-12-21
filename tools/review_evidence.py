@@ -166,11 +166,14 @@ def main(argv, stdin, stdout):
     # JSON is UTF-8 whatever the locale: decoded in the locale's encoding, a non-ASCII reviewer spelled otherwise would
     # not compare equal, and invalid UTF-8 would be read as text. Bytes are decoded as UTF-8 whichever stream gave them,
     # its buffer or a binary stream given as stdin itself (io.BytesIO, sys.stdin.buffer): json.loads would otherwise
-    # read UTF-16 and UTF-32 too. A stream that gives text is read as it is.
+    # read UTF-16 and UTF-32 too. A stream that gives text is read as it is, if UTF-8 can hold it: a lone surrogate,
+    # which a reader decoding with errors="surrogateescape" makes of a byte that is not UTF-8, is not JSON in UTF-8.
     raw = getattr(stdin,"buffer",None)
     text = read_all(stdin if raw is None else raw)
     if isinstance(text,(bytes,bytearray)):
         text = bytes(text).decode("utf-8")
+    else:
+        text.encode("utf-8")  # UnicodeEncodeError, a ValueError, for text UTF-8 cannot hold
     if too_deep(text):
         raise ValueError("Nested more than %d deep" % DEPTH)
     found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))
