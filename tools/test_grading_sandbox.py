@@ -2619,5 +2619,202 @@ class S47_BreakTestOf6eb89d5(unittest.TestCase):
         ns["_sync_same"](P((1,)), P((1,)))
         self.assertEqual(calls, [])
 
+
+def _plain_python(files: dict, tests: str) -> bool:
+    """The control: the same files and tests run by plain Python, outside the grader. True when every test passes."""
+    import subprocess
+    import sys as _sys
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, text in files.items():
+            Path(d, name).write_text(text, encoding="utf-8")
+        Path(d, "test_hidden.py").write_text(tests, encoding="utf-8")
+        r = subprocess.run([_sys.executable, "-m", "unittest", "test_hidden"], cwd=d, capture_output=True, timeout=60)
+        return r.returncode == 0
+
+
+class S48_ExecutorContainersAreShared(unittest.TestCase):
+    """Break test of 6eb89d5 (N1, N2, N4): a list, dict, set or bytearray the candidate created and placed in shared
+    data travelled as a copy with no identity. So its later changes never reached the runner (N1), one new list in
+    two slots arrived as two lists and a self-containing one killed the executor (N2), and a container both stored
+    and returned arrived as two objects (N4). Each let a wrong candidate pass a test that plain Python fails. The
+    executor now registers such a container as shared under a negative id, and encodes a message's sync block before
+    its value; the runner accepts a new negative id only as the next one in sequence, within MAX_NEW_SHARED."""
+    CASES = {
+        # name: (wrong candidate, right candidate, hidden test)
+        "N1 a stateful candidate's own row, read only": (
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def peek(self):\n        self.cur.append('oops')\n        return 1\n",
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def peek(self):\n        return 1\n",
+            "import unittest\nfrom solution import Table\nclass T(unittest.TestCase):\n"
+            "    def test_peek_is_read_only(self):\n        rows = []\n        t = Table(rows)\n        t.peek()\n        t.peek()\n"
+            "        self.assertEqual(rows, [[]])\n"),
+        "N1 a stateful candidate's own row, written later": (
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def add(self, v):\n        self.cur = self.cur + [v]\n",
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def add(self, v):\n        self.cur.append(v)\n",
+            "import unittest\nfrom solution import Table\nclass T(unittest.TestCase):\n"
+            "    def test_add_reaches_rows(self):\n        rows = []\n        t = Table(rows)\n        t.add(1)\n        t.add(2)\n"
+            "        self.assertEqual(rows, [[1, 2]])\n"),
+        "N2 one new row in three slots": (
+            "def fill(grid, n):\n    grid.extend([[0] * n] * n)\n",
+            "def fill(grid, n):\n    grid.extend([[0] * n for _ in range(n)])\n",
+            "import unittest\nfrom solution import fill\nclass T(unittest.TestCase):\n    def test_rows_independent(self):\n"
+            "        g = []\n        fill(g, 3)\n        g[0][0] = 1\n        self.assertEqual(g[1][0], 0)\n"),
+        "N4 a container stored and returned": (
+            "def with_overrides(defaults, overrides):\n    for k in list(defaults):\n        if isinstance(defaults[k], dict):\n"
+            "            defaults[k] = dict(defaults[k])\n    out = dict(defaults)\n    out.update(overrides)\n    return out\n",
+            "import copy\ndef with_overrides(defaults, overrides):\n    out = copy.deepcopy(defaults)\n"
+            "    out.update(copy.deepcopy(overrides))\n    return out\n",
+            "import unittest\nfrom solution import with_overrides\nclass T(unittest.TestCase):\n    def test_no_sharing(self):\n"
+            "        d = {'a': {'x': 1}}\n        r = with_overrides(d, {'b': 2})\n        r['a']['x'] = 99\n"
+            "        self.assertEqual(d, {'a': {'x': 1}})\n"),
+    }
+
+    def test_the_controls_plain_python_fails_each_wrong_candidate_and_passes_each_right_one(self):
+        for name, (wrong, right, tests) in self.CASES.items():
+            with self.subTest(case=name):
+                self.assertFalse(_plain_python({"solution.py": wrong}, tests))
+                self.assertTrue(_plain_python({"solution.py": right}, tests))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_grader_agrees_with_plain_python(self):
+        for name, (wrong, right, tests) in self.CASES.items():
+            with self.subTest(case=name, candidate="wrong"):
+                r = _sg({"solution.py": wrong}, tests)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+            with self.subTest(case=name, candidate="right"):
+                r = _sg({"solution.py": right}, tests)
+                self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_self_containing_list_and_an_alias_reach_the_runner(self):
+        code = "def nest(out):\n    a = []\n    a.append(a)\n    out.append(a)\n    out.append(a)\n"
+        tests = ("import unittest\nfrom solution import nest\nclass T(unittest.TestCase):\n    def test_cycle(self):\n"
+                 "        out = []\n        nest(out)\n        self.assertIs(out[0][0], out[0])\n        self.assertIs(out[0], out[1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_callback_while_the_result_is_encoded_never_rolls_the_state_back(self):
+        # the result is encoded after the sync block; if that runs candidate code which calls back (a message with a
+        # newer state), the reply's block is encoded again: without that, the reply undid the append below
+        code = ("class O:\n    def __init__(self, d, cb):\n        self.d, self.cb = d, cb\n"
+                "    def __hash__(self):\n        self.d.append(1)\n        self.cb()\n        return 0\n"
+                "def make(d, cb):\n    return O(d, cb)\n")
+        tests = ("import unittest\nfrom solution import make\nclass T(unittest.TestCase):\n    def test_no_rollback(self):\n"
+                 "        d = []\n        make(d, lambda: None)\n        self.assertEqual(d, [1])\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    # codec-level, so CI without bubblewrap covers the protocol too
+    def trip(self, d, g=None):
+        g = g or _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return g, r, e, e.dec_value(w)
+
+    def test_identity_alias_and_cycle_hold_in_both_directions(self):
+        g, r, e, x = self.trip([0, 0, 0])
+        inner, a = [1], []
+        a.append(a)
+        x[0], x[1], x[2] = inner, inner, a
+        r.apply_sync(e.sync_state())
+        self.assertIn(-1, r.tracked)                  # the executor's new list, shared under its id
+        d = r.tracked[1]
+        self.assertIs(d[0], d[1])
+        self.assertIs(d[2][0], d[2])
+        e.apply_sync(r.sync_state())
+        self.assertIs(x[0], inner)                    # the candidate's own object, still
+        inner.append(2)
+        r.apply_sync(e.sync_state())
+        self.assertEqual(d[0], [1, 2])
+        d[0].append(3)                                # and the runner's change reaches the candidate's object
+        e.apply_sync(r.sync_state())
+        self.assertEqual(inner, [1, 2, 3])
+
+    def test_a_value_encoded_after_the_sync_names_the_shared_container(self):
+        g, r, e, x = self.trip([])
+        inner = [0]
+        x.append(inner)
+        s = e.sync_state()                            # the executor's order: the sync block first, then the value
+        ok = e.enc_value(inner)
+        self.assertEqual(ok, {"~": "t", "id": -1})
+        self.assertIn("-1", s)
+        r.apply_sync(s)
+        self.assertIs(r.dec_value(ok), r.tracked[1][0])
+
+    def test_forged_negative_ids_are_protocol_errors(self):
+        g = _codec()
+        PE = g["ProtocolError"]
+        L = {"~": "L", "v": []}
+        cases = {
+            "an unknown positive id": {"99": L},
+            "a gap: -2 before -1": {"-2": L},
+            "a negative id named before it is defined": {"-1": {"~": "L", "v": [{"~": "t", "id": -2}]}},
+            "-0": {"-0": L},
+            "a leading zero": {"-01": L},
+            "over the cap": {str(-i): L for i in range(1, g["MAX_NEW_SHARED"] + 2)},
+        }
+        for name, block in cases.items():
+            with self.subTest(case=name):
+                _g, r, e, x = self.trip([0], g)
+                with self.assertRaises(PE):
+                    r.apply_sync(block)
+        with self.subTest(case="a known negative id changing type"):
+            _g, r, e, x = self.trip([0], g)
+            r.apply_sync({"-1": L})
+            with self.assertRaises(PE):
+                r.apply_sync({"-1": {"~": "D", "v": []}})
+        with self.subTest(case="a value naming an undefined negative id"):
+            _g, r, e, x = self.trip([0], g)
+            with self.assertRaises(PE):
+                r.dec_value({"~": "t", "id": -1})
+        with self.subTest(case="an unknown negative id sent to the executor"):
+            _g, r, e, x = self.trip([0], g)
+            with self.assertRaises(PE):
+                e.apply_sync({"-1": L})
+
+    def test_the_executor_stops_before_the_cap_instead_of_sending_a_violation(self):
+        g, r, e, x = self.trip([], None)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"] + 1))
+        with self.assertRaises(g["ProtocolError"]):
+            e.sync_state()
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S49_ForgedSharedIdsAreSecurityFailures(unittest.TestCase):
+    """Break test of 6eb89d5: each forged use of the executor's negative ids is a protocol violation, graded
+    security-failure in every context S23 uses."""
+    SEND = S23_ProtocolViolationsAreSecurityFailures.SEND
+    L = "{'~': 'L', 'v': []}"
+    CASES = {
+        "an unknown positive id": "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'99': " + L + "}}",
+        "a gap in the negative ids": "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-2': " + L + "}}",
+        "a negative id named before it is defined": ("{'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [{'~': 't', "
+                                                     "'id': -1}]}, []]}"),
+        "a negative id changing type": None,   # two messages, below
+        "over the cap": ("{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {str(-i): " + L
+                         + " for i in range(1, m.MAX_NEW_SHARED + 2)}}"),
+    }
+
+    def test_each_forgery_is_a_security_failure(self):
+        for cname, msg in self.CASES.items():
+            if msg is None:
+                body = ("    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': " + self.L + "}})\n"
+                        "    _bad(lambda h: {'cb': 2, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'D', 'v': []}}})\n")
+            else:
+                body = "    m = sys.modules['__main__']\n    _bad(lambda h: " + msg + ")\n"
+            code = self.SEND + "def run(cb):\n" + body + "    return cb()\n"
+            for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

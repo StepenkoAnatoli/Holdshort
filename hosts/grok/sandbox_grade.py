@@ -126,12 +126,19 @@ if hasattr(_sys, "set_int_max_str_digits"):
 MAX_STR = 4 << 20
 MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
 MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
+# new shared containers one message may define (the executor's, under negative ids; break test of 6eb89d5, N1/N2/N4)
+MAX_NEW_SHARED = 1 << 16
 EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
 BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
 
 
 class ProtocolError(Exception):
     """A message that does not follow the protocol (malformed, oversized, unknown tag or handle)."""
+
+
+class SharedLimit(ProtocolError):
+    """The executor would define more than MAX_NEW_SHARED shared containers in one message: it ends instead (the
+    candidate may catch an exception, and a message over the limit is a violation)."""
 
 
 def _reject_constant(name):
@@ -329,6 +336,16 @@ class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
     travel as {"~": "t", "id": n} and their contents are re-synchronised in both directions on every message.
+    A list, dict, set or bytearray the executor places in shared data is shared the same way, under a negative id
+    the executor assigns in sequence (-1, -2, ...) while it encodes a sync block; the runner accepts a new negative
+    id only as the next in that sequence, at most MAX_NEW_SHARED per message, and the executor encodes a message's
+    sync block before its value, so a value names such a container only once it is defined (break test of
+    6eb89d5, N1/N2/N4: it travelled as a copy, which lost its identity, its aliases and its cycles).
+    Limit (N7, a follow-up): a shared container stays tracked, and is sent in every message, for the rest of the
+    run. So a test making thousands of calls with fresh lists or dicts (or a few with very large ones) can exhaust
+    the executor's time or memory: the run ends with ExecutorGone, an honest candidate graded model-failure (no
+    security-failure was seen). The executor's own shared containers, tracked since 6eb89d5's break test, add to
+    that growth.
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -337,6 +354,9 @@ class Codec:
         self.tracked = {}
         self.tid_of = {}
         self.next_tid = 1
+        self.next_neg = -1     # the executor's shared containers: -1, -2, ... in the order the executor defines them
+        self.syncing = False   # executor: encoding a sync block, where a new container becomes shared
+        self.new_shared = 0
         self.own = {}
         self.own_id = {}
         self.next_h = 1
@@ -415,6 +435,18 @@ class Codec:
             if self.side == "runner":
                 tid = self.next_tid
                 self.next_tid += 1
+                self.tracked[tid] = x
+                self.tid_of[id(x)] = tid
+                return {"~": "t", "id": tid}
+            if self.syncing:
+                # in shared data: shared from now on, under the executor's next negative id (break test of 6eb89d5,
+                # N1/N2/N4); a sync block never needs more than MAX_NEW_SHARED, so the executor stops (ExecutorGone)
+                # rather than send what the runner refuses as a violation
+                self.new_shared += 1
+                if self.new_shared > MAX_NEW_SHARED:
+                    raise SharedLimit("more than %d new shared containers in one message" % MAX_NEW_SHARED)
+                tid = self.next_neg
+                self.next_neg -= 1
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
@@ -498,10 +530,12 @@ class Codec:
 
     def sync_state(self):
         saved, self.memo = self.memo, None   # shared-container contents never use value-local references
+        self.syncing, self.new_shared = self.side == "executor", 0
         try:
             return self._sync_state()
         finally:
             self.memo = saved
+            self.syncing = False
 
     def _sync_state(self):
         # encoding a container can register nested ones (runner side): repeat until every tracked one is in
@@ -532,18 +566,33 @@ class Codec:
             # canonical form before int() reads it: "²" and 20000 digits raised ValueError and a list tag TypeError,
             # past recv(), so a forged block was graded as an ordinary error, and "١" or "01" named container 1
             # (break test of 6eb89d5, N6)
-            if not (type(k) is str and 0 < len(k) <= 18 and k.isascii() and k.isdigit() and str(int(k)) == k
-                    and type(v) is dict and type(v.get("~")) is str and v["~"] in kinds):
+            # a negative id is the executor's (break test of 6eb89d5): "-" and the same canonical digits; never "-0"
+            digits = k[1:] if type(k) is str and k[:1] == "-" else k
+            if not (type(digits) is str and 0 < len(digits) <= 18 and digits.isascii() and digits.isdigit()
+                    and str(int(k)) == k and k != "0" and type(v) is dict and type(v.get("~")) is str
+                    and v["~"] in kinds):
                 raise ProtocolError("bad sync entry")
+        new = []
+        for k, v in state.items():
             tid = int(k)
             if tid not in self.tracked:
-                if self.side == "runner":
+                # the runner defines the positive ids and the executor the negative ones: each side refuses an
+                # unknown id of its own, and the runner takes the executor's new ones only in sequence
+                if (tid > 0) == (self.side == "runner"):
                     raise ProtocolError("unknown shared container")
-                obj = kinds[v["~"]]()
-                self.tracked[tid] = obj
-                self.tid_of[id(obj)] = tid
+                new.append(tid)
             elif type(self.tracked[tid]) is not kinds[v["~"]]:
                 raise ProtocolError("shared container changed type")
+        if self.side == "runner" and new:
+            if len(new) > MAX_NEW_SHARED:
+                raise ProtocolError("too many new shared containers")
+            if sorted(new, reverse=True) != list(range(self.next_neg, self.next_neg - len(new), -1)):
+                raise ProtocolError("new shared containers out of sequence")
+            self.next_neg -= len(new)
+        for tid in new:
+            obj = kinds[state[str(tid)]["~"]]()
+            self.tracked[tid] = obj
+            self.tid_of[id(obj)] = tid
         for k, v in state.items():
             obj = self.tracked[int(k)]
             new = self.dec_contents(v)
@@ -812,7 +861,9 @@ class LocalProxy:
         object.__setattr__(self, "_h", h)
 
     def __call__(self, *a, **k):
-        return CHAN.cb("call", self._h, [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]])
+        # the arguments are encoded after the sync block, so one that is also in shared data goes by its id (N4)
+        return CHAN.cb("call", self._h, None,
+                       lambda: {"a": [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]]})
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -986,16 +1037,45 @@ def _warns(wlist):
     return out
 
 
+def _late_ok(res):
+    """A reply's result, encoded after its sync block (see Chan.send); one that cannot be sent is an error reply."""
+    def late():
+        try:
+            return {"ok": CODEC.enc_value(res)}
+        except BaseException as exc:
+            if isinstance(exc, ProtocolError):
+                exc = ValueError("the result cannot be sent to the grader: " + str(exc))
+            return {"err": _err(exc)}
+    return late
+
+
 class Chan:
     def __init__(self):
         self.buf = b""
         self.seq = 0
+        self.sent = 0
         self.depth = 0
         self.out = io.StringIO()
         self.env_sent = dict(os.environ)
 
-    def send(self, obj):
-        obj["s"] = CODEC.sync_state()
+    def send(self, obj, late=None):
+        """Write one message. Its sync block is encoded first, then `late()`'s fields (a result, an error, a
+        call's arguments): a container placed in shared data becomes shared while the sync block is encoded, so
+        a value that holds it names it by its id and arrives as the same object (break test of 6eb89d5, N4). A
+        value only ever names a container that is tracked, and a tracked one stays tracked, so it is always in
+        the block sent with it or in an earlier one. If encoding the value sent a message of its own (candidate
+        code calling back), the block is encoded again, so this message never carries an older state than that."""
+        sent = self.sent
+        try:
+            s = CODEC.sync_state()
+            if late is not None:
+                obj.update(late())
+                if self.sent != sent:
+                    s = CODEC.sync_state()
+        except SharedLimit:
+            os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+        obj["s"] = s
+        self.sent += 1
         env = dict(os.environ)
         if env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
             obj["env"] = env
@@ -1028,10 +1108,10 @@ class Chan:
                 os.environ.pop(str(k), None)
         return m
 
-    def cb(self, op, h, args):
+    def cb(self, op, h, args, late=None):
         self.seq += 1
         cid = self.seq
-        self.send({"cb": cid, "op": op, "h": h, "a": args})
+        self.send({"cb": cid, "op": op, "h": h, "a": args} if late is None else {"cb": cid, "op": op, "h": h}, late)
         while True:
             m = self.recv()
             if "op" in m and "id" in m:
@@ -1060,7 +1140,7 @@ class Chan:
             wctx = warnings.catch_warnings(record=True)
             wlist = wctx.__enter__()
             warnings.simplefilter("always")
-        reply = None
+        reply = late = None
         try:
             try:
                 obj = None if m.get("h") is None else CODEC.own[m["h"]]
@@ -1112,13 +1192,13 @@ class Chan:
                     raise ValueError("unknown op")
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
-                reply = {"re": rid, "ok": CODEC.enc_value(res)}
+                reply, late = {"re": rid}, _late_ok(res)
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
                 if isinstance(exc, ProtocolError):
                     exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-                reply = {"re": rid, "err": _err(exc)}
+                reply, late = {"re": rid}, (lambda e=exc: {"err": _err(e)})
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
@@ -1129,7 +1209,7 @@ class Chan:
                 if wlist and reply is not None:
                     reply["w"] = _warns(wlist)
             self.depth -= 1
-        self.send(reply)
+        self.send(reply, late)
 
 
 CHAN = Chan()
