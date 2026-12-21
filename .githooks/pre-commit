@@ -682,9 +682,14 @@ GATE_EXIT=0
 # find nothing there, git would drop the worktree's entry, and gone() would take
 # the directory for gone, so the commit was made with the moved checkout left and
 # nothing naming it (break test of 403d915, H2). It is refused now, after the
-# removal, and the refusal says that what was moved is left where it was moved.
+# removal, and the refusal says that what was moved is left where it was moved,
+# and names the worktree as the hook made it, by its directory's name in the
+# directory $TMPDIR named as the hook started, as the hook's other refusals name
+# what they leave: the removal clears PARENT, so its name is kept here (break
+# test of 403d915: the kept counterexample of 060ba3e's H4, rerun with H2's fix).
 WT_MOVED=""
-! gone "$WT" || WT_MOVED=1
+WT_MADE=""
+! gone "$WT" || { WT_MOVED=1; WT_MADE="${PARENT##*/}/${PARENT##*/}"; }
 
 if ! cleanup; then
   echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
@@ -698,7 +703,7 @@ fi
 if [ -n "$WT_MOVED" ]; then
   echo "pre-commit: the gate's temporary worktree was moved or removed while the gate ran" \
        "(gate exit $GATE_EXIT): what was moved is left where it was moved, the gate's checkout" \
-       "in it — commit refused" >&2
+       "in it; the hook made it as $WT_MADE in $TMPWHERE — commit refused" >&2
   leave 1
 fi
 if [ "$GATE_EXIT" -ne 0 ]; then

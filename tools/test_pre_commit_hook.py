@@ -2114,7 +2114,9 @@ class FailClosed(HookCase):
         commit made, with the moved checkout left and nothing naming it: the removal by the
         worktree's path found nothing there, git dropped the worktree's entry, and gone() took the
         directory for gone. The stated limit named only TMPDIR's directory moved and remade. The
-        worktree is gone from its path once the gate has run, and the commit is refused now."""
+        worktree is gone from its path once the gate has run, and the commit is refused now,
+        the refusal naming the worktree as the hook made it (060ba3e's H4, rerun with this fix,
+        was refused with nothing naming it)."""
         for mode in ("move-parent", "move-worktree", "move-tmpdir", "move-tmpdir remake"):
             with self.subTest(mode=mode):
                 s, done, head, where = self.moved_by_the_gate(mode)
@@ -2123,6 +2125,14 @@ class FailClosed(HookCase):
                 self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
                 self.assertIn("pre-commit: the gate's temporary worktree was moved or removed while the gate "
                               "ran (gate exit 0): what was moved is left where it was moved", output)
+                made = re.search(r"the hook made it as (holdshort-pre-commit\.[A-Za-z0-9]{6})/\1 "
+                                 + re.escape(TMP_WHERE) + " — commit refused", output)
+                self.assertIsNotNone(made, "the refusal names the worktree as the hook made it\n" + output)
+                name = made.group(1)
+                if mode == "move-parent":
+                    self.assertTrue((s.tmpdir / ("moved-" + name) / name).is_dir(), output)
+                elif mode.startswith("move-tmpdir"):
+                    self.assertTrue((where / name / name).is_dir(), output)
                 self.assertEqual(len(s.worktrees()), 1, "the worktree's entry is dropped")
                 self.assertTrue(where.is_dir() and any(where.iterdir()),
                                 "precondition: what the gate moved is left where it moved it")
