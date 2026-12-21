@@ -2176,29 +2176,29 @@ def hide_from_proc(mode: str, owner: int) -> None:
     # a descriptor of it, never by a link, whose 4094-byte target XFS would refuse (the break test of e195b9a, H1)
 
     def unlinked():  # at the sweeper's exit (os.unlink and os.rmdir are not stood in for); a sweeper killed skips
-        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5)
-        try:  # the links in the deepest directories, by descriptors of them: their names are past PATH_MAX
-            fd = real_open(deep[-1], by_path)
+        # it, so the test makes them in its own directory, its sweepers' TMPDIR, which its teardown removes (H5).
+        # Each step is tried whatever the others did: one that fails, or finds its entry never made (the fixture
+        # stopped part way), stops none of the rest (Codex's ninety-first review: where the link in the directory past
+        # PATH_MAX was never made, that directory was left, and with it every directory above)
+        def tried(step, *args, **kwargs):
             try:
-                try:
-                    past = real_open(past_name, by_path, dir_fd=fd)
-                    try:
-                        os.unlink("p", dir_fd=past)
-                    finally:
-                        os.close(past)
-                    os.rmdir(past_name, dir_fd=fd)
-                except OSError:
-                    pass
-                os.unlink("p", dir_fd=fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-        for name in (to_proc, to_entry, bracketed, alias, *reversed(deep)):
-            try:
-                (os.rmdir if name in deep else os.unlink)(name)
+                step(*args, **kwargs)
             except OSError:
                 pass
+
+        try:  # the links in the deepest directories, by a descriptor of the deepest: their names are past PATH_MAX
+            fd = real_open(deep[-1], by_path)
+        except OSError:  # never made, nor anything under it
+            fd = None
+        if fd is not None:
+            try:
+                tried(os.unlink, f"{past_name}/p", dir_fd=fd)
+                tried(os.rmdir, past_name, dir_fd=fd)
+                tried(os.unlink, "p", dir_fd=fd)
+            finally:
+                os.close(fd)
+        for name in (to_proc, to_entry, bracketed, alias, *reversed(deep)):
+            tried(os.rmdir if name in deep else os.unlink, name)
     atexit.register(unlinked)
     try:  # a filesystem that refuses links is said (the break test of 15e763d, H5: it raised without a cause)
         for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
