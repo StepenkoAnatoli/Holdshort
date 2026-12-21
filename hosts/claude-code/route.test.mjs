@@ -14089,7 +14089,8 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
 // made under a T3 decision propose nothing with the decision files' entry, which holds only for a profile that holds
 // the category below T3: one that holds it at T3 is proposed `<category>@T3`. The README now gives both cases, on the
 // tests' enforced fixture (TIERED_PATH, where cc-opus-high holds fix@T2 and build-core@T3), and this test computes each
-// and reads the README's sentences, so neither can move without the other
+// and reads the README's sentences, so neither can move without the other. The README also says that a bare category
+// reads no decision file, and the test shows the two cases where that counts what the decision files' entry does not
 test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
   const pol = loadPolicy(TIERED_PATH);
   const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
@@ -14123,8 +14124,19 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     [`demote cc-opus-high from build-core@T1: ${failed}`],
     [`demote cc-opus-high from build-core@T3: ${failed}`]
   ]);
+  // a bare category reads no decision file: it counts the outcomes where the decision has no file at its ledger seq, or
+  // its file names another Brief than the decision records, and the decision files' entry counts both as unknown (the
+  // bare category's provenance, GPT's answer of 2026-12-21). The files here say T1, which cc-opus-high holds, so an
+  // outcome they counted would propose fix@T1, as the control, the same file naming the decision's Brief, does
+  const fileT1 = (seq, brief) => ({ t3: { categories: { [seq]: 'fix' }, tiers: { [seq]: 'T1' }, declared: { [seq]: 'T1' }, briefs: { [seq]: brief }, hand: null } });
+  assert.deepEqual([proposed(fileT1(1, null)), proposed(fileT1(9, null)), proposed(fileT1(1, 'f'.repeat(64)))], [
+    [`demote cc-opus-high from fix@T1: ${failed}`],
+    [],
+    []
+  ]);
   const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
   for (const sentence of [
+    'It reads no decision file, so its provenance is weaker than the file entry\'s: it counts such an outcome where the decision has no file at its ledger seq (and no hand-walked file stands for it), or where the decision\'s file names another Brief than the decision records, and the decision files\' entry counts both as `unknown`. A bare category stays a supported input; it is not refused.',
     'A demotion at tier k is proposed only for a profile that holds the category at k or above.',
     'With a bare category they propose `demote <profile> from <category>@T1`, at whatever tier the profile holds the category.',
     'With the decision files\' entry they count at `T3`, and the lower tiers keep their standing: a profile that holds the category below `T3` is proposed nothing, and one that holds it at `T3` is proposed `demote <profile> from <category>@T3`.',
