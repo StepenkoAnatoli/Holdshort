@@ -1472,6 +1472,16 @@ lead-direct `@T3` lines, reworded on 5-2. Every profile gained the entries of ea
    > (R01-R03) is unaffected: it runs under the original allowance before any outcome is recorded and is not a fresh
    > decision.
 
+   In the learning loop rule 4 holds for the decision files' entry: an outcome counts at the tier of the decision its
+   dispatch was made under, read from that decision's file (section 'Difficulty tiers'). A map entry that is a bare
+   category (a caller's own map) is that category at T1: given to `computeDecision` (`categoryMap()` never makes one, so
+   no command reads one), it counts every outcome of a dispatch made under a decision in the records at T1, whatever
+   tier that decision records. So, under an enforced policy, two `verification-failed` outcomes of dispatches made under
+   a `T3` decision propose `demote <profile> from <category>@T1` with a bare category, and nothing with the decision
+   files' entry, which counts them at `T3` and leaves the lower tiers their standing. Reading the found decision's tier
+   for a bare category is a follow-up, not this revision (eighteenth break test of #193: H1, kept as it is by the ruling
+   of 2026-12-21).
+
 So calibration run 1 (`trace/calibration-1/`, workflow run `wf_052c5f34-973`: twelve profiles, three graded tasks)
 qualifies every pin PASS for `pin-tests`, and nothing else: one `fix` or `review` PASS is one pass of a high-risk
 category, recorded and not qualifying. Each calibrated profile carries the run id and one grade entry per task in its
