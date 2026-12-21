@@ -449,6 +449,11 @@ left_behind() {
 # left, and nothing named it (break test of 060ba3e, H1). Those are trapped by
 # number, the real-time range from RTMIN's to RTMAX's, and said by the name
 # `kill -l` gives the number (RTMIN+3, say).
+# A signal ignored as the hook starts stays ignored: bash can neither trap nor
+# reset it, and it ends nothing. Git 2.54 and later start their hooks with PIPE
+# ignored (run_processes_parallel() ignores it while it starts them, and
+# start_command() keeps an ignored signal ignored), so there a broken pipe on
+# stderr fails the write and the hook goes on.
 # IO is trapped also where its default action ignores it (macOS): there, such
 # a signal refuses the commit as the others do.
 # The signals the kernel sends a process for its own fault (SEGV, BUS, ILL, FPE,

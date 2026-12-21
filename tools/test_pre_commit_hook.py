@@ -2550,6 +2550,23 @@ class FailClosed(HookCase):
                        "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGPOLL", "SIGPWR",
                        "SIGSTKFLT", "SIGLOST")
 
+    def signals_a_hook_starts_with_ignored(self, numbers: list[int]) -> set[int]:
+        """Those of `numbers` that a hook this git starts has ignored on entry. bash can neither
+        trap nor reset such a signal, and it ends nothing: Git 2.54 and later start their hooks
+        with PIPE ignored, as run_processes_parallel() ignores it while it starts them and
+        start_command() keeps an ignored signal ignored (run-command.c). A probe hook traps each
+        number, sends it to itself, and says which of its traps ran."""
+        s = self.scratch()
+        probe = "".join(f"trap 'echo caught {n}' {n}\nkill -{n} $$\n" for n in numbers)
+        hook = s.repo / ".githooks" / "pre-commit"
+        hook.write_text("#!/bin/bash\n" + probe + "echo probe done\nexit 1\n", encoding="utf-8", newline="")
+        s.write("f.txt", "probe\n")
+        s.git("add", "f.txt")
+        done = s.git("commit", "-m", "probe", check=False)
+        output = done.stdout + done.stderr
+        self.assertIn("probe done", output.splitlines(), "the probe hook ran to its end:\n" + output)
+        return set(numbers) - {int(n) for n in re.findall(r"^caught (\d+)$", output, re.M)}
+
     @POSIX_SIGNALS
     def test_every_signal_that_would_end_the_hook_is_trapped(self):
         """Break test of 060ba3e, H1 and H6: for a signal whose default action ends the process
@@ -2558,17 +2575,28 @@ class FailClosed(HookCase):
         left, and nothing named them. And the suite's tests passed with the hook trapping HUP, INT
         and TERM alone. Each such signal, during the gate, is the hook's own now: it says so,
         removes both, and refuses the commit with 128 + the signal's number. This fails if any one
-        of them is not trapped."""
+        of them is not trapped.
+        One that a hook starts with ignored (PIPE, under Git 2.54 and later) ends nothing, and the
+        hook goes on: CI on 992d18d, whose Git is 2.56.1, failed here for PIPE as a hook with no
+        trap for it would have. Such a signal is sent all the same, and the commit, its gate
+        passed, is made with nothing left."""
         numbers = sorted({int(getattr(signal, name)) for name in self.TRAPPED_SIGNALS
                           if hasattr(signal, name)})
         if hasattr(signal, "SIGRTMIN"):
             numbers += range(signal.SIGRTMIN, signal.SIGRTMAX + 1)
+        ignored = self.signals_a_hook_starts_with_ignored(numbers)
         for number in numbers:
             name = self.bash_signal_name(number)
-            with self.subTest(signal=name):
+            with self.subTest(signal=name, ignored_as_the_hook_starts=number in ignored):
                 s = self.scratch()
                 head = s.out("rev-parse", "HEAD")
                 code, output = self.signal_during_the_gate(s, number)
+                if number in ignored:
+                    self.assertEqual(code, 0, output)
+                    self.assertNotEqual(s.out("rev-parse", "HEAD"), head, output)
+                    self.assertNotIn("interrupted by", output)
+                    self.assert_no_leftovers(s, output=output)
+                    continue
                 self.assertEqual(code, 1, output)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
                 self.assertIn(f"pre-commit: interrupted by {name} (exit {128 + number}) — commit refused",
