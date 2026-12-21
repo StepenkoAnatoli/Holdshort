@@ -79,16 +79,23 @@ def too_deep(text):
     strings not counting (bytes are read as Latin-1, which keeps every ASCII byte in its place). json.loads recurses
     once per level, and on Python 3.12 and 3.13 a stack of 1 MB or less overflows before its recursion limit is reached:
     the interpreter crashed (exit 139, no message) instead of refusing. A string still open at the end of the text runs
-    to the end, so each character is scanned once."""
+    to the end. Only quotes, escapes and brackets are visited, and whether the scan is inside a string is a flag: a
+    pattern that matched each string whole, as a group repeated once per character, kept state for every character of
+    it (about 150 bytes each), so a clean record with an 8 MB evidence string used over 1 GB and failed with
+    MemoryError where memory was limited. An escape outside a string is not JSON, and json.loads stops at it."""
     if isinstance(text,bytes):
         text = text.decode("latin-1")
     if text.count("[")+text.count("{")<=DEPTH:  # too few brackets to nest that deep
         return False
-    level = 0
-    for token in re.finditer(r'(?s)"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]',text):
-        level += {"[":1,"{":1,"]":-1,"}":-1}.get(token.group(),0)
-        if level>DEPTH:
-            return True
+    level, quoted = 0, False
+    for token in re.finditer(r'(?s)\\.|["\[\]{}]',text):
+        token = token.group()
+        if token=='"':
+            quoted = not quoted
+        elif not quoted and token in "[]{}":  # an escape is two characters, so never in "[]{}"
+            level += 1 if token in "[{" else -1
+            if level>DEPTH:
+                return True
     return False
 
 

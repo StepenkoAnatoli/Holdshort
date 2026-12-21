@@ -509,6 +509,26 @@ class Cli(unittest.TestCase):
                     self.assertEqual((done.returncode,done.stdout),(1,b""))
                     self.assertIn(b"Nested more than 500 deep",done.stderr)
 
+    def test_a_long_string_is_scanned_without_memory_for_each_character(self):
+        # The depth scan matched each string whole, as a group repeated once per character, and kept state for every
+        # character: about 150 times the input, so a clean record with an 8 MB evidence string exited 1 (MemoryError)
+        # under a 1 GB address-space limit, and 4 MB was killed in a 512 MB container (break test of 75efa76). 600
+        # brackets in the string make the scan run; with the scan reading strings in place the peak is about 6 times.
+        import tracemalloc
+        data = json.dumps(with_row(good_rows(),"coverage",evidence="x"*(1<<20)+"["*600))
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            self.assertEqual(main([PIN,PIN],Stdin(data),io.StringIO()),0)
+            peak = tracemalloc.get_traced_memory()[1]-before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertLess(peak,20*len(data))
+
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
     def test_a_non_blocking_stdin_is_read_to_its_end(self):
         # With O_NONBLOCK on stdin, read() returned None before the writer wrote (AttributeError, exit 1, for clean
