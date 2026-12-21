@@ -2,6 +2,7 @@
 import atexit
 import json
 import re
+import select
 import sys
 import unicodedata
 
@@ -91,6 +92,25 @@ def too_deep(text):
     return False
 
 
+def read_all(stream):
+    """Everything on `stream` to its end. On a non-blocking stdin (O_NONBLOCK, which whoever shares the pipe can set),
+    read() returns None before anything has arrived and only what has arrived so far after that: a clean record
+    followed later by more text read clean although the whole is not JSON. Read on, waiting until there is more, to
+    the end (read() returns empty)."""
+    chunks = []
+    while True:
+        try:
+            chunk = stream.read()
+        except BlockingIOError:
+            chunk = None
+        if chunk is None:
+            select.select([stream],[],[])
+        elif chunk:
+            chunks.append(chunk)
+        else:
+            return chunk.join(chunks)
+
+
 def gaps(pin, live, rows):
     for sha in (pin,live):
         if not isinstance(sha,str) or not re.fullmatch("[0-9a-f]{40}",sha):
@@ -137,7 +157,7 @@ def main(argv, stdin, stdout):
     # JSON is UTF-8 whatever the locale: decoded in the locale's encoding, a non-ASCII reviewer spelled otherwise would
     # not compare equal, and invalid UTF-8 would be read as text. A stream with no bytes underneath is read as it is.
     raw = getattr(stdin,"buffer",None)
-    text = stdin.read() if raw is None else raw.read().decode("utf-8")
+    text = read_all(stdin) if raw is None else read_all(raw).decode("utf-8")
     if too_deep(text):
         raise ValueError("Nested more than %d deep" % DEPTH)
     found = gaps(argv[0],argv[1],json.loads(text,object_pairs_hook=unique,parse_constant=constant,parse_float=finite))

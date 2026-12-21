@@ -476,6 +476,47 @@ class Cli(unittest.TestCase):
                     self.assertEqual((done.returncode,done.stdout),(1,b""))
                     self.assertIn(b"Nested more than 500 deep",done.stderr)
 
+    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
+    def test_a_non_blocking_stdin_is_read_to_its_end(self):
+        # With O_NONBLOCK on stdin, read() returned None before the writer wrote (AttributeError, exit 1, for clean
+        # rows), and after that only what had arrived: clean rows with more text written later read clean, although the
+        # whole is not JSON (break test of a6a16fb). A real non-blocking pipe; the rest of the input is written only
+        # once the tool's first read has returned, so the order does not depend on timing.
+        class Pipe:
+            def __init__(self, first, later):
+                read, self.write = os.pipe()
+                os.set_blocking(read,False)
+                os.write(self.write,first)
+                self.raw, self.later = open(read,"rb"), later
+            def read(self, *size):
+                got = self.raw.read(*size)
+                if self.later is not None:
+                    os.write(self.write,self.later)
+                    os.close(self.write)
+                    self.later = None
+                return got
+            def fileno(self):
+                return self.raw.fileno()
+        class NonBlockingStdin:
+            def __init__(self, first, later):
+                self.buffer = Pipe(first,later)
+            def isatty(self):
+                return False
+        clean, gapped = json.dumps(good_rows()).encode(), json.dumps(good_rows()[1:]).encode()
+        for first,later,want in [(b"",clean,0),(clean[:40],clean[40:],0),(b"",gapped,2),(gapped[:40],gapped[40:],2)]:
+            with self.subTest(first=first[:10],later=later[:10]):
+                stdin = NonBlockingStdin(first,later)
+                try:
+                    self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),want)
+                finally:
+                    stdin.buffer.raw.close()
+        stdin = NonBlockingStdin(clean,b" []")
+        try:
+            with self.assertRaisesRegex(ValueError,"Extra data"):
+                main([PIN,PIN],stdin,io.StringIO())
+        finally:
+            stdin.buffer.raw.close()
+
     def test_a_closed_stdin_is_refused_with_a_message(self):
         # With descriptor 0 closed the interpreter sets sys.stdin to None, which raised AttributeError with a traceback
         # (break test of ca59bef).
