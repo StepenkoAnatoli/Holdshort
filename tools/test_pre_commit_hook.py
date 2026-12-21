@@ -2439,6 +2439,62 @@ class FailClosed(HookCase):
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
+    def signal_during_the_gate(self, s: Scratch, sig: int):
+        """git commit with a gate that waits; `sig` goes to the hook's bash alone while the gate
+        runs, and the gate is let go. Returns the exit status and the whole output."""
+        s.write("f.txt", "1\n2-x\n3\n")
+        s.git("add", "f.txt")
+        s.set_gate("wait")
+        started, go = s.root / "gate-started", s.root / "gate-go"
+        proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                start_new_session=True)
+        reader, finished = LineReader(proc.stdout), False
+        try:
+            deadline = time.monotonic() + 120
+            while not started.exists():
+                self.assertLess(time.monotonic(), deadline, "the gate never started")
+                time.sleep(0.05)
+            hooks = hook_pids(proc.pid)
+            self.assertEqual(len(hooks), 1, f"one hook process below git: {hooks}")
+            os.kill(hooks[0], sig)
+            # bash runs a trap once the gate it waits on has exited; it dies of an untrapped
+            # signal at once. The gate is let go either way.
+            go.touch()
+            proc.wait(timeout=120)
+            finished = True
+        finally:
+            go.touch()
+            if not finished:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=60)
+        output = reader.text(60)
+        # The gate, let go, exits on its own; the hook no longer waits for it.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and (os.listdir(s.tmpdir) or len(s.worktrees()) > 1):
+            time.sleep(0.1)
+        return proc.returncode, output
+
+    @POSIX_SIGNALS
+    def test_a_signal_during_the_gate_says_why_the_commit_is_refused(self):
+        """Break test of 060ba3e, H5: a signal the hook exits for, during the gate, refused the
+        commit with no line saying why; for USR1 or ALRM, which bash had ended the hook for
+        itself before, git's "died of signal" line went with the trap. The hook names the signal
+        and the status it gives now."""
+        for sig in (signal.SIGUSR1, signal.SIGALRM, signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig.name):
+                s = self.scratch()
+                head = s.out("rev-parse", "HEAD")
+                code, output = self.signal_during_the_gate(s, sig)
+                self.assertNotEqual(code, 0, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertIn(f"pre-commit: interrupted by {sig.name} (exit {128 + sig}) — commit refused",
+                              output)
+                self.assert_no_leftovers(s)
+
     @POSIX_SIGNALS
     def test_a_signal_bash_would_exit_for_itself_is_recorded_too(self):
         """Break test of cf4614c, H1: once an EXIT trap is set, bash ends the shell itself for a

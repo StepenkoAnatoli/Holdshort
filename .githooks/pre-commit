@@ -424,9 +424,17 @@ left_behind() {
 # TRAP, ABRT, SYS) are left to bash: a trap would have the faulting instruction
 # run again and again. A signal this system lacks is skipped; its number, which
 # the exit status holds (128 + n), is the system's.
+#
+# A signal the hook exits for is said, by its name and the status it gives: the
+# refusal it causes said nothing, and for one bash had ended the hook for itself
+# before, git's "died of signal" line went with the trap (break test of
+# 060ba3e, H5). EXITING is set before the line, so that a broken pipe on stderr
+# as it is written is recorded, not exited for again.
 on_signal() {
   SIGNALLED=$1
   [ -z "$CLEANING" ] && [ -z "$EXITING" ] || return 0
+  EXITING=1
+  echo "pre-commit: interrupted by SIG$2 (exit $1) — commit refused" >&2
   leave "$1"
 }
 # The EXIT trap: cleanup, then the status the hook exits with. A signal recorded
@@ -474,7 +482,7 @@ for SIG in HUP INT TERM PIPE ALRM USR1 USR2 XCPU XFSZ VTALRM; do
   case "$NUM" in
     "" | *[!0-9]*) continue ;;
   esac
-  trap "on_signal $((128 + NUM))" "$SIG"
+  trap "on_signal $((128 + NUM)) $SIG" "$SIG"
   TRAPPED="$TRAPPED $SIG"
   SIGNAL_EXITS="$SIGNAL_EXITS$((128 + NUM)) "
 done
