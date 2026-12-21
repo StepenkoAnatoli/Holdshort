@@ -2447,5 +2447,103 @@ class S45_SyncComparesEveryDecodedTypeExactly(unittest.TestCase):
         self.assertEqual(asked, [])
 
 
+
+class S46_SyncKeepsWhichSharedObjectEachSlotHolds(unittest.TestCase):
+    """Codex on 811168c (P2): 254fb6e compared a nested list or dict by its contents, so two distinct shared
+    containers with equal contents read as "the same". After x[0] = x[1] on the executor over d = [[1], [1]], the sync
+    was skipped and the runner's d[0] is d[1] stayed False. A list, dict, set or bytearray inside a synced value is
+    now the same only when it is the very same object, at any depth; values that travel by copy still compare by
+    value."""
+
+    def trip(self, d):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return r, e, e.dec_value(w)
+
+    @staticmethod
+    def shape(v, codec):
+        """v's data with every list, dict, set and bytearray named by its shared-container id on that side (or, if
+        it has none yet, by the order it is first seen): the two sides have the same shape only when the same slots
+        hold the same shared objects."""
+        import collections
+        seen = {}
+
+        def walk(x):
+            t = type(x)
+            if t in (list, dict, set, bytearray):
+                if id(x) in seen:
+                    return ("ref", seen[id(x)])
+                tid = codec.tid_of.get(id(x))
+                seen[id(x)] = ("tid", tid) if tid is not None and codec.tracked.get(tid) is x else ("new", len(seen))
+                if t is list:
+                    body = [walk(i) for i in x]
+                elif t is dict:
+                    body = [(walk(k), walk(i)) for k, i in x.items()]
+                elif t is set:
+                    body = sorted(repr(i) for i in x)
+                else:
+                    body = bytes(x)
+                return (seen[id(x)], t.__name__, body)
+            if t is collections.deque:
+                return ("dq", x.maxlen, [walk(i) for i in x])
+            if isinstance(x, tuple):
+                return (t.__name__, [walk(i) for i in x])
+            return (t.__name__, repr(x))
+        return walk(v)
+
+    def cases(self):
+        import collections
+        nt = collections.namedtuple("P", "a b")
+
+        def setitem(k, f):
+            return lambda x: x.__setitem__(k, f(x))
+        return {
+            "list alias added": ([[1], [1]], setitem(0, lambda x: x[1])),
+            "list alias removed": ((lambda a: [a, a])([1]), setitem(0, lambda x: [1])),
+            "list alias swapped": ((lambda a, b: [a, b, a])([1], [1]), setitem(0, lambda x: x[1])),
+            "list order of equal shared lists": ([[1], [1]], lambda x: x.reverse()),
+            "dict value alias added": ({"a": [1], "b": [1]}, setitem("a", lambda x: x["b"])),
+            "dict value alias removed": ((lambda a: {"a": a, "b": a})({"k": 1}), setitem("a", lambda x: {"k": 1})),
+            "nested dict in a list": ([{"k": [1]}, {"k": [1]}], setitem(0, lambda x: x[1])),
+            "bytearray alias": ([bytearray(b"z"), bytearray(b"z")], setitem(0, lambda x: x[1])),
+            "set alias": ([{1}, {1}], setitem(0, lambda x: x[1])),
+            "inside a tuple": ([([1],), ([1],)], setitem(0, lambda x: (x[1][0],))),
+            "inside a namedtuple": ([nt([1], 0), nt([1], 0)], setitem(0, lambda x: nt(x[1].a, 0))),
+            "inside a deque": ([collections.deque([[1], [1]])],
+                               setitem(0, lambda x: collections.deque([x[0][1], x[0][1]]))),
+            "two levels down": ([[[1]], [[1]]], setitem(0, lambda x: [x[1][0]])),
+        }
+
+    def test_a_change_of_which_shared_object_a_slot_holds_reaches_the_runner(self):
+        for name, (d, mutate) in self.cases().items():
+            with self.subTest(case=name):
+                r, e, x = self.trip(d)
+                mutate(x)
+                r.apply_sync(e.sync_state())
+                self.assertEqual(self.shape(d, r), self.shape(x, e))
+
+    def test_a_change_of_which_shared_object_a_slot_holds_reaches_the_executor(self):
+        for name, (d, mutate) in self.cases().items():
+            with self.subTest(case=name):
+                r, e, x = self.trip(d)
+                mutate(d)
+                e.apply_sync(r.sync_state())
+                self.assertEqual(self.shape(x, e), self.shape(d, r))
+
+    def test_an_unchanged_container_of_shared_objects_is_still_left_alone(self):
+        a, b = [1], [1]
+        d = {"z": 0, "a": a, "b": b, "c": a}
+        d.pop("z")                                     # a deleted slot: a rebuild would end the live iterator
+        r, e, x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], ["a", "b", "c"])
+        self.assertIs(d["a"], a)
+        self.assertIs(d["c"], a)
+        self.assertIsNot(d["a"], d["b"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

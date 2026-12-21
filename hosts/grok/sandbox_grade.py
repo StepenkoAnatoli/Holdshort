@@ -199,7 +199,8 @@ def _tag_text(tag):
 
 _SYNC_EXACT = (type(None), bool, int, str, bytes)                     # compared with == (builtin, exact type)
 _SYNC_REPR = (_dec.Decimal, _fr.Fraction, _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)  # exact by repr
-_SYNC_MAPS = (dict, _co.OrderedDict, _co.Counter, _co.defaultdict)    # ordered pairs (a defaultdict's factory too)
+_SYNC_MAPS = (_co.OrderedDict, _co.Counter, _co.defaultdict)          # copied by value: ordered pairs, no factory
+_SYNC_SHARED = (list, dict, set, bytearray)   # travel as shared containers: the same only when the very same object
 
 
 def _sync_is_one_of(t, types):
@@ -247,10 +248,15 @@ def _sync_same(a, b):
     """True only when a and b are the same data: the same object, or values of the same exact type that the decoder
     builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
     Anything else is not the same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are
-    left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__)."""
+    left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__).
+    A list, dict, set or bytearray is the same only when it is the very same object, at any depth: it travels as a
+    shared container, so which one a slot holds is part of the data (Codex on 811168c: x[0] = x[1] over [[1], [1]]
+    was skipped, and the runner's d[0] is d[1] stayed False)."""
     if a is b:
         return True
     t = type(a)
+    if _sync_is_one_of(t, _SYNC_SHARED) or _sync_is_one_of(type(b), _SYNC_SHARED):
+        return False
     if t is not type(b):
         # a namedtuple of the hidden test's own class and the decoder's copy of it: the same name, fields and items
         sa, sb = _sync_nt_shape(t), _sync_nt_shape(type(b))
@@ -268,8 +274,6 @@ def _sync_same(a, b):
         return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
     if t is frozenset:
         return _sync_same_members(a, b)
-    if t is list:
-        return len(a) == len(b) and all(_sync_same(x, y) for x, y in zip(a, b))
     if t is _co.deque:
         return a.maxlen == b.maxlen and len(a) == len(b) and all(
             _sync_same(x, y) for x, y in zip(_co.deque.__iter__(a), _co.deque.__iter__(b)))
@@ -293,12 +297,21 @@ def _sync_same_members(a, b):
 
 def _sync_same_contents(obj, new):
     """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
-    iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec)."""
-    if type(obj) is set:
+    iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
+    _sync_same, so a nested shared container must be the very same object (Codex on 811168c)."""
+    t = type(obj)
+    if t is not type(new):
+        return False
+    if t is set:
         return _sync_same_members(obj, new)
-    if type(obj) is bytearray:
+    if t is bytearray:
         return obj == new   # bytes compare exactly
-    return _sync_same(obj, new)   # a list or a dict: pairwise, in order
+    if t is list:
+        return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(obj, new))
+    if t is dict:
+        return len(obj) == len(new) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
+                                            for (k1, v1), (k2, v2) in zip(dict.items(obj), dict.items(new)))
+    return False
 
 
 class Codec:
