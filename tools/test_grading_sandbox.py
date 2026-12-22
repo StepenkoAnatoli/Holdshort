@@ -5615,5 +5615,401 @@ class S79_NoProcessCanFillTheHostsMemory(unittest.TestCase):
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S80_ACandidatesExceptionMadeByTheTest(unittest.TestCase):
+    """The public tasks' own code, run by S78's method, showed it: the test's E('x') was made here from the arguments alone,
+    without the candidate's class, so a wrong __init__, __str__ or __repr__ passed. The candidate's class makes it now."""
+    CODE = r"""
+class Plain(Exception): pass
+class E(Exception):
+    status = 404
+    def __init__(self, k, *, code=1):
+        super().__init__('no ' + str(k)); self.k = k; self.code = code
+    def __str__(self): return 'E:' + self.args[0]
+    def __repr__(self): return 'E<%s>' % self.k
+    def __eq__(self, o): return type(o) is E and self.k == o.k
+    def __hash__(self): return hash(self.k)
+    @property
+    def twice(self): return [self.k] * 2
+    @classmethod
+    def of(cls, k): return cls(k)
+class Sub(E): pass
+class New(Exception):
+    def __new__(cls, *a): r = super().__new__(cls, 'new'); return r
+def call(f):
+    try: return f()
+    except E as e: return ['caught', e.k, e.code, str(e)]
+def through(f): return f()
+def give(): raise E('g', code=7)
+def look(e): return [type(e).__name__, isinstance(e, E), getattr(e, 'k', None), str(e)]
+"""
+    TESTS = r"""
+import unittest
+from unittest import mock
+from solution import Plain, E, Sub, New, call, through, give, look
+class Own(E): pass
+class OwnPlain(Plain): pass
+def thrown(e): raise e
+def tried(f):
+    try: return type(f()).__name__
+    except Exception as e: return type(e).__name__
+def caught(f):
+    try: f()
+    except E as e: return ['E', e.k, str(e)]
+    except New as e: return ['New', None, str(e)]
+def caughtx(f):
+    try: f()
+    except E as e: return e
+def setk(e):
+    e.k = 'z'
+    return look(e)
+class T(unittest.TestCase):
+    def test_x(self): self.assertEqual(%s, %s)
+"""
+    CASES = [   # (name, expression, what plain Python gives, what a wrong class would give)
+        ('str', "str(E('x'))",
+         "'E:no x'", "'x'"),
+        ('args', "E('x').args",
+         "('no x',)", "('x',)"),
+        ('attribute', "E('x', code=3).code",
+         '3', '1'),
+        ('repr', "repr(E('x'))",
+         "'E<x>'", '"E(\'x\')"'),
+        ('property', "E('x').twice",
+         "['x', 'x']", 'None'),
+        ('equal', "E('x') == E('x')",
+         'True', 'False'),
+        ('in a set', "len({E('x'), E('x')})",
+         '1', '2'),
+        ('missing argument', 'tried(lambda: E())',
+         "'TypeError'", "'E'"),
+        ('subclass', "str(Sub('x'))",
+         "'E:no x'", "'x'"),
+        ('plain', "(str(Plain('x')), Plain('x', 2).args)",
+         "('x', ('x', 2))", 'None'),
+        ('raised in the test', "caught(lambda: thrown(E('x')))",
+         "['E', 'x', 'E:no x']", 'None'),
+        ('raised in a callback', "call(lambda: thrown(E('x', code=5)))",
+         "['caught', 'x', 5, 'E:no x']", "['caught', 'x', 1, 'raised in the test code']"),
+        ('through the candidate', "caught(lambda: through(lambda: thrown(E('x'))))",
+         "['E', 'x', 'E:no x']", 'None'),
+        ('handed over', "look(E('x'))",
+         "['E', True, 'x', 'E:no x']", 'None'),
+        ('raised by the candidate', 'caught(give)',
+         "['E', 'g', 'E:no g']", 'None'),
+        ('its repr', 'repr(caughtx(give))',
+         "'E<g>'", '"E(\'no g\')"'),
+        ('mock', "caught(mock.Mock(side_effect=E('m')))",
+         "['E', 'm', 'E:no m']", 'None'),
+        ('set by the test', "setk(E('x'))",
+         "['E', True, 'z', 'E:no x']", "['E', True, 'x', 'E:no x']"),
+        ('__new__', "New('x').args",
+         "('x',)", "('new',)"),
+        ('raise the class', 'caught(lambda: thrown(New))',
+         "['New', None, '']", "['New', None, 'new']"),
+    ]
+
+    def grade(self, expression, value):
+        tests = self.TESTS % (expression, value)
+        return _plain_python({"solution.py": self.CODE}, tests), _sg({"solution.py": self.CODE}, tests)
+
+    def test_as_plain_python(self):
+        for name, expression, right, wrong in self.CASES:
+            with self.subTest(name):
+                plain, r = self.grade(expression, right)
+                self.assertEqual((plain, r["outcome"], r["violations"]), (True, "pass", []), r["detail"])
+                plain, r = self.grade(expression, wrong)
+                self.assertEqual((plain, r["outcome"], r["violations"]), (False, "model-failure", []), r["detail"])
+
+    def test_a_subclass_the_test_makes_of_a_class_with_code_ends_the_run(self):
+        for expression, value, right, outcome in (("str(Own('x'))", "'x'", False, "model-failure"), ("str(Own('x'))", "'E:no x'", True, "model-failure"),
+                                                  ("str(OwnPlain('x'))", "'x'", True, "pass")):
+            with self.subTest(expression, value=value):
+                plain, r = self.grade(expression, value)
+                self.assertEqual((plain, r["outcome"], r["violations"]), (right, outcome, []), r["detail"])
+                self.assertEqual("its own subclass of a candidate's exception class" in r["detail"], outcome != "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S81_CausesAndOperators(unittest.TestCase):
+    """Break test of 77f302e, F7, where a wrong candidate passed: a raised exception never had a __cause__ or __context__,
+    so a test that wants none passed; and an operator was a TypeError also for a class that defines it, so a test that
+    expects the TypeError passed. The chain travels with the exception; an operator that the class defines, as Python
+    finds it, ends the run with that reason. "same": as plain Python. "end": that, or the run ends."""
+    CODE = r"""
+import dataclasses, functools
+def chain(kind, n=1):
+    try: raise KeyError('in', 1)
+    except KeyError as e:
+        if kind == 'from': raise ValueError('b') from e
+        if kind == 'none': raise ValueError('b') from None
+        if kind == 'implicit': raise ValueError('b')
+        if kind == 'own': raise Own('b') from e
+        kept = e
+    if kind == 'late': raise ValueError('b') from kept
+    raise ValueError('b')
+class Own(ValueError):
+    def __init__(self, k): super().__init__('own ' + k); self.k = k
+def deep(n):
+    try:
+        if n: deep(n - 1)
+        else: raise KeyError(0)
+    except Exception as e: raise ValueError(n) from e
+def loop():
+    a, b = ValueError('a'), KeyError('b')
+    a.__cause__, b.__cause__ = b, a
+    raise a
+def causeown():
+    try: raise Own('c')
+    except Own as e: raise RuntimeError('r') from e
+class Rep:
+    def __repr__(self): raise ValueError('rep')
+    def __eq__(self, o): raise ValueError('eq')
+    __hash__ = None
+def wrap(f):
+    try: f()
+    except Exception as e: raise RuntimeError('w') from e
+def again(f):
+    try: f()
+    except Exception: raise
+def call(f): return f()
+def swallow(f):
+    try: f()
+    except Exception: pass
+    raise ValueError('after')
+class N: pass
+class L:
+    def __init__(self, n=0): self.n = n
+    def __lt__(self, o): return self.n < o.n
+class G(N):
+    def __gt__(self, o): return True
+class A2:
+    def __add__(self, o): return 5
+class RA:
+    def __radd__(self, o): return 6
+class IA:
+    def __iadd__(self, o): return 7
+@dataclasses.dataclass(order=True)
+class DO:
+    n: int
+@functools.total_ordering
+class TO:
+    n = 1
+    def __eq__(self, o): return True
+    def __lt__(self, o): return False
+class Inh(L): pass
+class NoLt(L): __lt__ = None
+class Meta(type):
+    def __lt__(cls, o): return True
+class MC(metaclass=Meta): pass
+class CM:
+    def __enter__(self): return self
+    def __exit__(self, *a): return None
+class HalfCM:
+    def __enter__(self): return self
+class Sl:
+    def __getitem__(self, i): return i
+class I:
+    def __int__(self): return 4
+    def __neg__(self): return 5
+class Ix:
+    def __index__(self): return 2
+class Ne:
+    def __ne__(self, o): return False
+class Fake: pass
+def fake():
+    f = Fake(); f.__lt__ = lambda o: True; f.__class__ = Fake
+    return f
+class Rev:
+    def __len__(self): return 2
+    def __getitem__(self, i): return 'ab'[i]
+class Rev2(Rev):
+    def __reversed__(self): return iter('zz')
+class Fm:
+    def __format__(self, s): return 'fm' + s
+def cls(n): return globals()[n]
+"""
+    TESTS = r"""
+import unittest
+from solution import chain, deep, loop, causeown, wrap, again, call, swallow, fake, cls, Own, Rep
+globals().update({n: cls(n) for n in 'N L G A2 RA IA DO TO Inh NoLt MC CM HalfCM Sl I Ix Ne Rev Rev2 Fm'.split()})
+def err(f, *a):
+    try: f(*a)
+    except Exception as e: return e
+def show(e, d=4):
+    if e is None or not d: return e and '...'
+    return [type(e).__name__, e.args, show(e.__cause__, d - 1), show(e.__context__, d - 1), e.__suppress_context__]
+class Mine(Exception): pass
+def boom(*a): raise Mine(*a)
+def raises(f, *k):
+    try: r = f()
+    except k or (TypeError, AttributeError): return True
+    return r
+class T(unittest.TestCase):
+    def test_x(self):
+        %s
+"""
+    CASES = [
+        ('from', "self.assertEqual(show(err(chain, 'from')), ['ValueError', ('b',), ['KeyError', ('in', 1), None, None, False], ['KeyError', ('in', 1), None, None, False], True])",
+         'same'),
+        ('from None', "self.assertEqual(show(err(chain, 'none')), ['ValueError', ('b',), None, ['KeyError', ('in', 1), None, None, False], True])",
+         'same'),
+        ('implicit', "self.assertEqual(show(err(chain, 'implicit')), ['ValueError', ('b',), None, ['KeyError', ('in', 1), None, None, False], False])",
+         'same'),
+        ('no context at all', "self.assertEqual(show(err(chain, 'no')), ['ValueError', ('b',), None, None, False])",
+         'same'),
+        ('cause only', "self.assertEqual(show(err(chain, 'late')), ['ValueError', ('b',), ['KeyError', ('in', 1), None, None, False], None, True])",
+         'same'),
+        ('own class', "e = err(chain, 'own'); self.assertEqual((show(e), e.k), (['Own', ('own b',), ['KeyError', ('in', 1), None, None, False], ['KeyError', ('in', 1), None, None, False], True], 'b'))",
+         'same'),
+        ('cause is context', "e = err(chain, 'from'); self.assertIs(e.__cause__, e.__context__)",
+         'same'),
+        ('cause of own class', "e = err(causeown).__cause__; self.assertEqual((type(e), e.k, str(e)), (Own, 'c', 'own c'))",
+         'same'),
+        ('two deep', "self.assertEqual(show(err(deep, 0)), ['ValueError', (0,), ['KeyError', (0,), None, None, False], ['KeyError', (0,), None, None, False], True])",
+         'same'),
+        ('three links', 'e = err(deep, 1); self.assertEqual((e.__cause__.__cause__.args, e.__cause__.__cause__.__cause__), ((0,), None))',
+         'same'),
+        ('long: the first three', 'e = err(deep, 6); self.assertEqual([e.args, e.__cause__.args, e.__cause__.__cause__.args], [(6,), (5,), (4,)])',
+         'same'),
+        ('long: past the cut', 'e = err(deep, 6); self.assertIsNotNone(e.__cause__.__cause__.__cause__.__cause__.__cause__)',
+         'end'),
+        ('loop', 'e = err(loop); self.assertIsNotNone(e.__cause__.__cause__.__cause__.__cause__.__cause__)',
+         'end'),
+        ('raised in a callback', 'e = err(call, lambda: boom(1)); self.assertEqual((type(e), e.args, e.__cause__, e.__context__), (Mine, (1,), None, None))',
+         'same'),
+        ('wrapped callback error', 'e = err(wrap, lambda: boom(2)); self.assertEqual((type(e.__cause__), e.__cause__.args, e.__cause__ is e.__context__), (Mine, (2,), True))',
+         'same'),
+        ('raised again', 'e = err(again, lambda: boom(3)); self.assertEqual((type(e), e.__cause__, e.__context__), (Mine, None, None))',
+         'same'),
+        ('after a swallowed one', 'e = err(swallow, lambda: boom(4)); self.assertEqual((type(e), e.__context__), (ValueError, None))',
+         'same'),
+        ('in an eq request', "try: Rep() == Rep()\nexcept ValueError as x: self.assertEqual((x.args, x.__cause__, x.__context__), (('eq',), None, None))\nelse: self.fail()",
+         'same'),
+        ("inside the test's handler", "try: raise Mine(5)\nexcept Mine as m: e = err(chain, 'no'); self.assertIs(e.__context__, m)",
+         'same'),
+        ('inside it, with its own', "try: raise Mine(5)\nexcept Mine as m: e = err(chain, 'from'); self.assertEqual((type(e.__cause__), e.__context__ is e.__cause__, e.__context__.__context__ is m), (KeyError, True, True))",
+         'same'),
+        ('< undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: N() < N()) is True)',
+         'same'),
+        ('< on the instance only', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: fake() < fake()) is True)',
+         'same'),
+        ('+ undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: N() + 1) is True)',
+         'same'),
+        ('1 + undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: 1 + N()) is True)',
+         'same'),
+        ('< set to None', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: NoLt() < L()) is True)',
+         'same'),
+        ('with undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: with_(N())) is True)',
+         'same'),
+        ('with half', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: with_(HalfCM())) is True)',
+         'same'),
+        ('int undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: int(N())) is True)',
+         'same'),
+        ('slice undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: N()[0:1]) is True)',
+         'same'),
+        ('-undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: -N()) is True)',
+         'same'),
+        ('sorted undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: sorted([N(), N()])) is True)',
+         'same'),
+        ('index undefined', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: [1][N()]) is True)',
+         'same'),
+        ('radd, same class', 'def with_(c):\n    with c: pass\nself.assertTrue(raises(lambda: RA() + RA()) is True)',
+         'same'),
+        ('<', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(L(1) < L(2))',
+         'end'),
+        ('sorted', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue([c.n for c in sorted([L(2), L(1)])] == [1, 2])',
+         'end'),
+        ('reflected <', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(N() < G())',
+         'end'),
+        ('>= by total_ordering', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(TO() >= TO())',
+         'end'),
+        ('dataclass order', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(DO(1) < DO(2))',
+         'end'),
+        ('inherited', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(Inh(1) < Inh(2))',
+         'end'),
+        ('metaclass', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(MC < MC)',
+         'end'),
+        ('+', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(A2() + 1 == 5)',
+         'end'),
+        ('radd', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(1 + RA() == 6)',
+         'end'),
+        ('radd, other class', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(N() + RA() == 6)',
+         'end'),
+        ('+=', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(iadd(IA()) == 7)',
+         'end'),
+        ('with', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(with_(CM()) is None)',
+         'end'),
+        ('slice', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(Sl()[0:1] == slice(0, 1))',
+         'end'),
+        ('int', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(int(I()) == 4)',
+         'end'),
+        ('int by index', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(int(Ix()) == 2)',
+         'end'),
+        ('float by index', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(float(Ix()) == 2.0)',
+         'end'),
+        ('-', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue(-I() == 5)',
+         'end'),
+        ('list index', 'def with_(c):\n    with c: pass\ndef iadd(c):\n    c += 1\n    return c\nself.assertTrue([1, 2, 3][Ix()] == 3)',
+         'end'),
+        ('!= of its own', 'self.assertFalse(Ne() != Ne())',
+         'same'),
+        ('!= from ==', 'self.assertTrue(DO(1) != DO(2) and not DO(1) != DO(1))',
+         'same'),
+        ('reversed', "self.assertEqual(list(reversed(Rev())), ['b', 'a'])",
+         'same'),
+        ('reversed of its own', "self.assertEqual(list(reversed(Rev2())), ['z', 'z'])",
+         'same'),
+        ('format of its own', "self.assertEqual(f'{Fm():x}', 'fmx')",
+         'same'),
+    ]
+    OPPOSITE = {"Equal": "NotEqual", "True": "False", "False": "True", "Is": "IsNot", "IsNotNone": "IsNone"}
+
+    def grade(self, body):
+        tests = self.TESTS % body.replace("\n", "\n        ")
+        return _plain_python({"solution.py": self.CODE}, tests), _sg({"solution.py": self.CODE}, tests)
+
+    def test_as_plain_python_or_ended_with_the_reason(self):
+        import re
+        for name, body, want in self.CASES:
+            with self.subTest(name):
+                plain, r = self.grade(body)
+                self.assertEqual((plain, r["violations"]), (True, []), r["detail"])
+                if want == "same":
+                    self.assertEqual(r["outcome"], "pass", r["detail"])
+                else:
+                    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                    self.assertRegex(r["detail"], "the candidate's class defines|chain of causes past the third")
+                if "self.fail" in body:
+                    continue
+                head, last = body.rsplit("self.assert", 1)     # what a wrong candidate would need
+                word = re.match(r"\w+", last)[0]
+                plain, r = self.grade(head + "self.assert" + self.OPPOSITE[word] + last[len(word):])
+                self.assertEqual((plain, r["outcome"], r["violations"]), (False, "model-failure", []), r["detail"])
+
+    def test_the_tests_own_message_never_reaches_the_candidate(self):
+        code = "SEEN = []\ndef call(f):\n    try:\n        f()\n    except Exception as e:\n        SEEN.append((type(e).__name__, str(e), repr(e.args)))\n        raise\ndef seen():\n    return SEEN\n"
+        tests = ("import unittest\nfrom solution import call, seen\nclass Mine(ValueError): pass\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        def f(): raise Mine('expected 42')\n        with self.assertRaises(Mine) as c: call(f)\n        self.assertEqual(str(c.exception), 'expected 42')\n"
+                 "        self.assertEqual(seen(), [('ValueError', 'raised in the test code', \"('raised in the test code',)\")])\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_forged_error_replies_are_violations(self):
+        g, src = _runner_codec(), SG.RUNNER
+        exec("import os, select, sys, time, warnings", g)
+        exec(compile(src[src.index("class Channel:"):src.index("CHAN = Channel(")], "<runner>", "exec"), g)
+        channel = g["Channel"](0, 0, 1)
+        x = {"~": "X", "n": "ValueError"}
+        ok = {"cls": x, "s": "a", "a": None}
+        for name, e in (("a handle never thrown", {"t": 1}), ("a bool handle", {"t": True}), ("a chain of two", {**ok, "k": [None, None]}),
+                        ("a flag that is no bool", {**ok, "k": [None, None, 1]}), ("cause as a word", {**ok, "k": ["cause", None, True]}),
+                        ("five deep", {**ok, "k": [{**ok, "k": [{**ok, "k": [{**ok, "k": [ok, None, True]}, None, True]}, None, True]}, None, True]})):
+            with self.subTest(name):
+                with self.assertRaises(g["ProtocolError"]):
+                    channel.error(e)
+        self.assertEqual(channel.error({**ok, "k": [ok, "cause", True]}).__cause__.args, ("a",))   # the control
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

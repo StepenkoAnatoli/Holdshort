@@ -112,10 +112,16 @@ OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
 DECIDED_BY = ("final-record", "progress-records", "none")   # what decided a grade (PROTOCOL-66 v9, amended in place)
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60}
-# why the executor ended itself, by its exit status (EXIT_VALUE and EXIT_HASH in STUB)
+# why the executor ended itself, by its exit status (EXIT_VALUE and the others in STUB)
 EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot represent, so the run was ended",
               92: "; an object's hash changed after it was sent to the test, and the object was then used as a key or set "
-                  "member: the grader cannot represent that, so the run was ended"}
+                  "member: the grader cannot represent that, so the run was ended",
+              93: "; the test made an instance of its own subclass of a candidate's exception class that has code of its "
+                  "own: the grader cannot run that code there, so the run was ended",
+              94: "; the test used an operator, a with statement, a slice or a conversion that the candidate's class "
+                  "defines: the grader cannot run it, so the run was ended",
+              95: "; the test read an exception's chain of causes past the third: the grader cannot represent it, so the run "
+                  "was ended"}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
 import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
@@ -1487,6 +1493,13 @@ def _computes_hash(t):
     return f is not None and f is not object.__hash__
 
 
+def _has_code(c):
+    """Whether a class of the candidate's, or a base that is not builtin, defines a method, a property or a descriptor."""
+    return any("__get__" in _TYPE_DICT(b) or "__call__" in _TYPE_DICT(b)
+               for k in _TYPE_MRO(c) if k is not object and id(k) not in _EXC_BY_ID
+               for n, v in _TYPE_DICT(k).items() if n not in ("__dict__", "__weakref__") for b in _TYPE_MRO(type(v)))
+
+
 def _own_hashing(t):
     """Whether a class has Python code for __hash__ or __eq__ (read without its metaclass)."""
     for name in ("__hash__", "__eq__"):
@@ -1561,7 +1574,7 @@ class _StandIn:
             self.changed.pop()
 
 
-EXIT_VALUE, EXIT_HASH = 91, 92   # EXIT_NOTES
+EXIT_VALUE, EXIT_HASH, EXIT_SUBCLASS, EXIT_OPERATOR, EXIT_CHAIN = 91, 92, 93, 94, 95   # EXIT_NOTES
 
 
 class HashChanged(ProtocolError):
@@ -1911,6 +1924,8 @@ class ExecCodec(Codec):
             # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
             self._grew(len(bases))
             meta["x"] = {"n": name, "m": _cut(_type_module(x), 80), "b": [self.enc(b, d + 1) for b in bases]}
+            if _has_code(x):
+                meta["x"]["c"] = True
         return meta
 
 
@@ -2000,16 +2015,25 @@ def _guarded(fn, fallback):
         return fallback
 
 
-def _err(exc, args):
-    """An error reply. args: what _read_args returned for exc."""
+def _err(link):
+    """An error reply for what _links returned."""
+    if type(link) is not tuple:   # None, "cut" or "cause"
+        return link
+    exc, args, cause, context, suppress = link
+    thrown = _THROWN.get(id(exc))
+    if thrown is not None and thrown[0] is exc:
+        return {"t": thrown[1]}
     t = type(exc)
     # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin base
     # (the runner would refuse the whole chain as a protocol violation)
     base = {"~": "X", "n": next((_EXC_BY_ID[id(c)] for c in _MRO(t) if id(c) in _EXC_BY_ID), "Exception")}
-    return {"a": None if args is None else _guarded(lambda: CODEC.enc_value(args), None),
+    out = {"a": None if args is None else _guarded(lambda: CODEC.enc_value(args), None),
             "s": _guarded(lambda: _cut(str(exc), 4000), _cut(_type_name(t), 4000)),
             "o": None if _type_module(t) == "builtins" else _guarded(lambda: CODEC.enc(exc), None),
             "cls": _guarded(lambda: CODEC.enc(t), base)}
+    if cause is not None or context is not None or suppress:
+        out["k"] = [_err(cause), _err(context), suppress]
+    return out
 
 
 def _warn_row(w):
@@ -2024,6 +2048,66 @@ def _warns(wlist):
 
 
 _PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
+
+
+def _defines(t, names):
+    """What Python finds for the first of these methods that a class has, object's own left out: "yes", "none" (it is set
+    to None, which is a TypeError) or "no". Read from the classes themselves, never from the instance."""
+    for name in names:
+        for k in _MRO(t):
+            if k is not object and name in _CDICT(k):
+                return "none" if _CDICT(k)[name] is None else "yes"
+    return "no"
+
+
+def _operator(obj, how, names, other=None, given=False):
+    """Whether Python would run code for an operator of the test's on obj: "yes", "none" or "no", as _defines. how: "any"
+    of the names, "all" of them (with), or "binary": names is (method, reflected one), and given says that the right
+    operand is a candidate's object too. A value of the test's own on the right is not sent; Python asks its class."""
+    t = type(obj)
+    if how == "all":
+        got = [_defines(t, [n]) for n in names]
+        return "no" if "no" in got else got[0]
+    if how == "any":
+        return _defines(t, names)
+    got, u = _defines(t, names[:1]), type(other)
+    compare = names[0] in ("__lt__", "__le__", "__gt__", "__ge__")
+    if given and (compare or u is not t) and (got == "no" or (u is not t and any(k is t for k in _MRO(u)))):
+        got = max(got, _defines(u, names[1:]), key=("no", "none", "yes").index)
+    return got
+
+
+# id -> (an exception of the test's own as candidate code sees it, the runner's handle of the real one). It goes back as
+# that very exception
+_THROWN = {}
+
+
+def _links(exc, depth=0):
+    """(exc, its args, cause, context, suppress) for the reply, the two again as such tuples or None: read once, before
+    anything is encoded. At most CHAIN_LINKS deep: "cut" stands for what is left out, a cycle included."""
+    thrown = _THROWN.get(id(exc))
+    if thrown is not None and thrown[0] is exc:
+        return exc, None, None, None, False
+    cause, context = _GET_CAUSE(exc), _GET_CONTEXT(exc)
+    if depth == CHAIN_LINKS:
+        below = ["cut" if x is not None else None for x in (cause, context)]
+    else:
+        below = [None if x is None else _links(x, depth + 1) for x in (cause, None if context is cause else context)]
+        below[1] = "cause" if context is not None and context is cause else below[1]
+    return exc, _read_args(exc), below[0], below[1], bool(_GET_SUPPRESS(exc))
+
+
+def _all_args(link):
+    """The values in the args of an exception and of its causes and contexts."""
+    if type(link) is tuple:
+        yield from link[1] or ()
+        for x in link[2:4]:
+            yield from _all_args(x)
+
+
+CHAIN_LINKS = 3
+_GET_CAUSE, _GET_CONTEXT, _GET_SUPPRESS = (BaseException.__dict__[n].__get__ for n in
+                                           ("__cause__", "__context__", "__suppress_context__"))
 
 
 def _read_args(exc):
@@ -2177,7 +2261,13 @@ class Chan:
                 cls = CODEC.dec(e.get("cls"))
                 if not (isinstance(cls, type) and issubclass(cls, BaseException)):
                     cls = RuntimeError
-                raise cls("raised in the test code")
+                own = CODEC.dec(e["o"]) if "o" in e else None
+                if issubclass(type(own), BaseException):
+                    raise own
+                own = cls("raised in the test code")
+                if type(e.get("t")) is int:
+                    _THROWN[id(own)] = (own, e["t"])
+                raise own
             return CODEC.dec(m.get("ok"))
 
     def handle(self, m):
@@ -2237,6 +2327,20 @@ class Chan:
                     res = repr(obj)
                 elif op == "str":
                     res = str(obj)
+                elif op == "reversed":
+                    res = reversed(obj)
+                elif op == "format":
+                    res = format(obj, a[0])
+                elif op == "ne":
+                    res = bool(obj != a[0]) if _is_candidate_object(a[0]) else True
+                elif op == "operator":
+                    res = _operator(obj, *a)
+                    if res == "yes":
+                        os._exit(EXIT_OPERATOR)
+                elif op == "cut":
+                    os._exit(EXIT_CHAIN)
+                elif op == "unsupported":
+                    os._exit(EXIT_SUBCLASS)
                 elif op == "nop":
                     res = None
                 elif op == "dir":
@@ -2253,10 +2357,9 @@ class Chan:
                     # its class can be a candidate's own subclass (ours can be caught from a refused callback argument)
                     text = _guarded(lambda: _cut(str(exc), 4000), _type_name(type(exc)))
                     exc = ValueError("the result cannot be sent to the grader: " + text)
-                args = _read_args(exc)
-                if args is not None:
-                    _register_shared(*args)
-                reply = {"re": rid, "err": _err(exc, args)}
+                link = _links(exc)
+                _register_shared(*_all_args(link))
+                reply = {"re": rid, "err": _err(link)}
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
@@ -2273,7 +2376,7 @@ class Chan:
             # the reply would carry a cycle through a tuple as two tuples: an error in the candidate's call instead,
             # as for one inside a value (N-02); sent without the check, since shared data alone may hold the cycle
             text = "the result cannot be sent to the grader: " + str(exc)
-            err = {"re": rid, "err": _err(ValueError(text), (text,))}
+            err = {"re": rid, "err": _err((ValueError(text), (text,), None, None, False))}
             if "w" in reply:
                 err["w"] = reply["w"]
             self.send(err, check=False)
@@ -2340,7 +2443,53 @@ class CandidateExit(Exception):
     """SystemExit / KeyboardInterrupt / GeneratorExit raised by candidate code, as an ordinary error here."""
 
 
+def _exc_copy(cls, args):
+    """An instance of cls here, without the code of a class of the candidate's (which this process does not have)."""
+    try:
+        inst = type.__call__(cls, *args)
+    except Exception:
+        inst = cls.__new__(cls)
+    inst.args = args
+    return inst
+
+
+class _Cut:
+    """The last link of a chain of causes that was cut: it never looks like the end of one."""
+
+
+def _cut_link(inst):
+    """inst as an instance of a class of the same name whose cause and context cannot be read."""
+    def past(self):
+        CHAN.op("cut", None, [])
+    t = type(inst)
+    try:
+        cut = type(t)(t.__name__, (_Cut, t), {"__module__": t.__module__, "__qualname__": t.__qualname__, "__cause__": property(past),
+                                              "__context__": property(past)})
+        out = _exc_copy(cut, inst.args)
+        out.__dict__.update(inst.__dict__)
+        return out
+    except TypeError:   # a class that cannot be derived from
+        raise ProtocolError("bad error class")
+
+
 class _RemoteExcMeta(type):
+    def __call__(cls, *a, **k):
+        """The test makes an instance: the candidate's own class makes it, in the executor, and the test gets a copy that
+        it can raise and that asks that object for everything else. Made here alone, no code of the candidate's ran, so
+        a wrong __init__ or __str__ passed."""
+        ref = cls.__dict__.get("_holdshort_ref")
+        if ref is None:   # a class the test made from it: its instances cannot be made there
+            if any(c.__dict__.get("_holdshort_code") for c in cls.__mro__):
+                CHAN.op("unsupported", None, [])
+            return type.__call__(cls, *a, **k)
+        obj = ref(*a, **k)
+        if type(obj) is not RemoteRef:   # a __new__ that gives something else
+            return obj
+        args = obj.args
+        inst = _exc_copy(cls, args if type(args) is tuple else ())
+        inst.__dict__["_holdshort_obj"] = obj
+        return inst
+
     def __getattr__(cls, n):
         if n.startswith("_"):
             raise AttributeError(n)
@@ -2360,8 +2509,29 @@ class _RemoteExcMixin:
         return getattr(obj, n)
 
     def __str__(self):
-        s = self.__dict__.get("_holdshort_str")
-        return s if isinstance(s, str) else super().__str__()
+        s, obj = self.__dict__.get("_holdshort_str"), self.__dict__.get("_holdshort_obj")
+        return s if isinstance(s, str) else super().__str__() if obj is None else str(obj)
+
+    def __repr__(self):
+        obj = self.__dict__.get("_holdshort_obj")
+        return super().__repr__() if obj is None else repr(obj)
+
+    def __setattr__(self, n, v):
+        obj = self.__dict__.get("_holdshort_obj")
+        if obj is None or n == "args" or n[:2] == "__":
+            super().__setattr__(n, v)
+        if obj is not None and n[:2] != "__":
+            setattr(obj, n, v)
+
+    def __eq__(self, o):
+        obj = self.__dict__.get("_holdshort_obj")
+        if obj is None:
+            return self is o
+        return obj == (o.__dict__.get("_holdshort_obj", o) if isinstance(o, _RemoteExcMixin) else o)
+
+    def __hash__(self):
+        obj = self.__dict__.get("_holdshort_obj")
+        return object.__hash__(self) if obj is None else hash(obj)
 
 
 _SCALARS = (type(None), bool, int, float, complex, str, bytes, _dec.Decimal, _fr.Fraction,
@@ -2594,6 +2764,15 @@ class RemoteRef:
                 return True
         return False
 
+    def __reversed__(self):
+        return self._op("reversed")
+
+    def __format__(self, spec):
+        r = self._op("format", spec)
+        if type(r) is not str:
+            raise TypeError("bad __format__ from candidate code")
+        return r
+
     def __bool__(self):
         r = self._op("bool")
         if type(r) is not bool:
@@ -2636,7 +2815,15 @@ class RemoteRef:
                 CODEC.left_out.clear()
 
     def __ne__(self, o):
-        return not self.__eq__(o)
+        if type(o) is not RemoteRef or CODEC.quiet:
+            return not self.__eq__(o)
+        CODEC.comparing += 1
+        try:
+            return self._op("ne", CODEC.enc(o)) is not False
+        finally:
+            CODEC.comparing -= 1
+            if not CODEC.comparing:
+                CODEC.left_out.clear()
 
     def __hash__(self):
         hv = object.__getattribute__(self, "_hs")
@@ -2645,6 +2832,71 @@ class RemoteRef:
         if hv is None:
             raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
         return hv
+
+
+def _operators():
+    """RemoteRef's operators, with, conversions and slices. When the candidate's class defines the method, the grader
+    cannot run it and the run ends (EXIT_OPERATOR); when it does not, Python's TypeError is right, also for a test that
+    expects it. Without these, that TypeError came for a class that defines the method too, and a wrong candidate passed
+    (break test of 77f302e, F7)."""
+    def ask(self, how, names, *more):
+        return self._op("operator", how, CODEC.enc(tuple(names)), *more)
+
+    def binary(name, reflected):
+        def method(self, o, *mod):
+            given = type(o) is RemoteRef
+            if ask(self, "binary", (name, reflected), CODEC.enc(o if given else None), given) == "none":
+                raise TypeError("'NoneType' object is not callable")
+            return NotImplemented
+        return method
+
+    def reflected(name):
+        def method(self, o, *mod):
+            if ask(self, "any", (name,)) == "none":
+                raise TypeError("'NoneType' object is not callable")
+            return NotImplemented
+        return method
+
+    def one(name, *others):
+        def method(self, *a):
+            ask(self, "any", (name, *others))
+            raise TypeError(f"bad operand type for {name}: {object.__getattribute__(self, '_ty')!r}")
+        return method
+
+    def context(*names):
+        def method(self, *a):
+            ask(self, "all", names)
+            raise (TypeError if sys.version_info >= (3, 11) else AttributeError)(names[0])
+        return method
+    out = {}
+    for n in "add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or".split():
+        out["__%s__" % n], out["__r%s__" % n] = binary("__%s__" % n, "__r%s__" % n), reflected("__r%s__" % n)
+        if n != "divmod":
+            out["__i%s__" % n] = binary("__i%s__" % n, "")
+    for n, r in ("lt", "gt"), ("gt", "lt"), ("le", "ge"), ("ge", "le"):
+        out["__%s__" % n] = binary("__%s__" % n, "__%s__" % r)
+    for n in "neg pos abs invert index fspath round floor ceil trunc".split():
+        out["__%s__" % n] = one("__%s__" % n)
+    out["__int__"] = one("__int__", "__index__", "__trunc__")
+    out["__float__"], out["__complex__"] = one("__float__", "__index__"), one("__complex__", "__float__", "__index__")
+    out["__enter__"] = out["__exit__"] = context("__enter__", "__exit__")
+
+    def as_bytes(self):
+        ask(self, "any", ("__bytes__", "__index__"))
+        return bytes(iter(self))
+    out["__bytes__"] = as_bytes
+    for name, method in out.items():
+        setattr(RemoteRef, name, method)
+    for name in "__getitem__", "__setitem__", "__delitem__":
+        def item(self, k, *v, _name=name, _plain=getattr(RemoteRef, name)):
+            if type(k) is slice or (type(k) is tuple and any(type(i) is slice for i in k)):
+                ask(self, "any", (_name,))
+                raise TypeError(f"{object.__getattribute__(self, '_ty')!r} object is not subscriptable")
+            return _plain(self, k, *v)
+        setattr(RemoteRef, name, item)
+
+
+_operators()
 
 
 class RemoteModule(types.ModuleType):
@@ -2722,7 +2974,7 @@ class RunnerCodec(Codec):
         bases = bases or [Exception]
         if not any(issubclass(b, _RemoteExcMixin) for b in bases):
             bases = [_RemoteExcMixin] + bases
-        ns = {"__module__": "candidate." + x.get("m", "")[:80], "_holdshort_ref": ref}
+        ns = {"__module__": "candidate." + x.get("m", "")[:80], "_holdshort_ref": ref, "_holdshort_code": x.get("c") is True}
         try:
             cls = _RemoteExcMeta(x["n"], tuple(bases), ns)
         except TypeError:
@@ -2790,6 +3042,7 @@ class Channel:
         self.started = False
         self.touched = False   # an "interaction" progress record was written in this segment (see op)
         self.violations = []
+        self.thrown = {}   # handle -> an exception that the test raised in a callback (see error)
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
         # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
         # tests read with holdshort_grade.candidate_environ(), and never into os.environ.
@@ -2948,8 +3201,31 @@ class Channel:
             warnings.warn_explicit(msg, cat, filename, lineno)
 
     def raise_err(self, e):
-        if not isinstance(e, dict):
+        inst = self.error(e)
+        chain = inst.__context__
+        try:
+            raise inst
+        except BaseException:
+            # Python has just made the exception that the test is handling its context. That one comes after the chain the
+            # exception has from the candidate
+            if chain is not None:
+                handled, last, seen = inst.__context__, chain, {id(inst)}
+                while not isinstance(last, _Cut) and last.__context__ is not None and id(last) not in seen:
+                    seen.add(id(last))
+                    last = last.__context__
+                if handled is not chain and handled is not last and not isinstance(last, _Cut) and last.__context__ is None:
+                    last.__context__ = handled
+                inst.__context__ = chain
+            raise
+
+    def error(self, e, depth=0):
+        """The exception that an error reply describes, with its cause and context."""
+        if not isinstance(e, dict) or depth > 3:
             raise ProtocolError("bad error")
+        if "t" in e:   # one the test itself raised in a callback: that very object
+            if type(e["t"]) is not int or e["t"] not in self.thrown:
+                raise ProtocolError("bad error handle")
+            return self.thrown[e["t"]]
         cls = _decoded(CODEC.dec, e.get("cls"))
         if not _is_exc_class(cls):
             raise ProtocolError("bad error class")
@@ -2959,20 +3235,25 @@ class Channel:
         args = _decoded(CODEC.dec_value, e["a"]) if e.get("a") is not None else (s,)
         if type(args) is not tuple:
             raise ProtocolError("bad error arguments")
-        try:
-            inst = cls(*args)
-        except Exception:
-            try:
-                inst = cls(s)
-            except Exception:
-                inst = cls.__new__(cls)
+        inst = _exc_copy(cls, args)
         if isinstance(inst, _RemoteExcMixin):
             inst.__dict__["_holdshort_str"] = s
             if e.get("o") is not None:
                 o = _decoded(CODEC.dec, e["o"])
                 if type(o) is RemoteRef:
                     inst.__dict__["_holdshort_obj"] = o
-        raise inst
+        links = e.get("k")
+        if links is not None:
+            if not (isinstance(links, list) and len(links) == 3 and type(links[2]) is bool):
+                raise ProtocolError("bad error chain")
+            if "cut" in (type(x) is str and x for x in links[:2]):
+                inst = _cut_link(inst)
+                inst.__suppress_context__ = links[2]
+                return inst
+            cause = None if links[0] is None else self.error(links[0], depth + 1)
+            context = cause if type(links[1]) is str and links[1] == "cause" else None if links[1] is None else self.error(links[1], depth + 1)
+            inst.__cause__, inst.__context__, inst.__suppress_context__ = cause, context, links[2]
+        return inst
 
     def callback(self, m):
         cid, op, h, a = m.get("cb"), m.get("op"), m.get("h"), m.get("a")
@@ -3018,6 +3299,14 @@ class Channel:
                 self.violation(exc)
             # only the builtin exception type goes back: never the message (it may quote an expected value)
             reply = {"cbre": cid, "err": {"cls": {"~": "X", "n": _builtin_base(exc)}}}
+            obj = exc.__dict__.get("_holdshort_obj") if isinstance(exc, _RemoteExcMixin) else None
+            if obj is not None:   # an exception of the candidate's own: that very object, which it has already
+                reply["err"]["o"] = CODEC.enc(obj)
+            elif isinstance(exc, Exception) and not isinstance(exc, ProtocolError):
+                # the test's: when it comes back out, it is this one again. (Not the codec's own, for a result it cannot
+                # send: raised here that would be a violation)
+                reply["err"]["t"] = CODEC.export(exc)
+                self.thrown[reply["err"]["t"]] = exc
         self.send(reply)
 
 

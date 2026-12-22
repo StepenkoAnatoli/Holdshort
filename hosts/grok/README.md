@@ -450,13 +450,27 @@ opt-in OpenRouter real mode described below.
       uses one, false pass when its own `__eq__` is wrong. Handed back to the
       candidate it is the candidate's own object again; one the test makes
       from it (`_replace`) is a plain one.
-    - Not supported by the test's side: `with obj:`, `<` (so `sorted`), `+`,
-      slices and `int()` on a candidate's object, a `tzinfo` as an argument,
-      `asyncio.run` of a candidate's coroutine, `from solution import *`,
-      `__cause__` of a raised exception, the attributes of a candidate's
-      exception that the test itself makes, and the class of an exception the
-      test raises in a callback once it has passed through the candidate:
-      false fail.
+    - The test's side cannot run an operator (`<`, so `sorted()` and `min()`,
+      `+` and the others), `with obj:`, a slice or `int()`, `float()` and the
+      like on a candidate's object. When the object's class defines the
+      method, as Python finds it, the run ends with that reason: false fail.
+      When it does not, Python's `TypeError` comes, as it should. Nor are a
+      `tzinfo` as an argument, `asyncio.run` of a candidate's coroutine and
+      `from solution import *` supported: false fail. The task validator runs
+      the reference solution through this same grader, so a task that needs
+      one is caught before any model is graded. `with obj:`, slices, `<` and
+      `+` are a follow-up.
+    - A raised exception comes with its `__cause__`, `__context__` and
+      `__suppress_context__`, three deep. Of a longer chain or a cycle the
+      third is an instance of a subclass, and reading past it ends the run:
+      false fail. `bool()`, `len()` and operators of a raised exception do not
+      ask its class: false fail, or false pass for a test that expects a
+      `TypeError`.
+    - An exception the test makes of a candidate's class is made by that class
+      in the candidate's process; the test has a copy that asks it for its
+      attributes, `str()`, `repr()`, `==` and `hash()`. A subclass the test
+      derives from a candidate's exception class with code of its own cannot
+      be made there: using it ends the run (false fail).
     - A mapping whose keys are a `datetime` with a zone and two others of the
       same hash ends the run: false fail.
     - A live iterator of the candidate's over a dict or deque sees what the
