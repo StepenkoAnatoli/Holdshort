@@ -2138,7 +2138,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
     the real call, which converts the rest. The owner's pid, and a name or descriptor the stand-in hides, are passed on
     as a pid of no process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that the
     real call refuses what it refuses of the rest as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL
-    for flags it refuses); for a name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A warning the
+    for flags it refuses); for a name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row, its error named
+    by what the call was given and with the system's text, as the real call's is (the break test of 3779ba3, H4: it was
+    named by the hidden prefix, with a text of the stand-in's, and an os.PathLike's error by its str). A warning the
     conversion gives is given where the real call gives it, but names a line of the stand-in. A pid of 0 or below (a
     process group, or every process) is left to the real call as it is: the owner's pid is hidden, not its place in a
     process group.
@@ -2517,10 +2519,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 pass
         return (given[0].category, str(given[0].message)) if given else None
 
-    def hidden_by(name: str):  # the stand-in's answer for a hidden NAME
-        if refused:
-            return PermissionError(errno.EACCES, "a stand-in: /proc refused", name)
-        return FileNotFoundError(errno.ENOENT, "a stand-in: no such process in this PID view", name)
+    def hidden_by(filename):  # the stand-in's answer for a hidden name, as the real call answers: its error named by
+        # what it was given (FILENAME; None: unnamed, as FileIO names none for a descriptor), with the system's text
+        # (the break test of 3779ba3, H4: named by the hidden prefix, with a text of the stand-in's)
+        number, kind = (errno.EACCES, PermissionError) if refused else (errno.ENOENT, FileNotFoundError)
+        return kind(number, os.strerror(number)) if filename is None else kind(number, os.strerror(number), filename)
 
     def standing_in(real):  # os's calls that read a path
         listing = real in (os.listdir, os.scandir)  # each asked here: once made, os.access and the rest are stand-ins
@@ -2568,12 +2571,13 @@ def hide_from_proc(mode: str, owner: int) -> None:
                     answer = False
                 if access:
                     return answer
-                raise hidden_by(name)
+                raise hidden_by(given[slot])
             try:
                 result = real(**values)
-            except OSError as e:  # named as the real call names it: a descriptor or a buffer as given
-                if taps[slot].given is not None and e.filename is path:
-                    e.filename = taps[slot].given
+            except OSError as e:  # named as the real call names it: by what it was given (a descriptor, a buffer, an
+                # os.PathLike: H4)
+                if e.filename is path:
+                    e.filename = given[slot]
                 raise
             if listing and end == "/proc":  # outside the PID view: the owner left out of /proc's listing
                 result = Listing(result) if scandir else [n for n in result if n not in names]
@@ -2609,7 +2613,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 given = bind(*args, **kwargs)
             except TypeError:  # arguments it refuses as given: passed to it to refuse
                 return real(*args, **kwargs)
-            kind, theirs, tap = type(given["file"]), given["opener"], None
+            kind, theirs, tap, original = type(given["file"]), given["opener"], None, given["file"]
             if (any(hasattr(kind, hook) for hook in ("__index__", "__int__", "__float__")) or issubclass(kind, complex)
                     ) and not issubclass(kind, float):  # a number, as _io.open asks (PyNumber_Check): FileIO's
                 tap = given["file"] = TapFile(given["file"])
@@ -2624,18 +2628,18 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 reached = absolute(as_own(taken), False, None, follow)[0]
                 hid = min((n for n in reached if hidden(n)), default="")
                 if hid:
-                    raise hidden_by(hid)
+                    raise hidden_by(original)
                 try:
                     return real_open(taken, flags, 0o666)
-                except OSError as e:  # named as FileIO names it
-                    e.filename = name
+                except OSError as e:  # named as FileIO names it: by the file as given (H4)
+                    e.filename = original
                     raise
             given["opener"] = opener
             try:
                 opened = real(**given)
             except OSError:
                 if tap is not None and tap.hidden:
-                    raise hidden_by(tap.hidden) from None
+                    raise hidden_by(None) from None
                 raise
             if tap is not None:  # named as FileIO names it, by the file as given, not the tap (the break test of
                 # 3779ba3, H2: open(fd).name was the tap, which json.dumps refuses)
@@ -2777,6 +2781,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
                      lambda: os.close(os.open("/proc", directory)),
                      lambda: relative(lambda root: os.close(os.open("proc", directory, dir_fd=root)))]
     entry = target[len("/proc/"):]
+    nothing_path = pathlib.Path(links, "none")  # a name of nothing outside /proc, as an os.PathLike
     reads_of += [lambda: os.stat(f"{to_proc}/{entry}"),  # through the preflight's own link to /proc
                  lambda: os.stat(f"{to_proc}/{entry}/.."),  # passing through the entry and leaving it
                  lambda: os.stat(f"{target}/.."),  # the same, by name (the break test of 722941b, H1)
@@ -2797,6 +2802,17 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  opened_by_descriptor]
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
+    for given in (f"{target}/stat", f"{target}/stat".encode(), pathlib.Path(f"{target}/stat"), nothing_path):
+        for label, read in (("os.stat", os.stat), ("open", open)):  # named by what it was given, with the system's
+            # text, as the real call names it
+            try:  # (H4: a hidden name's error named by the hidden prefix, with a text of the stand-in's; an
+                read(given)  # os.PathLike's by the str it gave)
+            except OSError as e:
+                if e.filename == given and type(e.filename) is type(given) and e.strerror == os.strerror(e.errno):
+                    continue
+                raise SystemExit(f"hide_from_proc({mode!r}): {label}({given!r}) was answered {e!r}, not "
+                                 "named as the real call names it") from None
+            raise SystemExit(f"hide_from_proc({mode!r}): {label}({given!r}) was not refused")
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
         reads_of.append(lambda: os.stat(f"/dev/fd/../../{entry}"))
     reads_of += [lambda: opened_stat(to_entry, Lying("r")),  # open()'s mode and a name by their own characters, not
