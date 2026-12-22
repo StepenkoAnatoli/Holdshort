@@ -117,10 +117,11 @@ Exit status
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
    first-parent line has the tip's .github/workflows and a tree other than the
    tip's. That can follow a merge that changed the workflow files, or commits
-   that change no file (every tree is then the tip's), and holds until main
-   has a later commit that changes files but not the workflow files: another
-   workflow change, or a commit that changes no file, leaves it in place (see
-   _pick_base).
+   that change no file (every tree is then the tip's). A later commit on main
+   that changes files but not the workflow files ends it. A commit that changes
+   no file leaves it in place, and so does another workflow change, unless that
+   one brings back the workflow files of an earlier commit in the scan (a
+   revert) whose tree is not the new tip's (see _pick_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last

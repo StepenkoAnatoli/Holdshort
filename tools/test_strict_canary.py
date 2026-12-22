@@ -4021,6 +4021,21 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertIn("can follow a merge that changed .github/workflows, or commits that change no file",
                       canary.failure)
 
+    def test_a_revert_of_the_workflow_change_ends_cannot_probe(self):
+        # Break test of 4b1eede, F2: the module docstring said another workflow change leaves exit 3 in place. One that
+        # brings the earlier workflow files back does not: X changed them, TIP reverts X (so TIP's tree is BASE's), and
+        # B1, before X, has the tip's workflow files again.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+        docs = " ".join(sc.__doc__.split())
+        self.assertNotIn("another workflow change, or a commit that changes no file, leaves it in place", docs)
+        self.assertIn("another workflow change, unless that one brings back the workflow files", docs)
+
     def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
         # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
         # rate limit's 403 or 429) that way passed every test: when every listing is refused, () == () takes a base
