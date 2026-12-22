@@ -44,7 +44,8 @@ manual cleanup and reports it:
 3. Assert the head really is behind `main` (compare API) and that GitHub reports
    the pull request as `behind` (the stale state itself).
 4. Attempt the merge. Strict mode must refuse it — HTTP 405, the status the
-   2026-10-11 test observed.
+   2026-10-11 test observed, with the message that names the required check
+   (MERGE_REFUSED_MESSAGE). A 405 for any other reason proves nothing (exit 1).
 5. Positive control: `update-branch` (the remedy used that day), a fresh green
    check on the new head, and then assert the pull request leaves `behind` and
    becomes mergeable (`clean`, or `unstable` when some non-required check is
@@ -132,7 +133,7 @@ Exit status
    outage says nothing about branch protection (run 48322412573 ended with exit
    1 on one `GET commits/<sha>/check-runs -> HTTP 500`). Writes are never
    retried, and the merge attempt keeps its own rules: a 2xx is a regression and
-   only HTTP 405 is the refusal. Three kinds of read are retried but never exit
+   only HTTP 405 naming the required check is the refusal. Three kinds of read are retried but never exit
    3: cleanup's lookups (one that never answers is a cleanup failure, exit 1,
    and the branch is left in place, with one exception: after a pull request
    create that got no answer at all and an empty open listing, a closed
@@ -210,6 +211,11 @@ STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
 #: token cannot merge at all, which makes any refusal meaningless — an
 #: inconclusive probe, not a pass.
 MERGE_REFUSED_STATUS = 405
+#: What GitHub says with it when strict mode refuses a head whose required check is
+#: green (every live run read so far; the final period is not compared). A 405 also
+#: answers a merge method the repository forbids, a base that just moved, a conflict
+#: or another rule, and none of those shows that staleness was refused.
+MERGE_REFUSED_MESSAGE = f'Required status check "{CHECK_NAME}" is expected'
 
 #: The read-back lists the head's `regression-gate` runs page by page to find the
 #: one the probe created (filter=all: not only the latest run of the name). A
@@ -1341,6 +1347,11 @@ class StrictCanary:
             status == MERGE_REFUSED_STATUS,
             f"inconclusive: the merge was refused with HTTP {status} ({message!r}), but the "
             f"strict-mode refusal observed on 2026-10-11 was {MERGE_REFUSED_STATUS}",
+        )
+        self._require(
+            message.strip().rstrip(".") == MERGE_REFUSED_MESSAGE,
+            f"inconclusive: the merge was refused (HTTP {status}), but not for a reason that proves strict mode: "
+            f"GitHub said {message!r}, not {MERGE_REFUSED_MESSAGE!r}",
         )
         self._step("merge-refused", f"HTTP {status}: {message}")
 

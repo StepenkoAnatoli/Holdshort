@@ -4460,5 +4460,59 @@ class MainMovesBackDuringTheRun(unittest.TestCase):
                 self.assertIn("either strict mode is off", canary.failure)
 
 
+class RefusalReason(unittest.TestCase):
+    """Break test of 7f2bcd2, F1: any HTTP 405 counted as strict mode's refusal, so a run could PASS on a merge refused
+    for something else. The overlay makes that matter: its pull request changes .github/workflows until the refresh, so
+    a refusal for that would be gone at the positive control."""
+
+    OTHER = (
+        "refusing to allow a GitHub App to create or update workflow `.github/workflows/regression-gate.yml` without "
+        "`workflows` permission",
+        "Merge commits are not allowed on this repository.",
+        "Base branch was modified. Review and try the merge again.",
+        "Pull Request is not mergeable",
+        "",
+        'Required status check "another-check" is expected.',
+        'Required status check "regression-gate" is failing.',
+        '2 of 2 required status checks are expected.',
+        'Required status check "regression-gate" is expected. At least 1 approving review is required.',
+    )
+
+    def assert_inconclusive(self, api, said):
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("not for a reason that proves strict mode", canary.failure)
+        self.assertIn(repr(said), canary.failure)
+        self.assertFalse(canary.merged)
+        self.assertEqual(api.calls_matching("PUT", "/update-branch"), [], "the probe went on")
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_405_for_any_other_reason_is_inconclusive(self):
+        for message in self.OTHER:
+            with self.subTest(message=message):
+                self.assert_inconclusive(FakeApi(merge_message=message), message)
+
+    def test_a_405_whose_body_carries_no_message_is_inconclusive(self):
+        for body in ({}, [], None, {"message": None}, {"message": 7}):
+            with self.subTest(body=body):
+                class Odd(FakeApi):  # {} is what a body that is not JSON decodes to
+                    def call(self, method, path, payload=None):
+                        status, answer = super().call(method, path, payload)
+                        return (status, body) if method == "PUT" and path.endswith("/merge") else (status, answer)
+
+                said = str(body.get("message", "")) if isinstance(body, dict) else ""
+                self.assert_inconclusive(Odd(), said)
+
+    def test_an_overlaid_run_is_held_to_the_same_reason(self):
+        api = WorkflowOverlay().api(changed_outside=(BASE,), merge_message=self.OTHER[0])
+        self.assert_inconclusive(api, self.OTHER[0])
+
+    def test_control_the_live_message_passes_with_and_without_its_period(self):
+        for message in ('Required status check "regression-gate" is expected.', sc.MERGE_REFUSED_MESSAGE):
+            with self.subTest(message=message):
+                canary, code = run_probe(FakeApi(merge_message=message))
+                self.assertEqual(code, 0, canary.failure)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
