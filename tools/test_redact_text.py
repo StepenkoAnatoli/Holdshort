@@ -19,6 +19,7 @@ Run as part of the regression gate (tools/run_regression.py).
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,35 @@ class Redact(unittest.TestCase):
                     self.assertEqual(red, "before " + case + " after",
                                      f"{name} over-redacted a known miss")
                     self.assertEqual(hits, [])
+
+    # R10 ------------------------------------------------------------------
+    def test_r10_a_key_beside_a_non_ascii_letter_is_still_redacted(self):
+        # \b of a str pattern is Unicode-aware: a letter such as an e-acute or a CJK character counts as part of the
+        # word, so an sk- key written right after or before one was not matched (host_execution keeps such letters
+        # under the C locale since it decodes ASCII-locale output as UTF-8). The boundary is the ASCII token's.
+        key = "sk-" + "Q" * 30
+        for before, after in (("cl\N{LATIN SMALL LETTER E WITH ACUTE}", ""), ("", "\N{LATIN SMALL LETTER E WITH ACUTE}"),
+                              ("\N{CJK UNIFIED IDEOGRAPH-65E5}", "\N{CJK UNIFIED IDEOGRAPH-65E5}")):
+            with self.subTest(before=ascii(before), after=ascii(after)):
+                red, hits = rt.redact(before + key + after)
+                self.assertNotIn(key, red)
+                self.assertEqual(red, before + "[REDACTED-generic-sk-key]" + after)
+                self.assertEqual(hits, [("generic-sk-key", 1)])
+        # a key whose run ends in "-" before a non-ASCII letter: Unicode \b matches after the "-" (main's result);
+        # an ASCII-only \b would not, losing the 23-character key and the 24-character key's final "-"
+        acute = "\N{LATIN SMALL LETTER E WITH ACUTE}"
+        for key in ("sk-" + "Q" * 23 + "-", "sk-" + "Q" * 24 + "-"):
+            with self.subTest(key=key[-3:], length=len(key)):
+                red, hits = rt.redact(key + acute)
+                self.assertEqual(red, "[REDACTED-generic-sk-key]" + acute)
+                self.assertEqual(hits, [("generic-sk-key", 1)])
+        # ASCII-only text: exactly main's matches
+        main_pattern = re.compile(r"\bsk-[A-Za-z0-9_\-]{24,}\b")
+        for text in ("x sk-" + "Q" * 24 + " y", "ask-" + "Q" * 30, "sk-" + "Q" * 24 + "-", "sk-" + "Q" * 23 + "--x",
+                     "(sk-" + "Q" * 26 + "_)", "sk-" + "Q" * 30 + "x sk-" + "Z" * 24, "mask-" + "Z" * 24):
+            with self.subTest(ascii=text[:12]):
+                pat = dict(cads.PATTERNS)["generic-sk-key"]
+                self.assertEqual([m.span() for m in pat.finditer(text)], [m.span() for m in main_pattern.finditer(text)])
 
     # R8 -------------------------------------------------------------------
     def test_r8_redacted_output_scans_clean(self):

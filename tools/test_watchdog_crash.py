@@ -1285,7 +1285,7 @@ class Crash(unittest.TestCase):
 
     def test_c5_a_normal_exit_still_leaves_a_detached_child_running(self):
         p = self.start("detach", 60, self.tree("detach"))
-        self.assertEqual(p.wait(timeout=60), 0, (self.dir / "first.out").read_text(errors="replace"))
+        self.assertEqual(p.wait(timeout=60), 0, (self.dir / "first.out").read_text(encoding="utf-8", errors="replace"))
         _, grand = self.pids_of_tree()
         time.sleep(1)
         self.assertTrue(alive(grand), "a normal exit killed a detached background child (a behaviour change)")
@@ -1411,7 +1411,7 @@ class Crash(unittest.TestCase):
         keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
         self.assertEqual(len(keepers), 1, f"the watchdog should have one child, its keeper: {keepers}")
         os.kill(int(keepers[0]), signal.SIGKILL)
-        self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(errors="replace"))
+        self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(encoding="utf-8", errors="replace"))
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertNotIn("in_flight", state)
