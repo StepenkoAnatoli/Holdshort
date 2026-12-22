@@ -18,6 +18,8 @@ the escalation package, and how much memory it used. Written red first against t
   W7. the tail of a large output is still redacted
   W8. a timeout in one watchdog does not touch a concurrent watchdog's command
   W9. a command that cannot be launched (not executable) fails closed with exit 3, never exit 1 (a repair grant)
+  A1-A3. alive(), which the other tests trust, reads an end only from the system saying so, on macOS (A1), Linux (A2)
+      and Windows (A3); a question left unanswered fails the test
 
 Slower than test_host_watchdog.py (seconds, not milliseconds): each timeout case waits for a real deadline.
 """
@@ -35,6 +37,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "host_watchdog.py"
@@ -131,8 +134,30 @@ while True:
 '''
 
 
+class Unanswered(AssertionError):
+    """The system did not say whether a process has ended: the test that asked fails, and never reads it as an end."""
+
+
+# the most one `ps` may take to answer (macOS)
+PS_TIMEOUT = 10.0
+GONE = (errno.ENOENT, errno.ESRCH)  # what /proc answers for a process, or a thread, that has ended
+
+
+def _exists(pid: int) -> bool:
+    """POSIX: False only when the kernel says there is no such process (ESRCH); True for a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
 def alive(pid: int) -> bool:
-    """True while the process exists and is not a zombie."""
+    """True while the process exists and is not a zombie. An end is only ever read from the system saying so; anything
+    else (a `ps` that fails or hangs, an unreadable /proc entry, a refused OpenProcess) raises Unanswered: read as an
+    end, it passed the containment tests with the process still running."""
     if WINDOWS:
         import ctypes
         from ctypes import wintypes
@@ -143,40 +168,57 @@ def alive(pid: int) -> bool:
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
-            return False
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: no process has this pid
+                return False
+            raise Unanswered(f"OpenProcess({pid}) failed with error {error}")
         try:
             code = wintypes.DWORD()
-            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                raise Unanswered(f"GetExitCodeProcess({pid}) failed with error {ctypes.get_last_error()}")
+            return code.value == 259  # STILL_ACTIVE
         finally:
             k32.CloseHandle(h)
     if LINUX:
         try:
             stat = Path(f"/proc/{pid}/stat").read_text()
-        except OSError:
-            return False
+        except OSError as e:
+            if e.errno in GONE:
+                return False
+            raise Unanswered(f"/proc/{pid}/stat: {e!r}") from e
         if stat[stat.rindex(")") + 2] != "Z":
             return True
         # Z is the main thread's state: a process whose main thread ended while another thread runs is still alive
         try:
             tasks = os.listdir(f"/proc/{pid}/task")
-        except OSError:
-            return False
+        except OSError as e:
+            if e.errno in GONE:
+                return False
+            raise Unanswered(f"/proc/{pid}/task: {e!r}") from e
         for tid in tasks:
             try:
                 t = Path(f"/proc/{pid}/task/{tid}/stat").read_text()
-            except OSError:
-                continue
+            except OSError as e:
+                if e.errno in GONE:
+                    continue
+                raise Unanswered(f"/proc/{pid}/task/{tid}/stat: {e!r}") from e
             if t[t.rindex(")") + 2] not in "ZX":
                 return True
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    for _ in range(3):  # the process may end between the two questions: `ps` then fails, and the next kill says ESRCH
+        if not _exists(pid):
+            return False
+        try:
+            ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, timeout=PS_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unanswered(f"ps did not answer for {pid}: {e!r}") from e
+        st = ps.stdout.strip()
+        if ps.returncode == 0 and st:
+            return not st.startswith(b"Z")
+        time.sleep(0.05)
+    if not _exists(pid):
         return False
-    except PermissionError:
-        return True
-    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(st) and not st.startswith("Z")
+    raise Unanswered(f"ps exit {ps.returncode} for {pid}, which exists: {ps.stdout!r} {ps.stderr!r}")
 
 
 def kill_quietly(pid: int) -> None:
@@ -451,6 +493,116 @@ class Launch(unittest.TestCase):
             self.assertIn("FAIL-CLOSED", r.stderr)
             self.assertNotIn("Traceback", r.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
+
+
+class Alive(unittest.TestCase):
+    """Each platform's branch of alive() is chosen by patching LINUX and WINDOWS, so A1 runs on every POSIX system and
+    A2 and A3 everywhere."""
+
+    def on(self, linux: bool = False, windows: bool = False) -> None:
+        for name, value in (("LINUX", linux), ("WINDOWS", windows)):
+            patch = mock.patch.dict(globals(), {name: value})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def sleeper(self) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def ps(self, body: str) -> None:
+        """Put a `ps` with this shell body first on PATH."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "ps").write_text(f"#!/bin/sh\n{body}\n")
+        (d / "ps").chmod(0o755)
+        patch = mock.patch.dict(os.environ, {"PATH": f"{d}{os.pathsep}{os.environ['PATH']}"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
+    def test_a1_macos_a_ps_that_does_not_answer_is_not_an_end(self):
+        self.on()
+        p = self.sleeper()
+        for body in ("exit 1", "echo Z; exit 1", "exit 0"):
+            with self.subTest(ps=body):
+                self.ps(body)
+                with self.assertRaises(Unanswered):
+                    alive(p.pid)
+        self.ps("exec sleep 30")
+        with mock.patch.dict(globals(), {"PS_TIMEOUT": 0.5}), self.assertRaises(Unanswered):
+            alive(p.pid)
+
+    @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
+    def test_a1_macos_an_end_is_read_from_esrch_or_from_ps(self):
+        self.on()
+        p = self.sleeper()
+        self.assertTrue(alive(p.pid))
+        p.kill()  # not waited for yet: a zombie, which this system's own ps shows
+        self.assertTrue(gone_within(p.pid, 10))
+        p.wait()
+        self.ps("exit 1")  # not needed any more: the kernel says there is no such process
+        self.assertFalse(alive(p.pid))
+
+    @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
+    def test_a1_macos_a_process_that_ends_before_ps_looks_has_ended(self):
+        self.on()
+        self.ps("exit 1")
+        with mock.patch.object(os, "kill", side_effect=[None, ProcessLookupError()]):
+            self.assertFalse(alive(4242))
+
+    def test_a2_linux_an_unreadable_proc_entry_is_not_an_end(self):
+        self.on(linux=True)
+        zombie, live = "7 (x) Z 1", "7 (x) S 1"
+        ended, refused = ProcessLookupError(errno.ESRCH, "ended"), PermissionError(errno.EACCES, "refused")
+        # (what /proc/7/stat, /proc/7/task and /proc/7/task/8/stat answer; what alive says, None for Unanswered)
+        for stat, tasks, thread, says in (
+                (live, None, None, True), (ended, None, None, False), (refused, None, None, None),
+                (OSError(errno.EMFILE, "too many open files"), None, None, None),
+                (zombie, ended, None, False), (zombie, refused, None, None),
+                (zombie, ["8"], live, True), (zombie, ["8"], zombie, False),
+                (zombie, ["8"], ended, False), (zombie, ["8"], refused, None)):
+            with self.subTest(stat=stat, tasks=tasks, thread=thread), \
+                    mock.patch.object(Path, "read_text", side_effect=[stat, thread]), \
+                    mock.patch.object(os, "listdir", side_effect=[tasks]):
+                if says is None:
+                    with self.assertRaises(Unanswered):
+                        alive(7)
+                else:
+                    self.assertIs(alive(7), says)
+
+    def test_a3_windows_a_refused_open_or_exit_code_is_not_an_end(self):
+        import ctypes
+        self.on(windows=True)
+        # (OpenProcess's handle, GetExitCodeProcess's answer and code, the last error; what alive says)
+        for handle, got, code, error, says in ((None, 0, 0, 87, False), (None, 0, 0, 5, None), (64, 0, 0, 6, None),
+                                               (64, 1, 259, 0, True), (64, 1, 1, 0, False)):
+            k32 = mock.MagicMock()
+            k32.OpenProcess.return_value = handle
+
+            def exit_code(h, ref, got=got, code=code):
+                ref._obj.value = code
+                return got
+
+            k32.GetExitCodeProcess.side_effect = exit_code
+            with self.subTest(handle=handle, got=got, code=code, error=error), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=k32, create=True), \
+                    mock.patch.object(ctypes, "get_last_error", return_value=error, create=True):
+                if says is None:
+                    with self.assertRaises(Unanswered):
+                        alive(7)
+                else:
+                    self.assertIs(alive(7), says)
+                self.assertEqual(k32.CloseHandle.call_count, 1 if handle else 0, "the handle is closed")
+
+    @unittest.skipUnless(WINDOWS, "asks the real kernel32")
+    def test_a3_windows_a_real_process_is_alive_until_it_ends(self):
+        p = self.sleeper()
+        self.assertTrue(alive(p.pid))
+        p.kill()
+        p.wait()
+        self.assertFalse(alive(p.pid))
 
 
 if __name__ == "__main__":
