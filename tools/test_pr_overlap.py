@@ -1386,7 +1386,8 @@ class PrOverlapTests(unittest.TestCase):
             """
         code, err, _ = self._entry_with(keep_one, expected="")
         self.assertEqual(code, 1, err)
-        self.assertIn("never ran ['test_a_branch_already_merged_has_no_changes_of_its_own'", err)
+        self.assertIn("never ran ['test_", err)
+        self.assertIn(f"'{self._testMethodName}'", err)  # one that did not run, whatever tests the class gains
         self.assertNotIn("'test_usage_errors_exit_3'", err)
         self.assertEqual(self._entry_with(keep_one)[0], 0)  # no list, no check
         for chosen in (("PrOverlapTests.test_usage_errors_exit_3",), ("-k", "test_usage_errors")):
@@ -1447,7 +1448,10 @@ class PrOverlapTests(unittest.TestCase):
     def test_every_ci_step_that_runs_this_file_lists_its_skips(self):
         """A step that runs this file without HOLDSHORT_EXPECTED_SKIPS lets a new skip pass
         there unseen. Another step is welcome, with its own list."""
-        text = (TOOLS.parent / ".github/workflows/regression-gate.yml").read_text(encoding="utf-8")
+        workflow = TOOLS.parent / ".github/workflows/regression-gate.yml"
+        if not workflow.exists():  # in CI, where the skips are listed, this skip fails the run
+            self.skipTest("no .github/workflows/regression-gate.yml beside this copy of tools/")
+        text = workflow.read_text(encoding="utf-8")
         self._check_ci_steps(text)
         skips = '          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"\n'
         step = ("\n      - name: One more gate\n        env:\n          HOLDSHORT_REQUIRE_LATIN1: \"1\"\n" + skips +
