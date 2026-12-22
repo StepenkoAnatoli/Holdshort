@@ -1491,6 +1491,26 @@ class Cli(unittest.TestCase):
                         found.get = lambda *args: dict.get(found,*args)
                     quiet(stand,hook)
                     self.assertEqual(dict(found).get("write",hook),None)
+            # And no write is put there when another thread took quiet()'s own off after the look (a None was, where
+            # pop()'s default was None), nor over one set after the take: the latest of two stays (break test of
+            # 406c6a6: either change passed every test).
+            class Emptied(dict):
+                def get(self, *args):
+                    found = dict.get(self,*args)
+                    dict.pop(self,"write",None)
+                    return found
+            class Twice(Racing):
+                def pop(self, *args):
+                    found = super().pop(*args)
+                    dict.__setitem__(self,"write","the latest")
+                    return found
+            for label,found,want in [("taken off after the look",Emptied(write=hook),{}),
+                                     ("replaced twice",Twice(hook),{"write":"the latest"})]:
+                with self.subTest(label):
+                    stand = Stand()
+                    stand.__dict__ = found
+                    quiet(stand,hook)
+                    self.assertEqual(dict(found),want)
             # Codex on b1bac19: a write set before quiet() ran, which its owner took off while quiet() ran, was taken
             # out and put back by quiet(). quiet() leaves another's write alone, so it stays off whenever its owner
             # takes it off: at quiet()'s look, at a take or a put quiet() would make, or after quiet() returns.
