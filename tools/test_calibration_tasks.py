@@ -55,6 +55,8 @@ C, CS, SG = V.C, V.CS, V.SG
 PRIVATE = CS.PRIVATE_DEFAULT
 HAVE_PRIVATE = PRIVATE.is_dir()
 SANDBOX_OK = SG.sandbox_status()[0]
+if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:   # CI's grader-sandbox job: fail, never skip
+    sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: " + SG.sandbox_status()[1])
 need_private = unittest.skipUnless(HAVE_PRIVATE and SANDBOX_OK,
                                    f"needs the private task folder ({PRIVATE}) and a working grading sandbox")
 need_sandbox = unittest.skipUnless(SANDBOX_OK, "needs a working grading sandbox (bubblewrap)")

@@ -92,6 +92,8 @@ def load(name, path):
 C = load("grok_calibrate_sbx_t", ROOT / "hosts" / "grok" / "openrouter_calibrate.py")
 SG = getattr(C, "SG", None)
 SANDBOX_OK = bool(SG and SG.sandbox_status()[0])
+if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:   # CI's grader-sandbox job: fail, never skip
+    sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: " + (SG.sandbox_status()[1] if SG else "no sandbox_grade"))
 
 TESTS = """import unittest
 from solution import answer

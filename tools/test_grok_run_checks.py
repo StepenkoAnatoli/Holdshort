@@ -63,6 +63,8 @@ QDRIVER = ("import importlib.util, sys\n"
            "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
            "rc.TEST_QUARANTINE_ROOT = sys.argv[2]\nsys.argv = [sys.argv[1], *sys.argv[3:]]\nsys.exit(rc.main())\n")
 SANDBOX_OK = bool(RC._sandbox().sandbox_status()[0])
+if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:   # CI's grader-sandbox job: fail, never skip
+    sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: " + RC._sandbox().sandbox_status()[1])
 
 PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n"
 FAILING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.assertEqual(1 + 1, 3)\n"
@@ -1356,6 +1358,31 @@ class BreakTest77f302e(Base):
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         r = json.loads(p.stdout)
         self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
+
+
+class StrictSandbox(unittest.TestCase):
+    """Break test of 77f302e, item 6: both hosted gate jobs skipped every sandbox test (145 of 263 in the grader's suite,
+    20 of 65 here), so a green CI said nothing about the sandbox."""
+    SUITES = {"test_grading_sandbox.py": "S50_TheSandboxSourcesAreAscii", "test_grok_run_checks.py": "StrictSandbox.test_ci_runs_the_suites_strict",
+              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol"}
+
+    def test_the_flag_makes_a_missing_sandbox_a_failure(self):
+        with tempfile.TemporaryDirectory() as td:   # a PATH without bwrap
+            for suite, one in self.SUITES.items():
+                for strict, rc in (("1", 1), ("", 0)):
+                    with self.subTest(suite, strict=strict):
+                        p = subprocess.run([sys.executable, str(ROOT / "tools" / suite), one], text=True, capture_output=True, timeout=120,
+                                           env={**os.environ, "PATH": td, "HOLDSHORT_REQUIRE_SANDBOX": strict})
+                        self.assertEqual(p.returncode, rc, p.stderr[-1500:])
+                        self.assertEqual("the grading sandbox is unavailable" in p.stderr, strict == "1", p.stderr[-500:])
+
+    def test_ci_runs_the_suites_strict(self):
+        text = (ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
+        job = text[text.index("\n  grader-sandbox:\n"):].split("\n\n", 1)[0]
+        self.assertIn('HOLDSHORT_REQUIRE_SANDBOX: "1"', job)
+        self.assertIn("kernel.apparmor_restrict_unprivileged_userns=0", job)
+        for suite in self.SUITES:
+            self.assertIn("run: python tools/" + suite + "\n", job + "\n")
 
 
 class NothingClaimsVerification(unittest.TestCase):
