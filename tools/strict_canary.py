@@ -1099,8 +1099,8 @@ class StrictCanary:
         if self.workflow_overlay and status in (401, 403, 404):
             raise EnvironmentBlocked(
                 f"cannot probe: GitHub refused {what} with main's {WORKFLOWS_PATH} on it (HTTP {status}: "
-                f"{_field(payload, 'message')!r}), and no earlier commit on main has those files. Run again once "
-                "main has a later commit that changes files but not the workflow files"
+                f"{_field(payload, 'message')!r}), and no earlier commit on main that can be used has those files. "
+                "Run again once a commit that changes other files follows main's last workflow change"
             )
 
     def _wait_ref(self, expected: str) -> object:

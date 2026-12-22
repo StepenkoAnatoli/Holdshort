@@ -4041,6 +4041,26 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertNotIn("another workflow change, or a commit that changes no file, leaves it in place", docs)
         self.assertIn("differs from the tip in a file other than the workflow files", docs)
 
+    def test_a_revert_takes_the_commit_with_the_same_workflow_files_not_a_nearer_one(self):
+        # The test above passes without the workflow comparison: its other bases fall out by tree or depth. Here X and
+        # BASE both have the reverted workflow files, and BASE is the first at the stale depth.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+        self.assertEqual([e["path"] for e in api.trees[0]["tree"]], [sc.MARKER_PATH], "nothing to overlay")
+
+    def test_a_revert_whose_only_match_has_the_tips_tree_still_cannot_probe(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
     def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
         # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
         # rate limit's 403 or 429) that way passed every test: when every listing is refused, () == () takes a base
@@ -4171,6 +4191,8 @@ class WorkflowOverlay(unittest.TestCase):
                     canary, code = run_probe(api)
                     self.assertEqual(code, 3, canary.failure)
                     self.assertIn("with main's .github/workflows on it", canary.failure)
+                    self.assertIn("once a commit that changes other files follows main's last workflow change",
+                                  canary.failure)
                     self.assertIn("Resource not accessible by integration", canary.failure)
                     self.assertNotIn("PASS", sc.render(canary))
                     sent = [c[1].split(REPO)[1] for c in api.calls if c[0] != "GET"]
