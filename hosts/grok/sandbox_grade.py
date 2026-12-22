@@ -388,12 +388,9 @@ def _sync_same(a, b, memo=None):
     if t is complex:
         return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
     if _sync_is_one_of(t, _SYNC_REPR):
-        if t is _dt.datetime or t is _dt.time:
+        if t is _dt.datetime or t is _dt.time:   # by the text, which is all that travels
             sent = _sent_text(a)
-            if sent is not None and not _own_zone(b):
-                return sent == b.isoformat()
-            if _own_zone(a) or _own_zone(b):
-                return False
+            return not _own_zone(b) and (sent is not None or not _own_zone(a)) and (sent or a.isoformat()) == b.isoformat()
         return repr(a) == repr(b)
     if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
         # tuple's own length and iterator: a namedtuple-shaped class may define __len__ or __iter__ (break test of
@@ -414,42 +411,49 @@ def _sync_same_items(a, b, memo):
     return memo[pair]
 
 
+def _made_of(k, memo, nan=False):
+    """A value without shared containers in it, by its parts: objects by identity, plain values by type and exact text, a
+    datetime or time by its text (the one it was last sent as, when its zone is the candidate's own), a NaN by identity,
+    or with nan by its text. A number for each different one, and each shared part of nested tuples once (memo:
+    x = (x, x) many times over). No __hash__ or __eq__ of an object runs."""
+    if id(k) in memo:
+        return memo[id(k)][1]
+    t = type(k)
+    shape = _sync_nt_shape(t)
+    if t is tuple or shape is not None:
+        parts = (shape, tuple([_made_of(i, memo, nan) for i in tuple.__iter__(k)]))
+    elif t is frozenset:
+        parts = ("frozenset", tuple(sorted([_made_of(i, memo, nan) for i in k])))
+    elif t is _dt.datetime or t is _dt.time:
+        text = _sent_text(k)
+        parts = ("object", id(k)) if text is None and _own_zone(k) else (id(t), text or k.isoformat())
+    elif not _sync_plain(k):
+        parts = ("object", id(k))
+    else:
+        text = repr(k)
+        parts = (id(t), id(k) if not nan and not _sync_is_one_of(t, _SYNC_EXACT) and "nan" in text.lower() else text)
+    numbers = memo.setdefault("numbers", {})
+    memo[id(k)] = (k, numbers.setdefault(parts, len(numbers)))
+    return memo[id(k)][1]
+
+
 def _sync_same_members(a, b):
-    # members of plain sets: each one found in the other (builtin hashing only) and the very same data; a set with a
-    # member that is not plain (a proxy, a candidate object) or a NaN is not the same, so it is rebuilt
-    if len(a) != len(b) or not all(_sync_plain(m) for m in a) or not all(_sync_plain(m) for m in b):
-        return False
-    other = {m: m for m in b}
-    miss = object()
-    return all(_sync_same(m, other.get(m, miss)) for m in a)
+    """Whether two collections of set members are the same data, in any order."""
+    memo = {}
+    return len(a) == len(b) and sorted([_made_of(m, memo, True) for m in a]) == sorted([_made_of(m, memo, True) for m in b])
 
 
 def _sync_same_raw(obj, raw, items=_map_items):
     """Whether a shared set's or dict's decoded entry (members, or key/value pairs in order, before any set or dict is
-    built) is exactly what it holds. Plain members are matched by value, through builtin hashing only; any other
-    member or key (a candidate object, a proxy) must be the very same object, matched by id(): building the set or
-    dict to compare it ran the candidate's __hash__ (and __eq__) for every member on every sync (break test of
-    c32e045, O5 (a))."""
+    built) is exactly what it holds. Nothing is hashed with the candidate's __hash__ or compared with its __eq__ (break
+    test of c32e045, O5 (a)). Members and keys are compared by what they are made of: a decoded tuple or frozenset of
+    objects is a new one each time, and taken as another member it had the set rebuilt in the middle of the test's own
+    lookup, which Python then started again, for ever (break test of 77f302e, F2)."""
     if len(obj) != len(raw):
         return False
-    if type(obj) is not set:
-        return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(items(obj), raw))
-    plain_a, plain_b, ids_a, ids_b = [], [], set(), set()
-    for m in set.__iter__(obj):
-        if _sync_plain(m):
-            plain_a.append(m)
-        else:
-            ids_a.add(id(m))
-    for m in raw:
-        if _sync_plain(m):
-            plain_b.append(m)
-        else:
-            ids_b.add(id(m))
-    if len(plain_a) != len(plain_b) or len(ids_a) != len(ids_b) or ids_a != ids_b or len(ids_b) + len(plain_b) != len(raw):
-        return False
-    other = {m: m for m in plain_b}
-    miss = object()
-    return len(other) == len(plain_b) and all(_sync_same(m, other.get(m, miss)) for m in plain_a)
+    if type(obj) is set:
+        return _sync_same_members(list(set.__iter__(obj)), raw)
+    return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(items(obj), raw))
 
 
 def _sync_same_contents(obj, new):
@@ -471,14 +475,14 @@ class Codec:
     value is encoded first and its sync block after it, so the block defines every id the value names (break test
     of 6eb89d5, N1/N2/N4, and O5: such a container travelled as a copy, which lost its identity, its aliases and
     its cycles, and let a candidate hand out its internal list).
-    Each message the runner sends drops ("d") the tracked containers that only its table references, and the
-    executor forgets them (N7: each was sent in every message for the rest of the run). Each sync entry has its own
+    Each message the runner sends drops ("d") the tracked containers that only its table references, after a last entry
+    for each in its block, and the executor applies the block and forgets them (F1; N7: each was sent in every message for the rest of the run). Each sync entry has its own
     value references, and none reach across entries (O5 (b)). Limits: a container in a reference cycle is never
     dropped; more than 65,536 (MAX_NEW_SHARED) new shared containers in one message end the run (ExecutorGone,
     model-failure; never a violation); a tuple or frozenset that appears both in a value and in a shared container,
     or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple
     keeps no identity even within one value: it arrives as one copy each time it appears (on a cycle through a shared
-    container, two copies are an error as well).
+    container, two copies are an error as well), and one of the candidate's own class goes back as that object (F6).
     A set, mapping or namedtuple the runner would refuse (_fits, _nt_shape) travels as a reference to the candidate's
     own object; one already shared that becomes such ends the run (model-failure), since a shared container cannot
     change its form. An honest value is never a violation.
@@ -511,6 +515,9 @@ class Codec:
         # runner: handles of the candidate's objects hashed since the last message, except by the codec itself, whose
         # hash can change (ExecCodec.check_hashed)
         self.hashed = set()
+        # runner: id -> (a decoded namedtuple of a class of the candidate's own, the handle of the candidate's object).
+        # Handed back, it goes as that very object: the copy has no methods, and is not an instance of the class (F6)
+        self.origins = {}
         self.quiet = 0   # > 0 while decoding / synchronising: no request may be sent (review 4 F-01)
         # review 4 F-05: repeated references inside ONE value (a reply, a call's arguments) keep their identity:
         # the first occurrence of a candidate list / dict / set / bytearray carries "k", later ones are {"~": "a"}
@@ -640,17 +647,21 @@ class Codec:
                     low[u] = min(low[u], low[v])
 
     def prune(self):
-        """Runner: drop every tracked container that only this table references: the test can no longer reach
-        it, so no sync of it can be observed (N7: each one was sent in every message for the rest of the run).
-        Repeated, since dropping one can free the ones it held. A container in a reference cycle is kept."""
+        """Runner: drop every tracked container that only this table references: the test can no longer reach it, so it
+        cannot change again (N7: each one was sent in every message for the rest of the run). Only after the block of
+        this message is made, which holds what the test did to it last: get().append(x) was lost when it was dropped
+        first (break test of 77f302e, F1). Repeated, since dropping one can free the ones it held. A container in a
+        reference cycle is kept."""
         while True:
-            dead = [tid for tid in list(self.tracked) if _sys.getrefcount(self.tracked[tid]) <= 2]
+            dead = [tid for tid in list(self.tracked) if tid not in self.left_out and _sys.getrefcount(self.tracked[tid]) <= 2]
             if not dead:
-                return
+                break
             for tid in dead:
                 del self.tid_of[id(self.tracked[tid])]
                 del self.tracked[tid]
             self.drops.extend(dead)
+        for i in [i for i, e in self.origins.items() if _sys.getrefcount(e[0]) <= 2]:
+            del self.origins[i]
 
     def take_drops(self):
         out, self.drops = self.drops, []
@@ -879,6 +890,9 @@ class Codec:
         if t is range:
             self._grew(3)
             return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
+        origin = self.origins.get(id(x))
+        if origin is not None and origin[0] is x:
+            return {"~": "R", "h": origin[1]}
         shape = self._nt_shape(x, t)
         if shape is not None:
             self._grew(len(shape[1]))
@@ -889,6 +903,8 @@ class Codec:
                        "v": [self.enc(i, d + 1) for i in tuple.__iter__(x)]}
             finally:
                 self.wrap -= 1
+            if self.side == "executor" and not _sync_is_namedtuple(t):
+                out["h"] = self.export(x)
             return self._written(out, x)
         if t is type and id(x) in _EXC_BY_ID:
             return {"~": "X", "n": _EXC_BY_ID[id(x)]}
@@ -982,8 +998,6 @@ class Codec:
         # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
         # must not end this one's sharing of new containers (Codex on 7a257a5)
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
-        if self.side == "runner":
-            self.prune()
         # the runner's walk over an OrderedDict compares keys with equal hashes, and comparing two of the candidate's
         # objects asks the candidate: a request in the middle of this message, and both sides waited (author's check of
         # 3ce9a92). While this is raised they are compared by identity (RemoteRef.__eq__)
@@ -996,6 +1010,8 @@ class Codec:
             self.ecount, self.esize = saved_size
             self.texts = saved_texts
             self.syncing = saved_syncing
+            if self.side == "runner":
+                self.prune()
 
     def announced(self):
         """A message carrying every tracked container has gone out: its new ids are known to the runner."""
@@ -1110,11 +1126,20 @@ class Codec:
         if t is _co.deque and maxlen != obj.maxlen:
             _co.deque.__init__(obj, new, maxlen)   # the only way to change it, and what the other side did
         elif not _sync_same_contents(obj, new):
-            if t is _co.deque:
+            if t is not _co.deque:
+                obj[:] = new
+            elif len(obj) == len(new):   # as Python does it: an item given another value leaves an iterator alone (F3)
+                old = list(obj)
+                if _sync_same_contents(old[1:], new[:-1]):    # append() on a full one, or popleft() and append()
+                    obj.popleft()
+                    obj.append(new[-1])
+                    return
+                for n, (a, b) in enumerate(zip(old, new)):
+                    if not _sync_same(a, b):
+                        obj[n] = b
+            else:
                 obj.clear()
                 obj.extend(new)
-            else:
-                obj[:] = new
 
     def _items(self, v, d):
         if not isinstance(v, list):
@@ -1127,24 +1152,59 @@ class Codec:
         return [(self.dec(k, d + 1), self.dec(val, d + 1)) for k, val in v]
 
     def _refill(self, obj, raw):
-        """Give a shared set or dict its new members or pairs."""
-        new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
-        self._replace(obj, new)
-
-    @staticmethod
-    def _replace(obj, new):
-        """The contents of obj become those of new, a set or a dict, through the type's own methods: Counter.update
-        adds, and an OrderedDict must be told of each key."""
+        """Give a shared set or dict its new members or pairs, in place, with the operations that made the change: an
+        entry that stays is not touched, and one given another value keeps its key and its place, so a live iterator
+        goes on where Python's own would (break test of 77f302e, F3)."""
+        memo = {}
         if type(obj) is set:
-            obj.clear()
-            obj.update(new)
-        elif type(obj) is _co.OrderedDict:
-            _co.OrderedDict.clear(obj)
-            for k, v in new.items():
-                _co.OrderedDict.__setitem__(obj, k, v)
+            self._limit_spread(raw)
+            held = {_made_of(k, memo): k for k in set.__iter__(obj)}
+            wanted = [_made_of(k, memo) for k in raw]
+            self._edit_set(obj, held, list(zip(wanted, raw)), set(wanted))
         else:
-            dict.clear(obj)
-            dict.update(obj, new)
+            pairs = self._ordered(obj)
+            held = {_made_of(k, memo): (k, v) for k, v in pairs}
+            wanted = [_made_of(k, memo) for k, _ in self._checked_pairs(raw)]
+            try:
+                self._edit_map(obj, held, list(zip(wanted, raw)), set(wanted))
+            except KeyError:   # keys that are equal and yet different: only a forged entry holds both
+                raise ProtocolError("bad mapping")
+
+    def _edit_set(self, obj, held, new, wanted, find=lambda k: k):
+        if not new:
+            return set.clear(obj)
+        for w in held.keys() - wanted:
+            set.discard(obj, find(held[w]))
+        try:
+            for w, k in new:
+                if w not in held:
+                    set.add(obj, k)
+        except TypeError:
+            raise ProtocolError("unhashable set member")
+
+    def _edit_map(self, obj, held, new, wanted, find=lambda k: k):
+        """new: (what its key is made of, (key, value)) in order. find: a key as obj holds it, or ProtocolError."""
+        c = _co.OrderedDict if type(obj) is _co.OrderedDict else dict
+        if not new:
+            return c.clear(obj)
+        for w in held.keys() - wanted:
+            c.__delitem__(obj, find(held[w][0]))
+        for w, (k, v) in new:
+            if w not in held:
+                c.__setitem__(obj, k, v)
+            elif not _sync_same(held[w][1], v):
+                c.__setitem__(obj, find(held[w][0]), v)
+        here = [w for w in held if w in wanted] + [w for w, _ in new if w not in held]
+        if here == [w for w, _ in new]:
+            return
+        first = next((n for n, (a, (b, _)) in enumerate(zip(here, new)) if a != b), len(here))
+        for w, (k, v) in new[first:]:   # moved, or deleted and stored again
+            k = find(held[w][0] if w in held else k)
+            if c is dict:
+                dict.__delitem__(obj, k)
+                dict.__setitem__(obj, k, v)
+            else:
+                _co.OrderedDict.move_to_end(obj, k)
 
     def _hashing(self, members, fn):
         """fn(), which builds a set or mapping of these members (the executor overrides it)."""
@@ -1315,7 +1375,12 @@ class Codec:
                 a, b, c = (self._int(i) for i in v["v"])   # plain integers, no level of their own (as "fr", "td")
                 return range(a, b, c)
             if tag == "NT":
-                return _namedtuple(v.get("n"), v.get("f"))(*self._items(v["v"], d))
+                out = _namedtuple(v.get("n"), v.get("f"))(*self._items(v["v"], d))
+                if self.side == "runner" and "h" in v:
+                    if type(v["h"]) is not int:
+                        raise ProtocolError("bad handle")
+                    self.origins[id(out)] = (out, v["h"])
+                return out
             if tag == "X":
                 n = v.get("n")
                 if n not in EXC_NAMES:
@@ -1626,7 +1691,7 @@ class ExecCodec(Codec):
             if h is None:
                 return False
             if not data and not _sync_plain(m, plain):
-                made_of = self._made_of(m, made)
+                made_of = _made_of(m, made)
                 if made_of in once:   # one object twice, stored under two hashes: the runner would hold it once
                     return False
                 once.add(made_of)
@@ -1719,46 +1784,74 @@ class ExecCodec(Codec):
             return fn()
 
     def _refill(self, obj, raw):
-        keys = raw if type(obj) is set else [k for k, _ in raw]
-        there = list(obj) if type(obj) is set else list(dict.keys(obj))
+        """In place as well. The keys that are stored, deleted, moved or given another value are the only ones hashed, and
+        with the hash they were first sent with; one that is not found under it (a datetime whose zone has changed, a
+        namedtuple with a __hash__ of its own) has a dict built again with the stored hashes carried over."""
+        is_set = type(obj) is set
+        keys = raw if is_set else [k for k, _ in raw]
+        there = list(obj) if is_set else list(dict.keys(obj))
         plain = {}
         if all(_sync_plain(k, plain) for k in keys) and all(_sync_plain(k, plain) for k in there):
             return super()._refill(obj, raw)
-        memo = {}
-        held = {self._made_of(k, memo): k for k in there}   # a tuple is decoded as a new one: known by what it holds
-        wanted = [self._made_of(k, memo) for k in keys]
-        if type(obj) is _co.OrderedDict:
-            return self._refill_ordered(obj, raw, held, wanted, memo)
-        if type(obj) is set:
-            stay = held.keys() & set(wanted)
-        else:
-            # a key can only move by being deleted and stored again, at the end: those that stay are in the old order
-            place, last, stay = {w: n for n, w in enumerate(held)}, -1, set()
-            for w in wanted:
-                if place.get(w, -1) <= last:
-                    break
-                last = place[w]
-                stay.add(w)
+        memo = {}   # a tuple is decoded as a new one: known by what it holds
+        held = {_made_of(k, memo): k for k in there} if is_set else {_made_of(k, memo): (k, v) for k, v in self._ordered(obj)}
+        wanted = [_made_of(k, memo) for k in keys]
         objects = self._objects(keys + there)
-        with _StandIn(objects.values(), self._known_hashes(objects)):
-            if type(obj) is set:   # changed in place, as the test did
-                gone = [held[w] for w in held.keys() - stay]
+        known = self._known_hashes(objects)
+
+        def find(k):
+            try:
+                if _sync_plain(k, plain) or _Probe(hash(k), k) in obj:
+                    return k
+            except BaseException:   # a datetime whose tzinfo raises
+                pass
+            raise LookupError
+        touched = set(wanted) ^ held.keys()
+        if not is_set:
+            touched |= {w for w, (_, v) in zip(wanted, raw) if w in held and not _sync_same(held[w][1], v)}
+        named = [m for w, k in [*zip(wanted, keys), *((w, held[w] if is_set else held[w][0]) for w in held)] if w in touched
+                 for m in self._objects([k]).values() if _sync_nt_shape(type(m)) is not None]
+        for m in named:   # a namedtuple with a __hash__ of its own: the runner has another for it
+            try:
+                known[id(m)] = hash(m)
+            except BaseException:
+                pass
+        with _StandIn(objects.values(), known):
+            if not raw:
+                return super()._edit_set(obj, held, raw, ()) if is_set else super()._edit_map(obj, held, raw, ())
+            if is_set:
+                gone = [held[w] for w in held.keys() - set(wanted)]
                 carried = self._carried(obj, {id(k) for k in gone if not _sync_plain(k, plain)})
                 for k in gone:
                     obj.difference_update(carried.get(id(k), (k,)))
-                for k, w in zip(keys, wanted):
-                    if w not in stay:
-                        obj.add(k)
-                return
-            carried = self._carried(obj, {id(held[w]) for w in stay if self._needs_carrying(held[w], plain)})
-            new = {}
-            for (k, v), w in zip(raw, wanted):
-                k = held[w] if w in stay else k
-                if id(k) in carried and w in stay:
-                    new.update(dict.fromkeys(carried[id(k)], v))
-                else:
-                    new[k] = v
-            self._replace(obj, new)
+                return self._edit_set(obj, {w: held[w] for w in held.keys() & set(wanted)}, list(zip(wanted, raw)), set(wanted))
+            try:
+                for w in held.keys() & touched:
+                    find(held[w][0])
+                return self._edit_map(obj, held, list(zip(wanted, raw)), set(wanted), find)
+            except LookupError:
+                if type(obj) is _co.OrderedDict:
+                    raise ProtocolError("an OrderedDict with a key whose hash has changed")
+            self._rebuild(obj, raw, held, wanted, plain)
+
+    def _rebuild(self, obj, raw, held, wanted, plain):
+        # a key can only move by being deleted and stored again, at the end: those that stay are in the old order
+        place, last, stay = {w: n for n, w in enumerate(held)}, -1, set()
+        for w in wanted:
+            if place.get(w, -1) <= last:
+                break
+            last = place[w]
+            stay.add(w)
+        carried = self._carried(obj, {id(held[w][0]) for w in stay if self._needs_carrying(held[w][0], plain)})
+        new = {}
+        for (k, v), w in zip(raw, wanted):
+            k = held[w][0] if w in stay else k
+            if id(k) in carried and w in stay:
+                new.update(dict.fromkeys(carried[id(k)], v))
+            else:
+                new[k] = v
+        dict.clear(obj)
+        dict.update(obj, new)
 
     @staticmethod
     def _needs_carrying(k, plain):
@@ -1767,40 +1860,6 @@ class ExecCodec(Codec):
         t = type(k)
         return not _sync_plain(k, plain) and (_own_hashing(t) or _computes_hash(t) or t is _dt.datetime or t is _dt.time
                                               or t is tuple or t is frozenset or _sync_nt_shape(t) is not None)
-
-    def _refill_ordered(self, obj, raw, held, wanted, memo):
-        """An OrderedDict, changed in place by its own operations. Each finds its key under the hash the key was first
-        sent with. When a key stored under another one would have to be deleted, given another value or moved, the run
-        ends."""
-        items = {self._made_of(k, memo): (k, v) for k, v in self._ordered(obj)}
-        objects = self._objects([k for k, _ in raw] + list(held.values()))
-        known = self._known_hashes(objects)
-        for i, m in objects.items():
-            if _sync_nt_shape(type(m)) is not None:   # one with a __hash__ of its own: the runner has another for it
-                try:
-                    known[i] = hash(m)
-                except BaseException:
-                    pass
-        with _StandIn(objects.values(), known):
-            def find(k):
-                try:
-                    if _Probe(hash(k), k) in obj:
-                        return k
-                except BaseException:   # a datetime whose tzinfo raises
-                    pass
-                raise ProtocolError("an OrderedDict with a key whose hash has changed")
-            for w in held.keys() - set(wanted):
-                _co.OrderedDict.__delitem__(obj, find(held[w]))
-            for (k, v), w in zip(raw, wanted):
-                if w not in held:
-                    _co.OrderedDict.__setitem__(obj, k, v)
-                elif not _sync_same(items[w][1], v):
-                    _co.OrderedDict.__setitem__(obj, find(held[w]), v)
-            here = [w for w in items if w in set(wanted)] + [w for w in wanted if w not in held]
-            if here != wanted:   # moved, or deleted and stored again
-                first = next(n for n, (a, b) in enumerate(zip(here, wanted)) if a != b)
-                for (k, _), w in list(zip(raw, wanted))[first:]:
-                    _co.OrderedDict.move_to_end(obj, find(held.get(w, k)))
 
     def _ordered(self, x):
         if type(x) is not _co.OrderedDict:
@@ -1835,30 +1894,6 @@ class ExecCodec(Codec):
                 rest.pop()
             todo += [rest, part - rest]
         return out
-
-    def _made_of(self, k, memo):
-        """A key by its parts: objects (and each NaN) by identity, plain values by type and exact text, a datetime whose
-        zone its text does not keep by the text it was last sent as. A number for each different one, and each shared
-        part of nested tuples once (memo: x = (x, x) many times over)."""
-        if id(k) in memo:
-            return memo[id(k)][1]
-        t = type(k)
-        shape = _sync_nt_shape(t)
-        if t is tuple or shape is not None:
-            parts = (shape, tuple([self._made_of(i, memo) for i in tuple.__iter__(k)]))
-        elif t is frozenset:
-            parts = ("frozenset", frozenset([self._made_of(i, memo) for i in k]))
-        elif t is _dt.datetime or t is _dt.time:
-            text = _sent_text(k)
-            parts = ("object", id(k)) if text is None and _own_zone(k) else (id(t), text or k.isoformat())
-        elif not _sync_plain(k):
-            parts = ("object", id(k))
-        else:
-            text = repr(k)
-            parts = (id(t), id(k) if not _sync_is_one_of(t, _SYNC_EXACT) and "nan" in text.lower() else text)
-        numbers = memo.setdefault("numbers", {})
-        memo[id(k)] = (k, numbers.setdefault(parts, len(numbers)))
-        return memo[id(k)][1]
 
     def ref_meta(self, x, d=0):
         meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
@@ -2095,9 +2130,9 @@ class Chan:
             self.buf += chunk
         line, _, self.buf = self.buf.partition(b"\n")
         m = loads(line)
-        CODEC.apply_drops(m.get("d"))   # what the runner dropped (O5/N7); its block below no longer names them
         try:
             CODEC.apply_sync(m.get("s"))
+            CODEC.apply_drops(m.get("d"))   # what the runner dropped (O5/N7), with its last contents in this block
             CODEC.check_hashed(m.get("hc"))
         except HashChanged:   # ExecutorGone, and not an error that candidate code waiting for a callback can catch
             os._exit(EXIT_HASH)
@@ -2589,7 +2624,13 @@ class RemoteRef:
                 CODEC.comparing -= 1
                 if not CODEC.comparing:
                     CODEC.left_out.clear()
-        return _candidate_equals(self, o)
+        CODEC.comparing += 1   # popitem() of an OrderedDict compares a plain key with an object, half done (F4)
+        try:
+            return _candidate_equals(self, o)
+        finally:
+            CODEC.comparing -= 1
+            if not CODEC.comparing:
+                CODEC.left_out.clear()
 
     def __ne__(self, o):
         return not self.__eq__(o)
@@ -2777,7 +2818,7 @@ class Channel:
         candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
         never sent and writes none)."""
         obj["s"] = CODEC.sync_state()
-        drops = CODEC.take_drops()   # pruned while the block was made: the executor forgets them first (O5/N7)
+        drops = CODEC.take_drops()   # pruned once the block was made: the executor applies it, then forgets them (O5/N7)
         if drops:
             obj["d"] = drops
         if CODEC.hashed:

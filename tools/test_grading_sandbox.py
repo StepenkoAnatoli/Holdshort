@@ -3347,9 +3347,8 @@ class S59_CodecSyncFuzz(unittest.TestCase):
                         e.announced()
                     else:
                         self.step(rnd, d, "runner")
-                        s = r.sync_state()
-                        e.apply_drops(r.take_drops())
-                        e.apply_sync(s)
+                        e.apply_sync(r.sync_state())
+                        e.apply_drops(r.take_drops())   # after the block, which holds their last contents
                     self.assertEqual(self.shape(d, r), self.shape(x, e))
 
 
@@ -3919,7 +3918,7 @@ class S66_EncodingRunsNoCandidateCodeThatCanRaise(unittest.TestCase):
         import collections, datetime
         P = collections.namedtuple("P", "x y")
         e = _exec_codec()["CODEC"]
-        self.assertEqual(e.enc(P(1, 2)), {"~": "NT", "n": "P", "f": ["x", "y"], "v": [1, 2]})
+        self.assertEqual(e.enc(P(1, 2)), {"~": "NT", "n": "P", "f": ["x", "y"], "v": [1, 2], "h": 1})
         self.assertEqual(e.enc(OSError), {"~": "X", "n": "OSError"})
         self.assertEqual(e.enc(datetime.time(1, 2)), {"~": "tm", "v": "01:02:00"})
         od = collections.OrderedDict([(1, 2), (3, 4)])
@@ -5341,6 +5340,238 @@ class S77_TheFindingsOn3ce9a92(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             s.__enter__()
         self.assertEqual([dict(vars(c)) for c in (P, Q)], before)
+
+
+class S78_ContainersTheTestDoesNotKeep(unittest.TestCase):
+    """Break test of 77f302e, F1 to F3 (all but one also on b0e2722), as a class: random programs whose test changes a
+    container it does not keep (get().append(x), del, nested ones, in a callback), looks up keys that are tuples and
+    frozensets of objects with an __eq__ of their own, and lets the candidate's live iterators go on. S76 kept every
+    container in a variable and had no such key. On 77f302e fewer than one in ten gave plain Python's answers."""
+    CODE = r"""
+import collections, dataclasses, typing
+@dataclasses.dataclass(frozen=True)
+class V:
+    n: str
+class W:
+    def __init__(self, n):
+        self.n = n
+    def __eq__(self, o):
+        return isinstance(o, W) and self.n == o.n
+    def __hash__(self):
+        return hash(self.n)
+class P(collections.namedtuple('P', 'x y')):
+    def tag(self):
+        return 'P%s' % (self.x,)
+class Q(typing.NamedTuple):
+    x: object
+    y: int = 2
+    def tag(self):
+        return 'Q%s' % (self.x,)
+M, IT = {}, {}
+def key(i):
+    a, b, c = V('a'), W('b'), V('c')
+    return [a, b, (a, b), (a, c), frozenset({a, b}), frozenset({a, c}), ((a, b), c), 'k', 5, (1, 'z'), Q(1), Q(a), frozenset({Q(1), a})][i]
+def fill(n):
+    return [n, [n], {'q': [n]}]
+def setup(kinds):
+    M.clear()
+    IT.clear()
+    for name, kind, ks in kinds:
+        if kind == 'list': M[name] = [key(i) for i in ks] + [[1], {'a': [2]}]
+        elif kind == 'deque': M[name] = collections.deque([key(i) for i in ks] + [[1]])
+        elif kind == 'set': M[name] = {key(i) for i in ks}
+        else:
+            c = {'dict': dict, 'OrderedDict': collections.OrderedDict, 'Counter': collections.Counter,
+                 'defaultdict': lambda: collections.defaultdict(list)}[kind]()
+            for i in ks:
+                c[key(i)] = i if kind == 'Counter' else [i]
+            M[name] = c
+def get(name):
+    return M[name]
+def both():
+    return tuple(M[n] for n in sorted(M))
+def wrap():
+    return {'in': [M[n] for n in sorted(M)]}
+def names(x):
+    if type(x) in (V, W): return type(x).__name__ + x.n
+    if type(x) is Q: return x.tag() + names(x[0])
+    if isinstance(x, (tuple, frozenset, set)):
+        r = [names(i) for i in x]
+        return type(x).__name__ + repr(sorted(r) if not isinstance(x, tuple) else r)
+    if isinstance(x, (list, collections.deque)): return type(x).__name__ + repr([names(i) for i in x])
+    if isinstance(x, dict): return type(x).__name__ + repr([(names(k), names(v)) for k, v in x.items()])
+    return repr(x)
+def dump():
+    return [names(M[n]) for n in sorted(M)]
+def own(name, i):
+    c = M[name]; k = key(i)
+    return k in c
+def start(name):
+    IT[name] = iter(M[name])
+def step(name):
+    try:
+        x = next(IT[name])
+        return 'item' if isinstance(M[name], set) else names(x)
+    except (StopIteration, RuntimeError, KeyError) as e:
+        return type(e).__name__
+def change(name, i):
+    c = M[name]
+    if isinstance(c, dict): c[key(i)] = 1 if isinstance(c, collections.Counter) else [9]
+    elif isinstance(c, set): c.add(key(i))
+    else: c.append(key(i))
+def drop(name, i):
+    c = M[name]
+    try:
+        if isinstance(c, dict): del c[key(i)]
+        elif isinstance(c, set): c.remove(key(i))
+        else: c.remove(key(i))
+        return 'ok'
+    except (KeyError, ValueError) as e:
+        return type(e).__name__
+def mk(i):
+    return P(i, [i]) if i % 2 else Q(i)
+def tag(p):
+    return [p.tag(), isinstance(p, (P, Q))]
+def call(f):
+    r = f()
+    return [names(r) if isinstance(r, (list, dict)) else None, dump()]
+def keep(p):
+    M.setdefault('z', []).append(p)
+"""
+    NAMES = "setup, get, both, wrap, dump, own, start, step, change, drop, key, mk, tag, call, keep"
+    KINDS = ["list", "deque", "set", "dict", "OrderedDict", "Counter", "defaultdict"]
+
+    @classmethod
+    def program(cls, r):
+        """Random steps: ('run', statement) or ('ask', expression)."""
+        kinds = [(n, r.choice(cls.KINDS), r.sample(range(13), r.randint(1, 4))) for n in ("a", "b")[:r.randint(1, 2)]]
+        st = [("run", "setup(%r)" % (kinds,))]
+        for _ in range(r.randint(3, 9)):
+            name, kind, ks = r.choice(kinds)
+            g = r.choice(["get(%r)" % name] * 3 + ["both()[%d]" % [k[0] for k in kinds].index(name), "wrap()['in'][%d]" % [k[0] for k in kinds].index(name)])
+            i = r.choice(ks + [r.randrange(13)])
+            k = r.random()
+            if k < .42:    # the test changes a container it does not keep
+                v = "7" if kind == "Counter" else r.choice(["7", "[7]", "{'z': [7]}"])
+                if kind in ("list", "deque"):
+                    t = r.choice(["%s.append(" + v + ")", "%s.append(key(" + str(i) + "))", "%s[-1].append(3)" if kind == "deque" else "%s[-1]['a'].append(3)", "%s.clear()",
+                                  "%s.pop()", "%s[0] = " + v, "%s.reverse()", "%s.remove(key(" + str(i) + "))", "%s.insert(1, " + v + ")"])
+                elif kind == "set":
+                    t = r.choice(["%s.add('n')", "%s.add(key(" + str(i) + "))", "%s.discard(key(" + str(i) + "))", "%s.remove(key(" + str(i) + "))", "%s.clear()", "%s.update({'u', 'w'})"])
+                else:
+                    t = r.choice(["%s['n'] = " + v, "%s[key(" + str(i) + ")] = " + v, "%s.pop(key(" + str(i) + "), None)", "%s.clear()", "%s.update({'k': " + v + "})",
+                                  "list(%s.values())[0].append(4)", "%s.popitem()", "%s.setdefault(key(" + str(i) + "), " + v + ")"]
+                                 + (["%s.move_to_end(key(" + str(i) + "))"] if kind == "OrderedDict" else []))
+                if "popitem" in t and ("run", "start(%r)" % name) in st: t = "%s.clear()"   # the slot is used again: layout, a stated limit
+                k = r.random()
+                if k < .2 and " = " not in t: st.append(("ask", "call(lambda: %s and None)" % (t % g)))
+                else: st.append(("run", t % g if k < .8 else "t = " + g + "; " + t % "t" + "; del t"))
+            elif k < .47 and kind in cls.KINDS[3:]:
+                st.append(("run", "with mock.patch.dict(%s, {'k': 8, 'p': 1}): got.append(dump())" % g))
+            elif k < .62:  # the test looks something up
+                q = ["key(%d) in %s" % (i, g), "len(%s)" % g, "%s == %s" % (g, g)]
+                if kind in cls.KINDS[3:]: q += ["%s.get(key(%d))" % (g, i)]
+                if kind in ("list", "deque"): q += ["%s.index(key(%d))" % (g, i), "%s.count(key(%d))" % (g, i)]
+                if kind == "set": q += ["%s == {key(j) for j in %r}" % (g, ks), "%s - {key(%d)} == set()" % (g, i)]
+                st.append(("ask", r.choice(q)))
+            elif k < .72: st += [("run", "start(%r)" % name), ("ask", "step(%r)" % name)]
+            elif k < .80: st.append(("ask", "step(%r)" % name) if ("run", "start(%r)" % name) in st else ("ask", "own(%r, %d)" % (name, i)))
+            elif k < .86: st.append(("run", "change(%r, %d)" % (name, i)))
+            elif k < .90: st.append(("ask", "drop(%r, %d)" % (name, i)))
+            elif k < .94: st.append(r.choice([("ask", "tag(mk(%d))" % i), ("run", "keep(mk(%d))" % i), ("ask", "[tag(p) for p in [mk(%d), mk(3)]]" % i)]))
+            else: st.append(("ask", "dump()"))
+        return st + [("ask", "dump()")] + [("ask", "own(%r, %d)" % (n, ks[0])) for n, _, ks in kinds] + [("ask", "step(%r)" % n) for n, _, _ in kinds if ("run", "start(%r)" % n) in st]
+
+    @staticmethod
+    def body(st, ind):
+        out = []
+        for k, t in st:
+            out += ["try:", "    " + (t if k == "run" else "got.append(" + t + ")"), "except Exception as e:", "    got.append(type(e).__name__)"]
+        return "".join(ind + l + "\n" for l in out)
+
+    PLAIN = r"""
+import json, sys
+from unittest import mock
+code, bodies = json.load(sys.stdin); out = []
+for b in bodies:
+    g = {'mock': mock}; exec(code, g); g['got'] = []
+    exec(b, g); out.append(g['got'])
+print(json.dumps(out))
+"""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_random_programs(self):
+        import json, os, random, subprocess, sys as _s
+        programs = [self.program(random.Random(seed)) for seed in range(200)]
+        runs = [json.loads(subprocess.run([_s.executable, "-c", self.PLAIN], input=json.dumps([self.CODE, [self.body(p, "") for p in programs]]),
+                                          text=True, capture_output=True, check=True, env=dict(os.environ, PYTHONHASHSEED=str(h))).stdout)
+                for h in (1, 2, 3)]
+        same = [n for n in range(200) if all(r[n] == runs[0][n] for r in runs)]   # the rest depend on string hashes
+        self.assertGreater(len(same), 150)
+        for part in range(0, len(same), 25):
+            tests = "import unittest\nfrom unittest import mock\nfrom solution import " + self.NAMES + "\nclass T(unittest.TestCase):\n"
+            for n in same[part:part + 25]:
+                tests += "    def test_%d(self):\n        got = []\n" % n + self.body(programs[n], "        ")
+                tests += "        self.assertEqual(got, %r)\n" % (runs[0][n],)
+            r = _sg({"solution.py": self.CODE}, tests)
+            self.assertEqual((sorted(t for t, o in r["tests"].items() if o != "pass"), r["violations"]), ([], []), r["detail"])
+
+    AUDIT = ("_E = []\nCONFIG = {'a': 1}\nI = {1: {'done': False}}\ndef record(a, b):\n    _E.append((a, b))\ndef entries():\n    return RET\n"
+             "def cfg():\n    return dict(CONFIG)\ndef item(i):\n    return I[i]\ndef done():\n    return [k for k, v in I.items() if v['done']]\n")
+    NODES = ("import collections, dataclasses\nfrom typing import NamedTuple\n@dataclasses.dataclass(frozen=True)\nclass Node:\n    name: str\n"
+             "E, D = {(Node('a'), Node('b'))}, {frozenset({Node('a')}): 1}\n\nclass H:\n    def __init__(self, n):\n        self.n = n\n    __hash__ = lambda self: 1\n    __eq__ = lambda self, o: self.n == o.n\nQ = collections.deque([frozenset({H(1)}), frozenset({H(2)})])\n"
+             "OD, DQ, IT = collections.OrderedDict(a=1, b=2, c=3), collections.deque([1, 2, 3]), []\ndef get(n):\n    return globals()[n]\n"
+             "def start(n):\n    IT[:] = [iter(get(n))]\n    return next(IT[0])\ndef step():\n    return next(IT[0])\n"
+             "class V(NamedTuple):\n    a: int\n    b: int\n    def text(self):\n        return '%d.%d' % self\ndef parse(s):\n"
+             "    return V(*map(int, s.split('.')))\ndef fmt(v):\n    return v.text() if isinstance(v, V) else 'plain'\n")
+    CASES = {   # name: (code, test body, whether plain Python passes it)
+        "F1 a wrong candidate hands out its own list": (AUDIT.replace("RET", "_E"), "record('a', 'b')\nentries().append('x')\nself.assertEqual(entries(), [('a', 'b')])", False),
+        "F1 the right one": (AUDIT.replace("RET", "list(_E)"), "record('a', 'b')\nentries().append('x')\nself.assertEqual(entries(), [('a', 'b')])", True),
+        "F1 an item changed in passing": (AUDIT.replace("RET", "_E"), "item(1)['done'] = True\nself.assertEqual(done(), [1])", True),
+        "F1 mock.patch.dict": (AUDIT.replace("RET", "_E"), "with mock.patch.dict(solution.CONFIG, {'a': 2}):\n    self.assertEqual(cfg(), {'a': 2})\nself.assertEqual(cfg(), {'a': 1})", True),
+        "F2 in a set": (NODES, "self.assertIn((get('Node')('a'), get('Node')('b')), get('E'))", True),
+        "F2 not in it": (NODES, "self.assertNotIn((get('Node')('a'), get('Node')('c')), get('E'))", True),
+        "F2 equal sets": (NODES, "self.assertEqual(get('E'), {(get('Node')('a'), get('Node')('b'))})", True),
+        "F2 a dict's frozenset key": (NODES, "self.assertEqual(get('D')[frozenset({get('Node')('a')})], 1)", True),
+        "F2 a deque": (NODES, "self.assertTrue(frozenset({get('H')(2)}) in get('Q'))", True),
+        "F3 an OrderedDict's value": (NODES, "o = get('OD')\nstart('OD')\no['b'] = 9\nself.assertEqual(step(), 'b')", True),
+        "F3 a deque's item": (NODES, "o = get('DQ')\nstart('DQ')\no[1] = 9\nself.assertEqual(step(), 9)", True),
+        "F4 popitem with a key of equal hash": (NODES + "class K:\n    def __hash__(self):\n        return hash('c')\nOD2 = collections.OrderedDict([(K(), 1), ('c', 2)])\n",
+                                                "self.assertEqual(get('OD2').popitem(), ('c', 2))\nself.assertEqual(len(get('OD2')), 1)", True),
+        "F6 a NamedTuple comes back as itself": (NODES, "self.assertEqual([fmt(parse('1.2')), fmt([parse('3.4')][0])], ['1.2', '3.4'])", True),
+    }
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_findings_by_name(self):
+        for name, (code, body, right) in self.CASES.items():
+            with self.subTest(name):
+                tests = ("import unittest, solution\nfrom unittest import mock\nfrom solution import " + ("record, entries, cfg, item, done" if "_E" in code else "get, start, step, parse, fmt")
+                         + "\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n")
+                self.assertEqual(_plain_python({"solution.py": code}, tests), right)
+                r = _sg({"solution.py": code}, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass" if right else "model-failure", []), r["detail"])
+
+    def test_an_unchanged_container_is_left_alone(self):
+        import collections
+        g = _exec_codec()
+        e, r, nan = g["CODEC"], _runner_codec()["CODEC"], float("nan")
+
+        class N:
+            def __eq__(self, o):
+                raise AssertionError("compared")
+            __hash__ = lambda self: 1
+        own = [{(N(), 1), frozenset({N()}), nan}, {(1, frozenset({N()})): [2]}, collections.deque([frozenset({N()})]),
+               collections.OrderedDict([((N(),), 1)])]
+        w = e.enc_value(own, share=True)
+        r.apply_sync(e.sync_state())
+        mine = r.dec_value(w)
+        for _ in range(3):
+            e.announced()
+            before = [list(c) for c in own] + [list(c) for c in mine]
+            its = [iter(c) for c in own + list(mine)]
+            e.apply_sync(r.sync_state())
+            r.apply_sync(e.sync_state())
+            self.assertEqual([[id(i) for i in c] for c in before], [[id(i) for i in it] for it in its])
 
 
 if __name__ == "__main__":

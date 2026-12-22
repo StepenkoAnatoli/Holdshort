@@ -397,7 +397,8 @@ opt-in OpenRouter real mode described below.
     When the test changes a container, the executor's copy becomes exactly
     what plain Python has: the hash stored with each key, the order and the
     members. The candidate's `__hash__` and `__eq__` do not run for keys
-    already there. What cannot be kept exactly is never guessed: the run ends
+    already there. The changes are made in place, and a container that did not
+    change is left alone. What cannot be kept exactly is never guessed: the run ends
     as a value the grader cannot represent (first limit below). When the test
     hashes a candidate's object (stores it, looks it up, deletes it), the
     executor checks that it still has the hash it was first sent with, at the
@@ -440,7 +441,26 @@ opt-in OpenRouter real mode described below.
       relies on that luck.
     - A `NamedTuple` arrives as a plain namedtuple, without methods,
       properties or special methods of its own: false fail for a test that
-      uses one, false pass when its own `__eq__` is wrong.
+      uses one, false pass when its own `__eq__` is wrong. Handed back to the
+      candidate it is the candidate's own object again; one the test makes
+      from it (`_replace`) is a plain one.
+    - Not supported by the test's side: `with obj:`, `<` (so `sorted`), `+`,
+      slices and `int()` on a candidate's object, a `tzinfo` as an argument,
+      `asyncio.run` of a candidate's coroutine, `from solution import *`,
+      `__cause__` of a raised exception, the attributes of a candidate's
+      exception that the test itself makes, and the class of an exception the
+      test raises in a callback once it has passed through the candidate:
+      false fail.
+    - A mapping whose keys are a `datetime` with a zone and two others of the
+      same hash ends the run: false fail.
+    - A live iterator of the candidate's over a dict or deque sees what the
+      test changed, but not by which operation: one that depends on CPython's
+      reuse of a freed slot (`popitem()` and a new key) can differ, and one
+      over a deque that was rotated goes on instead of raising: false pass or
+      false fail.
+    - Every message carries every container the test has, so reading one
+      attribute from each of n objects of a list takes n * n: 1,000 take
+      about 8 seconds, 2,000 more than the 20 of a grade: false fail.
     - A raised `ExceptionGroup` reaches the test as `TypeError`: false fail.
     - A `datetime` keeps its UTC offset but not its zone's name: false fail
       for a test of `tzname()`. A candidate's own one is replaced by such a
