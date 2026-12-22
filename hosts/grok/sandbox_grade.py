@@ -954,9 +954,7 @@ class Codec:
                 raw = self._items(v.get("v"), 0) if type(obj) is set else self._raw_pairs(v.get("v"), 0)
                 if _sync_same_raw(obj, raw):
                     continue
-                new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
-                obj.clear()
-                obj.update(new)
+                self._refill(obj, raw)
                 continue
             new = self.dec_contents(v)
             # left untouched only when its contents are exactly the same (order, exact types, every number's bits):
@@ -983,23 +981,47 @@ class Codec:
             raise ProtocolError("bad mapping")
         return [(self.dec(k, d + 1), self.dec(val, d + 1)) for k, val in v]
 
+    def _refill(self, obj, raw):
+        """Give a shared set or dict its new members or pairs."""
+        new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
+        obj.clear()
+        obj.update(new)
+
+    def _hashing(self, members, fn):
+        """fn(), which builds a set or mapping of these members (the executor overrides it)."""
+        return fn()
+
+    def _limit_spread(self, members):
+        # a guard of the runner, against a forged reply; the executor reads the runner's own data, which may hold them
+        if self.side == "runner":
+            _spread(members, self._is_proxy)
+
     def _checked_pairs(self, out):
         for key, _ in out:
             try:
                 hash(key)
             except TypeError:
                 raise ProtocolError("unhashable key")
-        _spread([key for key, _ in out], self._is_proxy)
+        self._limit_spread([key for key, _ in out])
         return out
 
-    def _pairs(self, v, d):
-        return self._checked_pairs(self._raw_pairs(v, d))
+    def _map(self, v, d, build):
+        """build(pairs) for the decoded pairs of a mapping."""
+        pairs = self._raw_pairs(v, d)
+        return self._hashing([k for k, _ in pairs], lambda: build(self._checked_pairs(pairs)))
+
+    def _build_frozenset(self, items):
+        self._limit_spread(items)
+        try:
+            return frozenset(items)
+        except TypeError:
+            raise ProtocolError("unhashable frozenset member")
 
     def _build_dict(self, pairs):
         return dict(self._checked_pairs(pairs))
 
     def _build_set(self, items):
-        _spread(items, self._is_proxy)
+        self._limit_spread(items)
         try:
             return set(items)
         except TypeError:
@@ -1026,15 +1048,11 @@ class Codec:
             out = {}
             if k is not None:
                 self.dmemo[k] = out
-            out.update(self._pairs(v.get("v"), d))
+            self._map(v.get("v"), d, out.update)
             return out
         if tag == "S":
             items = self._items(v.get("v"), d)
-            _spread(items, self._is_proxy)
-            try:
-                out = set(items)
-            except TypeError:
-                raise ProtocolError("unhashable set member")
+            out = self._hashing(items, lambda: self._build_set(items))
         elif tag == "BA":
             out = bytearray(self._b64(v.get("v")))
         else:
@@ -1128,11 +1146,7 @@ class Codec:
             if tag == "F":
                 k = self._register(v)
                 items = self._items(v["v"], d)
-                _spread(items, self._is_proxy)
-                try:
-                    out = frozenset(items)
-                except TypeError:
-                    raise ProtocolError("unhashable frozenset member")
+                out = self._hashing(items, lambda: self._build_frozenset(items))
                 if k is not None:
                     self.dmemo[k] = out
                 return out
@@ -1160,11 +1174,10 @@ class Codec:
                 a, b, c = (self._int(i) for i in v["v"])   # plain integers, no level of their own (as "fr", "td")
                 return range(a, b, c)
             if tag in ("OD", "CT", "DD"):
-                pairs = self._pairs(v["v"], d)
                 # a Counter travels as its (key, count) pairs: Counter(dict(pairs)), not Counter(pairs), which would
                 # count the pairs themselves (a correct Counter answer graded as a mismatch)
-                return {"OD": _co.OrderedDict, "CT": lambda p: _co.Counter(dict(p)),
-                        "DD": lambda p: _co.defaultdict(None, p)}[tag](pairs)
+                return self._map(v["v"], d, {"OD": _co.OrderedDict, "CT": lambda p: _co.Counter(dict(p)),
+                                             "DD": lambda p: _co.defaultdict(None, p)}[tag])
             if tag == "DQ":
                 m = v.get("m")
                 if m is not None:
@@ -1268,6 +1281,60 @@ class LocalProxy:
         return hash(("local", self._h))
 
 
+def _own_hashing(t):
+    """Whether a class has Python code for __hash__ or __eq__ (read without its metaclass)."""
+    for name in ("__hash__", "__eq__"):
+        f = next((d[name] for d in map(_TYPE_DICT, _TYPE_MRO(t)) if name in d), None)
+        if not _sync_is_one_of(type(f), _SLOT_TYPES):
+            return True
+    return False
+
+
+_SLOT_TYPES = (type(object.__hash__), type(None))   # a builtin's own slot; None: unhashable
+
+
+class _Probe:
+    """Equal to one object only, by identity, under a given hash: `_Probe(h, m) in c` says whether c stores m under h."""
+    __slots__ = ("h", "m")
+
+    def __init__(self, h, m):
+        self.h, self.m = h, m
+
+    def __hash__(self):
+        return self.h
+
+    def __eq__(self, o):
+        return o is self.m
+
+
+class _StandIn:
+    """While active, the classes of these objects hash an instance as `hashes` (id -> hash) says, and an instance equals
+    only itself: their own __hash__ and __eq__ do not run. The classes are then left exactly as they were."""
+
+    def __init__(self, objects, hashes):
+        self.types, self.hashes, self.changed = {id(type(m)): type(m) for m in objects}, hashes, []
+
+    def __enter__(self):
+        stand_ins = (("__hash__", lambda x: self.hashes[id(x)] if id(x) in self.hashes else object.__hash__(x)),
+                     ("__eq__", lambda x, y: x is (y.m if type(y) is _Probe else y)))
+        for t in self.types.values():
+            for name, f in stand_ins:
+                old = _TYPE_DICT(t).get(name, self)
+                try:
+                    type.__setattr__(t, name, f)
+                except TypeError:   # not a class made in Python
+                    break
+                self.changed.append((t, name, old))
+        return self
+
+    def __exit__(self, *exc):
+        for t, name, old in reversed(self.changed):
+            if old is self:
+                type.__delattr__(t, name)
+            else:
+                type.__setattr__(t, name, old)
+
+
 class ExecCodec(Codec):
     def __init__(self, side):
         super().__init__(side)
@@ -1331,7 +1398,7 @@ class ExecCodec(Codec):
         ({2**i for i in range(2100)}: hash(2**i) has 61 values). Refused there, an honest value was a protocol
         violation. ask: whether an object's __hash__ may be called; without it an unknown one counts as distinct."""
         many = len(members) > MAX_HASH_BUCKET
-        seen, memo = {}, {}
+        seen, memo, once = {}, {}, set()
         for m in members:
             t = type(m)
             if t is str or t is bytes or m is None or t is bool or (t is int and -_HASH_P < m < _HASH_P):
@@ -1342,11 +1409,124 @@ class ExecCodec(Codec):
             h = self._wire_hash(m, ask, memo)
             if h is None:
                 return False
+            if not data and not _sync_plain(m):
+                made_of = self._made_of(m)
+                if made_of in once:   # one object twice, stored under two hashes: the runner would hold it once
+                    return False
+                once.add(made_of)
             if many and (data or t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
                 seen[h] = seen.get(h, 0) + 1
                 if seen[h] > MAX_HASH_BUCKET - 2:
                     return False
         return True
+
+    # A container the test made or changed is built here again. In plain Python the entries it already had keep the
+    # hashes stored with them, and only a new one is hashed, once. A plain rebuild hashed and compared them all: a
+    # __hash__ or __eq__ that raised ended the executor (the owner's ruling on b0e2722: fix it), a key whose hash had
+    # changed was found again, and two that had become equal were merged. So while a container is built, the classes of
+    # the candidate's objects in it answer with a hash chosen here, and equality is identity (_StandIn): the runner
+    # holds these as different members.
+    def _objects(self, members):
+        """id -> object, for the candidate objects with Python code for hashing among members and in their tuples."""
+        out, seen, todo = {}, set(), list(members)
+        while todo:
+            m = todo.pop()
+            t = type(m)
+            if t is tuple or t is frozenset or _sync_nt_shape(t) is not None:
+                if id(m) not in seen:
+                    seen.add(id(m))
+                    todo.extend(m if t is frozenset else tuple.__iter__(m))
+                    if _own_hashing(t):   # a namedtuple class with a __hash__ or __eq__ of its own
+                        out[id(m)] = m
+            elif t is not LocalProxy and not _sync_plain(m) and _own_hashing(t):
+                out[id(m)] = m
+        return out
+
+    def _known_hashes(self, objects):
+        """id -> the hash the object was first sent with, which the runner uses."""
+        out = {}
+        for i, m in objects.items():
+            h = self.hs_cache.get(self.own_id.get(i))
+            out[i] = object.__hash__(m) if h is None else h
+        return out
+
+    def _hashes_now(self, objects, known):
+        """id -> the object's own hash now, or the known one when asking raises."""
+        out = {}
+        for i, m in objects.items():
+            try:
+                out[i] = hash(m)
+            except BaseException:
+                out[i] = known[i]
+        return out
+
+    def _hashing(self, members, fn):
+        objects = self._objects(members)
+        if not objects:
+            return fn()
+        with _StandIn(objects.values(), self._hashes_now(objects, self._known_hashes(objects))):
+            return fn()
+
+    def _refill(self, obj, raw):
+        keys = raw if type(obj) is set else [k for k, _ in raw]
+        objects = self._objects(keys)
+        objects.update(self._objects(obj))
+        if not objects:
+            return super()._refill(obj, raw)
+        # an entry obj has already is found by what it is made of: a tuple is decoded as a new one
+        held = {self._made_of(k): k for k in obj}
+        wanted = [self._made_of(k) for k in keys]
+        known = self._known_hashes(objects)
+        now = self._hashes_now(self._objects([k for k, w in zip(keys, wanted) if w not in held]), known)
+        now = {**known, **now}
+        with _StandIn(objects.values(), known) as stand_in:
+            unknown = {id(k) for k in held.values() if not _sync_plain(k) and _Probe(hash(k), k) not in obj}
+            carried = self._carried(obj, unknown) if unknown else {}
+            if type(obj) is set:   # changed in place, as the test did
+                for gone in held.keys() - set(wanted):
+                    k = held[gone]
+                    obj.difference_update(carried[id(k)] if id(k) in carried else (k,))
+            new = obj if type(obj) is set else {}
+            for n, (k, w) in enumerate(zip(keys, wanted)):
+                old = w in held
+                k = held.get(w, k)
+                if type(obj) is set:
+                    if not old:
+                        stand_in.hashes = now
+                        new.add(k)
+                elif id(k) in carried:
+                    new.update(dict.fromkeys(carried[id(k)], raw[n][1]))
+                else:
+                    stand_in.hashes = known if old else now
+                    new[k] = raw[n][1]
+            if new is not obj:
+                obj.clear()
+                obj.update(new)
+
+    def _carried(self, obj, ids):
+        """id -> a set of only that key of obj, holding the hash stored in obj, for keys stored under a hash nobody
+        here knows (it changed in the very request that stored them). A set copied from a set or dict, a set
+        difference, set.update, dict.fromkeys(set) and dict.update(dict) copy stored hashes and ask for none."""
+        rest, out = set(obj), {}
+        for k in list(rest):       # set.pop takes them in the set's own order
+            before = rest.copy() if id(k) in ids else None
+            if rest.pop() is not k:
+                raise ProtocolError("a set in another order than its own")
+            if before is not None:
+                out[id(k)] = before - rest
+        return out
+
+    def _made_of(self, k):
+        """A key by its parts: objects (and each NaN) by identity, plain values by type and exact text."""
+        t = type(k)
+        if t is tuple or _sync_nt_shape(t) is not None:
+            return (id(t) if t is tuple else _sync_nt_shape(t), tuple(map(self._made_of, tuple.__iter__(k))))
+        if t is frozenset:
+            return ("frozenset", frozenset(map(self._made_of, k)))
+        if not _sync_plain(k):
+            return ("object", id(k))
+        text = repr(k)
+        return (id(t), id(k) if not _sync_is_one_of(t, _SYNC_EXACT) and "nan" in text.lower() else text)
 
     def ref_meta(self, x, d=0):
         meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
@@ -1583,10 +1763,13 @@ class Chan:
         CODEC.apply_sync(m.get("s"))
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
-            for k, v in (env.get("set") or {}).items():
-                os.environ[str(k)] = str(v)
-            for k in env.get("del") or ():
-                os.environ.pop(str(k), None)
+            try:
+                for k, v in (env.get("set") or {}).items():
+                    os.environ[str(k)] = str(v)
+                for k in env.get("del") or ():
+                    os.environ.pop(str(k), None)
+            except BaseException:   # the candidate put something else in place of os.environ: its own view is gone
+                pass
         return m
 
     def cb(self, op, h, args):

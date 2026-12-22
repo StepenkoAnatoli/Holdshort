@@ -4334,5 +4334,274 @@ class S70_WhatTheExecutorSendsTheRunnerAccepts(unittest.TestCase):
         self.assertGreater(sent, 80, (sent, refused))
 
 
+class S71_AHashThatRaisesWhileSharedDataIsReceived(unittest.TestCase):
+    """The owner's ruling on a limit stated at b0e2722 ("fix it"): a candidate's __hash__ or __eq__ that raised while
+    the executor rebuilt a container the test had changed ended the executor. In plain Python the entries a dict or set
+    already has keep their stored hashes, so none of that code runs."""
+    K = ("ARM = []\nclass K:\n    def __init__(self, h=1):\n        self.h = h\n    def __hash__(self):\n        if ARM:\n"
+         "            raise EXC(1)\n        return self.h\n    def __eq__(self, o):\n        if ARM:\n            raise EXC(2)\n"
+         "        return self is o\nX = K(7)\ndef arm():\n    ARM.append(1)\ndef disarm():\n    ARM.clear()\ndef give(xs):\n"
+         "    xs.append(X)\ndef size(c):\n    return len(c)\ndef find(d):\n    return d[X]\n")
+    # name -> (what the candidate puts in c, the test body)
+    CASES = {
+        "a new key": ("c[K()] = 1\n    c[K()] = 2", "        c = {}\n        fill(c)\n        arm()\n        c['new'] = 2\n"
+                      "        self.assertEqual(size(c), 3)\n        disarm()\n        self.assertEqual(size(c), 3)\n"),
+        "a new member": ("c.add(K())\n    c.add(K())", "        c = set()\n        fill(c)\n        arm()\n        c.add(5)\n"
+                         "        self.assertEqual(size(c), 3)\n"),
+        "a key deleted": ("c[K()] = 1\n    c['a'] = 2", "        c = {}\n        fill(c)\n        arm()\n        del c['a']\n"
+                          "        self.assertEqual(size(c), 1)\n"),
+        "a key that is a tuple": ("c[(K(), 1)] = 1", "        c = {}\n        fill(c)\n        arm()\n        c['new'] = 2\n"
+                                  "        self.assertEqual(size(c), 2)\n"),
+        "found again once it works": ("c[X] = 1", "        c = {}\n        fill(c)\n        arm()\n        c['new'] = 2\n"
+                                      "        size(c)\n        disarm()\n        self.assertEqual(find(c), 1)\n"),
+        "a frozenset argument": ("pass", "        xs = []\n        give(xs)\n        f = frozenset(xs)\n        arm()\n"
+                                 "        self.assertEqual(size(f), 1)\n"),
+        "an OrderedDict argument": ("pass", "        import collections\n        xs = []\n        give(xs)\n"
+                                    "        f = collections.OrderedDict({xs[0]: 1})\n        arm()\n        self.assertEqual(size(f), 1)\n"),
+        "a Counter in shared data": ("pass", "        import collections\n        xs = []\n        give(xs)\n"
+                                     "        xs.append(collections.Counter([xs[0]]))\n        arm()\n        self.assertEqual(size(xs), 2)\n"),
+    }
+
+    def programs(self, exc):
+        for name, (put, body) in self.CASES.items():
+            code = self.K.replace("EXC", exc) + "def fill(c):\n    " + put + "\n"
+            tests = ("import unittest\nfrom solution import arm, disarm, give, size, find, fill\nclass T(unittest.TestCase):\n"
+                     "    def test_x(self):\n" + body)
+            yield name, code, tests
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_test_sees_what_plain_python_shows(self):
+        for exc in ("ValueError", "TypeError", "SystemExit", "KeyboardInterrupt"):
+            for name, code, tests in self.programs(exc):
+                with self.subTest(exc=exc, case=name):
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_the_control_plain_python_passes(self):
+        for name, code, tests in self.programs("ValueError"):
+            with self.subTest(name):
+                self.assertTrue(_plain_python({"solution.py": code}, tests))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_forty_objects_with_one_hash_in_a_dict_the_test_changes(self):
+        r = _sg({"solution.py": "class K:\n    def __hash__(self):\n        return 1\ndef fill(c):\n    for _ in range(40):\n"
+                                "        c[K()] = 1\ndef size(c):\n    return len(c)\n"},
+                "import unittest\nfrom solution import fill, size\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                "        c = {}\n        fill(c)\n        c['new'] = 1\n        self.assertEqual(size(c), 41)\n")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_replaced_environment_does_not_end_the_executor(self):
+        r = _sg({"solution.py": "import os\ndef swap():\n    os.environ = None\ndef ping():\n    return 1\n"},
+                "import os, unittest\nfrom solution import swap, ping\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                "        swap()\n        os.environ['X1'] = '1'\n        self.assertEqual(ping(), 1)\n")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_the_candidates_classes_are_left_as_they_were(self):
+        armed = []
+
+        class Meta(type):
+            def __setattr__(cls, n, v):
+                raise AssertionError("the metaclass ran")
+            __delattr__ = __setattr__
+
+        class Own(metaclass=Meta):                     # its own __hash__ and __eq__
+            def __hash__(self):
+                if armed:
+                    raise ValueError
+                return 5
+
+            def __eq__(self, o):
+                if armed:
+                    raise ValueError
+                return self is o
+
+        class Inherits(Own):                           # neither in its own dict
+            pass
+
+        class Slots:
+            __slots__ = ()
+
+            def __hash__(self):
+                if armed:
+                    raise ValueError
+                return 5
+        g, rn = _exec_codec(), _runner_codec()
+        e, r = g["CODEC"], rn["CODEC"]
+        send = lambda a, b, ga, gb: b.apply_sync(gb["loads"](ga["dumps"](a.sync_state())))
+        d = {}
+        w = r.enc_value(d)
+        send(r, e, rn, g)
+        x = e.dec_value(w)
+        keys = [Own(), Own(), Inherits(), Slots()]
+        x.update((k, i) for i, k in enumerate(keys))
+        send(e, r, g, rn)
+        self.assertEqual(len(d), 4)
+        before = [dict(vars(c)) for c in (Own, Inherits, Slots)]
+        d["new"] = 9
+        armed.append(1)
+        send(r, e, rn, g)
+        self.assertEqual([dict(vars(c)) for c in (Own, Inherits, Slots)], before)
+        self.assertEqual([k for k in x][:4], keys)
+        self.assertEqual(len(x), 5)
+        self.assertRaises(ValueError, hash, keys[2])   # and they run again: Inherits still has Own's
+        armed.clear()
+        self.assertEqual([x[k] for k in keys], [0, 1, 2, 3])
+        self.assertEqual(hash(keys[2]), 5)
+
+
+class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
+    """The class behind S71: a container the test changed is rebuilt in the executor, and the entries it already had must
+    keep the hashes stored with them and stay apart, whatever the candidate's __hash__ and __eq__ say now. On b0e2722
+    a key whose hash had changed was found again, so a wrong candidate passed, and two keys that had become equal were
+    merged."""
+    CODE = ("class K:\n    def __init__(self, h, e):\n        self.h, self.e, self.arm, self.calls = h, e, False, 0\n"
+            "    def __hash__(self):\n        if self.arm:\n            raise ValueError('hash')\n        return self.h\n"
+            "    def __eq__(self, o):\n        self.calls += 1\n        if self.arm:\n            raise ValueError('eq')\n"
+            "        return self is o or (isinstance(o, K) and self.e == o.e)\n"
+            "XS = []\nC = []\n"
+            "def start(specs):\n    XS[:] = [K(h, e) for h, e in specs]\n    return list(XS)\n"
+            "def bind(c):\n    C[:] = [c]\n"
+            "def put(i, tup):\n    k = (XS[i], 1) if tup else XS[i]\n    c = C[0]\n    try:\n"
+            "        if isinstance(c, dict):\n            c[k] = i\n        else:\n            c.add(k)\n"
+            "        return 'ok'\n    except ValueError:\n        return 'raised'\n"
+            "def drop(i):\n    c = C[0]\n    try:\n        if isinstance(c, dict):\n            return c.pop(XS[i], 'absent')\n"
+            "        n = len(c)\n        c.discard(XS[i])\n        return n - len(c)\n    except ValueError:\n        return 'raised'\n"
+            "def has(i, tup):\n    try:\n        return ((XS[i], 1) if tup else XS[i]) in C[0]\n    except ValueError:\n"
+            "        return 'raised'\n"
+            "def state(i, h, e, arm):\n    XS[i].h, XS[i].e, XS[i].arm = h, e, arm\n"
+            "def size():\n    return len(C[0])\n"
+            "def order():\n    out = []\n    for k in C[0]:\n"
+            "        t = type(k) is tuple\n        k = k[0] if t else k\n"
+            "        out.append([[j for j, x in enumerate(XS) if x is k][0], t] if type(k) is K else k)\n"
+            "    return out if isinstance(C[0], dict) else sorted(out, key=str)\n")
+
+    @staticmethod
+    def program(r):
+        """Random steps: ('test', statement) runs in the test, ('ask', expression) asks the candidate."""
+        n = r.randint(1, 4)
+        specs = [(r.choice([1, 1, 2, 7]), r.choice([0, 1, i + 10])) for i in range(n)]
+        kind = r.choice(["{}", "set()"])
+        steps, fresh, changed = [("test", "c = " + kind), ("test", "xs = start(%r)" % (specs,)), ("test", "bind(c)")], 0, set()
+        for _ in range(r.randint(4, 12)):
+            i, tup = r.randrange(n), r.random() < .25
+            k = r.random()
+            if k < .3:
+                steps.append(("ask", "put(%d, %r)" % (i, tup)))
+            elif k < .55:                              # the test changes the container
+                fresh += 1
+                steps.append(("test", ("c['n%d'] = 1" if kind == "{}" else "c.add('n%d')") % fresh))
+            elif k < .6 and fresh:
+                steps.append(("test", ("c.pop('n%d', None)" if kind == "{}" else "c.discard('n%d')") % r.randint(1, fresh)))
+            elif k < .82:
+                changed.add(i)
+                steps.append(("ask", "state(%d, %d, %d, %r)" % (i, r.choice([1, 2, 7, 9]), r.choice([0, 1, 2]), r.random() < .3)))
+            elif k < .9:
+                steps.append(("ask", "has(%d, %r)" % (i, tup)))
+            elif k < .95:
+                steps.append(("ask", "drop(%d)" % i))
+            else:
+                steps.append(("ask", "size()"))
+        return steps + [("ask", "size()"), ("ask", "order()")] + [("ask", "has(%d, False)" % i) for i in range(n)]
+
+    def expected(self, steps):
+        """What plain Python answers, or None for a program that has no one answer here: an object is in the container
+        twice, under two hashes, which the runner cannot hold (see test_one_object_twice_in_a_container), or a key
+        whose hash has changed is looked up among more than one other key. CPython then finds it by identity if the
+        lookup happens to pass its slot, which depends on the table's layout and the process's string hashes."""
+        g = {}
+        exec(self.CODE, g)
+        out, stored = [], {}
+        for kind, text in steps:
+            if kind == "test":
+                exec(text, g)
+            else:
+                name, args = text[:-1].split("(", 1)
+                args = args.split(", ")
+                if name in ("put", "has", "drop") and args[-1] != "True":
+                    x = g["XS"][int(args[0])]
+                    inside = any(k is x for k in g["C"][0])
+                    if inside and not x.arm and stored[id(x)] != x.h and len(g["C"][0]) > 2:
+                        return None
+                    if name == "put" and not inside:
+                        stored[id(x)] = x.h
+                out.append(eval(text, g))
+            keys = [(id(k[0]), 1) if type(k) is tuple else id(k) for k in g.get("c", ())]
+            if len(set(keys)) < len(keys):
+                return None
+        return out
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_one_object_twice_in_a_container(self):
+        code = ("class K:\n    h = 1\n    def __hash__(self):\n        return self.h\nA = K()\ndef twice(c):\n    c.add(A)\n"
+                "    A.h += 1\n    c.add(A)\n    return c\ndef make():\n    return twice(set())\n"
+                "def pairs():\n    c = {(A, 1)}\n    A.h += 1\n    c.add((A, 1))\n    return c\n")
+        head = "import unittest\nfrom solution import make, twice, pairs\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+        for body, right in (("self.assertEqual(len(make()), 2)", True), ("self.assertEqual(len(make()), 1)", False),
+                            ("c = set()\n        twice(c)\n        self.assertEqual(len(c), 1)", False),
+                            ("self.assertEqual(len(pairs()), 1)", False)):
+            with self.subTest(body):
+                self.assertEqual(_plain_python({"solution.py": code}, head + body + "\n"), right)
+                r = _sg({"solution.py": code}, head + body + "\n")
+                self.assertEqual((r["outcome"], r["violations"]), ("pass" if right else "model-failure", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_random_programs_against_plain_python(self):
+        import random
+        body, seen, seed, count = "", 0, -1, 0
+        while count < 150:
+            seed += 1
+            steps = self.program(random.Random(seed))
+            want = self.expected(steps)
+            if want is None:
+                continue
+            count += 1
+            seen += "raised" in want
+            body += "    def test_%d(self):\n        got = []\n" % seed
+            body += "".join("        " + (t if k == "test" else "got.append(" + t + ")") + "\n" for k, t in steps)
+            body += "        self.assertEqual(got, %r)\n" % (want,)
+        r = _sg({"solution.py": self.CODE}, "import unittest\nfrom solution import start, bind, put, drop, has, state, size, order\n"
+                                            "class T(unittest.TestCase):\n" + body)
+        bad = sorted(int(t.rsplit("_", 1)[1]) for t, o in r["tests"].items() if o != "pass")
+        self.assertEqual((bad, r["violations"], len(r["tests"])), ([], [], 150), r["detail"])
+        self.assertGreater(seen, 15)                   # the raising ones are among them
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_wrong_candidate_that_changes_a_keys_hash_fails(self):
+        code = "class K:\n    h = 1\n    def __hash__(self):\n        return self.h\n    __eq__ = lambda s, o: s is o\nA = K()\n"
+        code += "def put(c):\n    c[A] = 1\n    A.h = 2\ndef find(c):\n    return A in c\n"   # the bug: A is lost
+        tests = ("import unittest\nfrom solution import put, find\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        c = {}\n        put(c)\n        c['new'] = 1\n        self.assertTrue(find(c))\n")
+        self.assertFalse(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_namedtuple_with_a_hash_of_its_own_and_nan_keys(self):
+        code = ("from typing import NamedTuple\nARM = []\nclass P(NamedTuple):\n    x: str\n    def __hash__(self):\n"
+                "        if ARM:\n            raise ValueError\n        return 1\n    def __eq__(self, o):\n"
+                "        if ARM:\n            raise ValueError\n        return self is o\n    __ne__ = lambda s, o: not s == o\n"
+                "class O:\n    __hash__ = lambda s: 3\n"   # an ordinary object beside them: its container is rebuilt key by key
+                "def put(c):\n    for k in (O(), P('a'), P('b'), float('nan'), float('nan')):\n        c.add(k) if isinstance(c, set) else c.update({k: 1})\n"
+                "    ARM.append(1)\ndef size(c):\n    return len(c)\n")
+        for kind, change in (("{}", "c['n'] = 1"), ("set()", "c.add('n')")):
+            with self.subTest(kind):
+                tests = ("import unittest\nfrom solution import put, size\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                         "        c = " + kind + "\n        put(c)\n        " + change + "\n        self.assertEqual(size(c), 6)\n"
+                         "        self.assertEqual(size(c), 6)\n        self.assertEqual(len(c), 6)\n")
+                self.assertTrue(_plain_python({"solution.py": code}, tests))
+                r = _sg({"solution.py": code}, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_rebuild_calls_no_candidate_code(self):
+        r = _sg({"solution.py": self.CODE},
+                "import unittest\nfrom solution import start, bind, put, size, XS\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                "        c = {}\n        xs = start([(1, 10), (1, 11), (1, 12)])\n        bind(c)\n        for i in range(3):\n"
+                "            put(i, False)\n        n = [x.calls for x in xs]\n        c['new'] = 1\n        self.assertEqual(size(), 4)\n"
+                "        self.assertEqual([x.calls for x in xs], n)\n")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -399,6 +399,12 @@ opt-in OpenRouter real mode described below.
     not make. If that `__hash__` changes something a test can see, or warns,
     a test that expects the change passes a wrong candidate (false pass), and
     a test that expects no change fails an honest one (false fail).
+    When the executor rebuilds a dict or set the test changed, it keeps the
+    hash stored with each key and never runs the candidate's `__hash__` or
+    `__eq__` for the keys already there, as in plain Python. A container that
+    holds one object twice (its hash changed in between) can't be held by the
+    runner: a new one goes as a reference, and in the test's own container the
+    program fails.
     The grade comes from one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never from an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
