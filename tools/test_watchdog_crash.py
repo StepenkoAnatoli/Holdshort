@@ -10429,6 +10429,17 @@ class GroupIdReuse(unittest.TestCase):
                         self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
                     if why:
                         self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
+                    try:  # its fixture's names, of 200 bytes, where TMPDIR (this test's directory) takes them: a file
+                        # system whose names are shorter (eCryptfs: 143) is an identified refusal, not a sweeper that
+                        # fails (the break test of 3779ba3, H5: its fixture could not be made, and both rows failed)
+                        most = os.pathconf(self.dir, "PC_NAME_MAX")
+                    except (OSError, ValueError):  # not said: the fixture is made, and says what refused it
+                        most = None
+                    if most is not None and most < 200:
+                        why = f"names in {self.dir} are of at most {most} bytes; the stand-in's fixture makes 200"
+                        if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                        self.skipTest(why)
             rows = [("as it is", ())]
             if _shutil.which("unshare"):
                 rows.append(("in a PID namespace of its own", ("unshare", "-rpf", "--mount-proc")))
