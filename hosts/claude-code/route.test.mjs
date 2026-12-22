@@ -14257,7 +14257,11 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
 // tiers under an untiered policy, so a learn that kept the streams apart by tier there and printed the bare category
 // passed the whole suite and proposed nothing for failures at T1 and then at T2. The README now says that the tier
 // counts under an enforced policy, and that under an untiered one outcomes at different tiers count in one stream; this
-// test computes it with the decision files' entry and reads the sentences
+// test computes it with the decision files' entry and reads the sentences.
+// It read them with includes, so a sentence added to the paragraph that contradicted them ("Under an untiered policy,
+// outcomes at different tiers never count together") passed it. It now asserts that the paragraph, the README's one
+// block that holds "**The learning loop and `rate`** (D7, D8).", is these sentences in this order and nothing else, as
+// R63-F1 does (GPT review of #193, round 69: R69-F2)
 test('twentieth break test of #193 (H6): under an untiered policy outcomes at different tiers count in one stream, as the README says', () => {
   const pol = loadPolicy(POLICY_PATH);
   const x = pol.profiles.find((p) => p.id === 'cc-opus-high');
@@ -14296,12 +14300,19 @@ test('twentieth break test of #193 (H6): under an untiered policy outcomes at di
     [],
     ['demote cc-opus-high from fix: 2 consecutive verification-failed (t0, t1)']
   ]);
-  const readme = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ');
-  for (const sentence of [
+  assert.equal(readmeParagraph('**The learning loop and `rate`** (D7, D8).'), [
+    '**The learning loop and `rate`** (D7, D8).',
+    'Under an enforced policy the outcome streams are per (profile, category, tier): `qualification-stats.json` keys read `fix@T1`, the demotion proposal `demote <profile> from <category>@T<k>: ...` and the qualify proposal `qualify <profile> for <category>@T<k>: ...`.',
     'An outcome counts in the category of the decision its dispatch was made under, under any policy, and at that decision\'s tier under an enforced one; a decision without a tier (every one before host-policy-5) counts at `T1`.',
-    'Under an untiered policy the streams are per (profile, category), so outcomes at different tiers count in one stream: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose `demote <profile> from <category>` (twentieth break test of #193: H6).'
-  ]) assert.ok(readme.includes(sentence), `the README says: ${sentence}`);
-  assert.ok(!readme.includes('in the category and at the tier of the decision its dispatch was made under, under any policy'), 'the README no longer says the tier counts under any policy');
+    'Under an untiered policy the streams are per (profile, category), so outcomes at different tiers count in one stream: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose `demote <profile> from <category>` (twentieth break test of #193: H6).',
+    'The category was the task\'s latest decision\'s until the thirteenth break test of #193 (F7): a fix decided at T2, dispatched and accepted, then the same task decided as a review, counted `review@T2`, a pair no decision had, and a reference to it loaded as a review and was refused as the fix it was.',
+    'Both are read from that decision\'s file, as a typed reference reads them (below): the file at its ledger seq, or, for a dispatch written before `decision-seq`, the task\'s hand-walked file when that decision is the task\'s first decision and its one decision with no file at its ledger seq (fourteenth break test of #193: H1; GPT review of #193, round 55: R55-F1), and the file names that decision\'s Brief and no other decision file\'s or ledger decision\'s (GPT review of #193, round 56: R56-F1 and its class); a file at the decision\'s ledger seq tells it only when it names the Brief that decision records, as the reference check requires (R48-2; GPT review of #193, round 56, the class of R56-F1: learn read such a file at its tier, so the outcome counted at a tier no citation of it could name).',
+    'An outcome no such file tells (its decision\'s file gone, or naming another Brief, a later decision\'s even where the task has a hand-walked file, a hand-walked decision beside another with no file, a hand-walked file naming another decision\'s Brief, an outcome with no dispatch) counts under `unknown`, as one whose task has no decision file does, and enters no proposal (thirteenth break test of #193: F9; before, the task\'s latest decision file stood in, so such an outcome counted at a later decision\'s tier while its reference was refused).',
+    'A calibration observation\'s task object (`pin`, `fix`, `review`) may carry `"tier": "T2" | "T3"` (run 4 will); its `CALIBRATION` line then reads `<category>@T<k>` and counts apart.',
+    'Runs 1-3 carry none and print as before.',
+    'The split applies under any policy, tiered or not: an observation\'s tier is a fact of the cell, not of the policy, so under an untiered policy a tiered observation also prints `<category>@T<k>` and is not counted in the bare line.',
+    'Before host-policy-5 such an observation counted in the bare line; no committed trace holds one, so no untiered output changes (the lead may gate the split on an enforced policy instead, if D1 is read as overriding D8).'
+  ].join(' '), 'the README\'s learning-loop paragraph is these sentences and no other');
 });
 
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's
