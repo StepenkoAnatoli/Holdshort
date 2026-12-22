@@ -10230,7 +10230,10 @@ class GroupIdReuse(unittest.TestCase):
         asks too that /proc is this runner's own PID view (own_pid_view), as each test that reads its pids there does
         (the break test of e40e7c2, H3: with no /proc it failed without a cause, and with another view's it hid
         another process and passed). Once the owner has ended (killed: this test's own unreaped child), a sweep
-        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written. A
+        removes them all, and only them: another .pth and a .pth without a lock are left, as they were written; and so
+        does a sweep of each row after the first, of a hook claimed by a process that has then ended (the break test of
+        3779ba3, H1: only a sweep as it is was asked to remove anything, so a sweep that gave up where /proc could not
+        be read, or in a PID namespace of its own, passed every row). A
         claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds (a dead
         claim's) is removed by the first sweep; one the owner holds (a claim under way) is left by every sweep while
         the owner runs, and removed once it has ended."""
@@ -10286,24 +10289,26 @@ class GroupIdReuse(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, (how, done.stderr))
                 removed, failed = json.loads(done.stdout.strip().splitlines()[-1])
                 return removed, failed
+            def ready(how: str, prefix: tuple[str, ...]) -> None:  # each row's prerequisites, as each row asks them
+                if prefix:  # by the probe protocol every namespace test keeps (need_namespace): only an identified
+                    # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third review,
+                    # F4: any exit but 0 of `unshare ... true` skipped this row)
+                    self.need_namespace(prefix, self.no_pid_namespace)
+                if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
+                    own_pid_view()
+                if how.startswith("hidden"):  # the stand-in reads a descriptor's file, and walks a name, there
+                    why = fd_links_problem()
+                    if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                        self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                    if why:
+                        self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
             rows = [("as it is", ())]
             if _shutil.which("unshare"):
                 rows.append(("in a PID namespace of its own", ("unshare", "-rpf", "--mount-proc")))
             rows += [("hidden", ()), ("hidden, outside the PID view", ())]
             for how, prefix in rows:
                 with self.subTest(sweeper=how):
-                    if prefix:  # by the probe protocol every namespace test keeps (need_namespace): only an identified
-                        # refusal, asked twice, is no namespace here; any other answer fails (GPT's seventy-third
-                        # review, F4: any exit but 0 of `unshare ... true` skipped this row)
-                        self.need_namespace(prefix, self.no_pid_namespace)
-                    if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
-                        own_pid_view()
-                    if how.startswith("hidden"):  # the stand-in reads a descriptor's file, and walks a name, there
-                        why = fd_links_problem()
-                        if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
-                            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
-                        if why:
-                            self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
+                    ready(how, prefix)
                     # the dead claim's temporary file removed by the first sweep (the first row), nothing else
                     self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
                     self.assertEqual(as_written(), written,
@@ -10316,11 +10321,30 @@ class GroupIdReuse(unittest.TestCase):
             # the audit of GPT's seventy-sixth review, F1)
             _, ended = end_child(owner)
         self.assertEqual(ended, [], "the hook's owner was not ended as it must be")
-        with self.subTest(sweeper="once the owner has ended"):
-            removed, failed = sweep("as it is")
-            self.assertEqual((removed, failed), ([os.path.basename(files["part"]), os.path.basename(files["lock"])], {}))
-            self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), "a sweep removed what it did not own")
-            self.assertEqual(left_alone(), theirs, "a sweep changed a file the owner does not own")
+        # removed once the owner has ended by a sweep of each row (the break test of 3779ba3, H1: only a sweep as it is
+        # was asked to remove them, so a sweep that gave up where it could not read /proc, or in a PID namespace of its
+        # own, passed every row): the owner's files by the first; for each row after it, a hook claimed by a process of
+        # this test's that has then ended (its lock released with it), and nothing else
+        claimer = load + ("files, fd = m.claim_hook(sys.argv[3])\n"
+                          "for kind in ('pth', 'hook'):\n"
+                          "    with open(files[kind], 'x') as f:\n"
+                          "        f.write(f'# a claim whose process has ended: its {kind}\\n')\n"
+                          "print(json.dumps(files), flush=True)\n")
+        for number, (how, prefix) in enumerate(rows):
+            label = "once the owner has ended" + (f", {how}" if number else "")
+            with self.subTest(sweeper=label):
+                ready(how, prefix)
+                if number:
+                    done = run_bounded([sys.executable, "-c", claimer, *args], capture_output=True, text=True,
+                                       timeout=60, check=False)
+                    self.assertEqual(done.returncode, 0, ("the claim of a process that ends", done.stderr))
+                    expected = [os.path.basename(json.loads(done.stdout.strip().splitlines()[-1])["lock"])]
+                else:
+                    expected = [os.path.basename(files["part"]), os.path.basename(files["lock"])]
+                self.assertEqual(sweep(how, prefix), (expected, {}), label)
+                self.assertEqual(sorted(os.listdir(site_dir)), sorted(others), f"a sweep {label} left or removed "
+                                 "what it should not")
+                self.assertEqual(left_alone(), theirs, f"a sweep {label} changed a file the owner does not own")
 
     @unittest.skipUnless(LINUX, "the recording hook records on Linux")
     def test_the_hook_probe_and_the_hook_owner_are_waited_for_only_within_their_bounds(self):
@@ -10475,7 +10499,8 @@ class GroupIdReuse(unittest.TestCase):
         unshare's own refusal, ended 1 with one line naming an errno's text; a refusal asked again as the cases run).
         Here that test is run with the namespace probe's answer stood in for (unshare taken as installed): an answer
         that is neither, and a namespace whose child fails, must fail that row; unshare's refusal must skip it, or fail
-        it with HOLDSHORT_REQUIRE_PIDNS=1. The rest of the test runs as it is."""
+        it with HOLDSHORT_REQUIRE_PIDNS=1. So must the row that sweeps there once the owner has ended (the break test of
+        3779ba3, H1), which asks the same. The rest of the test runs as it is."""
         from unittest import mock
         prefix = ["unshare", "-rpf", "--mount-proc"]
         real_run = run_bounded
@@ -10509,8 +10534,10 @@ class GroupIdReuse(unittest.TestCase):
                     namespace_row = [(str(t), why) for t, why in [*result.failures, *result.errors, *result.skipped]]
                     self.assertTrue(asked, f"the namespace probe was not asked: {namespace_row}")
                     self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)),
-                                     (1, 0, 0) if expected == "fail" else (0, 0, 1), namespace_row)
-                    self.assertIn("in a PID namespace of its own", namespace_row[0][0], namespace_row)
+                                     (2, 0, 0) if expected == "fail" else (0, 0, 2), namespace_row)
+                    self.assertEqual(sorted(t.rsplit("(sweeper=", 1)[-1] for t, _ in namespace_row),
+                                     ["'in a PID namespace of its own')",
+                                      "'once the owner has ended, in a PID namespace of its own')"], namespace_row)
 
     @unittest.skipIf(WINDOWS, "the stand-in's pipe is polled as it is elsewhere than on Windows")
     def test_run_bounded_names_a_pipe_whose_close_was_refused(self):
