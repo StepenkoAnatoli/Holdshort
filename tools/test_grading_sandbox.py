@@ -3440,6 +3440,12 @@ def _codec_send(g, e, *values, run=lambda fn: fn()):
     return msg
 
 
+def _tell_kinds(e, r):
+    """The descriptions of the candidate's classes that the executor sends beside a message (Chan.send's "kd"), given to the runner."""
+    kinds, e.new_kinds = e.new_kinds, {}
+    r.learn_kinds({str(n): what for n, what in kinds.items()})
+
+
 def _written_parts(x):
     """How many lists, objects and scalars an encoded message holds: what a linear pass over it may cost."""
     n, todo = 0, [x]
@@ -4329,6 +4335,7 @@ class S70_WhatTheExecutorSendsTheRunnerAccepts(unittest.TestCase):
                     break
                 with self.subTest(seed=seed, step=step):
                     m = g["loads"](raw)
+                    _tell_kinds(ex, rn)
                     rn.apply_sync(m["s"])
                     rn.dec_value(m["ok"])
                 sent += 1
@@ -4429,7 +4436,12 @@ class S71_AHashThatRaisesWhileSharedDataIsReceived(unittest.TestCase):
                 return 5
         g, rn = _exec_codec(), _runner_codec()
         e, r = g["CODEC"], rn["CODEC"]
-        send = lambda a, b, ga, gb: b.apply_sync(gb["loads"](ga["dumps"](a.sync_state())))
+
+        def send(a, b, ga, gb):
+            text = ga["dumps"](a.sync_state())
+            if a is e:
+                _tell_kinds(e, r)
+            b.apply_sync(gb["loads"](text))
         d = {}
         w = r.enc_value(d)
         send(r, e, rn, g)
@@ -5564,15 +5576,20 @@ print(json.dumps(out))
             __hash__ = lambda self: 1
         own = [{(N(), 1), frozenset({N()}), nan}, {(1, frozenset({N()})): [2]}, collections.deque([frozenset({N()})]),
                collections.OrderedDict([((N(),), 1)])]
+
+        def sync():
+            s = e.sync_state()
+            _tell_kinds(e, r)
+            r.apply_sync(s)
         w = e.enc_value(own, share=True)
-        r.apply_sync(e.sync_state())
+        sync()
         mine = r.dec_value(w)
         for _ in range(3):
             e.announced()
             before = [list(c) for c in own] + [list(c) for c in mine]
             its = [iter(c) for c in own + list(mine)]
             e.apply_sync(r.sync_state())
-            r.apply_sync(e.sync_state())
+            sync()
             self.assertEqual([[id(i) for i in c] for c in before], [[id(i) for i in it] for it in its])
 
 
@@ -6009,6 +6026,176 @@ class T(unittest.TestCase):
                 with self.assertRaises(g["ProtocolError"]):
                     channel.error(e)
         self.assertEqual(channel.error({**ok, "k": [ok, "cause", True]}).__cause__.args, ("a",))   # the control
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S82_WhatAnObjectIsAndCanDo(unittest.TestCase):
+    """Found by the author after the break test of 77f302e: every object of the candidate's had one class on the test's side,
+    with every special method. callable(x), isinstance(x, Iterator) or hasattr(x, "__enter__") were true for any object, so
+    a wrong candidate passed: 540 of 1,170 answers differed from plain Python. Each class of the candidate's has a stand-in
+    of its own now, with the methods it has."""
+    CODE = r"""
+import collections.abc as A, contextlib, functools, numbers
+class Bare: pass
+class Call:
+    def __call__(self): return 1
+class NoCall(Call): __call__ = None
+class It:
+    def __iter__(self): return iter([1])
+class Itor(It):
+    def __next__(self): raise StopIteration
+class Seq:
+    def __getitem__(self, i): return [1, 2][i]
+    def __len__(self): return 2
+class Cont:
+    def __contains__(self, x): return False
+class Unh:
+    def __eq__(self, o): return True
+class Map(A.Mapping):
+    def __getitem__(self, k): return 1
+    def __iter__(self): return iter('a')
+    def __len__(self): return 1
+class Reg: pass
+A.Sequence.register(Reg)
+numbers.Integral.register(Reg)
+class CM:
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+class Num(numbers.Number): pass
+class Aw:
+    def __await__(self): yield
+class AI:
+    def __aiter__(self): return self
+    async def __anext__(self): raise StopAsyncIteration
+class D(dict): pass
+class I(int): pass
+class Col(Cont):
+    def __iter__(self): return iter(())
+    def __len__(self): return 0
+class Idx:
+    def __index__(self): return 1
+def gen(): yield 1
+def func(): return 1
+async def co(): return 1
+def fake():
+    b = Bare(); b.__call__ = lambda: 1; b.__iter__ = lambda: iter(()); return b
+def get(n):
+    x = {'gen': gen, 'func': lambda: func, 'cls': lambda: Bare, 'fake': fake, 'partial': lambda: functools.partial(func), 'listit': lambda: iter([1]), 'file': lambda: open('/dev/null'),
+         'method': lambda: Call().__call__, 'cached': lambda: functools.lru_cache(func)}.get(n) or globals()[n]
+    return x()
+"""
+    OBJECTS = ("Bare Call NoCall It Itor Seq Cont Unh Map Reg CM Num Aw AI D I Col Idx gen func cls fake partial listit "
+                "method cached").split()
+    ASK = (['callable(x)', 'isinstance(x, contextlib.AbstractContextManager)', 'isinstance(x, numbers.Number)', 'isinstance(x, numbers.Integral)', 'isinstance(x, dict)', 'isinstance(x, int)']
+           + ["isinstance(x, A.%s)" % n for n in (
+                "Iterable Iterator Hashable Sized Container Callable Generator Awaitable AsyncIterable AsyncIterator "
+                "Reversible Collection Mapping Sequence Set Coroutine").split()]
+           + ["hasattr(x, '__%s__')" % n for n in (
+                "call iter next len getitem contains enter exit lt add int index await hash eq bool dict name doc class "
+                "repr reversed format").split()])
+
+    def test_every_question_as_plain_python(self):
+        import collections.abc as A, contextlib, numbers
+        g = {}
+        tests = "import collections.abc as A, contextlib, numbers, unittest\nfrom solution import get\nclass T(unittest.TestCase):\n"
+        exec(self.CODE, g)
+        for name in self.OBJECTS:
+            x = g["get"](name)
+            want = [bool(eval(q, {"x": x, "A": A, "contextlib": contextlib, "numbers": numbers})) for q in self.ASK]
+            tests += "    def test_%s(self):\n        x = get(%r)\n        self.assertEqual([bool(i) for i in (%s)], %r)\n" % (
+                name, name, ", ".join(self.ASK), want)
+        self.assertEqual(len(self.OBJECTS) * len(self.ASK), 1170)
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    CLASSES = ("class C:\n    def __call__(self): return 1\nclass D(C): pass\nclass B(dict): pass\nclass E(ValueError): pass\n"
+               "class Two(KeyError, AttributeError): pass\ndef err(): return E(1)\ndef two(): return Two(1)\n"
+               "import abc, typing\nclass V(typing.NamedTuple):\n    a: int\ndef nt(): return V(1)\n"
+               "class Shape(abc.ABC): pass\nclass Sq(Shape): pass\ndef sq(): return Sq()\n"
+               "def mk(): return D()\ndef b(): return B(a=1)\ndef one(): return C()\n"
+               "def same(call):\n    class S:\n        'doc'\n        if call:\n            __call__ = lambda self: 1\n    return S()\n")
+    HOLD = (   # what plain Python says of classes and their names
+        "assertIsInstance(mk(), C)", "assertIsInstance(mk(), D)", "assertNotIsInstance(one(), D)", "assertNotIsInstance(5, C)",
+        "assertTrue(issubclass(D, C) and not issubclass(C, D))", "assertIsInstance(b(), dict)", "assertNotIsInstance(b(), list)",
+        "assertIsInstance(b(), (list, B))", "assertIs(type(mk()), type(mk()))", "assertIsNot(type(mk()), type(one()))",
+        "assertEqual(type(mk()).__name__, 'D')", "assertEqual(mk().__class__.__name__, 'D')", "assertEqual((mk.__name__, C.__name__), ('mk', 'C'))",
+        "assertIsNone(mk.__doc__)", "assertEqual(same(True).__doc__, 'doc')", "assertIsNot(type(same(True)), type(same(True)))",
+        "assertEqual([callable(same(i)) for i in (True, False, True)], [True, False, True])", "assertIsInstance(E('x'), (E, C))",
+        "assertFalse(callable([1]) or isinstance(5, Iterable))", "assertIsInstance(err(), E)", "assertIsInstance(err(), ValueError)",
+        "assertNotIsInstance(err(), KeyError)", "assertIsInstance([err()][0], (KeyError, E))", "assertNotIsInstance(ValueError(1), E)",
+        "assertTrue(isinstance(two(), KeyError) and isinstance(two(), AttributeError))", "assertNotIsInstance(two(), (E, OSError))",
+        "assertIsInstance(nt(), V)", "assertNotIsInstance(nt(), C)", "assertIsInstance(sq(), Shape)", "assertNotIsInstance(one(), Shape)")
+    OPPOSITE = {"IsInstance": "NotIsInstance", "True": "False", "Is": "IsNot", "Equal": "NotEqual", "IsNone": "IsNotNone"}
+    OPPOSITE.update({v: k for k, v in OPPOSITE.items()})
+
+    def test_classes_as_plain_python(self):
+        for line in self.HOLD:
+            word = line.split("(")[0][len("assert"):]
+            for text, right in ((line, True), (line.replace(word, self.OPPOSITE[word], 1), False)):
+                with self.subTest(text):
+                    tests = ("import unittest\nfrom collections.abc import Iterable\nfrom solution import C, D, B, E, V, Shape, mk, b, same, one, err, two, nt, sq\n"
+                             "class T(unittest.TestCase):\n    def test_x(self):\n        self." + text + "\n")
+                    self.assertEqual(_plain_python({"solution.py": self.CLASSES}, tests), right)
+                    r = _sg({"solution.py": self.CLASSES}, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass" if right else "model-failure", []), r["detail"])
+
+    def test_a_class_registered_with_an_abc_changes_no_other_answer(self):
+        code = ("import collections.abc as A\ndef mk(kind):\n    class X: pass\n"
+                "    if kind: A.Mapping.register(X); A.Callable.register(X)\n    return X()\n")
+        tests = ("import collections.abc as A, unittest\nfrom solution import mk\nclass Own: pass\n"
+                 "def ask(x): return [isinstance(x, k) for k in (A.Mapping, A.Callable, A.Sequence)]\n"
+                 "OTHERS = [Own(), 5, [], {}, len, unittest.TestCase('run'), Own]\nBEFORE = [ask(x) for x in OTHERS]\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        self.assertEqual([ask(mk(k)) for k in (0, 1, 0)], [[False] * 3, [True, True, False], [False] * 3])\n"
+                 "    def test_b(self):\n        self.assertEqual([ask(x) for x in OTHERS], BEFORE)\n        self.assertEqual(ask(mk(0)), [False] * 3)\n"
+                 "class U(unittest.TestCase):\n    def test_c(self):\n        self.assertEqual([ask(x) for x in OTHERS], BEFORE)\n"
+                 "        self.assertEqual(ask(mk(0)), [False] * 3)\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_a_message_sent_while_a_class_is_described(self):
+        # describing Late runs Hook's __subclasshook__, which calls the test back with an object of another class
+        code = ("import collections.abc as A\nCB = []\nclass Hook(A.Sized):\n    @classmethod\n    def __subclasshook__(cls, c):\n"
+                "        if CB:\n            CB[0](Other())\n        return NotImplemented\nclass Other:\n    def __call__(self): return 1\n"
+                "class Late: pass\ndef late(f):\n    CB[:] = [f]\n    return Late()\n")
+        r = _sg({"solution.py": code}, "import unittest\nfrom solution import late\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                       "        got = []\n        self.assertFalse(callable(late(got.append)))\n"
+                                       "        self.assertTrue(got and all(callable(x) for x in got))\n")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_the_number_of_classes_is_capped(self):
+        code = "def mk(i):\n    return type('C', (), {'x': i})()\n"
+        for n, outcome in ((3000, "pass"), (4200, "model-failure")):
+            with self.subTest(n):
+                r = _sg({"solution.py": code}, "import unittest\nfrom solution import mk\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                               "        self.assertEqual(sum(mk(i).x for i in range(%d)), %d)\n" % (n, n * (n - 1) // 2))
+                self.assertEqual((r["outcome"], r["violations"]), (outcome, []), r["detail"])
+                self.assertEqual("4,096 classes" in r["detail"], outcome != "pass", r["detail"])
+
+    def test_a_forged_class_description_is_a_violation(self):
+        g = _runner_codec()
+        ProtocolError, ok = g["ProtocolError"], [["__call__"], ["__hash__"], [0], [8]]
+        for name, kinds in (("not a dict", [ok]), ("out of sequence", {"2": ok}), ("not a decimal", {"01": ok}), ("three parts", {"1": ok[:3]}),
+                            ("another method", {"1": [["__init__"], [], [], []]}), ("a number for a name", {"1": [[5], [], [], []]}),
+                            ("a list for a name", {"1": [[["__call__"]], [], [], []]}), ("an ABC that is not there", {"1": [[], [], [999], []]}),
+                            ("a negative ABC", {"1": [[], [], [-1], []]}), ("a bool ABC", {"1": [[], [], [True], []]}),
+                            ("a name many times", {"1": [["__call__"] * 5000, [], [], []]}),
+                            ("too many", {str(i + 1): [[], [], [], []] for i in range(g["MAX_KINDS"] + 1)})):
+            with self.subTest(name), self.assertRaises(ProtocolError):
+                g["RunnerCodec"]("runner").learn_kinds(kinds)
+        r = g["RunnerCodec"]("runner")
+        r.learn_kinds({"1": [[], [], [], [0, 8]]})                   # an int and a dict: no class is both
+        with self.assertRaises(ProtocolError):
+            r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": 1})
+        r = g["RunnerCodec"]("runner")
+        for k in (1, "1", True, -1):
+            with self.subTest(k=k), self.assertRaises(ProtocolError):
+                r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": k})
+        r.learn_kinds({"1": ok})                                     # the control
+        x = r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": 1})
+        self.assertEqual((callable(x), isinstance(x, dict), type(x).__name__), (True, True, "X"))
+
 
 
 if __name__ == "__main__":

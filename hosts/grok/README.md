@@ -441,6 +441,8 @@ opt-in OpenRouter real mode described below.
       candidate's own `tzinfo` is asked when a `datetime` is sent. False pass
       for a test that expects a change such a call makes (or a warning it
       gives), false fail for a test that expects none.
+      One that calls a function of the test's during that call can break the
+      order of messages: `security-failure` for honest code.
     - Once a key's hash has changed, plain Python finds the key only if the
       lookup happens to pass its slot, which differs from run to run. The
       grader's table can differ too: false pass or false fail for a test that
@@ -460,6 +462,21 @@ opt-in OpenRouter real mode described below.
       the reference solution through this same grader, so a task that needs
       one is caught before any model is graded. `with obj:`, slices, `<` and
       `+` are a follow-up.
+    - Each class of the candidate's has a stand-in class in the test, with the
+      special methods the class had when its first object was sent and the
+      ABCs of `collections.abc`, `contextlib` and `numbers` it belonged to
+      then. A class changed afterwards keeps that form there. `callable()`,
+      `isinstance()` with these ABCs, a builtin data type or exception or the
+      candidate's own classes, `hasattr()` and the class's name are as in
+      plain Python. Not so: `type(x) is C` is False, `type(x)` has none of
+      the class's own attributes or bases, a class that is not an exception
+      is a subclass of none of the test's (`issubclass(C, list)`), plain data
+      and what the test makes are instances of none of the candidate's, and
+      an object is not an instance of any other class (`type` with
+      `inspect.isclass()`, `types.FunctionType`, `enum.Enum`, `io.StringIO`,
+      a dataclass for `dataclasses`): false fail, false pass for a test that
+      expects the negative answer. A `__subclasshook__` of the candidate's
+      runs once more. More than 4,096 classes in one run end it.
     - A raised exception comes with its `__cause__`, `__context__` and
       `__suppress_context__`, three deep. Of a longer chain or a cycle the
       third is an instance of a subclass, and reading past it ends the run:

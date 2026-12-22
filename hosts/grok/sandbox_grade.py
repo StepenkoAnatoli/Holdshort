@@ -121,9 +121,12 @@ EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot rep
               94: "; the test used an operator, a with statement, a slice or a conversion that the candidate's class "
                   "defines: the grader cannot run it, so the run was ended",
               95: "; the test read an exception's chain of causes past the third: the grader cannot represent it, so the run "
-                  "was ended"}
+                  "was ended",
+              96: "; the candidate showed the test objects of more than 4,096 classes: the grader cannot represent more, so "
+                  "the run was ended"}
 CODEC = r'''
-import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
+import base64 as _b64, builtins as _bi, collections as _co, collections.abc as _abc, contextlib as _ctx
+import datetime as _dt, decimal as _dec, fractions as _fr, numbers as _num, os as _os
 import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 
@@ -145,6 +148,21 @@ MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash va
 MAX_NEW_SHARED = 1 << 16
 EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
 BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
+
+
+# The special methods an object's class may have or not, beyond object's own. The runner's stand-in for a candidate's
+# object gets those that the object's class has, so that callable(), isinstance() with an ABC, hasattr() and a missing
+# operator answer as they do for the object
+_BINARY = "add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or".split()
+_SPECIAL = tuple("__%s__" % n for n in ("call iter next len getitem setitem delitem contains reversed bool lt le gt ge neg pos abs "
+    "invert int float complex index round trunc floor ceil bytes fspath enter exit await aiter anext aenter aexit "
+    "missing instancecheck subclasscheck").split() + _BINARY + ["r" + n for n in _BINARY] + ["i" + n for n in _BINARY if n != "divmod"])
+_ABCS = tuple(getattr(_abc, n) for n in sorted(_abc.__all__)) + (_num.Number, _num.Complex, _num.Real, _num.Rational,
+                                                                 _num.Integral, _ctx.AbstractContextManager,
+                                                                 _ctx.AbstractAsyncContextManager, _os.PathLike)
+_BASES = (int, float, complex, str, bytes, bytearray, tuple, list, dict, set, frozenset) + tuple(   # an object of a subclass is one
+    v for n, v in sorted(vars(_bi).items()) if isinstance(v, type) and issubclass(v, BaseException))
+MAX_KINDS = 4096   # classes of the candidate's whose objects a run may show the test
 
 
 class ProtocolError(Exception):
@@ -527,6 +545,7 @@ class Codec:
         # runner: id -> (a decoded namedtuple of a class of the candidate's own, the handle of the candidate's object).
         # Handed back, it goes as that very object: the copy has no methods, and is not an instance of the class (F6)
         self.origins = {}
+        self.kinds = {}   # runner: number -> (what a class of the candidate's has, its stand-in class or None)
         self.quiet = 0   # > 0 while decoding / synchronising: no request may be sent (review 4 F-01)
         # review 4 F-05: repeated references inside ONE value (a reply, a call's arguments) keep their identity:
         # the first occurrence of a candidate list / dict / set / bytearray carries "k", later ones are {"~": "a"}
@@ -1574,7 +1593,7 @@ class _StandIn:
             self.changed.pop()
 
 
-EXIT_VALUE, EXIT_HASH, EXIT_SUBCLASS, EXIT_OPERATOR, EXIT_CHAIN = 91, 92, 93, 94, 95   # EXIT_NOTES
+EXIT_VALUE, EXIT_HASH, EXIT_SUBCLASS, EXIT_OPERATOR, EXIT_CHAIN, EXIT_KINDS = range(91, 97)   # EXIT_NOTES
 
 
 class HashChanged(ProtocolError):
@@ -1585,6 +1604,7 @@ class ExecCodec(Codec):
     def __init__(self, side):
         super().__init__(side)
         self.hs_cache = {}   # handle -> the object's hash, None while it has none
+        self.kinds, self.new_kinds = {}, {}   # id(class), whether it is one that takes [...] -> (class, number); see kind
 
     def make_proxy(self, tag, h, meta, d=0):
         p = self.proxies.get(h)
@@ -1911,8 +1931,33 @@ class ExecCodec(Codec):
             todo += [rest, part - rest]
         return out
 
+    def kind(self, x):
+        """The number of x's class for the runner, which hears once what the class has (Chan.send): the names in _SPECIAL
+        that it defines, those it sets to None, the ABCs it belongs to, and the builtin data type or exceptions it
+        derives from. Read from the classes, as Python does, never from the instance. A class changed later keeps its
+        first description (a stated limit)."""
+        t = type(x)
+        generic = t is type and any("__class_getitem__" in _TYPE_DICT(k) for k in _TYPE_MRO(x))
+        known = self.kinds.get((id(t), generic))
+        if known is None:
+            have, none = ["__getitem__"] if generic else [], []
+            for n in (*_SPECIAL, "__hash__"):
+                v = next((_TYPE_DICT(k)[n] for k in _TYPE_MRO(t) if k is not object and n in _TYPE_DICT(k)), self)
+                if v is not self and (v is None or n != "__hash__"):
+                    (none if v is None else have).append(n)
+            abcs = [i for i, a in enumerate(_ABCS) if _guarded(lambda: issubclass(t, a), False) is True]
+            known = self.kinds.get((id(t), generic))
+            if known is None:   # else code of the candidate's (a __subclasshook__) sent an object of this class meanwhile
+                if len(self.kinds) >= MAX_KINDS:
+                    os._exit(EXIT_KINDS)
+                known = self.kinds[id(t), generic] = (t, len(self.kinds) + 1)
+                base = [k for k in _TYPE_MRO(t) if any(k is b for b in _BASES)]
+                base = [k for k in base if not any(k is not j and any(k is m for m in _TYPE_MRO(j)) for j in base)]
+                self.new_kinds[known[1]] = [have, none, abcs, [next(i for i, b in enumerate(_BASES) if k is b) for k in base]]
+        return known[1]
+
     def ref_meta(self, x, d=0):
-        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
+        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x), "k": self.kind(x)}
         if _computes_hash(type(x)):
             meta["hc"] = True   # it can change: the runner says when it uses it (check_hashed)
         if issubclass(type(x), type) and issubclass(x, BaseException):
@@ -2050,33 +2095,6 @@ def _warns(wlist):
 _PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
 
 
-def _defines(t, names):
-    """What Python finds for the first of these methods that a class has, object's own left out: "yes", "none" (it is set
-    to None, which is a TypeError) or "no". Read from the classes themselves, never from the instance."""
-    for name in names:
-        for k in _MRO(t):
-            if k is not object and name in _CDICT(k):
-                return "none" if _CDICT(k)[name] is None else "yes"
-    return "no"
-
-
-def _operator(obj, how, names, other=None, given=False):
-    """Whether Python would run code for an operator of the test's on obj: "yes", "none" or "no", as _defines. how: "any"
-    of the names, "all" of them (with), or "binary": names is (method, reflected one), and given says that the right
-    operand is a candidate's object too. A value of the test's own on the right is not sent; Python asks its class."""
-    t = type(obj)
-    if how == "all":
-        got = [_defines(t, [n]) for n in names]
-        return "no" if "no" in got else got[0]
-    if how == "any":
-        return _defines(t, names)
-    got, u = _defines(t, names[:1]), type(other)
-    compare = names[0] in ("__lt__", "__le__", "__gt__", "__ge__")
-    if given and (compare or u is not t) and (got == "no" or (u is not t and any(k is t for k in _MRO(u)))):
-        got = max(got, _defines(u, names[1:]), key=("no", "none", "yes").index)
-    return got
-
-
 # id -> (an exception of the test's own as candidate code sees it, the runner's handle of the real one). It goes back as
 # that very exception
 _THROWN = {}
@@ -2177,6 +2195,9 @@ class Chan:
             os._exit(EXIT_HASH)
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+        kinds, CODEC.new_kinds = CODEC.new_kinds, {}
+        if kinds:
+            obj["kd"] = {str(n): what for n, what in kinds.items()}
         env = _environ()
         if env is not None and env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
             obj["env"] = env
@@ -2327,6 +2348,10 @@ class Chan:
                     res = repr(obj)
                 elif op == "str":
                     res = str(obj)
+                elif op == "isinstance":
+                    res = isinstance(a[0], obj)
+                elif op == "issubclass":
+                    res = issubclass(a[0], obj)
                 elif op == "reversed":
                     res = reversed(obj)
                 elif op == "format":
@@ -2334,9 +2359,7 @@ class Chan:
                 elif op == "ne":
                     res = bool(obj != a[0]) if _is_candidate_object(a[0]) else True
                 elif op == "operator":
-                    res = _operator(obj, *a)
-                    if res == "yes":
-                        os._exit(EXIT_OPERATOR)
+                    os._exit(EXIT_OPERATOR)
                 elif op == "cut":
                     os._exit(EXIT_CHAIN)
                 elif op == "unsupported":
@@ -2483,12 +2506,16 @@ class _RemoteExcMeta(type):
                 CHAN.op("unsupported", None, [])
             return type.__call__(cls, *a, **k)
         obj = ref(*a, **k)
-        if type(obj) is not RemoteRef:   # a __new__ that gives something else
+        if not _is_ref(obj):   # a __new__ that gives something else
             return obj
         args = obj.args
         inst = _exc_copy(cls, args if type(args) is tuple else ())
         inst.__dict__["_holdshort_obj"] = obj
         return inst
+
+    def __instancecheck__(cls, x):   # an exception that the candidate returned, or keeps, is an object like any other
+        ref = cls.__dict__.get("_holdshort_ref")
+        return type.__instancecheck__(cls, x) or (ref is not None and _is_ref(x) and isinstance(x, ref))
 
     def __getattr__(cls, n):
         if n.startswith("_"):
@@ -2538,13 +2565,17 @@ _SCALARS = (type(None), bool, int, float, complex, str, bytes, _dec.Decimal, _fr
             _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)
 
 
+def _is_ref(x):
+    return issubclass(type(x), RemoteRef)
+
+
 def _snap_eq(n, b, nodes, active, depth=0):
     """Trusted comparison of a candidate snapshot node with a runner-owned value b (review 6 G-01): runs here, in a
     process that never executes candidate code. A malformed (forged) node is simply unequal."""
     if depth > 200 or type(n) is not list or not n or type(n[0]) is not str:
         return False
     tag = n[0]
-    if type(b) is RemoteRef:          # a candidate object inside the expected value: candidate-vs-candidate
+    if _is_ref(b):          # a candidate object inside the expected value: candidate-vs-candidate
         if tag != "ref" or len(n) < 2 or type(n[1]) is not int:
             return False
         ref = CODEC.proxies.get(n[1]) or RemoteRef(n[1], "?", None)
@@ -2696,7 +2727,7 @@ class RemoteRef:
         return CHAN.op(op, object.__getattribute__(self, "_h"), list(a))
 
     def __getattr__(self, n):
-        if n.startswith("__") and n.endswith("__"):
+        if CODEC.quiet and n[:2] == "__":   # Python looks for a special method while a message is read
             raise AttributeError(n)
         return self._op("getattr", n)
 
@@ -2705,6 +2736,75 @@ class RemoteRef:
 
     def __delattr__(self, n):
         self._op("delattr", n)
+
+    def __format__(self, spec):
+        r = self._op("format", spec)
+        if type(r) is not str:
+            raise TypeError("bad __format__ from candidate code")
+        return r
+
+    def __repr__(self):
+        try:
+            r = self._op("repr")
+        except Exception:
+            return "<candidate object>"
+        return r if isinstance(r, str) else "<candidate object>"
+
+    def __str__(self):
+        r = self._op("str")
+        if not isinstance(r, str):
+            raise TypeError("bad __str__ from candidate code")
+        return r
+
+    def _same(self, o):
+        return _is_ref(o) and object.__getattribute__(o, "_h") == object.__getattribute__(self, "_h")
+
+    def __eq__(self, o):
+        if CODEC.quiet:
+            return self._same(o)
+        if _is_ref(o):
+            CODEC.comparing += 1
+            try:
+                return self._op("eq", CODEC.enc(o)) is True
+            finally:
+                CODEC.comparing -= 1
+                if not CODEC.comparing:
+                    CODEC.left_out.clear()
+        CODEC.comparing += 1   # popitem() of an OrderedDict compares a plain key with an object, half done (F4)
+        try:
+            return _candidate_equals(self, o)
+        finally:
+            CODEC.comparing -= 1
+            if not CODEC.comparing:
+                CODEC.left_out.clear()
+
+    def __ne__(self, o):
+        if not _is_ref(o) or CODEC.quiet:
+            return not self.__eq__(o)
+        CODEC.comparing += 1
+        try:
+            return self._op("ne", CODEC.enc(o)) is not False
+        finally:
+            CODEC.comparing -= 1
+            if not CODEC.comparing:
+                CODEC.left_out.clear()
+
+    def __hash__(self):
+        hv = object.__getattribute__(self, "_hs")
+        if not CODEC.quiet and object.__getattribute__(self, "_hc"):
+            CODEC.hashed.add(object.__getattribute__(self, "_h"))
+        if hv is None:
+            raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
+        return hv
+
+
+class _Optional:
+    """The special methods that a stand-in has when the class of its object has them (RunnerCodec.class_of)."""
+    def __instancecheck__(self, o):   # self is a class of the candidate's; a value of the test's own is never sent
+        return _is_candidates(o) and self._op("isinstance", CODEC.enc(o)) is True
+
+    def __subclasscheck__(self, c):
+        return _is_candidates(c) and self._op("issubclass", CODEC.enc(c)) is True
 
     def __call__(self, *a, **k):
         return CHAN.op("call", object.__getattribute__(self, "_h"),
@@ -2735,7 +2835,7 @@ class RemoteRef:
         self._op("delitem", CODEC.enc(k))
 
     def __contains__(self, v):
-        if type(v) is RemoteRef:
+        if _is_ref(v):
             r = self._op("contains", CODEC.enc(v))
             if type(r) is not bool:
                 raise TypeError("bad __contains__ from candidate code")
@@ -2759,19 +2859,13 @@ class RemoteRef:
         if items is None:
             raise TypeError("membership of a runner value in a non-enumerable candidate object is refused")
         for item in items:
-            if item is v or (type(item) is RemoteRef and _candidate_equals(item, v)) or (
-                    type(item) is not RemoteRef and item == v):
+            if item is v or (_is_ref(item) and _candidate_equals(item, v)) or (
+                    not _is_ref(item) and item == v):
                 return True
         return False
 
     def __reversed__(self):
         return self._op("reversed")
-
-    def __format__(self, spec):
-        r = self._op("format", spec)
-        if type(r) is not str:
-            raise TypeError("bad __format__ from candidate code")
-        return r
 
     def __bool__(self):
         r = self._op("bool")
@@ -2779,124 +2873,25 @@ class RemoteRef:
             raise TypeError("bad __bool__ from candidate code")
         return r
 
-    def __repr__(self):
-        try:
-            r = self._op("repr")
-        except Exception:
-            return "<candidate object>"
-        return r if isinstance(r, str) else "<candidate object>"
 
-    def __str__(self):
-        r = self._op("str")
-        if not isinstance(r, str):
-            raise TypeError("bad __str__ from candidate code")
-        return r
-
-    def _same(self, o):
-        return type(o) is RemoteRef and object.__getattribute__(o, "_h") == object.__getattribute__(self, "_h")
-
-    def __eq__(self, o):
-        if CODEC.quiet:
-            return self._same(o)
-        if type(o) is RemoteRef:
-            CODEC.comparing += 1
-            try:
-                return self._op("eq", CODEC.enc(o)) is True
-            finally:
-                CODEC.comparing -= 1
-                if not CODEC.comparing:
-                    CODEC.left_out.clear()
-        CODEC.comparing += 1   # popitem() of an OrderedDict compares a plain key with an object, half done (F4)
-        try:
-            return _candidate_equals(self, o)
-        finally:
-            CODEC.comparing -= 1
-            if not CODEC.comparing:
-                CODEC.left_out.clear()
-
-    def __ne__(self, o):
-        if type(o) is not RemoteRef or CODEC.quiet:
-            return not self.__eq__(o)
-        CODEC.comparing += 1
-        try:
-            return self._op("ne", CODEC.enc(o)) is not False
-        finally:
-            CODEC.comparing -= 1
-            if not CODEC.comparing:
-                CODEC.left_out.clear()
-
-    def __hash__(self):
-        hv = object.__getattribute__(self, "_hs")
-        if not CODEC.quiet and object.__getattribute__(self, "_hc"):
-            CODEC.hashed.add(object.__getattribute__(self, "_h"))
-        if hv is None:
-            raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
-        return hv
+def _is_candidates(x):
+    return _is_ref(x) or CODEC.proxy_handle(x) is not None or id(x) in CODEC.origins
 
 
-def _operators():
-    """RemoteRef's operators, with, conversions and slices. When the candidate's class defines the method, the grader
-    cannot run it and the run ends (EXIT_OPERATOR); when it does not, Python's TypeError is right, also for a test that
-    expects it. Without these, that TypeError came for a class that defines the method too, and a wrong candidate passed
-    (break test of 77f302e, F7)."""
-    def ask(self, how, names, *more):
-        return self._op("operator", how, CODEC.enc(tuple(names)), *more)
-
-    def binary(name, reflected):
-        def method(self, o, *mod):
-            given = type(o) is RemoteRef
-            if ask(self, "binary", (name, reflected), CODEC.enc(o if given else None), given) == "none":
-                raise TypeError("'NoneType' object is not callable")
-            return NotImplemented
-        return method
-
-    def reflected(name):
-        def method(self, o, *mod):
-            if ask(self, "any", (name,)) == "none":
-                raise TypeError("'NoneType' object is not callable")
-            return NotImplemented
-        return method
-
-    def one(name, *others):
-        def method(self, *a):
-            ask(self, "any", (name, *others))
-            raise TypeError(f"bad operand type for {name}: {object.__getattribute__(self, '_ty')!r}")
-        return method
-
-    def context(*names):
-        def method(self, *a):
-            ask(self, "all", names)
-            raise (TypeError if sys.version_info >= (3, 11) else AttributeError)(names[0])
-        return method
-    out = {}
-    for n in "add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or".split():
-        out["__%s__" % n], out["__r%s__" % n] = binary("__%s__" % n, "__r%s__" % n), reflected("__r%s__" % n)
-        if n != "divmod":
-            out["__i%s__" % n] = binary("__i%s__" % n, "")
-    for n, r in ("lt", "gt"), ("gt", "lt"), ("le", "ge"), ("ge", "le"):
-        out["__%s__" % n] = binary("__%s__" % n, "__%s__" % r)
-    for n in "neg pos abs invert index fspath round floor ceil trunc".split():
-        out["__%s__" % n] = one("__%s__" % n)
-    out["__int__"] = one("__int__", "__index__", "__trunc__")
-    out["__float__"], out["__complex__"] = one("__float__", "__index__"), one("__complex__", "__float__", "__index__")
-    out["__enter__"] = out["__exit__"] = context("__enter__", "__exit__")
-
-    def as_bytes(self):
-        ask(self, "any", ("__bytes__", "__index__"))
-        return bytes(iter(self))
-    out["__bytes__"] = as_bytes
-    for name, method in out.items():
-        setattr(RemoteRef, name, method)
-    for name in "__getitem__", "__setitem__", "__delitem__":
-        def item(self, k, *v, _name=name, _plain=getattr(RemoteRef, name)):
-            if type(k) is slice or (type(k) is tuple and any(type(i) is slice for i in k)):
-                ask(self, "any", (_name,))
-                raise TypeError(f"{object.__getattribute__(self, '_ty')!r} object is not subscriptable")
-            return _plain(self, k, *v)
-        setattr(RemoteRef, name, item)
+def _ends(self, *a):
+    """An operator, a with statement, a conversion or the like that the candidate's class defines: the grader cannot run
+    it, and the run ends (EXIT_OPERATOR). Where the class does not define it Python's own TypeError comes."""
+    CHAN.op("operator", None, [])
 
 
-_operators()
+def _item(plain):
+    def method(self, k, *v):
+        return _ends(self) if type(k) is slice or (type(k) is tuple and any(type(i) is slice for i in k)) else plain(self, k, *v)
+    return method
+
+
+_METHODS = {n: _TYPE_DICT(_Optional).get(n, _ends) for n in _SPECIAL}
+_METHODS.update({n: _item(_METHODS[n]) for n in ("__getitem__", "__setitem__", "__delitem__")})
 
 
 class RemoteModule(types.ModuleType):
@@ -2941,12 +2936,51 @@ def _decoded(fn, v):
 
 
 class RunnerCodec(Codec):
+    def learn_kinds(self, kinds):
+        """New classes of the candidate's. The description is only which entries of fixed tables the class has: every method
+        is one of this process's own, so a forged one makes the candidate's own objects look different and nothing else."""
+        if kinds is None:
+            return
+        if not isinstance(kinds, dict) or len(self.kinds) + len(kinds) > MAX_KINDS:
+            raise ProtocolError("bad class descriptions")
+        for k, what in kinds.items():
+            if not (k == str(len(self.kinds) + 1) and type(what) is list and len(what) == 4
+                    and all(type(w) is list and len(w) <= len(_METHODS) for w in what)
+                    and all(type(n) is str and (n in _METHODS or n == "__hash__") for n in what[0] + what[1])
+                    and "__hash__" not in what[0] and len(what[3]) <= MAX_CLASS_BASES
+                    and all(type(i) is int and 0 <= i < len(t) for w, t in ((what[2], _ABCS), (what[3], _BASES)) for i in w)):
+                raise ProtocolError("bad class description")
+            self.kinds[int(k)] = (what, None)
+
+    def class_of(self, kind, name):
+        """The stand-in class of a class of the candidate's, a new subclass of RemoteRef for each: with the special methods it
+        has, registered with the ABCs it belongs to beyond those that its methods decide. isinstance() with a builtin data
+        type or exception reads __class__: a plain subclass of that type, of which there is no object."""
+        what, cls = self.kinds[kind]
+        if cls is None:
+            have, none, abcs, base = what
+            name = name.replace("\0", "?").encode("utf-8", "replace").decode() or "?"
+            ns = {"__slots__": (), "__module__": "candidate", "__doc__": property(lambda self: self._op("getattr", "__doc__")),
+                  **{n: _METHODS[n] for n in have}, **dict.fromkeys(none)}
+            if base:
+                try:
+                    as_data = type(name, tuple(_BASES[i] for i in base), {"__module__": "candidate"})
+                except TypeError:   # types that no one class derives from
+                    raise ProtocolError("bad class description") from None
+                ns["__class__"] = property(lambda self: as_data)
+            cls = type(name, (RemoteRef,), ns)
+            for i in abcs:
+                if not issubclass(cls, _ABCS[i]):
+                    _ABCS[i].register(cls)
+            self.kinds[kind] = what, cls
+        return cls
+
     def make_proxy(self, tag, h, meta, d=0):
         if tag != "R":
             raise ProtocolError("unexpected reference")
         if h in self.proxies:
             p, hs = self.proxies[h], meta.get("hs")
-            if type(p) is RemoteRef and object.__getattribute__(p, "_hs") is None and type(hs) is int and hs.bit_length() <= 64:
+            if _is_ref(p) and object.__getattribute__(p, "_hs") is None and type(hs) is int and hs.bit_length() <= 64:
                 object.__setattr__(p, "_hs", hs)   # it was unhashable and no longer is; a known hash never changes
             return p
         x = meta.get("x")
@@ -2954,7 +2988,10 @@ class RunnerCodec(Codec):
         hs = meta.get("hs")
         if hs is not None and (type(hs) is not int or hs.bit_length() > 64):
             raise ProtocolError("bad hash value")
-        ref = RemoteRef(h, ty[:80], hs, meta.get("hc") is True)
+        kind = meta.get("k")
+        if kind is not None and (type(kind) is not int or kind not in self.kinds):
+            raise ProtocolError("unknown class description")
+        ref = (RemoteRef if kind is None else self.class_of(kind, ty[:80]))(h, ty[:80], hs, meta.get("hc") is True)
         if x is None:
             self.proxies[h] = ref
             return ref
@@ -2991,7 +3028,7 @@ class RunnerCodec(Codec):
         return (h is not None and self.own.get(h) is x) or super()._is_proxy(x)
 
     def proxy_handle(self, x):
-        if type(x) is RemoteRef:
+        if _is_ref(x):
             return ("R", object.__getattribute__(x, "_h"))
         if isinstance(x, RemoteModule):
             ref = x.__dict__.get("_holdshort_ref")
@@ -3124,8 +3161,9 @@ class Channel:
         try:
             m = loads(line)
             if not isinstance(m, dict) or not set(m) <= {"re", "ok", "err", "stop", "cb", "op", "h", "a", "hello", "s",
-                                                           "env", "out", "cbre", "w"}:
+                                                           "env", "out", "cbre", "w", "kd"}:
                 raise ProtocolError("unexpected message shape")
+            CODEC.learn_kinds(m.get("kd"))
             CODEC.apply_sync(m.get("s"))
             env = m.get("env")
             if env is not None:
@@ -3240,7 +3278,7 @@ class Channel:
             inst.__dict__["_holdshort_str"] = s
             if e.get("o") is not None:
                 o = _decoded(CODEC.dec, e["o"])
-                if type(o) is RemoteRef:
+                if _is_ref(o):
                     inst.__dict__["_holdshort_obj"] = o
         links = e.get("k")
         if links is not None:
@@ -3337,7 +3375,7 @@ class _Loader(importlib.abc.Loader):
 
     def exec_module(self, module):
         ref = CHAN.op("import", None, [module.__name__])
-        if type(ref) is not RemoteRef:
+        if not _is_ref(ref):
             raise ImportError("the candidate import did not return a module")
         module.__dict__["_holdshort_ref"] = ref
 
