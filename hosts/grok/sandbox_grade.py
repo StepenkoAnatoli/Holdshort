@@ -109,9 +109,13 @@ OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
 DECIDED_BY = ("final-record", "progress-records", "none")   # what decided a grade (PROTOCOL-66 v9, amended in place)
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60}
+# why the executor ended itself, by its exit status (EXIT_VALUE and EXIT_HASH in STUB)
+EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot represent, so the run was ended",
+              92: "; an object's hash changed after it was sent to the test, and the object was then used as a key or set "
+                  "member: the grader cannot represent that, so the run was ended"}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
-import json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
+import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 
 MAX_MSG = 16 << 20
@@ -126,6 +130,7 @@ MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "
 MAX_DECIMAL = 10000   # characters of one Decimal's text: read in linear time (200 refused an honest 300-digit result)
 MAX_CLASS_NAME, MAX_CLASS_BASES = 80, 8   # of an exception class described to the runner
 MAX_ENV = 512   # environment variables one message may carry
+MAX_KEY_NODES = 1 << 20   # parts of one container's keys, counted as often as they are met: hashing a tuple meets them all
 MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
 # new shared containers one message may define (the executor's, under negative ids; break test of 6eb89d5, N1/N2/N4)
 MAX_NEW_SHARED = 1 << 16
@@ -283,15 +288,16 @@ def _type_module(t):
 
 
 def _od_items(x):
-    """An OrderedDict's items in its own order. Walking one hashes its keys, which can run the candidate's __hash__
-    and fail; then the order its table has, which hashes nothing."""
+    """An OrderedDict's items in its own order. Walking one looks each key up by its hash, so it fails when a key's hash
+    has changed or its __hash__ raises (in plain Python too). Its table's order is not its own after move_to_end, so
+    there is no other answer to give: it cannot be represented (ChatGPT on 3ce9a92, P2-04)."""
     try:
-        out = list(_co.OrderedDict.items(x))
-        if len(out) == dict.__len__(x):   # a key whose hash has changed ends the walk early
-            return out
+        out = list(_it.islice(_co.OrderedDict.items(x), dict.__len__(x) + 1))   # such a walk can also go round for ever
     except BaseException:
-        pass
-    return list(dict.items(x))
+        out = ()
+    if len(out) != dict.__len__(x):   # a key that is not found can also end the walk early
+        raise ProtocolError("an OrderedDict whose order cannot be read: the hash of a key has changed, or raises")
+    return out
 
 
 def _map_items(x):
@@ -330,16 +336,32 @@ def _own_zone(x):
     return not (x.tzinfo is None or z is _dt.timezone or z is _zi.ZoneInfo)
 
 
-def _sync_plain(v):
+def _sync_plain(v, memo=None):
     """A value whose equality and hash are the builtin's own: no candidate code can run while it is compared or
-    hashed."""
+    hashed. memo: the tuples seen, so that x = (x, x) many times over is judged once per object."""
     t = type(v)
     if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
         return not ((t is _dt.datetime or t is _dt.time) and _own_zone(v))
-    return (_sync_is_one_of(t, (tuple, frozenset)) or _sync_is_namedtuple(t)) and all(_sync_plain(i) for i in v)
+    if not (_sync_is_one_of(t, (tuple, frozenset)) or _sync_is_namedtuple(t)):
+        return False
+    memo = {} if memo is None else memo
+    if id(v) not in memo:
+        memo[id(v)] = all(_sync_plain(i, memo) for i in v)
+    return memo[id(v)]
 
 
-def _sync_same(a, b):
+# executor: id -> (datetime or time, the text it was last sent as), for one whose zone the text does not keep. What comes
+# back from the runner is a copy with a fixed offset: by its text it is known to be the same one, which then stays
+_SENT_TEXTS = {}
+
+
+def _sent_text(x):
+    """The text x was last sent as, if it is a datetime or time whose zone that text does not keep, else None."""
+    sent = _SENT_TEXTS.get(id(x))
+    return sent[1] if sent is not None and sent[0] is x else None
+
+
+def _sync_same(a, b, memo=None):
     """True only when a and b are the same data: the same object, or values of the same exact type that the decoder
     builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
     A value the codec carries with a loss is not the same as its copy, so a container holding one is rebuilt by
@@ -358,8 +380,7 @@ def _sync_same(a, b):
     if t is not type(b):
         # a namedtuple of the hidden test's own class and the decoder's copy of it: the same name, fields and items
         sa, sb = _sync_nt_shape(t), _sync_nt_shape(type(b))
-        return sa is not None and sa == sb and tuple.__len__(a) == tuple.__len__(b) and all(
-            _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+        return sa is not None and sa == sb and _sync_same_items(a, b, memo)
     if _sync_is_one_of(t, _SYNC_EXACT):
         return a == b
     if t is float:
@@ -367,17 +388,30 @@ def _sync_same(a, b):
     if t is complex:
         return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
     if _sync_is_one_of(t, _SYNC_REPR):
-        if (t is _dt.datetime or t is _dt.time) and (_own_zone(a) or _own_zone(b)):
-            return False
+        if t is _dt.datetime or t is _dt.time:
+            sent = _sent_text(a)
+            if sent is not None and not _own_zone(b):
+                return sent == b.isoformat()
+            if _own_zone(a) or _own_zone(b):
+                return False
         return repr(a) == repr(b)
     if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
         # tuple's own length and iterator: a namedtuple-shaped class may define __len__ or __iter__ (break test of
         # 6eb89d5, N8)
-        return tuple.__len__(a) == tuple.__len__(b) and all(
-            _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+        return _sync_same_items(a, b, memo)
     if t is frozenset:
         return _sync_same_members(a, b)
     return False
+
+
+def _sync_same_items(a, b, memo):
+    """_sync_same for two tuples, each pair of them once (x = (x, x) many times over is a long walk otherwise)."""
+    memo = {} if memo is None else memo
+    pair = (id(a), id(b))
+    if pair not in memo:
+        memo[pair] = tuple.__len__(a) == tuple.__len__(b) and all(
+            _sync_same(x, y, memo) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+    return memo[pair]
 
 
 def _sync_same_members(a, b):
@@ -469,6 +503,14 @@ class Codec:
         self.own_id = {}
         self.next_h = 1
         self.proxies = {}
+        # runner: > 0 while a request compares two of the candidate's objects. Python asks for that in the middle of an
+        # operation too: storing a key in an OrderedDict compares keys with equal hashes when the key is in its table and
+        # not yet in its order. Such a half-changed one is left out of that request, and of its reply; the next request
+        # that is not a comparison sends it
+        self.comparing, self.left_out = 0, set()
+        # runner: handles of the candidate's objects hashed since the last message, except by the codec itself, whose
+        # hash can change (ExecCodec.check_hashed)
+        self.hashed = set()
         self.quiet = 0   # > 0 while decoding / synchronising: no request may be sent (review 4 F-01)
         # review 4 F-05: repeated references inside ONE value (a reply, a call's arguments) keep their identity:
         # the first occurrence of a candidate list / dict / set / bytearray carries "k", later ones are {"~": "a"}
@@ -677,6 +719,11 @@ class Codec:
             text = None
         if self.memo is not None:
             self.texts[id(x)] = (x, text)   # x too: its id stays its own
+        if self.side == "executor" and x.tzinfo is not None and type(x.tzinfo) is not _dt.timezone:
+            if text is None:
+                _SENT_TEXTS.pop(id(x), None)
+            else:
+                _SENT_TEXTS[id(x)] = (x, text)
         return text
 
     def _iso(self, tag, x, d):
@@ -742,9 +789,11 @@ class Codec:
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
-            if (t is set and not self._fits(list(x), ask=False)) or (
-                    _sync_is_one_of(t, _SYNC_MAPS) and not self._fits(list(dict.keys(x)), ask=False)):
-                return self._ref(x, d)   # the runner would refuse its members: the test uses the candidate's own
+            if self.side == "executor" and not self._whole(x, t):
+                return self._ref(x, d)
+            keys = list(x) if t is set else list(dict.keys(x)) if _sync_is_one_of(t, _SYNC_MAPS) else ()
+            if not self._fits(keys, ask=False) or not self._as_stored(x, keys):
+                return self._ref(x, d)   # the runner cannot hold its members: the test uses the candidate's own
             if self.syncing:
                 # in shared data: shared from now on, under the executor's next negative id (break test of 6eb89d5,
                 # N1/N2/N4); a sync block never needs more than MAX_NEW_SHARED, so the executor stops (ExecutorGone)
@@ -771,7 +820,8 @@ class Codec:
             self.esize[k] = 1 + self.ecount - before
             out["k"] = k
             return out
-        if t is frozenset and (self.memo is None or id(x) not in self.memo) and not self._fits(list(x)):
+        if t is frozenset and (self.memo is None or id(x) not in self.memo) and not (
+                self._fits(list(x)) and self._as_stored(x, list(x))):
             return self._ref(x, d)
         if t is tuple or t is frozenset:
             tag = "T" if t is tuple else "F"
@@ -868,9 +918,13 @@ class Codec:
             self._grew(len(members))
             return {"~": "DQ", "v": [self.enc(i, d + 1) for i in members], "m": x.maxlen}
         if _sync_is_one_of(t, _SYNC_MAPS):
+            if self.side == "executor" and (t is _co.OrderedDict or t is _co.Counter) and x.__dict__:
+                raise ProtocolError("an OrderedDict or Counter with attributes of its own")
             pairs = self._ordered(x)   # read before any __hash__ is asked for, here or in ref_meta
             if not self._fits([k for k, _ in pairs]):
                 raise ProtocolError("a mapping whose keys the grader cannot hold")
+            if not self._as_stored(x, [k for k, _ in pairs]):
+                raise HashChanged("a key stored under another hash than the runner has for it")
             self._grew(2 * len(pairs))
             out = {"~": _TAG_BY_ID[id(t)], "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
             if t is _co.defaultdict:
@@ -880,36 +934,46 @@ class Codec:
             members = list(x)
             if not self._fits(members):
                 raise ProtocolError("a set whose members the grader cannot hold")
+            if not self._as_stored(x, members):
+                raise HashChanged("a member stored under another hash than the runner has for it")
             self._grew(len(members))
             return {"~": "S", "v": [self.enc(i, d + 1) for i in members]}
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
+
+    def _whole(self, x, t):
+        """Whether a container the test does not have yet can be shared: an OrderedDict or Counter can have attributes,
+        and an OrderedDict an order that cannot be read. Such a one goes as a reference."""
+        if t is not _co.OrderedDict and t is not _co.Counter:
+            return True
+        if self.side == "executor" and x.__dict__:
+            return False
+        try:
+            return t is _co.Counter or self._ordered(x) is not None
+        except ProtocolError:
+            return False
 
     def _ordered(self, x):
         """A mapping's items in its own order (the executor keeps a candidate's __hash__ out of it)."""
         return _map_items(x)
 
     def _enc_factory(self, f, d):
-        """A defaultdict's default_factory: None, the name of a builtin type, or a reference to a callable."""
+        """A defaultdict's default_factory: None, the name of a builtin type, or [any other value]: a callable is a
+        reference, and one that is not callable is plain data (assigning it is legal, and calling it a TypeError)."""
         if f is None:
             return None
         if type(f) is type and _FACTORIES.get(_TYPE_NAME(f)) is f:
             return _TYPE_NAME(f)
-        if not callable(f):
-            raise ProtocolError("a defaultdict whose factory is not callable")
         self._grew(1)
-        return self.enc(f, d + 1)
+        return [self.enc(f, d + 1)]
 
     def _dec_factory(self, v, d):
         if v is None:
             return None
-        if type(v) is str:
-            if v not in _FACTORIES:
-                raise ProtocolError("bad factory")
+        if type(v) is str and v in _FACTORIES:
             return _FACTORIES[v]
-        f = self.dec(v, d + 1)
-        if type(v) is not dict or v.get("~") not in ("R", "P", "X") or not callable(f):
+        if type(v) is not list or len(v) != 1:
             raise ProtocolError("bad factory")
-        return f
+        return self.dec(v[0], d + 1)
 
     def sync_state(self):
         saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
@@ -920,9 +984,14 @@ class Codec:
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
         if self.side == "runner":
             self.prune()
+        # the runner's walk over an OrderedDict compares keys with equal hashes, and comparing two of the candidate's
+        # objects asks the candidate: a request in the middle of this message, and both sides waited (author's check of
+        # 3ce9a92). While this is raised they are compared by identity (RemoteRef.__eq__)
+        self.quiet += 1
         try:
             return self._sync_state()
         finally:
+            self.quiet -= 1
             self.memo = saved
             self.ecount, self.esize = saved_size
             self.texts = saved_texts
@@ -934,9 +1003,9 @@ class Codec:
 
     def _sync_state(self):
         # encoding a container can register nested ones (runner side): repeat until every tracked one is in
-        out = {}
+        out, done = {}, set()
         while True:
-            pending = [tid for tid in list(self.tracked) if str(tid) not in out]
+            pending = [tid for tid in list(self.tracked) if str(tid) not in out and tid not in done]
             if not pending:
                 return out
             for tid in pending:
@@ -944,6 +1013,11 @@ class Codec:
                 # container's contents stays one object (break test of c32e045, O5 (b)); none reach across entries
                 self.memo, self.esize, self.texts = {}, {}, {}
                 try:
+                    if self.comparing and type(self.tracked[tid]) is _co.OrderedDict and not self._whole(
+                            self.tracked[tid], _co.OrderedDict):
+                        self.left_out.add(tid)
+                        done.add(tid)
+                        continue
                     out[str(tid)] = self.enc_contents(self.tracked[tid])
                 finally:
                     self.memo = None
@@ -986,8 +1060,6 @@ class Codec:
                 new.append(tid)
             elif type(self.tracked[tid]) is not kinds[v["~"]]:
                 raise ProtocolError("shared container changed type")
-            elif v["~"] == "DQ" and _new_shared("DQ", v).maxlen != self.tracked[tid].maxlen:
-                raise ProtocolError("shared deque changed length limit")
         if self.side == "runner" and new:
             if len(new) > MAX_NEW_SHARED:
                 raise ProtocolError("too many new shared containers")
@@ -1007,6 +1079,8 @@ class Codec:
 
     def _apply_entries(self, state):
         for k, v in state.items():
+            if int(k) in self.left_out:
+                continue
             if "k" in v:
                 raise ProtocolError("bad value reference")   # on the entry itself: a reference names a value in it
             self.dmemo, self.dsize = {}, {}   # references reach only within this entry (O5 (b))
@@ -1024,21 +1098,23 @@ class Codec:
             raw = self._items(v.get("v"), d) if t is set else self._raw_pairs(v.get("v"), d)
             if t is _co.defaultdict:
                 f = self._dec_factory(v.get("df"), d)
-                if obj.default_factory is not f:
+                if not _sync_same(obj.default_factory, f):
                     obj.default_factory = f
             if not _sync_same_raw(obj, raw, self._ordered):
                 self._refill(obj, raw)
             return
         new = self._b64(v.get("v")) if t is bytearray else self._items(v.get("v"), d)
-        if _sync_same_contents(obj, new):
-            return
-        if t is _co.deque:
-            if obj.maxlen is not None and len(new) > obj.maxlen:
-                raise ProtocolError("a deque longer than its limit")
-            obj.clear()
-            obj.extend(new)
-        else:
-            obj[:] = new
+        maxlen = _new_shared("DQ", v).maxlen if t is _co.deque else None
+        if t is _co.deque and maxlen is not None and len(new) > maxlen:
+            raise ProtocolError("a deque longer than its limit")
+        if t is _co.deque and maxlen != obj.maxlen:
+            _co.deque.__init__(obj, new, maxlen)   # the only way to change it, and what the other side did
+        elif not _sync_same_contents(obj, new):
+            if t is _co.deque:
+                obj.clear()
+                obj.extend(new)
+            else:
+                obj[:] = new
 
     def _items(self, v, d):
         if not isinstance(v, list):
@@ -1073,6 +1149,10 @@ class Codec:
     def _hashing(self, members, fn):
         """fn(), which builds a set or mapping of these members (the executor overrides it)."""
         return fn()
+
+    def _as_stored(self, x, keys):
+        """Whether x holds each key under the hash the other side has for it (the executor checks its own)."""
+        return True
 
     def _limit_spread(self, members):
         # a guard of the runner, against a forged reply; the executor reads the runner's own data, which may hold them
@@ -1264,6 +1344,7 @@ STUB = r'''
 import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith("/work/")]
 import ctypes, io, os, warnings
+from _thread import get_ident as _thread_id
 
 IN_FD, OUT_FD, BPF = int(sys.argv[1]), int(sys.argv[2]), bytes.fromhex(sys.argv[3])
 
@@ -1332,6 +1413,12 @@ class LocalProxy:
         return hash(("local", self._h))
 
 
+def _computes_hash(t):
+    """Whether the hash of an instance is computed, so that it can change: not object's own, by identity, nor None."""
+    f = next(d["__hash__"] for d in map(_TYPE_DICT, _TYPE_MRO(t)) if "__hash__" in d)
+    return f is not None and f is not object.__hash__
+
+
 def _own_hashing(t):
     """Whether a class has Python code for __hash__ or __eq__ (read without its metaclass)."""
     for name in ("__hash__", "__eq__"):
@@ -1360,30 +1447,57 @@ class _Probe:
 
 class _StandIn:
     """While active, the classes of these objects hash an instance as `hashes` (id -> hash) says, and an instance equals
-    only itself: their own __hash__ and __eq__ do not run. The classes are then left exactly as they were."""
+    only itself: their own __hash__ and __eq__ do not run. In this thread only: another thread of the candidate's gets
+    its class's own answers (one that looked its keys up meanwhile missed them; author's check of 3ce9a92). The classes
+    are then left exactly as they were."""
 
     def __init__(self, objects, hashes):
         self.types, self.hashes, self.changed = {id(type(m)): type(m) for m in objects}, hashes, []
 
+    def _pair(self, t, me):
+        own_hash, own_eq = (next(d[n] for d in map(_TYPE_DICT, _TYPE_MRO(t)) if n in d) for n in ("__hash__", "__eq__"))
+
+        def stand_in_hash(x):
+            if _thread_id() != me:
+                return own_hash(x)
+            return self.hashes[id(x)] if id(x) in self.hashes else object.__hash__(x)
+
+        def stand_in_eq(x, y):
+            if _thread_id() != me:
+                return own_eq(x, y)
+            return x is (y.m if type(y) is _Probe else y)
+        return ("__hash__", stand_in_hash), ("__eq__", stand_in_eq)
+
     def __enter__(self):
-        stand_ins = (("__hash__", lambda x: self.hashes[id(x)] if id(x) in self.hashes else object.__hash__(x)),
-                     ("__eq__", lambda x, y: x is (y.m if type(y) is _Probe else y)))
-        for t in self.types.values():
-            for name, f in stand_ins:
-                old = _TYPE_DICT(t).get(name, self)
-                try:
-                    type.__setattr__(t, name, f)
-                except TypeError:   # not a class made in Python
-                    break
-                self.changed.append((t, name, old))
+        try:
+            for t in self.types.values():
+                for name, f in self._pair(t, _thread_id()):
+                    self.changed.append((t, name, _TYPE_DICT(t).get(name, self)))
+                    try:
+                        type.__setattr__(t, name, f)
+                    except TypeError:   # not a class made in Python
+                        self.changed.pop()
+                        break
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *exc):
-        for t, name, old in reversed(self.changed):
-            if old is self:
-                type.__delattr__(t, name)
-            else:
+        while self.changed:
+            t, name, old = self.changed[-1]
+            if old is not self:
                 type.__setattr__(t, name, old)
+            elif name in _TYPE_DICT(t):
+                type.__delattr__(t, name)
+            self.changed.pop()
+
+
+EXIT_VALUE, EXIT_HASH = 91, 92   # EXIT_NOTES
+
+
+class HashChanged(ProtocolError):
+    """The hash of an object of the candidate's has changed, and the test's side cannot follow (a stated limit)."""
 
 
 class ExecCodec(Codec):
@@ -1453,6 +1567,24 @@ class ExecCodec(Codec):
         return id(m) if hv is None else hv
 
     @staticmethod
+    def _shared_parts(members):
+        """How many parts hashing these members meets beyond those they have: 0 unless tuples share tuples."""
+        sizes, distinct = {}, 0
+
+        def size(m):
+            nonlocal distinct
+            t = type(m)
+            if t is str or t is int or not (t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
+                return 1
+            if id(m) not in sizes:
+                items = m if t is frozenset else tuple.__iter__(m)
+                sizes[id(m)] = 1 + sum(map(size, items))
+                distinct += 1 + tuple.__len__(m) if t is not frozenset else 1 + len(m)
+            return sizes[id(m)]
+        tuples = [m for m in members if type(m) is not str and type(m) is not int]
+        return sum(map(size, tuples)) - distinct - len(tuples)
+
+    @staticmethod
     def _zoned(members):
         """Whether a datetime or time whose zone is more than a fixed offset is among members or in their tuples."""
         seen, todo = set(), list(members)
@@ -1474,7 +1606,9 @@ class ExecCodec(Codec):
         ({2**i for i in range(2100)}: hash(2**i) has 61 values). Refused there, an honest value was a protocol
         violation. ask: whether an object's __hash__ may be called; without it an unknown one counts as distinct."""
         many = len(members) > MAX_HASH_BUCKET
-        seen, memo, once = {}, {}, set()
+        seen, memo, made, once, plain = {}, {}, {}, set(), {}
+        if self._shared_parts(members) > MAX_KEY_NODES:
+            return False   # x = (x, x) twenty times over: every hash of it on the runner's side walks all of it
         if self._zoned(members):
             # datetimes that differ here can decode to one instant: different zones, a zone of the candidate's own, or
             # the hour a clock change skips. The runner would hold fewer members, so equal hashes are refused
@@ -1491,8 +1625,8 @@ class ExecCodec(Codec):
             h = self._wire_hash(m, ask, memo)
             if h is None:
                 return False
-            if not data and not _sync_plain(m):
-                made_of = self._made_of(m)
+            if not data and not _sync_plain(m, plain):
+                made_of = self._made_of(m, made)
                 if made_of in once:   # one object twice, stored under two hashes: the runner would hold it once
                     return False
                 once.add(made_of)
@@ -1502,14 +1636,23 @@ class ExecCodec(Codec):
                     return False
         return True
 
-    # A container the test made or changed is built here again. In plain Python the entries it already had keep the
-    # hashes stored with them, and only a new one is hashed, once. A plain rebuild hashed and compared them all: a
-    # __hash__ or __eq__ that raised ended the executor (the owner's ruling on b0e2722: fix it), a key whose hash had
-    # changed was found again, and two that had become equal were merged. So while a container is built, the classes of
-    # the candidate's objects in it answer with a hash chosen here, and equality is identity (_StandIn): the runner
-    # holds these as different members.
+    # A container the test made or changed is brought up to date here. The rule (ChatGPT on 3ce9a92): it becomes exactly
+    # what plain Python has, with the hash stored for each key, the order and the members, or the run ends as a value
+    # that cannot be represented. A hash or an order is never guessed.
+    # In plain Python a key that was there keeps the hash stored with it, and only a new one is hashed, once. So for a
+    # dict, Counter, defaultdict or set the keys that stay are carried over with their stored hashes, whatever they are
+    # and without asking for one (_carried). An OrderedDict has no such operations: it is changed in place, and a key
+    # that must be touched for that must be found under the hash it was first sent with, else the run ends. While this
+    # happens, the classes of the candidate's objects answer with that hash, and equality is identity (_StandIn): the
+    # runner holds them as different members. So a __hash__ or __eq__ that raises does not end the run (the owner's
+    # ruling).
+    # A key that is new here got its hash in the test, perhaps long ago or by copying a container. It is the one the
+    # object was first sent with: every container the runner gets holds its objects under that one (_as_stored), the
+    # runner hashes with no other, and it names each object it hashed, so that the run ends when plain Python would have
+    # got another one (check_hashed).
     def _objects(self, members):
-        """id -> object, for the candidate objects with Python code for hashing among members and in their tuples."""
+        """id -> object, for the candidate objects whose class computes a hash, or has Python code for __hash__ or __eq__,
+        among members and in their tuples."""
         out, seen, todo = {}, set(), list(members)
         while todo:
             m = todo.pop()
@@ -1520,7 +1663,8 @@ class ExecCodec(Codec):
                     todo.extend(m if t is frozenset else tuple.__iter__(m))
                     if _own_hashing(t):   # a namedtuple class with a __hash__ or __eq__ of its own
                         out[id(m)] = m
-            elif t is not LocalProxy and not _sync_plain(m) and _own_hashing(t):
+            elif not (t is LocalProxy or t is _dt.datetime or t is _dt.time or _sync_plain(m)) and (
+                    _own_hashing(t) or _computes_hash(t)):
                 out[id(m)] = m
         return out
 
@@ -1532,108 +1676,194 @@ class ExecCodec(Codec):
             out[i] = object.__hash__(m) if h is None else h
         return out
 
-    def _hashes_now(self, objects, known):
-        """id -> the object's own hash now, or the known one when asking raises."""
-        out = {}
-        for i, m in objects.items():
+    def check_hashed(self, handles):
+        """The runner hashed these objects since its last message, with the hash each was first sent with. In plain
+        Python it would have got the hash of that moment, which is the one of now: candidate code runs only inside
+        requests, so none has run since, except a thread of the candidate's own that changes it in between (a stated
+        limit). When they differ, or asking raises (as it would have in the test), what the test found or stored with
+        the object is not what plain Python has: the run ends."""
+        for h in handles or ():
             try:
-                out[i] = hash(m)
+                now = hash(self.own[h])
+            except TypeError:
+                now = None
             except BaseException:
-                out[i] = known[i]
-        return out
+                now = self   # equal to no hash: plain Python would have raised this in the test
+            if now != self.hs_cache.get(h):
+                raise HashChanged("the test used an object as a key after its hash had changed")
+
+    def _as_stored(self, x, keys):
+        """Not when an object's hash changed after the runner got it and before x stored it, or since x stored it and
+        before the runner got it. The runner's table would then answer otherwise than x: to a lookup, and to a
+        comparison with another container, which hashes nothing (S77). A key that is a namedtuple with a __hash__ of
+        its own is another matter: the runner has a plain one (a stated limit)."""
+        keys = [k for k in keys if type(k) is not str and type(k) is not int]
+        objects = self._objects(keys) if keys else ()
+        if not objects:
+            return True
+        for m in objects.values():
+            if _sync_nt_shape(type(m)) is None:
+                self._hash_of(m)
+        with _StandIn(objects.values(), self._known_hashes(objects)):
+            for k in keys:
+                inside = self._objects([k]).values()
+                if inside and not any(_sync_nt_shape(type(m)) is not None for m in inside) and _Probe(hash(k), k) not in x:
+                    return False
+        return True
 
     def _hashing(self, members, fn):
         objects = self._objects(members)
         if not objects:
             return fn()
-        with _StandIn(objects.values(), self._hashes_now(objects, self._known_hashes(objects))):
+        with _StandIn(objects.values(), self._known_hashes(objects)):
             return fn()
 
     def _refill(self, obj, raw):
         keys = raw if type(obj) is set else [k for k, _ in raw]
-        objects = self._objects(keys)
-        objects.update(self._objects(obj if type(obj) is set else dict.keys(obj)))
-        if not objects:
+        there = list(obj) if type(obj) is set else list(dict.keys(obj))
+        plain = {}
+        if all(_sync_plain(k, plain) for k in keys) and all(_sync_plain(k, plain) for k in there):
             return super()._refill(obj, raw)
-        # an entry obj has already is found by what it is made of: a tuple is decoded as a new one
-        held = {self._made_of(k): k for k in (obj if type(obj) is set else dict.keys(obj))}
-        wanted = [self._made_of(k) for k in keys]
-        known = self._known_hashes(objects)
-        now = self._hashes_now(self._objects([k for k, w in zip(keys, wanted) if w not in held]), known)
-        now = {**known, **now}
-        with _StandIn(objects.values(), known) as stand_in:
-            unknown = {id(k) for k in held.values() if not _sync_plain(k) and not self._stored(obj, k)}
-            carried = self._carried(obj, unknown) if unknown and type(obj) is not _co.OrderedDict else {}
+        memo = {}
+        held = {self._made_of(k, memo): k for k in there}   # a tuple is decoded as a new one: known by what it holds
+        wanted = [self._made_of(k, memo) for k in keys]
+        if type(obj) is _co.OrderedDict:
+            return self._refill_ordered(obj, raw, held, wanted, memo)
+        if type(obj) is set:
+            stay = held.keys() & set(wanted)
+        else:
+            # a key can only move by being deleted and stored again, at the end: those that stay are in the old order
+            place, last, stay = {w: n for n, w in enumerate(held)}, -1, set()
+            for w in wanted:
+                if place.get(w, -1) <= last:
+                    break
+                last = place[w]
+                stay.add(w)
+        objects = self._objects(keys + there)
+        with _StandIn(objects.values(), self._known_hashes(objects)):
             if type(obj) is set:   # changed in place, as the test did
-                for gone in held.keys() - set(wanted):
-                    k = held[gone]
-                    obj.difference_update(carried[id(k)] if id(k) in carried else (k,))
-            new = obj if type(obj) is set else {}
-            for n, (k, w) in enumerate(zip(keys, wanted)):
-                old = w in held
-                k = held.get(w, k)
-                if type(obj) is set:
-                    if not old:
-                        stand_in.hashes = now
-                        new.add(k)
-                elif id(k) in carried:
-                    new.update(dict.fromkeys(carried[id(k)], raw[n][1]))
+                gone = [held[w] for w in held.keys() - stay]
+                carried = self._carried(obj, {id(k) for k in gone if not _sync_plain(k, plain)})
+                for k in gone:
+                    obj.difference_update(carried.get(id(k), (k,)))
+                for k, w in zip(keys, wanted):
+                    if w not in stay:
+                        obj.add(k)
+                return
+            carried = self._carried(obj, {id(held[w]) for w in stay if self._needs_carrying(held[w], plain)})
+            new = {}
+            for (k, v), w in zip(raw, wanted):
+                k = held[w] if w in stay else k
+                if id(k) in carried and w in stay:
+                    new.update(dict.fromkeys(carried[id(k)], v))
                 else:
-                    stand_in.hashes = known if old else now
-                    new[k] = raw[n][1]
-            if new is not obj:
-                # only an OrderedDict asks for hashes here. One stored under an unknown hash is not found by the
-                # candidate's lookups in plain Python, nor under this one
-                stand_in.hashes = {**now, **{i: known[i] for i in self._objects(held.values())}, **{i: object.__hash__(m)
-                                   for i, m in objects.items() if i in unknown}}
-                self._replace(obj, new)
+                    new[k] = v
+            self._replace(obj, new)
 
     @staticmethod
-    def _stored(obj, k):
-        """Whether obj holds the key k under the hash k has now."""
-        try:
-            return _Probe(hash(k), k) in obj
-        except BaseException:   # a datetime whose tzinfo raises
-            return False
+    def _needs_carrying(k, plain):
+        """Whether storing k again could give it another hash: not for plain data, nor for an object that hashes by
+        identity."""
+        t = type(k)
+        return not _sync_plain(k, plain) and (_own_hashing(t) or _computes_hash(t) or t is _dt.datetime or t is _dt.time
+                                              or t is tuple or t is frozenset or _sync_nt_shape(t) is not None)
+
+    def _refill_ordered(self, obj, raw, held, wanted, memo):
+        """An OrderedDict, changed in place by its own operations. Each finds its key under the hash the key was first
+        sent with. When a key stored under another one would have to be deleted, given another value or moved, the run
+        ends."""
+        items = {self._made_of(k, memo): (k, v) for k, v in self._ordered(obj)}
+        objects = self._objects([k for k, _ in raw] + list(held.values()))
+        known = self._known_hashes(objects)
+        for i, m in objects.items():
+            if _sync_nt_shape(type(m)) is not None:   # one with a __hash__ of its own: the runner has another for it
+                try:
+                    known[i] = hash(m)
+                except BaseException:
+                    pass
+        with _StandIn(objects.values(), known):
+            def find(k):
+                try:
+                    if _Probe(hash(k), k) in obj:
+                        return k
+                except BaseException:   # a datetime whose tzinfo raises
+                    pass
+                raise ProtocolError("an OrderedDict with a key whose hash has changed")
+            for w in held.keys() - set(wanted):
+                _co.OrderedDict.__delitem__(obj, find(held[w]))
+            for (k, v), w in zip(raw, wanted):
+                if w not in held:
+                    _co.OrderedDict.__setitem__(obj, k, v)
+                elif not _sync_same(items[w][1], v):
+                    _co.OrderedDict.__setitem__(obj, find(held[w]), v)
+            here = [w for w in items if w in set(wanted)] + [w for w in wanted if w not in held]
+            if here != wanted:   # moved, or deleted and stored again
+                first = next(n for n, (a, b) in enumerate(zip(here, wanted)) if a != b)
+                for (k, _), w in list(zip(raw, wanted))[first:]:
+                    _co.OrderedDict.move_to_end(obj, find(held.get(w, k)))
 
     def _ordered(self, x):
         if type(x) is not _co.OrderedDict:
             return list(dict.items(x))
-        # walking an OrderedDict looks up each key by its hash: the known one, without asking the candidate
+        # a walk that reaches every key gives the true order, whichever hashes it used to find them: first the known
+        # ones, without asking the candidate, then the keys' own
         objects = self._objects(dict.keys(x))
         if objects:
-            with _StandIn(objects.values(), self._known_hashes(objects)):
-                if all(self._stored(x, k) for k in dict.keys(x)):
+            try:
+                with _StandIn(objects.values(), self._known_hashes(objects)):
                     return _od_items(x)
+            except ProtocolError:
+                pass
         return _od_items(x)
 
     def _carried(self, obj, ids):
-        """id -> a set of only that key of obj, holding the hash stored in obj, for keys stored under a hash nobody
-        here knows (it changed in the very request that stored them). A set copied from a set or dict, a set
-        difference, set.update, dict.fromkeys(set) and dict.update(dict) copy stored hashes and ask for none."""
-        rest, out = set(obj if type(obj) is set else dict.copy(obj)), {}   # a plain dict: from another, set() hashes
-        for k in list(rest):       # set.pop takes them in the set's own order
-            before = rest.copy() if id(k) in ids else None
-            if rest.pop() is not k:
-                raise ProtocolError("a set in another order than its own")
-            if before is not None:
-                out[id(k)] = before - rest
+        """id -> a set of only that key of obj, holding the hash stored in obj. A set copied from a set or dict, a set
+        difference, set.pop, set.update, dict.fromkeys(set) and dict.update(dict) copy stored hashes and ask for none.
+        By halves, so the cost is n log n."""
+        out = {}
+        todo = [set(obj if type(obj) is set else dict.copy(obj))] if ids else []   # a plain dict: else set() hashes
+        while todo:
+            part = todo.pop()
+            keys = list(part)
+            if not any(id(k) in ids for k in keys):
+                continue
+            if len(keys) == 1:
+                out[id(keys[0])] = part
+                continue
+            rest = part.copy()
+            for _ in range(len(keys) // 2):
+                rest.pop()
+            todo += [rest, part - rest]
         return out
 
-    def _made_of(self, k):
-        """A key by its parts: objects (and each NaN) by identity, plain values by type and exact text."""
+    def _made_of(self, k, memo):
+        """A key by its parts: objects (and each NaN) by identity, plain values by type and exact text, a datetime whose
+        zone its text does not keep by the text it was last sent as. A number for each different one, and each shared
+        part of nested tuples once (memo: x = (x, x) many times over)."""
+        if id(k) in memo:
+            return memo[id(k)][1]
         t = type(k)
-        if t is tuple or _sync_nt_shape(t) is not None:
-            return (id(t) if t is tuple else _sync_nt_shape(t), tuple(map(self._made_of, tuple.__iter__(k))))
-        if t is frozenset:
-            return ("frozenset", frozenset(map(self._made_of, k)))
-        if not _sync_plain(k):
-            return ("object", id(k))
-        text = repr(k)
-        return (id(t), id(k) if not _sync_is_one_of(t, _SYNC_EXACT) and "nan" in text.lower() else text)
+        shape = _sync_nt_shape(t)
+        if t is tuple or shape is not None:
+            parts = (shape, tuple([self._made_of(i, memo) for i in tuple.__iter__(k)]))
+        elif t is frozenset:
+            parts = ("frozenset", frozenset([self._made_of(i, memo) for i in k]))
+        elif t is _dt.datetime or t is _dt.time:
+            text = _sent_text(k)
+            parts = ("object", id(k)) if text is None and _own_zone(k) else (id(t), text or k.isoformat())
+        elif not _sync_plain(k):
+            parts = ("object", id(k))
+        else:
+            text = repr(k)
+            parts = (id(t), id(k) if not _sync_is_one_of(t, _SYNC_EXACT) and "nan" in text.lower() else text)
+        numbers = memo.setdefault("numbers", {})
+        memo[id(k)] = (k, numbers.setdefault(parts, len(numbers)))
+        return memo[id(k)][1]
 
     def ref_meta(self, x, d=0):
         meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
+        if _computes_hash(type(x)):
+            meta["hc"] = True   # it can change: the runner says when it uses it (check_hashed)
         if issubclass(type(x), type) and issubclass(x, BaseException):
             bases = [b for b in _TYPE_BASES(x) if issubclass(b, BaseException)]
             if len(bases) > MAX_CLASS_BASES:   # the runner takes no more: the class keeps its nearest builtin base
@@ -1821,6 +2051,8 @@ class Chan:
             obj["s"] = CODEC.sync_state()
             if check:
                 CODEC.check_tuple_cycles(obj)
+        except HashChanged:
+            os._exit(EXIT_HASH)
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
         env = _environ()
@@ -1864,7 +2096,13 @@ class Chan:
         line, _, self.buf = self.buf.partition(b"\n")
         m = loads(line)
         CODEC.apply_drops(m.get("d"))   # what the runner dropped (O5/N7); its block below no longer names them
-        CODEC.apply_sync(m.get("s"))
+        try:
+            CODEC.apply_sync(m.get("s"))
+            CODEC.check_hashed(m.get("hc"))
+        except HashChanged:   # ExecutorGone, and not an error that candidate code waiting for a callback can catch
+            os._exit(EXIT_HASH)
+        except ProtocolError:
+            os._exit(EXIT_VALUE)
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
             try:
@@ -1961,6 +2199,8 @@ class Chan:
                     res = repr(obj)
                 elif op == "str":
                     res = str(obj)
+                elif op == "nop":
+                    res = None
                 elif op == "dir":
                     res = [n for n in dir(obj) if isinstance(n, str)]
                 else:
@@ -2234,13 +2474,15 @@ class RemoteRef:
     with its own value, so no expected value is ever sent to the executor (including as the operand of `in`)
     and no candidate code takes part. Snapshots are untrusted: a forged node cannot match a value it does not name.
     Hashing uses the candidate's __hash__ value computed in the executor when the object was first sent (None:
-    unhashable). Only while a message is being decoded (no request possible) is equality handle identity."""
-    __slots__ = ("_h", "_ty", "_hs")
+    unhashable); the executor checks that it is still the same (ExecCodec.check_hashed). Only while a message is being
+    decoded (no request possible) is equality handle identity."""
+    __slots__ = ("_h", "_ty", "_hs", "_hc")
 
-    def __init__(self, h, ty, hs=None):
+    def __init__(self, h, ty, hs=None, hc=False):
         object.__setattr__(self, "_h", h)
         object.__setattr__(self, "_ty", ty)
         object.__setattr__(self, "_hs", hs)
+        object.__setattr__(self, "_hc", hc)
 
     def _op(self, op, *a):
         return CHAN.op(op, object.__getattribute__(self, "_h"), list(a))
@@ -2340,7 +2582,13 @@ class RemoteRef:
         if CODEC.quiet:
             return self._same(o)
         if type(o) is RemoteRef:
-            return self._op("eq", CODEC.enc(o)) is True
+            CODEC.comparing += 1
+            try:
+                return self._op("eq", CODEC.enc(o)) is True
+            finally:
+                CODEC.comparing -= 1
+                if not CODEC.comparing:
+                    CODEC.left_out.clear()
         return _candidate_equals(self, o)
 
     def __ne__(self, o):
@@ -2348,6 +2596,8 @@ class RemoteRef:
 
     def __hash__(self):
         hv = object.__getattribute__(self, "_hs")
+        if not CODEC.quiet and object.__getattribute__(self, "_hc"):
+            CODEC.hashed.add(object.__getattribute__(self, "_h"))
         if hv is None:
             raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
         return hv
@@ -2408,7 +2658,7 @@ class RunnerCodec(Codec):
         hs = meta.get("hs")
         if hs is not None and (type(hs) is not int or hs.bit_length() > 64):
             raise ProtocolError("bad hash value")
-        ref = RemoteRef(h, ty[:80], hs)
+        ref = RemoteRef(h, ty[:80], hs, meta.get("hc") is True)
         if x is None:
             self.proxies[h] = ref
             return ref
@@ -2530,6 +2780,8 @@ class Channel:
         drops = CODEC.take_drops()   # pruned while the block was made: the executor forgets them first (O5/N7)
         if drops:
             obj["d"] = drops
+        if CODEC.hashed:
+            obj["hc"], CODEC.hashed = sorted(CODEC.hashed), set()
         cur = dict(os.environ)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
@@ -2957,6 +3209,11 @@ def main():
             outcomes[tid] = outcome if prev in (None, "pass") else prev
 
         def addSuccess(self, test):
+            if CODEC.hashed:   # what the test hashed last is checked too, before it counts as passed
+                try:
+                    CHAN.op("nop", None, [])
+                except Exception as exc:
+                    return self._set(test, "error:" + type(exc).__name__)
             self._set(test, "pass")
 
         def addFailure(self, test, err):
@@ -3474,6 +3731,7 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     base.update(tests=got, violations=fin.get("violations") or [])
     sigsys = r["executor_rc"] in (128 + signal.SIGSYS, -signal.SIGSYS)
     note = "; the candidate process was killed for a forbidden system call (network, process creation, tracing)" if sigsys else ""
+    note = note or EXIT_NOTES.get(r["executor_rc"], "")   # text only: the candidate can choose its exit status
     if base["violations"]:
         return {**base, "outcome": "security-failure",
                 "detail": "the candidate process broke the grading protocol: " + "; ".join(base["violations"][:3])}

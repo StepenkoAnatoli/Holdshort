@@ -394,12 +394,14 @@ opt-in OpenRouter real mode described below.
     view of the candidate's environment, holds at most 512 variables: with
     more, the first 512 in the environment's own order (inherited ones, then
     in the order they were set), so the ones set last are missing.
-    When the executor rebuilds a dict or set the test changed, it keeps the
-    hash stored with each key and never runs the candidate's `__hash__` or
-    `__eq__` for the keys already there, as in plain Python. A container that
-    holds one object twice (its hash changed in between) can't be held by the
-    runner: a new one goes as a reference, and in the test's own container the
-    program fails.
+    When the test changes a container, the executor's copy becomes exactly
+    what plain Python has: the hash stored with each key, the order and the
+    members. The candidate's `__hash__` and `__eq__` do not run for keys
+    already there. What cannot be kept exactly is never guessed: the run ends
+    as a value the grader cannot represent (first limit below). When the test
+    hashes a candidate's object (stores it, looks it up, deletes it), the
+    executor checks that it still has the hash it was first sent with, at the
+    next message and once more before the test counts as passed.
     A `deque`, `OrderedDict`, `Counter` or `defaultdict` is shared by identity
     in both directions, as `list`, `dict`, `set` and `bytearray` are: order,
     `maxlen` and the default factory included. A task that uses one of these
@@ -407,19 +409,44 @@ opt-in OpenRouter real mode described below.
     (`tools/validate_calibration_tasks.py`).
     Known limits, and what each does to a grade. "False pass": a wrong
     candidate can pass; "false fail": an honest one can fail.
+    - A value the grader cannot represent goes as a reference to the
+      candidate's own object when it is new, and ends the run when it is in a
+      container the test already has: false fail. These are: an
+      `OrderedDict` whose order cannot be read, or that must change a key
+      whose hash has changed since it was stored; an `OrderedDict` or
+      `Counter` with attributes of its own; one object twice in a container;
+      more than 32 keys with one hash value; tuples that share tuples until
+      one key has over a million parts, or a value over 16 million.
+    - An object whose hash has changed since it was first sent ends the run
+      when the test then uses it as a key or member, or the candidate stores
+      it in a container the test has (a new container goes as a reference
+      instead): false fail, for example for an honest class whose hash follows
+      its contents. The cure is a "hash" request in the protocol, a follow-up.
+      The hash is checked at the next message, before any candidate code runs;
+      only a candidate's own thread can change it, or change it back, in
+      between, unseen: false pass or false fail.
     - The executor calls a candidate object's `__hash__` once when it first
-      sends the object, a call plain Python does not make. False pass for a
-      test that expects a change that `__hash__` makes (or a warning it
+      sends the object, and once more for each message after the test used the
+      object as a key or member. Plain Python calls it at each use instead. An
+      object that hashes by identity is never asked. A `__hash__` that answers
+      differently, or raises, at the second call ends the run; one that raises
+      while the executor receives a container the test changed does not. A
+      candidate's own `tzinfo` is asked when a `datetime` is sent. False pass
+      for a test that expects a change such a call makes (or a warning it
       gives), false fail for a test that expects none.
-    - The test's side keeps the hash an object was first sent with. When a
-      candidate changes a key's hash afterwards, the test's own `key in d`
-      still finds it: false pass, and false fail for `assertNotIn`.
+    - Once a key's hash has changed, plain Python finds the key only if the
+      lookup happens to pass its slot, which differs from run to run. The
+      grader's table can differ too: false pass or false fail for a test that
+      relies on that luck.
     - A `NamedTuple` arrives as a plain namedtuple, without methods,
       properties or special methods of its own: false fail for a test that
       uses one, false pass when its own `__eq__` is wrong.
     - A raised `ExceptionGroup` reaches the test as `TypeError`: false fail.
     - A `datetime` keeps its UTC offset but not its zone's name: false fail
-      for a test of `tzname()`.
+      for a test of `tzname()`. A candidate's own one is replaced by such a
+      copy when the test changes the list or value it is in or copies the
+      container it is a key of: false fail, and false pass for a test that
+      expects another object.
     - Callbacks from several candidate threads at once can wait on each other
       until the deadline: false fail.
     The grade comes from one HMAC-authenticated final record (a dict of

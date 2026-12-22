@@ -3826,7 +3826,7 @@ def _exec_codec():
     the channel, without the sandbox set-up or the message loop."""
     g = _codec()
     src = SG.STUB
-    exec("import io, os, sys, warnings", g)
+    exec("import io, os, sys, warnings\nfrom _thread import get_ident as _thread_id", g)
     exec(compile(src[src.index("class LocalProxy:"):src.index("CHAN = Chan()")], "<stub>", "exec"), g)
     return g
 
@@ -4461,6 +4461,7 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
             "        return self is o or (isinstance(o, K) and self.e == o.e)\n"
             "XS = []\nC = []\n"
             "def start(specs):\n    XS[:] = [K(h, e) for h, e in specs]\n    return list(XS)\n"
+            "def begin(specs):\n    start(specs)\n"
             "def bind(c):\n    C[:] = [c]\n"
             "def put(i, tup):\n    k = (XS[i], 1) if tup else XS[i]\n    c = C[0]\n    try:\n"
             "        if isinstance(c, dict):\n            c[k] = i\n        else:\n            c.add(k)\n"
@@ -4482,7 +4483,7 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
         n = r.randint(1, 4)
         specs = [(r.choice([1, 1, 2, 7]), r.choice([0, 1, i + 10])) for i in range(n)]
         kind = r.choice(["{}", "set()"])
-        steps, fresh, changed = [("test", "c = " + kind), ("test", "xs = start(%r)" % (specs,)), ("test", "bind(c)")], 0, set()
+        steps, fresh, changed = [("test", "c = " + kind), ("test", "begin(%r)" % (specs,)), ("test", "bind(c)")], 0, set()
         for _ in range(r.randint(4, 12)):
             i, tup = r.randrange(n), r.random() < .25
             k = r.random()
@@ -4508,10 +4509,11 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
         """What plain Python answers, or None for a program that has no one answer here: an object is in the container
         twice, under two hashes, which the runner cannot hold (see test_one_object_twice_in_a_container), or a key
         whose hash has changed is looked up among more than one other key. CPython then finds it by identity if the
-        lookup happens to pass its slot, which depends on the table's layout and the process's string hashes."""
+        lookup happens to pass its slot, which depends on the table's layout and the process's string hashes. Nor for
+        one that stores an object again under another hash than the first time: the run ends (S76, S77)."""
         g = {}
         exec(self.CODE, g)
-        out, stored = [], {}
+        out, stored, first = [], {}, {}
         for kind, text in steps:
             if kind == "test":
                 exec(text, g)
@@ -4526,6 +4528,10 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
                     if name == "put" and not inside:
                         stored[id(x)] = x.h
                 out.append(eval(text, g))
+                if name == "put" and out[-1] == "ok":
+                    x = g["XS"][int(args[0])]
+                    if first.setdefault(id(x), x.h) != x.h:
+                        return None
             keys = [(id(k[0]), 1) if type(k) is tuple else id(k) for k in g.get("c", ())]
             if len(set(keys)) < len(keys):
                 return None
@@ -4560,7 +4566,7 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
             body += "    def test_%d(self):\n        got = []\n" % seed
             body += "".join("        " + (t if k == "test" else "got.append(" + t + ")") + "\n" for k, t in steps)
             body += "        self.assertEqual(got, %r)\n" % (want,)
-        r = _sg({"solution.py": self.CODE}, "import unittest\nfrom solution import start, bind, put, drop, has, state, size, order\n"
+        r = _sg({"solution.py": self.CODE}, "import unittest\nfrom solution import begin, bind, put, drop, has, state, size, order\n"
                                             "class T(unittest.TestCase):\n" + body)
         bad = sorted(int(t.rsplit("_", 1)[1]) for t, o in r["tests"].items() if o != "pass")
         self.assertEqual((bad, r["violations"], len(r["tests"])), ([], [], 150), r["detail"])
@@ -4663,19 +4669,22 @@ class S73_TheFourCollectionsAreShared(unittest.TestCase):
     # random statements on one container, run by the test or by the candidate
     POOL = {
         "deque": ["c.append(%d)", "c.appendleft(%d)", "c.pop()", "c.popleft()", "c.rotate(%d)", "c.extend([%d, 5])", "c.clear()",
-                  "c[0] = %d", "c.remove(%d)", "c.insert(1, %d)", "c.append([%d])", "c.append(c)", "c.reverse()"],
+                  "c[0] = %d", "c.remove(%d)", "c.insert(1, %d)", "c.append([%d])", "c.append(c)", "c.reverse()",
+                  "c.__init__([%d, 2, 3], 2)", "c.__init__([%d])", "c.__init__(maxlen=0)", "c.__init__([%d], 5)"],
         "OrderedDict": ["c[%d] = 1", "c.pop(%d)", "c.move_to_end(%d)", "c.move_to_end(%d, last=False)", "c.popitem()",
-                        "c.popitem(last=False)", "c.setdefault(%d, [])", "c.clear()", "c.update({%d: 3})", "c[%d] = c"],
-        "Counter": ["c[%d] += 2", "c.update([%d, 1])", "c.subtract([%d])", "del c[%d]", "c[%d]", "c.clear()", "c[%d] = 0"],
+                        "c.popitem(last=False)", "c.setdefault(%d, [])", "c.clear()", "c.update({%d: 3})", "c[%d] = c", "c.__init__({%d: 4})"],
+        "Counter": ["c[%d] += 2", "c.update([%d, 1])", "c.subtract([%d])", "del c[%d]", "c[%d]", "c.clear()", "c[%d] = 0",
+                    "c[%d] += 0.5", "c[%d] = 'x'", "c.__init__([%d])"],
         "defaultdict": ["c[%d].append(1)", "c[%d]", "c.pop(%d)", "c.clear()", "c[%d] = [2]", "c.default_factory = list",
-                        "c.default_factory = None", "c.setdefault(%d, [])"]}
+                        "c.default_factory = None", "c.setdefault(%d, [])", "c.default_factory = %d",
+                        "c.default_factory = 'list'", "c.default_factory = (1, [%d])", "c.__init__(int)", "c.__init__(None, {%d: 1})"]}
     START = {"deque": ["collections.deque()", "collections.deque([1, 2, 3], 3)"], "OrderedDict": ["collections.OrderedDict()"],
              "Counter": ["collections.Counter([1, 1, 2])"], "defaultdict": ["collections.defaultdict(list)", "collections.defaultdict(set)"]}
     RUN = ("def run(text, c):\n    try:\n        exec(text, {'c': c})\n        return 'ok'\n    except Exception as e:\n"
            "        return type(e).__name__\n"
            "def look(xs):\n    c = xs[0]\n    items = list(c.items()) if hasattr(c, 'items') else list(c)\n"
            "    return repr([type(c).__name__, items, getattr(c, 'maxlen', 0), xs[1] is c, xs[2]['k'] is c,\n"
-           "                 getattr(getattr(c, 'default_factory', None), '__name__', None)])\n")
+           "                 getattr(getattr(c, 'default_factory', None), '__name__', getattr(c, 'default_factory', None))])\n")
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_random_programs_against_plain_python(self):
@@ -4716,10 +4725,10 @@ class S74_ForgedCollectionsAreRefused(unittest.TestCase):
                 ("maxlen true", {"~": "DQ", "v": [], "m": True}), ("maxlen huge", {"~": "DQ", "v": [], "m": 1 << 70}),
                 ("longer than maxlen", {"~": "DQ", "v": [1, 2, 3], "m": 2}), ("deque of a dict", {"~": "DQ", "v": {"a": 1}, "m": None}),
                 ("factory unknown", {"~": "DD", "v": [], "df": "eval"}), ("factory by a dunder", {"~": "DD", "v": [], "df": "__import__"}),
-                ("factory number", {"~": "DD", "v": [], "df": 5}), ("factory list", {"~": "DD", "v": [], "df": ["list"]}),
+                ("factory number", {"~": "DD", "v": [], "df": 5}), ("factory of two", {"~": "DD", "v": [], "df": [1, 2]}), ("factory of a bad value", {"~": "DD", "v": [], "df": [{"~": "zz"}]}),
                 ("factory a value", {"~": "DD", "v": [], "df": {"~": "T", "v": []}}),
-                ("factory a container", {"~": "DD", "v": [], "df": {"~": "t", "id": -1}}),
-                ("factory an unknown handle", {"~": "DD", "v": [], "df": {"~": "P", "h": 999}}),
+                ("factory an unknown container", {"~": "DD", "v": [], "df": [{"~": "t", "id": -9}]}),
+                ("factory an unknown handle", {"~": "DD", "v": [], "df": [{"~": "P", "h": 999}]}),
                 ("pairs", {"~": "OD", "v": [[1, 2, 3]]}), ("not a list", {"~": "CT", "v": "ab"}),
                 ("unhashable key", {"~": "OD", "v": [[{"~": "t", "id": -1}, 1]]}),
                 ("hash flood", {"~": "CT", "v": [[i * (2 ** 61 - 1), 1] for i in range(1, 40)]}),
@@ -4732,8 +4741,8 @@ class S74_ForgedCollectionsAreRefused(unittest.TestCase):
     def test_changes_to_a_known_one(self):
         import collections
         for name, start, entry in (
-                ("a deque's maxlen", collections.deque([1], 3), {"~": "DQ", "v": [1], "m": 4}),
-                ("a deque's maxlen dropped", collections.deque([1], 3), {"~": "DQ", "v": [1], "m": None}),
+                ("a deque longer than its new maxlen", collections.deque([1], 3), {"~": "DQ", "v": [1, 2, 3], "m": 2}),
+                ("a deque's bad maxlen", collections.deque([1], 3), {"~": "DQ", "v": [1], "m": -4}),
                 ("a deque as a list", collections.deque(), {"~": "L", "v": []}),
                 ("an OrderedDict as a dict", collections.OrderedDict(), {"~": "D", "v": []}),
                 ("a dict as a Counter", {}, {"~": "CT", "v": []}),
@@ -4748,8 +4757,8 @@ class S74_ForgedCollectionsAreRefused(unittest.TestCase):
         g, c = self.runner()
         ran = []
         w = c.enc_value(lambda: ran.append(1))
-        c.apply_sync({"-1": {"~": "DD", "v": [["a", 1]], "df": {"~": "P", "h": w["h"]}}})
-        c.apply_sync({"-1": {"~": "DD", "v": [["a", 2]], "df": {"~": "P", "h": w["h"]}}})
+        c.apply_sync({"-1": {"~": "DD", "v": [["a", 1]], "df": [{"~": "P", "h": w["h"]}]}})
+        c.apply_sync({"-1": {"~": "DD", "v": [["a", 2]], "df": [{"~": "P", "h": w["h"]}]}})
         self.assertEqual(ran, [])
 
 
@@ -4848,6 +4857,490 @@ class S75_WhatIsCheckedIsWhatIsSent(unittest.TestCase):
         e.memo, e.ecount = {}, 0
         e.enc_contents(out)
         self.assertEqual(e.ecount, len(out))
+
+
+class S76_ExactlyAsPlainPythonOrRefused(unittest.TestCase):
+    """ChatGPT's review of 3ce9a92 and the author's own checks of it. A container the test changed is brought up to date
+    in the executor with every stored hash, order and member as plain Python has them, or the run ends: nothing is
+    guessed. On 3ce9a92 an OrderedDict was built again with other hashes, or in its table's order, so a wrong candidate
+    could pass; one with two keys of equal hash hung the run; a deque whose __init__ was called again was a violation."""
+    CODE = r"""
+import collections, datetime, itertools
+class K:
+    def __init__(self, h):
+        self.h, self.arm = h, False
+    def __hash__(self):
+        if self.arm:
+            raise ValueError('hash')
+        return self.h
+    def __eq__(self, o):
+        if self.arm:
+            raise ValueError('eq')
+        return self is o
+class Z(datetime.tzinfo):
+    def __init__(self):
+        self.m, self.arm = 0, False
+    def utcoffset(self, d):
+        if self.arm:
+            raise ValueError('zone')
+        return datetime.timedelta(minutes=self.m)
+    def dst(self, d):
+        return None
+XS, DS, C = [], [], []
+def start(hs, days):
+    XS[:] = [K(h) for h in hs]
+    DS[:] = [datetime.datetime(2020, 1, 1 + d, tzinfo=Z()) for d in range(days)]
+    return list(XS)
+def bind(c):
+    C[:] = [c]
+def key(i):
+    return XS[i] if i < 10 else (XS[i - 10], 1) if i < 20 else DS[i - 20]
+def tried(f):
+    try:
+        return f()
+    except (ValueError, KeyError) as e:
+        return type(e).__name__
+def put(i):
+    c = C[0]
+    return tried(lambda: (c.add(key(i)) if isinstance(c, set) else c.__setitem__(key(i), i), 'ok')[1])
+def state(i, h, arm):
+    XS[i].h, XS[i].arm = h, arm
+def putstate(i, h, arm):
+    r = put(i)
+    state(i, h, arm)
+    return r
+def zone(i, m, arm):
+    DS[i].tzinfo.m, DS[i].tzinfo.arm = m, arm
+def has(i):
+    return tried(lambda: key(i) in C[0])
+def drop(i):
+    c = C[0]
+    return tried(lambda: (c.remove(key(i)) if isinstance(c, set) else c.__delitem__(key(i)), 'ok')[1])
+def move(i, last):
+    return tried(lambda: (C[0].move_to_end(key(i), last), 'ok')[1])
+def size():
+    return len(C[0])
+def name(k):
+    if type(k) is tuple:
+        return ['t', name(k[0])]
+    for n, xs in (('x', XS), ('d', DS)):
+        for i, x in enumerate(xs):
+            if k is x:
+                return [n, i]
+    return k if type(k) is str else ['copy', repr(k)]
+def order():
+    c = C[0]
+    r = tried(lambda: [name(k) for k in itertools.islice(c, 40)])   # a damaged OrderedDict can go round for ever
+    return sorted(r, key=str) if isinstance(c, set) else r
+"""
+    KINDS = {"OrderedDict": "collections.OrderedDict()", "dict": "{}", "set": "set()", "Counter": "collections.Counter()",
+             "defaultdict": "collections.defaultdict(list)"}
+
+    @classmethod
+    def program(cls, r):
+        """Random steps: ('test', statement) or ('ask', expression). The test stores, finds, deletes and copies too, also
+        an object whose hash has changed, compares with a copy made earlier, and hands a container over long after it
+        was made."""
+        kind = r.choice(["OrderedDict", "OrderedDict", *cls.KINDS])
+        n, days = r.randint(1, 4), r.randint(0, 2)
+        steps = [("test", "c = " + cls.KINDS[kind]), ("test", "xs = start(%r, %d)" % ([r.choice([1, 1, 2, 7, 12]) for _ in range(n)], days)),
+                 ("test", "bind(c)"), ("test", "b = c.copy()")]
+        fresh = 0
+        copies = {"set": ["c = set(c)", "c = c.copy()", "c = set(frozenset(c))", "c = c | {'m'}"], "OrderedDict": ["c = c.copy()"],
+                  "dict": ["c = dict(c)", "c = {**c}", "c = {k: 1 for k in c}"], "Counter": ["c = collections.Counter(c)", "c = c.copy()"],
+                  "defaultdict": ["c = c.copy()", "c = collections.defaultdict(list, c)"]}[kind]
+
+        def key():
+            return r.choice([r.randrange(n), r.randrange(n), 10 + r.randrange(n)] + ([20 + r.randrange(days)] if days else []))
+        for _ in range(r.randint(4, 12)):
+            k, i = r.random(), r.randrange(n)
+            if k < .22:
+                steps.append(("ask", "put(%d)" % key()))
+            elif k < .36:
+                steps.append(("ask", "putstate(%d, %d, %r)" % (i, r.choice([1, 2, 5, 7, 9, 12]), r.random() < .2)))
+            elif k < .46:
+                steps.append(("ask", "state(%d, %d, %r)" % (i, r.choice([1, 2, 5, 7]), r.random() < .3)))
+            elif k < .52 and days:
+                steps.append(("ask", "zone(%d, %d, %r)" % (r.randrange(days), r.choice([0, 0, 5]), r.random() < .4)))
+            elif k < .74:
+                fresh += 1
+                steps.append(("test", "c.add('n%d')" % fresh if kind == "set" else "c['n%d'] = %d" % (fresh, r.choice([1, 2]))))
+            elif k < .8 and fresh:
+                steps.append(("test", ("c.discard('n%d')" if kind == "set" else "c.pop('n%d', None)") % r.randint(1, fresh)))
+            elif k < .86 and kind == "OrderedDict":
+                j = r.choice([("ask", "move(%d, %r)" % (key(), r.random() < .5)), ("test", "'n1' in c and c.move_to_end('n1', %r)" % (r.random() < .5))])
+                steps.append(j)
+            elif k < .88:
+                steps.append(("test", r.choice(["c.discard(xs[%d])", "c.add(xs[%d])"] if kind == "set" else ["c.pop(xs[%d], None)", "c[xs[%d]] = 3"]) % i))
+            elif k < .9:
+                steps.append(("ask", "xs[%d] in c" % i))
+            elif k < .95 and not days:   # a datetime in a copy loses its own zone (a stated limit)
+                steps.append(("test", r.choice(copies)))
+                j = r.randrange(n)
+                if r.random() < .4:
+                    steps.append(("test", "c.add(xs[%d])" % j if kind == "set" else "c[xs[%d]] = 4" % j))
+                if r.random() < .6:
+                    steps.append(("ask", "state(%d, %d, %r)" % (j, r.choice([1, 2, 5, 7]), r.random() < .2)))
+                steps.append(("test", "bind(c)"))
+            elif k < .97:
+                steps.append(r.choice([("ask", "c == b"), ("ask", "c == b"), ("test", "b = c.copy()")]))
+            elif k < .985:
+                steps.append(("ask", "drop(%d)" % key()))
+            else:
+                steps.append(("ask", "has(%d)" % key()))
+        return steps + [("ask", "size()"), ("ask", "order()")] + [("ask", "has(%d)" % i) for i in range(n)]
+
+    PLAIN = r"""
+import collections, json, os, re, resource, select, sys
+code, programs = json.load(sys.stdin)
+out = []
+for steps in programs:
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:                                   # one process each: CPython's own OrderedDict can hang on such keys
+        resource.setrlimit(resource.RLIMIT_AS, (1 << 29, 1 << 29))
+        g, got = {'collections': collections}, []
+        try:
+            exec(code, g)
+            stored, keep = {}, []                  # id(container) -> {id(object): the hash it is stored with there}
+            def within(c):
+                return list(c) if isinstance(c, set) else list(dict.keys(c))
+            for kind, text in steps:
+                x = re.search(r'xs\[(\d)\]', text)
+                name = text.split('(')[0]
+                c = g['C'][0] if kind == 'ask' and not x else g.get('c')
+                if not x and kind == 'ask' and name in ('has', 'put', 'putstate', 'drop', 'move'):
+                    x = re.search(r'\((\d+)', text)
+                    x = x if int(x[1]) < 10 else None
+                x = g['XS'][int(x[1])] if x else None
+                here = stored.get(id(c), {})
+                changed = [] if c is None else [k for k in within(c) if type(k) is g['K'] and here[id(k)] != k.h]
+                luck = any(k is x for k in changed) or (name == 'order' and changed and isinstance(c, collections.OrderedDict))
+                if luck and name not in ('has', 'order') and ' in c' not in text:
+                    raise LookupError
+                h = x.h if x is not None else 0
+                if kind == 'test':
+                    exec(text, g)
+                else:
+                    got.append('?' if luck and ' in c' in text else eval(text, g))
+                new = c if kind == 'ask' or c is None else g['c']
+                if new is not None:
+                    keep.append(new)
+                    old = here if ' for k in c' not in text else {}   # this one hashes them again
+                    stored[id(new)] = {id(k): old.get(id(k), h if k is x else k.h) for k in within(new) if type(k) is g['K']}
+                if luck and got:
+                    got[-1] = '?'
+        except BaseException:                      # the test's own statement raised
+            got = None
+        os.write(w, json.dumps(got).encode())
+        os._exit(0)
+    ready = select.select([r], [], [], 1)[0]
+    out.append(json.loads(os.read(r, 1 << 16)) if ready else None)
+    if not ready:
+        os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    os.close(r)
+    os.close(w)
+print(json.dumps(out))
+"""
+
+    @classmethod
+    def answers(cls, programs, seeds=range(1, 13)):
+        """Plain Python's answers to each program, or None when it has none, or not one. When the hash of a key differs
+        from the one it was stored with, CPython finds it by identity only if the lookup happens to pass its slot, which
+        depends on the process's string hashes and on what the table held before (a stated limit). Such an answer is
+        '?', and a program that acts on one has none. That the stored hash is kept shows when the key gets it back."""
+        import json, os, subprocess, sys as _s
+        runs = [json.loads(subprocess.run([_s.executable, "-c", cls.PLAIN], input=json.dumps([cls.CODE, programs]), text=True,
+                                          capture_output=True, check=True, env=dict(os.environ, PYTHONHASHSEED=str(h))).stdout) for h in seeds]
+        return [a[0] if all(x == a[0] for x in a) else None for a in zip(*runs)]
+
+    @classmethod
+    def result(cls, steps, want):
+        """'same' or 'refused', the only two allowed, or what happened instead."""
+        body = "".join("        " + (t if k == "test" else "got.append(" + t + ")") + "\n" for k, t in steps)
+        r = SG.grade({"solution.py": cls.CODE}, [("test_hidden.py", "import collections, unittest\nfrom solution import start, bind, put, putstate, "
+                     "state, zone, has, drop, move, size, order\nclass T(unittest.TestCase):\n    def test_x(self):\n        got = []\n"
+                     + body + "        want = %r\n        self.assertEqual(['?' if w == '?' else g for g, w in zip(got, want)], want)\n"
+                     % (want,))], timeout=10)
+        got = r["tests"].get("test_hidden.T.test_x")
+        if r["violations"] or got not in ("pass", "error:ExecutorGone"):
+            return "%s %s" % (got, r["violations"])
+        return "same" if got == "pass" else "refused"
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_random_programs(self):
+        import collections, random
+        programs = [self.program(random.Random(seed)) for seed in range(110)]
+        count = collections.Counter()
+        for seed, (steps, want) in enumerate(zip(programs, self.answers(programs))):
+            if want is None:
+                continue
+            got = self.result(steps, want)
+            count[got] += 1
+            with self.subTest(seed=seed):
+                self.assertIn(got, ("same", "refused"), steps)
+        self.assertGreater(count["same"], 2 * count["refused"], count)   # refusing is the exception
+
+
+class S77_TheFindingsOn3ce9a92(unittest.TestCase):
+    """Each finding of ChatGPT's review of 3ce9a92 and of the author's own checks, by name (S76 is the class). PASSES runs
+    as plain Python does. NEVER_WRONG is a wrong answer that passed: it fails now, whether the run is refused or not."""
+    HEAD = ("from collections import *\nimport datetime, threading, time\nclass K:\n    def __init__(self, h):\n        self.h = h\n"
+            "    def __hash__(self):\n        return self.h\n    def __eq__(self, o):\n        return self is o\nA, B, O = K(1), K(2), []\n"
+            "class Z(datetime.tzinfo):\n    bad = False\n    def utcoffset(self, d):\n        if Z.bad:\n            raise ValueError\n"
+            "        return datetime.timedelta(0)\n    def dst(self, d):\n        return None\nD = datetime.datetime(2020, 1, 1, tzinfo=Z())\n"
+            "def bind(c):\n    O[:] = [c]\ndef ping(*a):\n    return len(O[0]) if O else 0\n")
+    PASSES = {
+        "P1-01 an OrderedDict keeps a key's stored hash": (
+            "def f(d):\n    d[A] = 1\ndef change():\n    A.h = 9\ndef back():\n    A.h = 1\n    return A in O[0]\n",
+            "d = OrderedDict()\nbind(d)\nf(d)\nchange()\nd['x'] = 1\nping()\nself.assertTrue(back())"),
+        "P1-02 a deque's second __init__": (
+            "def f(d):\n    d.__init__([2, 3, 4, 5], maxlen=5)\n",
+            "d = deque([1], maxlen=3)\nf(d)\nself.assertEqual((list(d), d.maxlen), ([2, 3, 4, 5], 5))"),
+        "P1-02 by the test": (
+            "def f():\n    return O[0].maxlen, list(O[0])\n",
+            "d = deque([1], maxlen=3)\nbind(d)\nd.__init__([7, 8], maxlen=1)\nself.assertEqual(f(), (1, [8]))"),
+        "P2-03 a factory that is data": (
+            "def f(d):\n    d.default_factory = 42\ndef back():\n    try:\n        O[0]['x']\n    except TypeError:\n        return 'TypeError'\n",
+            "d = defaultdict(list)\nbind(d)\nf(d)\nself.assertEqual(d.default_factory, 42)\nself.assertEqual(back(), 'TypeError')\n"
+            "with self.assertRaises(TypeError):\n    d['y']"),
+        "P2-04 the order after move_to_end": (
+            "def f(d):\n    d[A] = 1\n    d[B] = 2\n    d.move_to_end(A)\n", "d = OrderedDict()\nf(d)\nself.assertEqual(list(d.values()), [2, 1])"),
+        "P2-05 a key keeps its zone": (
+            "def f(c):\n    c[D] = c[A] = 1\ndef back():\n    Z.bad = True\n    return any(k is D for k in O[0])\n",
+            "c = {}\nbind(c)\nf(c)\nc['x'] = 1\nself.assertTrue(back())\nc['y'] = 1\nself.assertEqual((ping(), back()), (4, True))"),
+        "an OrderedDict whose keys share a hash": (
+            "class P:\n    def __init__(self, n):\n        self.n = n\n    def __hash__(self):\n        return hash(len(self.n))\n"
+            "    def __eq__(self, o):\n        return isinstance(o, P) and self.n == o.n\n"
+            "def f(d=None):\n    d = OrderedDict() if d is None else d\n    for n in ('ab', 'ba', 'cd'):\n        d[P(n)] = n\n    return d\n",
+            "d, e = f(), OrderedDict()\nf(e)\nping()\nfor n in range(20):\n    e['n%d' % n] = n\n    ping()\n"
+            "self.assertEqual((list(d.values()), list(e.values())[:3], len(e)), (['ab', 'ba', 'cd'], ['ab', 'ba', 'cd'], 23))"),
+        "a dict of 5,000 namedtuples with a hash of their own": (
+            "from typing import NamedTuple\nclass P(NamedTuple):\n    x: int\n    def __hash__(self):\n        return hash(self.x)\n"
+            "def f(c):\n    c[A] = 1\n    for i in range(5000):\n        c[P(i)] = i\n",
+            "import time\nc = {}\nbind(c)\nf(c)\nfor n in range(3):\n    c['n'] = n\n    ping()\nself.assertEqual(ping(), 5002)"),
+    }
+    NEVER_WRONG = {
+        "P1-01 changed in the request that stored it": (
+            "def f(d):\n    d[A] = 1\n    A.h = 9\ndef back():\n    A.h = 1\n    return A in O[0]\n",
+            "d = OrderedDict()\nbind(d)\nf(d)\nd['x'] = 1\nping()\nself.assertFalse(back())"),
+        "compared with a snapshot": (
+            "def f(d):\n    if A in d:\n        del d[A]\n        A.h = 5\n    d[A] = 1\n",
+            "d = {}\nf(d)\nbefore = dict(d)\nf(d)\nself.assertEqual(d, before)"),
+        "compared with another container": (
+            "def f(d):\n    d[A] = 1\ndef back():\n    A.h = 5\n    return {A: 1}\n", "d = {}\nf(d)\nself.assertEqual(back(), d)"),
+        "P2-04 the table's order is not the order": (
+            "def f(d):\n    d[A] = 1\n    d[B] = 2\n    d.move_to_end(A)\n    A.h = 5\n",
+            "d = OrderedDict()\nf(d)\nself.assertEqual(list(d.values()), [1, 2])"),
+        "an attribute set on a Counter": ("def f(c):\n    c.label = 'x'\n", "c = Counter()\nf(c)\nself.assertFalse(hasattr(c, 'label'))"),
+        "an attribute set on an OrderedDict": ("def f(c):\n    c.label = 'x'\n", "c = OrderedDict()\nf(c)\nself.assertFalse(hasattr(c, 'label'))"),
+        "a changed hash is not found again": (
+            "def f(d):\n    d[A] = 1\n    A.h = 5\ndef back():\n    return A in O[0]\n",
+            "d = {}\nbind(d)\nf(d)\nd['x'] = 1\nself.assertTrue(back())"),
+    }
+
+    def run_one(self, code, body, right):
+        names = [n for n in ("f", "back", "change") if "def " + n + "(" in code]
+        files = {"solution.py": self.HEAD + code}
+        tests = ("import unittest\nfrom collections import *\nfrom solution import " + ", ".join(names + ["bind", "ping"])
+                 + "\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n")
+        self.assertEqual(_plain_python(files, tests), right, "plain Python")
+        return _sg(files, tests)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_as_plain_python(self):
+        for name, (code, body) in self.PASSES.items():
+            with self.subTest(name):
+                r = self.run_one(code, body, True)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_wrong_answer_never_passes(self):
+        for name, (code, body) in self.NEVER_WRONG.items():
+            with self.subTest(name):
+                r = self.run_one(code, body, False)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_06_nested_shared_tuples_cost_a_bounded_time(self):
+        import time
+        code = "def f(c, n):\n    x = (A, A)\n    for _ in range(n):\n        x = (x, x)\n    c[x] = 1\n"
+        for n, outcome in ((12, "pass"), (21, "model-failure")):   # the second is refused: a stated limit
+            with self.subTest(n):
+                tests = ("import unittest\nfrom solution import f, ping\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                         "        c = {}\n        f(c, %d)\n        c['x'] = 1\n        ping()\n        self.assertEqual(len(c), 2)\n" % n)
+                start = time.monotonic()
+                r = _sg({"solution.py": self.HEAD + code}, tests)
+                self.assertEqual((r["outcome"], r["violations"]), (outcome, []), r["detail"])
+                self.assertLess(time.monotonic() - start, 15)
+
+    def test_carrying_keys_does_not_take_quadratic_time(self):
+        import time
+        g = _exec_codec()
+
+        def cost(n):
+            d = {(object(), i): i for i in range(n)}
+            ids, times = {id(k) for k in d}, []
+            for _ in range(3):
+                start = time.perf_counter()
+                self.assertEqual(len(g["CODEC"]._carried(d, ids)), n)
+                times.append(time.perf_counter() - start)
+            return min(times)
+        self.assertLess(cost(16000), 9 * cost(4000))   # n log n: about 5 times; quadratic: 16 times and more
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_key_the_test_stored_or_copied_keeps_that_hash(self):
+        """The coordinator's question on the first version of this change: a key new to the executor went under the hash
+        it had when the container arrived, not the one it was stored with. Found later: a wrong answer passed."""
+        code = ("def move(h):\n    A.h = h\ndef get():\n    return A\ndef f(d):\n    d[A] = 1\n"
+                "def back(c, h):\n    A.h = h\n    return A in c\n")
+        for name, body, exact in (
+                ("a dict made before the change", "c = {get(): 1}\nmove(5)\nself.assertTrue(back(c, 1))", True),
+                ("a set made before the change", "c = {get()}\nmove(5)\nself.assertTrue(back(c, 1))", True),
+                ("a dict of the dict", "d = {}\nf(d)\nmove(5)\nc = dict(d)\nself.assertTrue(back(c, 1))", True),
+                ("a set of the dict", "d = {}\nf(d)\nmove(5)\nc = set(d)\nself.assertTrue(back(c, 1))", True),
+                ("a frozenset of the dict", "d = {}\nf(d)\nmove(5)\nc = frozenset(d)\nself.assertTrue(back(c, 1))", True),
+                ("stored under another hash than the first, copied",
+                 "x = get()\nmove(5)\nd = {}\nf(d)\nmove(1)\nc = dict(d)\nself.assertTrue(back(c, 5))", False),
+                ("stored by the test under another hash than the first",
+                 "x = get()\nmove(5)\nc = {x: 1}\nmove(1)\nself.assertTrue(back(c, 5))", False),
+                ("used by the test after the change", "d = {}\nf(d)\nmove(8)\nself.assertFalse(get() in {2: 2})", False)):
+            with self.subTest(name):
+                tests = ("import unittest\nfrom solution import f, move, get, back, bind\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+                         + body.replace("\n", "\n        ") + "\n")
+                files = {"solution.py": self.HEAD + code}
+                self.assertTrue(_plain_python(files, tests))
+                r = _sg(files, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass" if exact else "model-failure", []), r["detail"])
+                wrong = tests.replace("assertTrue", "assertX").replace("assertFalse", "assertTrue").replace("assertX", "assertFalse")
+                self.assertFalse(_plain_python(files, wrong))
+                r = _sg(files, wrong)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_tests_own_lookup_of_a_key_whose_hash_changed_ends_the_run(self):
+        """It found the key by the first hash: a wrong answer passed. Checked even when it is the last thing a test does,
+        and when candidate code waiting for the test's reply catches every error."""
+        code = ("def f(d):\n    d[A] = 1\n    A.h = 6\ndef get():\n    return A\ndef call(g):\n    A.h = 6\n    try:\n        g()\n"
+                "    except BaseException:\n        pass\n    return 1\n")
+        for body in ("d = {}\nx = get()\nf(d)\nself.assertTrue(x in d)",
+                     "x = get()\nd = {x: 1}\nself.assertEqual(call(lambda: self.assertTrue(x in d)), 1)"):
+            with self.subTest(body):
+                tests = ("import unittest\nfrom solution import f, get, call\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+                         + body.replace("\n", "\n        ") + "\n    def test_y(self):\n        self.assertTrue(True)\n")
+                r = _sg({"solution.py": self.HEAD + code}, tests)
+                self.assertEqual((r["outcome"], r["violations"], r["tests"]["test_hidden.T.test_x"]),
+                                 ("model-failure", [], "error:ExecutorGone"), r["detail"])
+                self.assertIn("an object's hash changed after it was sent to the test", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_key_under_another_hash_than_the_runners_ends_the_run(self):
+        """Found by S76: the runner holds an object under the hash it was first sent with. When a container holds it
+        under another, a lookup of a different object can meet it, or miss its equal (a plain key too: an int subclass).
+        A container the test does not have yet goes as a reference: it is the candidate's own, and exact."""
+        code = ("class E:\n    def __init__(self, h):\n        self.h = h\n    def __hash__(self):\n        return self.h\n"
+                "    def __eq__(self, o):\n        return type(o) is E\nclass I(int):\n    __hash__ = lambda self: H[0]\n"
+                "P, Q, H = E(1), E(1), [5]\nJ = I(5)\ndef give():\n    return [P, Q, J]\ndef put(d):\n    P.h = 2\n    d[P] = 1\n"
+                "def puti(d):\n    H[0] = 6\n    d[J] = 1\ndef new():\n    P.h = 2\n    return {P: 1}\n")
+        for body, right, want in (
+                ("put(d)\nself.assertFalse(xs[1] in d)", True, "model-failure"),
+                ("put(d)\nself.assertTrue(xs[1] in d)", False, "model-failure"),
+                ("puti(d)\nself.assertTrue(5 in d)", False, "model-failure"),
+                ("d = new()\nself.assertEqual((len(d), 'm' in d, xs[1] in d), (1, False, False))", True, "pass")):
+            with self.subTest(body):
+                files = {"solution.py": code}
+                tests = ("import unittest\nfrom solution import give, put, puti, new\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                         "        xs, d = give(), {}\n        " + body.replace("\n", "\n        ") + "\n")
+                self.assertEqual(_plain_python(files, tests), right)
+                r = _sg(files, tests)
+                self.assertEqual((r["outcome"], r["violations"]), (want, []), r["detail"])
+                self.assertEqual("an object's hash changed after it was sent to the test" in r["detail"], want != "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_one_object_stored_under_two_hashes_ends_the_run(self):
+        """The programs S72 leaves out: stored again under another hash in one container, or in a second one."""
+        code = "def f(d):\n    d[A] = 1\ndef change():\n    A.h = 5\ndef back(d):\n    d.pop(A, None)\n    d[A] = 1\n    return len(d)\n"
+        for first, second in (("c", "c"), ("c", "e")):
+            with self.subTest(second):
+                body = "c, e = {}, {}\nf(%s)\nchange()\n%s.clear()\nself.assertEqual(back(%s), 1)" % (first, second, second)
+                files = {"solution.py": self.HEAD + code}
+                tests = ("import unittest\nfrom solution import f, change, back\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+                         + body.replace("\n", "\n        ") + "\n")
+                self.assertTrue(_plain_python(files, tests))
+                r = _sg(files, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                self.assertIn("an object's hash changed after it was sent to the test", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_object_whose_hash_never_changes_is_not_affected(self):
+        """And how often its __hash__ runs: once when it is first sent, once for each message after the test hashed it."""
+        code = ("import dataclasses, enum\nN = []\n@dataclasses.dataclass(frozen=True)\nclass V:\n    x: int\nclass C(enum.Enum):\n    A = 1\n"
+                "class H:\n    def __hash__(self):\n        N.append(1)\n        return 3\nX = H()\ndef get():\n    return X, V(1), C.A\n"
+                "def calls():\n    return len(N)\n")
+        tests = ("import unittest\nfrom solution import get, calls\nclass T(unittest.TestCase):\n    def test_x(self):\n        x, v, c = get()\n"
+                 "        first = calls()\n        self.assertEqual(calls(), first)\n        d = {x: 1, v: 2, c: 3}\n        s = {x, v, c}\n"
+                 "        self.assertEqual((d[x], d[v], d[c], len(s | set(d))), (1, 2, 3, 3))\n        n = calls()\n"
+                 "        self.assertEqual((first, n, calls(), calls()), (1, 2, 2, 2))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_builtin_subclass_with_a_computed_hash(self):
+        """A tuple subclass hashes by what it holds: in C, but it can change all the same."""
+        code = ("class T(tuple):\n    pass\nX = T((A,))\ndef f(d):\n    d[X] = 1\ndef back():\n    A.h = 5\n    return len(O[0])\n"
+                "def has():\n    A.h = 1\n    return X in O[0]\n")
+        body = "d = {}\nbind(d)\nf(d)\nback()\nd['x'] = 1\nback()\nself.assertTrue(has())"
+        tests = ("import unittest\nfrom solution import f, back, has, bind\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+                 + body.replace("\n", "\n        ") + "\n")
+        files = {"solution.py": self.HEAD + code}
+        self.assertTrue(_plain_python(files, tests))
+        r = _sg(files, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_another_thread_gets_the_classs_own_answers(self):
+        import threading
+        g = _exec_codec()
+
+        class P:
+            def __init__(self, v):
+                self.v = v
+
+            def __hash__(self):
+                return hash(self.v)
+
+            def __eq__(self, o):
+                return type(o) is P and self.v == o.v
+        d, seen = {P(i): i for i in range(20)}, []
+        with g["_StandIn"]([P(0)], {}):
+            t = threading.Thread(target=lambda: seen.append([d.get(P(i)) for i in range(20)]))
+            t.start()
+            t.join()
+            self.assertIsNone(d.get(P(3)))             # this thread is the one that rebuilds
+        self.assertEqual(seen, [list(range(20))])
+        self.assertEqual(d.get(P(3)), 3)
+
+    def test_the_classes_are_restored_when_entering_fails(self):
+        g = _exec_codec()
+
+        class P:
+            __hash__ = lambda self: 1
+
+        class Q:
+            __hash__ = lambda self: 1
+        before = [dict(vars(c)) for c in (P, Q)]
+        s = g["_StandIn"]([P(), Q()], {})
+        real, calls = s._pair, []
+
+        def pair(t, me):
+            calls.append(t)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real(t, me)
+        s._pair = pair
+        with self.assertRaises(KeyboardInterrupt):
+            s.__enter__()
+        self.assertEqual([dict(vars(c)) for c in (P, Q)], before)
 
 
 if __name__ == "__main__":
