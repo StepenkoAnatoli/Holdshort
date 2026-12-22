@@ -1115,7 +1115,6 @@ class Cli(unittest.TestCase):
         # 1. The rest of the rows is written 100 ms after the first part; main() waits for it and reads the whole.
         import codecs
         import threading
-        waits = main.__globals__["waits"]
         clean, gapped = json.dumps(good_rows()).encode(), json.dumps(good_rows()[1:]).encode()
         reader = codecs.getreader("utf-8")
         def through_rw(binary):
@@ -1134,7 +1133,6 @@ class Cli(unittest.TestCase):
                     binary = os.fdopen(read,"rb")
                     stdin = make(binary)
                     try:
-                        self.assertTrue(waits(stdin))
                         writer.start()
                         self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),want)
                     finally:
@@ -1155,7 +1153,6 @@ class Cli(unittest.TestCase):
                 binary = os.fdopen(read,"rb")
                 stdin = make(binary)
                 try:
-                    self.assertFalse(waits(stdin))
                     with self.assertRaises(TypeError):
                         main([PIN,PIN],stdin,io.StringIO())
                 finally:
@@ -1164,13 +1161,6 @@ class Cli(unittest.TestCase):
                         binary.close()
                     except OSError:
                         pass
-        read, write = os.pipe()
-        try:
-            with os.fdopen(read,"rb",closefd=False) as binary:
-                self.assertFalse(waits(reader(binary)))  # a blocking stdin: read() never returns None
-        finally:
-            os.close(read)
-            os.close(write)
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("is waited for like a stdin of bytes when it reads by `codecs.StreamReader`'s own `read`",readme)
 
@@ -1487,6 +1477,20 @@ class Cli(unittest.TestCase):
                     stand.__dict__ = Racing(replacement if when=="before quiet()" else hook)
                     quiet(stand,hook)
                     self.assertIs(dict.get(vars(stand),"write"),replacement)
+            # GPT on 40a7a6c: a write of None that another thread set in that instant was taken for no write, and lost.
+            class Nothing(Racing):
+                def race(self):
+                    if not self.raced:
+                        self.raced = True
+                        dict.__setitem__(self,"write",None)
+            for when in ("at the look","at the take"):
+                with self.subTest(none_set=when):
+                    stand = Stand()
+                    stand.__dict__ = found = Nothing(hook)
+                    if when=="at the take":
+                        found.get = lambda *args: dict.get(found,*args)
+                    quiet(stand,hook)
+                    self.assertEqual(dict(found).get("write",hook),None)
             # Codex on b1bac19: a write set before quiet() ran, which its owner took off while quiet() ran, was taken
             # out and put back by quiet(). quiet() leaves another's write alone, so it stays off whenever its owner
             # takes it off: at quiet()'s look, at a take or a put quiet() would make, or after quiet() returns.
@@ -1530,13 +1534,12 @@ class Cli(unittest.TestCase):
 
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
     def test_a_codecs_reader_over_a_stdin_made_non_blocking_during_the_read_is_waited_for(self):
-        # Whoever shares the pipe can set O_NONBLOCK at any moment. read_all() asked waits() once, before the first
+        # Whoever shares the pipe can set O_NONBLOCK at any moment. read_all() looked at that once, before the first
         # read: a codecs reader over a stdin that was blocking then and non-blocking from its first read on raised
         # TypeError when nothing had arrived yet, and valid rows were refused, where a stdin of bytes is waited for
         # (break test of 4af12f1). A stand-in for the other end sets O_NONBLOCK at the stream's first read, and
         # writes the rest of the rows only once a read has found nothing.
         import codecs
-        waits = main.__globals__["waits"]
         for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
             with self.subTest(want=want):
                 read, write = os.pipe()
@@ -1554,7 +1557,6 @@ class Cli(unittest.TestCase):
                 binary = Switching(io.FileIO(read,"r"))
                 stdin = codecs.getreader("utf-8")(binary)
                 try:
-                    self.assertFalse(waits(stdin))  # blocking when it looks
                     with mock.patch("time.sleep"):
                         self.assertEqual(main([PIN,PIN],stdin,io.StringIO()),want)
                     self.assertGreaterEqual(binary.calls,4)
@@ -1566,7 +1568,7 @@ class Cli(unittest.TestCase):
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
     def test_a_codecs_reader_over_a_stdin_made_blocking_after_an_empty_read_is_waited_for(self):
         # The other way round: the read finds nothing on a non-blocking pipe, and whoever shares it makes it blocking
-        # before the TypeError is looked at. waits() asked only then says False, and valid rows were refused.
+        # before the TypeError is looked at. A look at the flag only then refused valid rows.
         import codecs
         for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
             with self.subTest(want=want):
@@ -1608,30 +1610,64 @@ class Cli(unittest.TestCase):
                     self.assertEqual(main([PIN,PIN],Raising(),io.StringIO()),want)
                 self.assertEqual(parts,[])
 
-    @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
-    def test_a_reader_over_a_text_stream_or_with_a_read_on_the_instance_is_not_waited_for(self):
-        # The README refuses a reader over a text stream and a reader with a read of its own. The tests' text stream
-        # was io.StringIO, which has no descriptor, so waits() without its check for a binary stream still said
-        # False; over a text stream on a non-blocking pipe it said True, and read_all() would read such a reader, whose
-        # str raises TypeError every time, again for ever. A read set on the instance was not tried at all, and waits()
-        # without that check passed every test too (break test of 4af12f1).
+    def test_only_a_read_that_found_nothing_is_waited_for(self):
+        # GPT on 40a7a6c: a decoder that raises TypeError was taken for "nothing yet" on a non-blocking stdin. What it
+        # could not decode was dropped, and the rest read as the whole: here the rows are clean without it. Its input is
+        # refused, as is that of a reader over a text stream (its str raises the same TypeError every time) and of a
+        # reader or a pair with a read set on the instance (it may drop what it decoded). Each is read once only.
         import codecs
-        waits = main.__globals__["waits"]
-        reader = codecs.getreader("utf-8")
+        read_all = main.__globals__["read_all"]
+        rows = json.dumps(good_rows()).encode()
+        class Parts(io.BytesIO):  # each read returns the next part; no reader may ask for more than there are
+            def __init__(self, *parts):
+                super().__init__()
+                self.parts, self.fileno = list(parts), lambda: read
+            def read(self, *size):
+                return self.parts.pop(0)
+        class Fails(codecs.StreamReader):  # one part cannot be decoded, and says so with a TypeError
+            def decode(self, data, errors="strict"):
+                if data==b"\xff":
+                    raise TypeError("cannot decode")
+                return codecs.utf_8_decode(data,errors)
+        class Own(codecs.StreamReader):  # a read of its own, which raises as StreamReader's does, on a name it uses too
+            def read(self, *size):
+                newdata = self.stream.read()
+                return codecs.utf_8_decode(b""+newdata)[0]
+        utf8 = codecs.getreader("utf-8")
+        def pair(reader):
+            return lambda stream: codecs.StreamReaderWriter(stream,reader,codecs.getwriter("utf-8"))
+        def shadowed(make, which):
+            def made(stream):
+                stdin = make(stream)
+                own = which(stdin).read
+                which(stdin).read = lambda *args: own(*args)
+                return stdin
+            return made
         read, write = os.pipe()
-        os.set_blocking(read,False)
-        binary = os.fdopen(read,"rb")
-        text = io.TextIOWrapper(binary)
+        if os.name!="nt":
+            os.set_blocking(read,False)  # what the tool looked at: a descriptor that may have nothing yet
         try:
-            self.assertTrue(waits(reader(binary)))  # the same pipe, read as bytes, is waited for
-            self.assertFalse(waits(reader(text)))
-            shadowed = reader(binary)
-            shadowed.read = lambda *args, **kwargs: ""
-            self.assertFalse(waits(shadowed))
+            for label,make in [("a codecs reader",utf8),("a pair",pair(utf8)),("a decoder that can fail",Fails)]:
+                with self.subTest(waited_for=label), mock.patch("time.sleep"):
+                    stream = Parts(None,rows[:9],None,None,rows[9:],b"",b"")  # its own read reads to the end, then again
+                    self.assertEqual(main([PIN,PIN],make(stream),io.StringIO()),0)
+                    self.assertEqual(stream.parts,[])
+            for label,make,first in [("a decoder's TypeError",Fails,b"\xff"),("a pair's decoder's TypeError",pair(Fails),b"\xff"),
+                                     ("a text stream",utf8,"text"),("a read of its own",Own,None),
+                                     ("a pair's reader with a read of its own",pair(Own),None),
+                                     ("a read set on the reader",shadowed(utf8,lambda reader: reader),None),
+                                     ("a read set on the pair",shadowed(pair(utf8),lambda both: both),None),
+                                     ("a read set on the pair's reader",shadowed(pair(utf8),lambda both: both.reader),None)]:
+                with self.subTest(refused=label), mock.patch("time.sleep"):
+                    stream = Parts(first,rows,b"")
+                    with self.assertRaises(TypeError):
+                        read_all(make(stream))
+                    self.assertEqual(stream.parts,[rows,b""])
         finally:
-            text.detach()
-            binary.close()
+            os.close(read)
             os.close(write)
+        self.assertIn("so does any other `TypeError` a reader raises, such as its decoder's",
+                      TOOL.with_name("review_evidence.md").read_text(encoding="utf-8"))
 
     def test_a_writer_of_the_callers_own_under_a_codecs_writer_is_a_layer(self):
         # A codecs writer hands an attribute it lacks on to its .stream, so layers() read the .buffer of the writer
@@ -1747,27 +1783,8 @@ class Cli(unittest.TestCase):
         over.close()
 
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe is POSIX")
-    def test_each_part_of_the_rule_for_a_codecs_reader_is_needed(self):
-        # Four changes to waits() and read_all() passed every test (break test of 287d99e): only a buffered stream
-        # waited for, though a raw one (io.FileIO) is a binary stream too, and valid rows were refused; a read set on a
-        # codecs.StreamReaderWriter, or on its reader, not seen; and waits() asked once and at the TypeError, not
-        # before each read.
+    def test_a_codecs_reader_over_a_stdin_that_turns_non_blocking_and_back_is_waited_for(self):
         import codecs
-        waits = main.__globals__["waits"]
-        reader = codecs.getreader("utf-8")
-        def through_rw(binary):
-            return codecs.StreamReaderWriter(binary,reader,codecs.getwriter("utf-8"))
-        read, write = os.pipe()
-        os.set_blocking(read,False)
-        with io.FileIO(read,"r") as raw:
-            self.assertTrue(waits(reader(raw)))
-            self.assertTrue(waits(through_rw(raw)))
-            for label,shadow in [("the pair",lambda both: both),("its reader",lambda both: both.reader)]:
-                with self.subTest(read_set_on=label):
-                    both = through_rw(raw)
-                    shadow(both).read = lambda *args: ""
-                    self.assertFalse(waits(both))
-        os.close(write)
         # blocking at first; non-blocking from the second read on; blocking again once a later read has found nothing
         for data,want in [(json.dumps(good_rows()).encode(),0),(json.dumps(good_rows()[1:]).encode(),2)]:
             with self.subTest(want=want):

@@ -113,18 +113,15 @@ def read_all(stream):
     pipe on Windows (OSError) and no descriptor from FD_SETSIZE (1024) up elsewhere (ValueError), so a stream it
     could not take refused a whole, valid record. A codecs reader over such a stdin raises TypeError instead when its
     stream has nothing yet (it adds the None to the bytes it holds), and the input was refused (Codex on cb8a341);
-    waits() says when that TypeError means nothing yet, and then it is waited for too. It is asked before each read and
-    again at its TypeError: whoever shares the pipe can turn O_NONBLOCK on or off in between (break test of 4af12f1:
-    asked once, before the first read, it refused a stdin made non-blocking since)."""
+    nothing_yet() says when that TypeError means nothing yet, and then it is waited for too."""
     chunks = []
     while True:
-        wait = waits(stream)
         try:
             chunk = stream.read()
         except BlockingIOError:
             chunk = None
-        except TypeError:
-            if not wait and not waits(stream):
+        except TypeError as error:
+            if not nothing_yet(error):
                 raise
             chunk = None
         if chunk is None:
@@ -135,25 +132,22 @@ def read_all(stream):
             return chunk.join(chunks)
 
 
-def waits(stream):
-    """Whether a TypeError from `stream`.read() means only that the non-blocking stdin under it has nothing yet, so that
-    reading again loses nothing. True only for a codecs reader that reads by codecs.StreamReader's own read (directly,
-    or as a codecs.StreamReaderWriter's reader) over a binary stream on a non-blocking descriptor: that read adds what
-    its stream returned to the bytes it holds, and None, which such a stream returns when there is nothing yet,
-    raises TypeError there before anything is changed, so what it decoded stays in its buffers for the next read. A
-    reader of another kind (the CJK codecs' readers, a subclass with a read of its own) may drop what it decoded, so
-    its input is refused, as is a reader over a text stream, whose str would raise the same TypeError for ever."""
-    try:
-        reader = getattr(stream,"reader",stream) if type(stream) is codecs.StreamReaderWriter else stream
-        if not isinstance(reader,codecs.StreamReader) or type(reader).read is not codecs.StreamReader.read:
-            return False
-        if "read" in vars(reader) or "read" in vars(stream):
-            return False
-        if not isinstance(stream.stream,(io.BufferedIOBase,io.RawIOBase)):
-            return False
-        return not os.get_blocking(stream.stream.fileno())
-    except Exception:
-        return False
+def nothing_yet(error):
+    """Whether `error`, the TypeError that read_all()'s read raised, means only that the stream under a codecs reader has
+    nothing yet, so that reading again loses nothing. codecs.StreamReader.read adds what its stream returned, `newdata`,
+    to the bytes it holds, and None, which a non-blocking stream returns when there is nothing yet, raises TypeError
+    there before anything is changed: what it decoded stays in its buffers for the next read. So it is that read's own
+    frame that is asked, called by read_all() directly or as a codecs.StreamReaderWriter's reader, and only a `newdata`
+    of None is waited for. The kind of reader and the descriptor's flag were asked instead, and a decoder's TypeError
+    was taken for nothing yet: what it could not decode was dropped, and the rest read as the whole (GPT on 40a7a6c).
+    The flag could also change between the look and the read (break test of 4af12f1). A reader of another kind (the CJK
+    codecs' readers, one with a read of its own) may drop what it decoded, so its input is refused, as is that of a
+    reader over a text stream, whose str raises the same TypeError every time."""
+    below = error.__traceback__.tb_next  # the first is read_all()'s own
+    if below is not None and below.tb_frame.f_code is codecs.StreamReaderWriter.read.__code__:
+        below = below.tb_next
+    return (below is not None and below.tb_frame.f_code is codecs.StreamReader.read.__code__
+            and below.tb_frame.f_locals.get("newdata",error) is None)
 
 
 def gaps(pin, live, rows):
@@ -403,8 +397,8 @@ def quiet(raw, checked):
     try:
         found = vars(raw)
         if found.get("write") is checked:
-            taken = found.pop("write",None)
-            if taken is not None and taken is not checked:
+            taken = found.pop("write",checked)  # checked: nothing to put back. None may be another thread's write
+            if taken is not checked:
                 found.setdefault("write",taken)
     except Exception:
         pass
