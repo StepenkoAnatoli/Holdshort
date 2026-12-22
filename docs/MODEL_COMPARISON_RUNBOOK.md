@@ -1018,9 +1018,11 @@ The owner keeps these by procedure; the runner does not.
   A `RecursionError` an adapter raises anywhere but in its `json.loads` of
   the body is not taken for a deep document: it is recorded as any exception
   a transport raises is (`transport-error`, sent, reservation kept).
-  Anthropic's adapter checks the document first, so a body that is no object
-  at all is its refusal (`adapter-refused`) where it parses and
-  `malformed-response` where it is too deep to parse.
+  Anthropic's adapter checks every document it parses first, however deep:
+  one that is no object, or names another model, is its refusal
+  (`adapter-refused`), and one with missing or invalid usage is
+  `malformed-usage`. Only a document that passes those checks meets the
+  nesting bound, and a body too deep to parse is `malformed-response`.
 - **The identity check covers OpenAI and Arena.** Anthropic's adapter refuses
   any model id but the qualified one; Gemini's adapter checks `modelVersion`;
   the local transport records the reported id without checking it.
