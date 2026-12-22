@@ -318,6 +318,16 @@ def _no_post(*args, **kwargs):
     raise AssertionError("unexpected Anthropic request")
 
 
+DA_POST = da._post  # the adapter's own post, which reads and parses the body (Temp patches it out)
+
+
+class RaisesRecursion:
+    """An opener whose open() raises RecursionError: a fault inside the adapter's request, not its parse."""
+
+    def open(self, request, timeout=None):
+        raise RecursionError("maximum recursion depth exceeded (injected)")
+
+
 class Temp(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -805,13 +815,19 @@ class Failures(Temp):
             fx.http["gemini"].respond = lambda body: {**gemini_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
             return lambda payload: {**anthropic_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
 
-        def too_deep_for_json_loads_here(fx):
+        def too_deep_for_json_loads_here(fx):  # through each adapter's own read and json.loads of the body
             fx.http["gemini"] = RawBody(too_deep(gemini_doc()))
-            return lambda payload: json.loads(too_deep(anthropic_doc()))  # as dispatch_adapter._post reads it
+            return None
         for answers in (one_past_the_bound, too_deep_for_json_loads_here):
             with self.subTest(answers.__name__):
                 fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
-                with fx.anthropic_post(answers(fx)):
+                respond = answers(fx)
+                with contextlib.ExitStack() as stack:
+                    if respond is None:
+                        stack.enter_context(mock.patch.object(da, "_post", DA_POST))
+                        stack.enter_context(mock.patch.object(da, "_HTTP_OPENER", RawBody(too_deep(anthropic_doc()))))
+                    else:
+                        stack.enter_context(fx.anthropic_post(respond))
                     fx.runner().run()
                 cells = fx.cells()
                 adapters = [c for c in cells if c["provider"] in ("anthropic", "gemini")]
@@ -823,6 +839,35 @@ class Failures(Temp):
                 kept = {r["cell_id"]: r["response"] for r in
                         (json.loads(p.read_text()) for p in fx.private.rglob("raw/*.json"))}
                 self.assertTrue(all(kept[c["cell_id"]] is None for c in adapters))
+
+    def test_a_recursion_error_not_from_the_adapters_parse_is_recorded_as_raised(self):
+        # Break test of fd17a8b (F1): the RecursionError clauses around each adapter call took any RecursionError for
+        # a body too deep for json.loads. One raised before the post (Anthropic's billing scope), or inside the request
+        # but not its parse (an opener), was recorded as a provider document nested too deep. Only one raised in the
+        # json.loads of the adapter's own body read is that now; any other is what the runner records for an
+        # exception a transport raises (transport-error, sent, reservation kept), as before this change for Gemini.
+        injected = RecursionError("maximum recursion depth exceeded (injected)")
+        for case in ("anthropic before the post", "anthropic in the request", "gemini in the request"):
+            with self.subTest(case):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                provider = case.split()[0]
+                with contextlib.ExitStack() as stack:
+                    if case == "anthropic before the post":
+                        stack.enter_context(fx.anthropic_post())
+                        stack.enter_context(mock.patch.object(da._BillingContext, "payload", side_effect=injected))
+                    elif case == "anthropic in the request":
+                        stack.enter_context(mock.patch.object(da, "_post", DA_POST))
+                        stack.enter_context(mock.patch.object(da, "_HTTP_OPENER", RaisesRecursion()))
+                    else:
+                        fx.http["gemini"] = RaisesRecursion()
+                    fx.runner().run()
+                cells = [c for c in fx.cells() if c["provider"] == provider]
+                self.assertEqual(len(cells), 10)
+                self.assertEqual(fx.anthropic_payloads, [])
+                self.assertEqual(sorted({(c["status"], c["reason_code"], c["reason"], c["sent"], c["spend"]["basis"])
+                                         for c in cells}),
+                                 [("failed", "transport-error", "transport raised RecursionError", True,
+                                   "reservation-kept-usage-unknown")])
 
     def test_a_parsed_document_too_deep_to_write_back_does_not_end_the_run(self):
         # newer-python (3.14), 2026-12-20: where the stack let json.loads take a 100000-deep body, the raw file's

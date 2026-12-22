@@ -1015,6 +1015,9 @@ The owner keeps these by procedure; the runner does not.
   all of them: an Anthropic or Gemini document nested deeper, or too deep for
   the adapter's json parse, is a `failed` cell (`malformed-response`) that
   keeps its reservation and is not kept, since the adapter holds the body.
+  A `RecursionError` an adapter raises anywhere but in its `json.loads` of
+  the body is not taken for a deep document: it is recorded as any exception
+  a transport raises is (`transport-error`, sent, reservation kept).
   Anthropic's adapter checks the document first, so a body that is no object
   at all is its refusal (`adapter-refused`) where it parses and
   `malformed-response` where it is too deep to parse.

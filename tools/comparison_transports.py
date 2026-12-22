@@ -996,6 +996,19 @@ def parse_anthropic(doc) -> CallResult:
     return CallResult(text, doc["model"], counters, "completed", stop, doc)
 
 
+def _from_the_parse(error: BaseException, reader) -> bool:
+    """Whether `error` was raised inside the json.loads that `reader` (the adapter function that reads the provider's
+    body: dispatch_adapter._post, gemini_adapter's wire) calls on that body. Only then is a RecursionError a body too
+    deep for this stack; one raised anywhere else in the adapter is a fault of its own (break test of fd17a8b, F1)."""
+    code = getattr(reader, "__code__", None)
+    codes = []
+    tb = error.__traceback__
+    while tb is not None:
+        codes.append(tb.tb_frame.f_code)
+        tb = tb.tb_next
+    return code is not None and any(a is code and b is json.loads.__code__ for a, b in zip(codes, codes[1:]))
+
+
 def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeout_s: float,
                         qualification_path: Path = da.QUALIFICATION_PATH, prices_path: Path = da.PRICES_PATH,
                         now_fn=None) -> Callable:
@@ -1016,7 +1029,9 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
         except da.DispatchRefused as error:
             raise TransportFailure(f"dispatch_adapter refused: {error}", reason="adapter-refused",
                                    sent=True) from None
-        except RecursionError:  # the adapter's json.loads, on a body too deep for this stack (a RuntimeError, so first)
+        except RecursionError as error:  # before RuntimeError, its base
+            if not _from_the_parse(error, da._post):  # not the body's parse: recorded as the exception it is
+                raise
             raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
         except RuntimeError as error:  # the adapter's missing/invalid usage
             raise TransportFailure(f"dispatch_adapter: {error}", reason="malformed-usage", sent=True) from None
@@ -1066,7 +1081,9 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
             raise refused(error, {}) from None
-        except RecursionError:  # the adapter's json.loads, on a body too deep for this stack
+        except RecursionError as error:
+            if not _from_the_parse(error, wire):  # not the body's parse: recorded as the exception it is
+                raise
             raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
         if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
             raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
