@@ -55,11 +55,13 @@
   S40. a registry write whose final replace fails leaves no temporary file behind and the registry as it was; one
        that cannot be removed is reported as not rolled back; the registry keeps its permissions across writes
   S41. S11 holds, and is not skipped, with git's trace (GIT_TRACE=1) on stderr
+  S42. S11 skips only where git says the name cannot be held; any other failure of `git branch` fails it
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -296,14 +298,17 @@ class SpawnWorker(unittest.TestCase):
     # UnicodeDecodeError in every locale, after the worktree was already removed: the registry kept a worker
     # with no checkout and its merged branch was never deleted.
     def test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8(self):
-        # Only the name itself may skip: a decode error out of _git (it read git's trace as text) once skipped this too
+        # Only a name this platform cannot hold may skip. Any failure of `git branch` once did: a decode error out of
+        # _git (it read git's trace as text), or a refs directory git could not write to.
         try:
             name = os.fsdecode(b"caf\xe9")
         except UnicodeError as e:  # Windows cannot name it
             self.skipTest(f"this platform cannot name a ref that is not UTF-8 ({e!r})")
         try:
-            _git(self.repo, "branch", name, env=self.env)
-        except AssertionError as e:  # APFS refuses the loose ref's file name
+            _git(self.repo, "branch", name, env=dict(self.env, LC_ALL="C"))  # git's reason, untranslated
+        except AssertionError as e:
+            if os.strerror(errno.EILSEQ) not in str(e):  # what APFS answers for the loose ref's file name
+                raise
             self.skipTest(f"this platform cannot hold a ref name that is not UTF-8 ({e!r})")
         rec = self._spawn(task_id="a3f9c1d2")
         self._commit_and_merge(Path(rec["path"]), rec["branch"])
@@ -1197,6 +1202,26 @@ class SpawnWorker(unittest.TestCase):
         self.env = dict(self.env, GIT_TRACE="1")
         self.test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8()
         self.assertIn(b"trace: ", _git(self.repo, "rev-parse", "HEAD", env=self.env).stderr, "git's trace was on")
+
+    # S42 ---------------------------------------------------------------------
+    # S11 took every failure of `git branch <name>` for a platform that cannot hold the name, so one with another cause
+    # (here a lock file left beside the ref) skipped the test instead of failing it.
+    def test_s42_s11_skips_only_where_the_name_cannot_be_held(self):
+        s11 = self.test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8
+        refused = AssertionError(f"git branch failed: fatal: cannot lock ref: {os.strerror(errno.EILSEQ)}")
+        git = mock.Mock(side_effect=refused)
+        with self.subTest("the name cannot be held"), mock.patch.dict(globals(), {"_git": git}):
+            with self.assertRaisesRegex(unittest.SkipTest, "cannot (hold|name) a ref"):
+                s11()
+        try:
+            (self.repo / ".git" / "refs" / "heads" / os.fsdecode(b"caf\xe9.lock")).write_text("")
+        except (UnicodeError, OSError) as e:
+            self.skipTest(f"this platform cannot name a file that is not UTF-8 ({e!r})")
+        with self.subTest("another failure"), self.assertRaisesRegex(AssertionError, "File exists"):
+            try:
+                s11()
+            except unittest.SkipTest as e:
+                raise RuntimeError(f"S11 was skipped: {e}") from e
 
 
 if __name__ == "__main__":
