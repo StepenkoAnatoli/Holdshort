@@ -14120,6 +14120,15 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
   ]);
 });
 
+// the README's one paragraph (a block of text between blank lines) that holds marker, whitespace collapsed. Line ends
+// are read as LF first, so a CRLF checkout (core.autocrlf=true) splits into the same blocks (GPT review of #193, round
+// 69: R69-F1)
+function readmeParagraph(marker) {
+  const blocks = readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/).filter((b) => b.includes(marker));
+  assert.equal(blocks.length, 1, `one paragraph of the README holds "${marker}"`);
+  return blocks[0].replace(/\s+/g, ' ').trim();
+}
+
 // GPT review of #193, round 63 (R63-F1): the README's example said that two verification-failed outcomes of dispatches
 // made under a T3 decision propose nothing with the decision files' entry, which holds only for a profile that holds
 // the category below T3: one that holds it at T3 is proposed `<category>@T3`. The README now gives both cases, on the
@@ -14138,7 +14147,9 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
 // The check read each sentence with includes, so a sentence added to the paragraph that contradicted them (an outcome
 // at T1 also counts at T2 and T3) passed it. It now takes the paragraph, the README's one block of text between blank
 // lines that holds "Rule 4's block", and asserts that it is these sentences in this order and nothing else, the
-// trailing follow-up sentence included (twentieth break test of #193: H1)
+// trailing follow-up sentence included (twentieth break test of #193: H1). The split read LF line ends only, so in a
+// CRLF checkout the whole README was one block and the check failed on an unchanged README; readmeParagraph reads CRLF
+// as LF first (GPT review of #193, round 69: R69-F1)
 test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision propose <category>@T1 with a bare category, and with the decision files\' entry nothing for a profile holding the category below T3 and <category>@T3 for one holding it at T3, as the README says', () => {
   const pol = loadPolicy(TIERED_PATH);
   const tuple = (id) => { const x = pol.profiles.find((p) => p.id === id); return `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`; };
@@ -14225,10 +14236,7 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     [],
     ['demote cc-opus-high from fix@T2: 2 consecutive verification-failed (t0, t2)']
   ]);
-  const blocks = readFileSync(join(HERE, 'README.md'), 'utf8').split(/\n[ \t]*\n/).filter((b) => b.includes('Rule 4\'s block'));
-  assert.equal(blocks.length, 1, 'one paragraph of the README holds "Rule 4\'s block"');
-  const paragraph = blocks[0].replace(/\s+/g, ' ').trim();
-  assert.equal(paragraph, [
+  assert.equal(readmeParagraph('Rule 4\'s block'), [
     'Rule 4\'s block (a fail at tier k is a fail for every higher tier, until two later passes at that tier) is for the qualification table, which the lead edits; the learning loop does not apply it.',
     'Under an enforced policy `rate`\'s demotion proposal is per (profile, category, tier), and an outcome counts at the tier of the decision its dispatch was made under and at no other tier: with the decision files\' entry, the tier read from that decision\'s file (section \'Difficulty tiers\').',
     'So an outcome at another tier neither adds to a tier\'s run of `verification-failed` outcomes nor breaks it: a profile\'s `verification-failed` outcomes at `T1` and then at `T2` propose nothing, and at `T1`, `T2` and `T1`, or at `T1` and `T1` with an `accepted` one at `T2` between them, they propose `demote <profile> from <category>@T1`.',
