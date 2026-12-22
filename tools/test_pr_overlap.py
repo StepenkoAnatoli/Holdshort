@@ -54,6 +54,7 @@ import inspect
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1423,8 +1424,8 @@ class PrOverlapTests(unittest.TestCase):
         found = []
         for step in text.split("\n      - ")[1:]:
             lines = [line.strip() for line in step.splitlines() if not line.lstrip().startswith("#")]
-            if any("python tools/test_pr_overlap.py" in line or "python tools/run_regression.py" in line
-                   for line in lines):
+            # By name, whatever starts it: python3, a path with \\, -m, a loop over suites. Not test_run_regression.
+            if any(re.search(r"(?<!\w)(test_pr_overlap|run_regression)\b", line) for line in lines):
                 found.append((lines[0].partition("name: ")[2] or lines[0],
                               [line.partition(":")[2].partition("  #")[0].strip().strip('"')
                                for line in lines if line.startswith("HOLDSHORT_EXPECTED_SKIPS:")]))
@@ -1458,6 +1459,12 @@ class PrOverlapTests(unittest.TestCase):
                           (step.replace('the_check"', 'the_check,test_glob_and_json,test_glob_and_json"'), "listed twice")):
             with self.subTest(says=says), self.assertRaisesRegex(AssertionError, says):
                 self._check_ci_steps(text + bad)
+        for command in ("python3 tools/test_pr_overlap.py", "python tools/run_regression.py", "py -3.12 tools\\test_pr_overlap.py",
+                        "python -m tools.run_regression", "cd tools && ./run_regression.py",
+                        "for suite in test_task_ids test_pr_overlap; do python tools/$suite.py; done"):
+            with self.subTest(command=command), self.assertRaisesRegex(AssertionError, "'One more gate' runs"):
+                self._check_ci_steps(text + f"\n      - name: One more gate\n        run: {command}\n")
+        self._check_ci_steps(text + "\n      - name: Another test\n        run: python tools/test_run_regression.py\n")
         with self.assertRaisesRegex(AssertionError, "no longer found"):
             self._check_ci_steps(text.replace("\n      - ", "\n     - "))
 
