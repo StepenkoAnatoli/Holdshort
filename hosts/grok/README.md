@@ -394,17 +394,34 @@ opt-in OpenRouter real mode described below.
     view of the candidate's environment, holds at most 512 variables: with
     more, the first 512 in the environment's own order (inherited ones, then
     in the order they were set), so the ones set last are missing.
-    Known limit (O2 and its class): the executor calls a candidate object's
-    `__hash__` once when it first sends the object, a call plain Python does
-    not make. If that `__hash__` changes something a test can see, or warns,
-    a test that expects the change passes a wrong candidate (false pass), and
-    a test that expects no change fails an honest one (false fail).
     When the executor rebuilds a dict or set the test changed, it keeps the
     hash stored with each key and never runs the candidate's `__hash__` or
     `__eq__` for the keys already there, as in plain Python. A container that
     holds one object twice (its hash changed in between) can't be held by the
     runner: a new one goes as a reference, and in the test's own container the
     program fails.
+    A `deque`, `OrderedDict`, `Counter` or `defaultdict` is shared by identity
+    in both directions, as `list`, `dict`, `set` and `bytearray` are: order,
+    `maxlen` and the default factory included. A task that uses one of these
+    four needs its reference solution validated on this version
+    (`tools/validate_calibration_tasks.py`).
+    Known limits, and what each does to a grade. "False pass": a wrong
+    candidate can pass; "false fail": an honest one can fail.
+    - The executor calls a candidate object's `__hash__` once when it first
+      sends the object, a call plain Python does not make. False pass for a
+      test that expects a change that `__hash__` makes (or a warning it
+      gives), false fail for a test that expects none.
+    - The test's side keeps the hash an object was first sent with. When a
+      candidate changes a key's hash afterwards, the test's own `key in d`
+      still finds it: false pass, and false fail for `assertNotIn`.
+    - A `NamedTuple` arrives as a plain namedtuple, without methods,
+      properties or special methods of its own: false fail for a test that
+      uses one, false pass when its own `__eq__` is wrong.
+    - A raised `ExceptionGroup` reaches the test as `TypeError`: false fail.
+    - A `datetime` keeps its UTC offset but not its zone's name: false fail
+      for a test of `tzname()`.
+    - Callbacks from several candidate threads at once can wait on each other
+      until the deadline: false fail.
     The grade comes from one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never from an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,

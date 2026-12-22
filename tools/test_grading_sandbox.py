@@ -3909,7 +3909,7 @@ class S66_EncodingRunsNoCandidateCodeThatCanRaise(unittest.TestCase):
                 armed.append(1)
                 e.syncing = True
                 try:
-                    out = e.enc_contents(c) if make is not collections.deque else e.enc(c)
+                    out = e.enc_contents(c)
                 finally:
                     e.syncing = False
                 self.assertEqual(armed, [])
@@ -4601,6 +4601,156 @@ class S72_KeysBehaveAsInPlainPython(unittest.TestCase):
                 "            put(i, False)\n        n = [x.calls for x in xs]\n        c['new'] = 1\n        self.assertEqual(size(), 4)\n"
                 "        self.assertEqual([x.calls for x in xs], n)\n")
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+
+SHARED_FOUR = ("deque", "OrderedDict", "Counter", "defaultdict")
+
+
+class S73_TheFourCollectionsAreShared(unittest.TestCase):
+    """Before this, a deque, OrderedDict, Counter or defaultdict travelled as a copy: a wrong candidate that emptied
+    the test's own one passed a test that it is unchanged, and an honest one that was told to change it failed. They are
+    shared by identity now, as list, dict, set and bytearray are."""
+    NEW = {"deque": "collections.deque([1, 2])", "OrderedDict": "collections.OrderedDict(a=1, b=2)",
+           "Counter": "collections.Counter('aab')", "defaultdict": "collections.defaultdict(list, a=[1])"}
+    CHANGE = {"deque": ("c.append(9)", "[1, 2, 9]"), "OrderedDict": ("c.move_to_end('a')", "['b', 'a']"),
+              "Counter": ("c['z'] += 1", "['a', 'b', 'z']"), "defaultdict": ("c['z'].append(1)", "['a', 'z']")}
+    HEAD = "import collections, unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+
+    def check(self, code, body, right):
+        files, tests = {"solution.py": "import collections\n" + code}, self.HEAD + body.replace("\n", "\n        ") + "\n"
+        self.assertEqual(_plain_python(files, tests), right, "plain Python")
+        r = _sg(files, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass" if right else "model-failure", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_measured_cases(self):
+        for t in SHARED_FOUR:
+            new, (change, after) = self.NEW[t], self.CHANGE[t]
+            unchanged = "c = " + new + "\nf(c)\nself.assertEqual(c, " + new + ")"
+            with self.subTest(t, case="a wrong candidate empties it"):
+                self.check("def f(c):\n    c.clear()\n", unchanged, False)
+            with self.subTest(t, case="a right candidate leaves it"):
+                self.check("def f(c):\n    return len(c)\n", unchanged, True)
+            with self.subTest(t, case="a right candidate changes it"):
+                self.check("def f(c):\n    " + change + "\n", "c = " + new + "\nf(c)\nself.assertEqual(list(c), " + after + ")", True)
+            with self.subTest(t, case="one returned twice is one"):
+                self.check("def f():\n    c = " + new + "\n    return [c, c]\n", "a = f()\nself.assertIs(a[0], a[1])", True)
+                self.check("def f():\n    c = " + new + "\n    return [c, c]\n", "a = f()\nself.assertIsNot(a[0], a[1])", False)
+            with self.subTest(t, case="the test's change reaches the candidate's own"):
+                self.check("C = " + new + "\ndef f():\n    return C, len(C)\n",
+                           "c, n = f()\nc.clear()\nself.assertEqual((n, f()[1]), (2, 0))".replace("(2,", "(%d," % (1 if t == "defaultdict" else 2)), True)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_each_type_adds(self):
+        for name, code, body in (
+                ("maxlen", "def f(c):\n    c.append(3)\n    return collections.deque([1, 2, 3], 2)\n",
+                 "c = collections.deque([1, 2], 2)\nd = f(c)\nself.assertEqual((list(c), c.maxlen, list(d), d.maxlen), ([2, 3], 2, [2, 3], 2))"),
+                ("a Counter's missing key", "def f(c):\n    return c['none'], len(c)\n", "self.assertEqual(f(collections.Counter('a')), (0, 1))"),
+                ("the test's own factory", "def f(d):\n    d['x'] += 1\n    d['y'] += 2\n",
+                 "d = collections.defaultdict(lambda: 40)\nf(d)\nself.assertEqual((d['x'], d['y'], d['z']), (41, 42, 40))"),
+                ("the candidate's factory", "def f():\n    return collections.defaultdict(lambda: [7])\n",
+                 "d = f()\nd['a'].append(8)\nself.assertEqual(d['a'], [7, 8])"),
+                ("nested factories", "def f():\n    return collections.defaultdict(lambda: collections.defaultdict(int))\n",
+                 "d = f()\nd['a']['b'] += 5\nself.assertEqual(d['a']['b'], 5)"),
+                ("a factory set later", "def f(d):\n    d.default_factory = None\n",
+                 "d = collections.defaultdict(list)\nf(d)\nself.assertIsNone(d.default_factory)\nwith self.assertRaises(KeyError):\n    d['x']"),
+                ("a cycle", "def f():\n    q = collections.deque()\n    q.append(q)\n    return q\n", "q = f()\nself.assertIs(q[0], q)"),
+                ("in an exception's arguments", "def f(q):\n    q.append(1)\n    raise ValueError(q)\n",
+                 "q = collections.deque()\nwith self.assertRaises(ValueError) as e:\n    f(q)\nself.assertIs(e.exception.args[0], q)")):
+            with self.subTest(name):
+                self.check(code, body, True)
+
+    # random statements on one container, run by the test or by the candidate
+    POOL = {
+        "deque": ["c.append(%d)", "c.appendleft(%d)", "c.pop()", "c.popleft()", "c.rotate(%d)", "c.extend([%d, 5])", "c.clear()",
+                  "c[0] = %d", "c.remove(%d)", "c.insert(1, %d)", "c.append([%d])", "c.append(c)", "c.reverse()"],
+        "OrderedDict": ["c[%d] = 1", "c.pop(%d)", "c.move_to_end(%d)", "c.move_to_end(%d, last=False)", "c.popitem()",
+                        "c.popitem(last=False)", "c.setdefault(%d, [])", "c.clear()", "c.update({%d: 3})", "c[%d] = c"],
+        "Counter": ["c[%d] += 2", "c.update([%d, 1])", "c.subtract([%d])", "del c[%d]", "c[%d]", "c.clear()", "c[%d] = 0"],
+        "defaultdict": ["c[%d].append(1)", "c[%d]", "c.pop(%d)", "c.clear()", "c[%d] = [2]", "c.default_factory = list",
+                        "c.default_factory = None", "c.setdefault(%d, [])"]}
+    START = {"deque": ["collections.deque()", "collections.deque([1, 2, 3], 3)"], "OrderedDict": ["collections.OrderedDict()"],
+             "Counter": ["collections.Counter([1, 1, 2])"], "defaultdict": ["collections.defaultdict(list)", "collections.defaultdict(set)"]}
+    RUN = ("def run(text, c):\n    try:\n        exec(text, {'c': c})\n        return 'ok'\n    except Exception as e:\n"
+           "        return type(e).__name__\n"
+           "def look(xs):\n    c = xs[0]\n    items = list(c.items()) if hasattr(c, 'items') else list(c)\n"
+           "    return repr([type(c).__name__, items, getattr(c, 'maxlen', 0), xs[1] is c, xs[2]['k'] is c,\n"
+           "                 getattr(getattr(c, 'default_factory', None), '__name__', None)])\n")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_random_programs_against_plain_python(self):
+        import collections, random
+        body = ""
+        for seed in range(120):
+            r = random.Random(seed)
+            t = SHARED_FOUR[seed % 4]
+            start, g, want = r.choice(self.START[t]), {"collections": collections}, []
+            exec(self.RUN, g)
+            c = eval(start, g)
+            xs = [c, c, {"k": c}]
+            body += "    def test_%d(self):\n        c = %s\n        xs, got = [c, c, {'k': c}], []\n" % (seed, start)
+            for _ in range(r.randint(4, 12)):
+                text = r.choice(self.POOL[t])
+                text = text % r.randint(0, 4) if "%d" in text else text
+                want += [g["run"](text, c), g["look"](xs)]
+                where = r.choice(["run(%r, c)", "S.run(%r, xs[1])"]) % text
+                body += "        got += [%s, %s(xs)]\n" % (where, r.choice(["look", "S.look"]))
+            body += "        self.assertEqual(got, %r)\n" % (want,)
+        r = _sg({"solution.py": "import collections\n" + self.RUN},
+                "import collections, unittest\nimport solution as S\n" + self.RUN + "class T(unittest.TestCase):\n" + body)
+        bad = sorted(int(t.rsplit("_", 1)[1]) for t, o in r["tests"].items() if o != "pass")
+        self.assertEqual((bad, r["violations"], len(r["tests"])), ([], [], 120), r["detail"])
+
+
+class S74_ForgedCollectionsAreRefused(unittest.TestCase):
+    """What S73 opened up in the runner accepts nothing beyond the four types' own shape."""
+
+    def runner(self):
+        g = _runner_codec()
+        return g, g["CODEC"]
+
+    def test_new_entries(self):
+        g, _ = self.runner()
+        for name, entry in (
+                ("maxlen text", {"~": "DQ", "v": [], "m": "3"}), ("maxlen negative", {"~": "DQ", "v": [], "m": -1}),
+                ("maxlen true", {"~": "DQ", "v": [], "m": True}), ("maxlen huge", {"~": "DQ", "v": [], "m": 1 << 70}),
+                ("longer than maxlen", {"~": "DQ", "v": [1, 2, 3], "m": 2}), ("deque of a dict", {"~": "DQ", "v": {"a": 1}, "m": None}),
+                ("factory unknown", {"~": "DD", "v": [], "df": "eval"}), ("factory by a dunder", {"~": "DD", "v": [], "df": "__import__"}),
+                ("factory number", {"~": "DD", "v": [], "df": 5}), ("factory list", {"~": "DD", "v": [], "df": ["list"]}),
+                ("factory a value", {"~": "DD", "v": [], "df": {"~": "T", "v": []}}),
+                ("factory a container", {"~": "DD", "v": [], "df": {"~": "t", "id": -1}}),
+                ("factory an unknown handle", {"~": "DD", "v": [], "df": {"~": "P", "h": 999}}),
+                ("pairs", {"~": "OD", "v": [[1, 2, 3]]}), ("not a list", {"~": "CT", "v": "ab"}),
+                ("unhashable key", {"~": "OD", "v": [[{"~": "t", "id": -1}, 1]]}),
+                ("hash flood", {"~": "CT", "v": [[i * (2 ** 61 - 1), 1] for i in range(1, 40)]}),
+                ("unknown tag", {"~": "XX", "v": []}), ("a namedtuple", {"~": "NT", "v": []})):
+            with self.subTest(name):
+                g, c = self.runner()
+                with self.assertRaises(g["ProtocolError"]):
+                    c.apply_sync(g["loads"](g["dumps"]({"-1": entry})))
+
+    def test_changes_to_a_known_one(self):
+        import collections
+        for name, start, entry in (
+                ("a deque's maxlen", collections.deque([1], 3), {"~": "DQ", "v": [1], "m": 4}),
+                ("a deque's maxlen dropped", collections.deque([1], 3), {"~": "DQ", "v": [1], "m": None}),
+                ("a deque as a list", collections.deque(), {"~": "L", "v": []}),
+                ("an OrderedDict as a dict", collections.OrderedDict(), {"~": "D", "v": []}),
+                ("a dict as a Counter", {}, {"~": "CT", "v": []}),
+                ("a defaultdict as a dict", collections.defaultdict(list), {"~": "D", "v": []})):
+            with self.subTest(name):
+                g, c = self.runner()
+                c.enc_value(start)
+                with self.assertRaises(g["ProtocolError"]):
+                    c.apply_sync({"1": entry})
+
+    def test_a_factory_the_candidate_names_runs_nothing_while_decoding(self):
+        g, c = self.runner()
+        ran = []
+        w = c.enc_value(lambda: ran.append(1))
+        c.apply_sync({"-1": {"~": "DD", "v": [["a", 1]], "df": {"~": "P", "h": w["h"]}}})
+        c.apply_sync({"-1": {"~": "DD", "v": [["a", 2]], "df": {"~": "P", "h": w["h"]}}})
+        self.assertEqual(ran, [])
 
 
 if __name__ == "__main__":

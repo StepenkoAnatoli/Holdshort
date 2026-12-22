@@ -38,12 +38,10 @@ violation and the grade is `security-failure`, as is a set or mapping with more 
 sharing one hash value (hash flooding would stall the runner inside C code). Repeated references (and cycles) inside one value the
 executor sends (a reply, a callback's arguments) keep their identity (review 4 F-05; repeated tuples and
 frozensets too, review 5 N-02; a cycle that goes through a tuple or frozenset cannot be rebuilt and is a
-deterministic error in the candidate call); a candidate container
-returned by two separate calls arrives as two copies, and later changes on either side are not propagated
-(supported semantics: a returned candidate container is a snapshot; collections subclasses such as
-defaultdict / OrderedDict / Counter / deque are copied without identity). Runner-owned mutable containers passed
-as arguments are shared by identity (their contents are re-synchronised in both directions on every message), so tests that
-check whether an input was mutated, or that rely on aliasing, still work. Environment variables a test
+deterministic error in the candidate call). Mutable containers (list, dict, set, bytearray, deque, OrderedDict,
+Counter, defaultdict) are shared by identity in both directions, whichever side made them: their contents are
+re-synchronised on every message, so tests that check whether an input was mutated, or that rely on aliasing, still
+work. Environment variables a test
 sets reach the executor as a delta (the runner starts from a cleared environment: no secrets to leak); the
 candidate's own changes come back only into a read-only mirror (holdshort_grade.candidate_environ()), never
 into the runner's os.environ.
@@ -231,8 +229,15 @@ def _tag_text(tag):
 
 _SYNC_EXACT = (type(None), bool, int, str, bytes)                     # compared with == (builtin, exact type)
 _SYNC_REPR = (_dec.Decimal, _fr.Fraction, _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)  # exact by repr
-_SYNC_MAPS = (_co.OrderedDict, _co.Counter, _co.defaultdict)          # copied by value: ordered pairs, no factory
-_SYNC_SHARED = (list, dict, set, bytearray)   # travel as shared containers: the same only when the very same object
+_SYNC_MAPS = (dict, _co.OrderedDict, _co.Counter, _co.defaultdict)    # ordered pairs
+# travel as shared containers, by identity: the same only when the very same object. tag -> exact type
+_SHARED_KINDS = {"L": list, "D": dict, "S": set, "BA": bytearray, "DQ": _co.deque, "OD": _co.OrderedDict,
+                 "CT": _co.Counter, "DD": _co.defaultdict}
+_SYNC_SHARED = tuple(_SHARED_KINDS.values())
+_TAG_BY_ID = {id(t): tag for tag, t in _SHARED_KINDS.items()}
+# a defaultdict's factory that travels by name: the same builtin type on both sides (anything else is a reference)
+_FACTORIES = {t.__name__: t for t in (list, dict, set, frozenset, tuple, int, float, complex, str, bytes, bytearray, bool,
+                                      _co.deque, _co.OrderedDict, _co.Counter)}
 
 
 def _sync_is_one_of(t, types):
@@ -281,9 +286,28 @@ def _od_items(x):
     """An OrderedDict's items in its own order. Walking one hashes its keys, which can run the candidate's __hash__
     and fail; then the order its table has, which hashes nothing."""
     try:
-        return list(_co.OrderedDict.items(x))
+        out = list(_co.OrderedDict.items(x))
+        if len(out) == dict.__len__(x):   # a key whose hash has changed ends the walk early
+            return out
     except BaseException:
-        return list(dict.items(x))
+        pass
+    return list(dict.items(x))
+
+
+def _map_items(x):
+    """A mapping's items in its own order (exact dict, OrderedDict, Counter or defaultdict). Read through the type: an
+    instance of the last three can have attributes of its own."""
+    return _od_items(x) if type(x) is _co.OrderedDict else list(dict.items(x))
+
+
+def _new_shared(tag, v):
+    """An empty shared container for the entry v."""
+    if tag != "DQ":
+        return _SHARED_KINDS[tag]()
+    m = v.get("m")
+    if not (m is None or (type(m) is int and 0 <= m <= _sys.maxsize)):
+        raise ProtocolError("bad deque length")
+    return _co.deque((), m)
 
 
 def _sync_nt_shape(t):
@@ -313,12 +337,11 @@ def _sync_same(a, b):
     builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
     A value the codec carries with a loss is not the same as its copy, so a container holding one is rebuilt by
     every sync, as before 26a9aec: a datetime or time with a tzinfo other than a fixed offset, a tzinfo's name or
-    fold=1 (isoformat keeps none of these), or a defaultdict with a factory (it travels without one, break test of
-    6eb89d5, N5).
+    fold=1 (isoformat keeps none of these).
     Anything else is not the same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are
     left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__).
-    A list, dict, set or bytearray is the same only when it is the very same object, at any depth: it travels as a
-    shared container, so which one a slot holds is part of the data (Codex on 811168c: x[0] = x[1] over [[1], [1]]
+    A shared container (list, dict, set, bytearray, deque, OrderedDict, Counter, defaultdict) is the same only when it
+    is the very same object, at any depth: it travels by its id, so which one a slot holds is part of the data (Codex on 811168c: x[0] = x[1] over [[1], [1]]
     was skipped, and the runner's d[0] is d[1] stayed False)."""
     if a is b:
         return True
@@ -345,17 +368,6 @@ def _sync_same(a, b):
             _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
     if t is frozenset:
         return _sync_same_members(a, b)
-    if t is _co.deque:
-        return a.maxlen == b.maxlen and len(a) == len(b) and all(
-            _sync_same(x, y) for x, y in zip(_co.deque.__iter__(a), _co.deque.__iter__(b)))
-    if _sync_is_one_of(t, _SYNC_MAPS):
-        if t is _co.defaultdict and not (a.default_factory is None and b.default_factory is None):
-            return False
-        # an OrderedDict in its own order: move_to_end changes its order, not its dict table's (break test of
-        # 6eb89d5, N3: a reordering was skipped, an unchanged one rebuilt); Counter and defaultdict have no other
-        items = _co.OrderedDict.items if t is _co.OrderedDict else dict.items
-        return len(a) == len(b) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
-                                        for (k1, v1), (k2, v2) in zip(items(a), items(b)))
     return False
 
 
@@ -369,7 +381,7 @@ def _sync_same_members(a, b):
     return all(_sync_same(m, other.get(m, miss)) for m in a)
 
 
-def _sync_same_raw(obj, raw):
+def _sync_same_raw(obj, raw, items=_map_items):
     """Whether a shared set's or dict's decoded entry (members, or key/value pairs in order, before any set or dict is
     built) is exactly what it holds. Plain members are matched by value, through builtin hashing only; any other
     member or key (a candidate object, a proxy) must be the very same object, matched by id(): building the set or
@@ -377,8 +389,8 @@ def _sync_same_raw(obj, raw):
     c32e045, O5 (a))."""
     if len(obj) != len(raw):
         return False
-    if type(obj) is dict:
-        return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(dict.items(obj), raw))
+    if type(obj) is not set:
+        return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(items(obj), raw))
     plain_a, plain_b, ids_a, ids_b = [], [], set(), set()
     for m in set.__iter__(obj):
         if _sync_plain(m):
@@ -398,29 +410,19 @@ def _sync_same_raw(obj, raw):
 
 
 def _sync_same_contents(obj, new):
-    """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
-    iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
-    _sync_same, so a nested shared container must be the very same object (Codex on 811168c)."""
-    t = type(obj)
-    if t is not type(new):
-        return False
-    if t is set:
-        return _sync_same_members(obj, new)
-    if t is bytearray:
+    """Whether a list, deque or bytearray holds exactly these new contents (a list, or bytes): then it is left
+    untouched, so a live iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are
+    compared with _sync_same, so a nested shared container must be the very same object (Codex on 811168c)."""
+    if type(obj) is bytearray:
         return obj == new   # bytes compare exactly
-    if t is list:
-        return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(obj, new))
-    if t is dict:
-        return len(obj) == len(new) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
-                                            for (k1, v1), (k2, v2) in zip(dict.items(obj), dict.items(new)))
-    return False
+    return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(list(obj), new))
 
 
 class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
     travel as {"~": "t", "id": n} and their contents are re-synchronised in both directions on every message.
-    A list, dict, set or bytearray the executor places in shared data, returns, or passes to a runner callable is
+    A shared container (_SHARED_KINDS) the executor places in shared data, returns, or passes to a runner callable is
     shared the same way, under a negative id the executor assigns in sequence (-1, -2, ...); the runner accepts a
     new negative id only as the next in that sequence, at most MAX_NEW_SHARED (65,536) per message. A message's
     value is encoded first and its sync block after it, so the block defines every id the value names (break test
@@ -431,9 +433,9 @@ class Codec:
     value references, and none reach across entries (O5 (b)). Limits: a container in a reference cycle is never
     dropped; more than 65,536 (MAX_NEW_SHARED) new shared containers in one message end the run (ExecutorGone,
     model-failure; never a violation); a tuple or frozenset that appears both in a value and in a shared container,
-    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple,
-    deque, OrderedDict, Counter or defaultdict keeps no identity even within one value: it arrives as one copy each
-    time it appears (for a namedtuple on a cycle through a shared container, two copies are an error as well).
+    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple
+    keeps no identity even within one value: it arrives as one copy each time it appears (on a cycle through a shared
+    container, two copies are an error as well).
     A set, mapping or namedtuple the runner would refuse (_fits, _nt_shape) travels as a reference to the candidate's
     own object; one already shared that becomes such ends the run (model-failure), since a shared container cannot
     change its form. An honest value is never a violation.
@@ -474,7 +476,7 @@ class Codec:
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
     def enc_value(self, x, share=False):
-        """One value. With share (the executor's result or a call's arguments): a list, dict, set or bytearray in it
+        """One value. With share (the executor's result or a call's arguments): a shared container (_SHARED_KINDS) in it
         is shared, as the runner's arguments are, so the runner sees the very object the candidate handed over
         (break test of c32e045, O5: a copy let audit.entries() hand out its internal list); tuples and frozensets
         keep value references."""
@@ -703,7 +705,7 @@ class Codec:
             return x
         if t is float:
             return {"~": "f", "v": x.hex()}
-        if t is list or t is dict or t is set or t is bytearray:
+        if _sync_is_one_of(t, _SYNC_SHARED):
             if self.wrap:
                 self.wrapped = True   # a tuple around a container: check for a cycle (check_tuple_cycles)
             tid = self.tid_of.get(id(x))
@@ -715,7 +717,8 @@ class Codec:
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
-            if (t is dict or t is set) and not self._fits(list(x), ask=False):
+            if (t is set and not self._fits(list(x), ask=False)) or (
+                    _sync_is_one_of(t, _SYNC_MAPS) and not self._fits(list(dict.keys(x)), ask=False)):
                 return self._ref(x, d)   # the runner would refuse its members: the test uses the candidate's own
             if self.syncing:
                 # in shared data: shared from now on, under the executor's next negative id (break test of 6eb89d5,
@@ -798,16 +801,6 @@ class Codec:
         if t is range:
             self._grew(3)
             return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
-        if _sync_is_one_of(t, _SYNC_MAPS):
-            pairs = _od_items(x) if t is _co.OrderedDict else list(dict.items(x))
-            if not self._fits([k for k, _ in pairs]):
-                return self._ref(x, d)
-            self._grew(2 * len(pairs))
-            return {"~": "OD" if t is _co.OrderedDict else "CT" if t is _co.Counter else "DD",
-                    "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
-        if t is _co.deque:
-            self._grew(len(x))
-            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in list(x)], "m": x.maxlen}
         shape = self._nt_shape(x, t)
         if shape is not None:
             self._grew(len(shape[1]))
@@ -839,12 +832,19 @@ class Codec:
         if t is list:
             self._grew(len(x))
             return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
-        if t is dict:
-            pairs = list(dict.items(x))   # read before any __hash__ is asked for, here or in ref_meta
+        if t is _co.deque:
+            members = list(x)
+            self._grew(len(members))
+            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in members], "m": x.maxlen}
+        if _sync_is_one_of(t, _SYNC_MAPS):
+            pairs = self._ordered(x)   # read before any __hash__ is asked for, here or in ref_meta
             if not self._fits([k for k, _ in pairs]):
                 raise ProtocolError("a mapping whose keys the grader cannot hold")
             self._grew(2 * len(pairs))
-            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
+            out = {"~": _TAG_BY_ID[id(t)], "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
+            if t is _co.defaultdict:
+                out["df"] = self._enc_factory(x.default_factory, d)
+            return out
         if t is set:
             members = list(x)
             if not self._fits(members):
@@ -852,6 +852,33 @@ class Codec:
             self._grew(len(members))
             return {"~": "S", "v": [self.enc(i, d + 1) for i in members]}
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
+
+    def _ordered(self, x):
+        """A mapping's items in its own order (the executor keeps a candidate's __hash__ out of it)."""
+        return _map_items(x)
+
+    def _enc_factory(self, f, d):
+        """A defaultdict's default_factory: None, the name of a builtin type, or a reference to a callable."""
+        if f is None:
+            return None
+        if type(f) is type and _FACTORIES.get(_TYPE_NAME(f)) is f:
+            return _TYPE_NAME(f)
+        if not callable(f):
+            raise ProtocolError("a defaultdict whose factory is not callable")
+        self._grew(1)
+        return self.enc(f, d + 1)
+
+    def _dec_factory(self, v, d):
+        if v is None:
+            return None
+        if type(v) is str:
+            if v not in _FACTORIES:
+                raise ProtocolError("bad factory")
+            return _FACTORIES[v]
+        f = self.dec(v, d + 1)
+        if type(v) is not dict or v.get("~") not in ("R", "P", "X") or not callable(f):
+            raise ProtocolError("bad factory")
+        return f
 
     def sync_state(self):
         saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
@@ -901,7 +928,7 @@ class Codec:
     def _apply_sync(self, state):
         if not isinstance(state, dict):
             raise ProtocolError("bad sync block")
-        kinds = {"L": list, "D": dict, "S": set, "BA": bytearray}
+        kinds = _SHARED_KINDS
         for k, v in state.items():
             # the tag a str before it is looked up (a list is unhashable), and the key a short ASCII decimal in its
             # canonical form before int() reads it: "\u00b2" (superscript two) and 20000 digits raised ValueError and a
@@ -926,6 +953,8 @@ class Codec:
                 new.append(tid)
             elif type(self.tracked[tid]) is not kinds[v["~"]]:
                 raise ProtocolError("shared container changed type")
+            elif v["~"] == "DQ" and _new_shared("DQ", v).maxlen != self.tracked[tid].maxlen:
+                raise ProtocolError("shared deque changed length limit")
         if self.side == "runner" and new:
             if len(new) > MAX_NEW_SHARED:
                 raise ProtocolError("too many new shared containers")
@@ -933,7 +962,7 @@ class Codec:
                 raise ProtocolError("new shared containers out of sequence")
             self.next_neg -= len(new)
         for tid in new:
-            obj = kinds[state[str(tid)]["~"]]()
+            obj = _new_shared(state[str(tid)]["~"], state[str(tid)])
             self.tracked[tid] = obj
             self.tid_of[id(obj)] = tid
         saved = self.dmemo, self.dsize, self.dcount
@@ -949,27 +978,34 @@ class Codec:
                 raise ProtocolError("bad value reference")   # on the entry itself: a reference names a value in it
             self.dmemo, self.dsize = {}, {}   # references reach only within this entry (O5 (b))
             obj = self.tracked[int(k)]
-            if type(obj) is set or type(obj) is dict:
-                # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
-                raw = self._items(v.get("v"), 0) if type(obj) is set else self._raw_pairs(v.get("v"), 0)
-                if _sync_same_raw(obj, raw):
-                    continue
+            self._set_contents(obj, v, 0)
+
+    def _set_contents(self, obj, v, d):
+        """Give a shared container the contents of an entry. It is left untouched when they are exactly the same (order,
+        exact types, every number's bits): == ignores a dict's order and the type of a value or member
+        (1 == True == 1.0), so that shortcut lost a reordering or a changed type (Codex on b52502d); rebuilding an
+        unchanged one moved a live iterator over it (Codex on 26a9aec)."""
+        t = type(obj)
+        if t is set or _sync_is_one_of(t, _SYNC_MAPS):
+            # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
+            raw = self._items(v.get("v"), d) if t is set else self._raw_pairs(v.get("v"), d)
+            if t is _co.defaultdict:
+                f = self._dec_factory(v.get("df"), d)
+                if obj.default_factory is not f:
+                    obj.default_factory = f
+            if not _sync_same_raw(obj, raw, self._ordered):
                 self._refill(obj, raw)
-                continue
-            new = self.dec_contents(v)
-            # left untouched only when its contents are exactly the same (order, exact types, every number's bits):
-            # == ignores a dict's order and the type of a value or member (1 == True == 1.0), so that shortcut lost a
-            # reordering or a changed type (Codex on b52502d); rebuilding an unchanged dict or set moved a live
-            # iterator over it (Codex on 26a9aec)
-            if _sync_same_contents(obj, new):
-                continue
-            if isinstance(obj, list):
-                obj[:] = new
-            elif isinstance(obj, (dict, set)):
-                obj.clear()
-                obj.update(new)
-            else:
-                obj[:] = new
+            return
+        new = self._b64(v.get("v")) if t is bytearray else self._items(v.get("v"), d)
+        if _sync_same_contents(obj, new):
+            return
+        if t is _co.deque:
+            if obj.maxlen is not None and len(new) > obj.maxlen:
+                raise ProtocolError("a deque longer than its limit")
+            obj.clear()
+            obj.extend(new)
+        else:
+            obj[:] = new
 
     def _items(self, v, d):
         if not isinstance(v, list):
@@ -984,8 +1020,22 @@ class Codec:
     def _refill(self, obj, raw):
         """Give a shared set or dict its new members or pairs."""
         new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
-        obj.clear()
-        obj.update(new)
+        self._replace(obj, new)
+
+    @staticmethod
+    def _replace(obj, new):
+        """The contents of obj become those of new, a set or a dict, through the type's own methods: Counter.update
+        adds, and an OrderedDict must be told of each key."""
+        if type(obj) is set:
+            obj.clear()
+            obj.update(new)
+        elif type(obj) is _co.OrderedDict:
+            _co.OrderedDict.clear(obj)
+            for k, v in new.items():
+                _co.OrderedDict.__setitem__(obj, k, v)
+        else:
+            dict.clear(obj)
+            dict.update(obj, new)
 
     def _hashing(self, members, fn):
         """fn(), which builds a set or mapping of these members (the executor overrides it)."""
@@ -1004,11 +1054,6 @@ class Codec:
                 raise ProtocolError("unhashable key")
         self._limit_spread([key for key, _ in out])
         return out
-
-    def _map(self, v, d, build):
-        """build(pairs) for the decoded pairs of a mapping."""
-        pairs = self._raw_pairs(v, d)
-        return self._hashing([k for k, _ in pairs], lambda: build(self._checked_pairs(pairs)))
 
     def _build_frozenset(self, items):
         self._limit_spread(items)
@@ -1036,29 +1081,12 @@ class Codec:
         return k
 
     def dec_contents(self, v, d=0):
-        tag = v.get("~")
+        """A container inside a value (an exception's argument that is not shared): a new one."""
         k = self._register(v)
-        if tag == "L":
-            out = []
-            if k is not None:
-                self.dmemo[k] = out
-            out.extend(self._items(v.get("v"), d))
-            return out
-        if tag == "D":
-            out = {}
-            if k is not None:
-                self.dmemo[k] = out
-            self._map(v.get("v"), d, out.update)
-            return out
-        if tag == "S":
-            items = self._items(v.get("v"), d)
-            out = self._hashing(items, lambda: self._build_set(items))
-        elif tag == "BA":
-            out = bytearray(self._b64(v.get("v")))
-        else:
-            raise ProtocolError("bad container tag")
+        out = _new_shared(v["~"], v)
         if k is not None:
-            self.dmemo[k] = out
+            self.dmemo[k] = out       # before its contents: a cycle refers to it
+        self._set_contents(out, v, d)
         return out
 
     @staticmethod
@@ -1128,7 +1156,7 @@ class Codec:
                 if type(tid) is not int or tid not in self.tracked:
                     raise ProtocolError("unknown shared container")
                 return self.tracked[tid]
-            if tag in ("L", "D", "S", "BA"):
+            if type(tag) is str and tag in _SHARED_KINDS:
                 return self.dec_contents(v, d)
             if tag == "a":
                 k = v.get("k")
@@ -1173,16 +1201,6 @@ class Codec:
             if tag == "rg":
                 a, b, c = (self._int(i) for i in v["v"])   # plain integers, no level of their own (as "fr", "td")
                 return range(a, b, c)
-            if tag in ("OD", "CT", "DD"):
-                # a Counter travels as its (key, count) pairs: Counter(dict(pairs)), not Counter(pairs), which would
-                # count the pairs themselves (a correct Counter answer graded as a mismatch)
-                return self._map(v["v"], d, {"OD": _co.OrderedDict, "CT": lambda p: _co.Counter(dict(p)),
-                                             "DD": lambda p: _co.defaultdict(None, p)}[tag])
-            if tag == "DQ":
-                m = v.get("m")
-                if m is not None:
-                    self._int(m)
-                return _co.deque(self._items(v["v"], d), m)
             if tag == "NT":
                 return _namedtuple(v.get("n"), v.get("f"))(*self._items(v["v"], d))
             if tag == "X":
@@ -1375,7 +1393,7 @@ class ExecCodec(Codec):
                 hs = [self._wire_hash(i, ask, memo, d + 1) for i in (m if t is frozenset else tuple.__iter__(m))]
                 memo[id(m)] = None if None in hs else hash(frozenset(hs) if t is frozenset else tuple(hs))
             return memo[id(m)]
-        if _sync_is_one_of(t, _SYNC_SHARED) or _sync_is_one_of(t, _SYNC_MAPS) or t is _co.deque:
+        if _sync_is_one_of(t, _SYNC_SHARED):
             return None
         if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
             try:
@@ -1387,7 +1405,12 @@ class ExecCodec(Codec):
         if t is type and id(m) in _EXC_BY_ID:
             return id(m)
         if ask:
-            return self._hash_of(m)
+            hv = self._hash_of(m)
+            if hv is None and next(d["__hash__"] for d in map(_TYPE_DICT, _TYPE_MRO(t)) if "__hash__" in d) is not None:
+                # it is a key or member, so it had a hash when it was stored; asking now raises. Any one hash of its own
+                # will do for the runner, which finds it by identity
+                hv = self.hs_cache[self.export(m)] = object.__hash__(m)
+            return hv
         h = self.own_id.get(id(m))
         hv = self.hs_cache.get(h) if h is not None and self.own.get(h) is m else None
         return id(m) if hv is None else hv
@@ -1470,18 +1493,18 @@ class ExecCodec(Codec):
     def _refill(self, obj, raw):
         keys = raw if type(obj) is set else [k for k, _ in raw]
         objects = self._objects(keys)
-        objects.update(self._objects(obj))
+        objects.update(self._objects(obj if type(obj) is set else dict.keys(obj)))
         if not objects:
             return super()._refill(obj, raw)
         # an entry obj has already is found by what it is made of: a tuple is decoded as a new one
-        held = {self._made_of(k): k for k in obj}
+        held = {self._made_of(k): k for k in (obj if type(obj) is set else dict.keys(obj))}
         wanted = [self._made_of(k) for k in keys]
         known = self._known_hashes(objects)
         now = self._hashes_now(self._objects([k for k, w in zip(keys, wanted) if w not in held]), known)
         now = {**known, **now}
         with _StandIn(objects.values(), known) as stand_in:
-            unknown = {id(k) for k in held.values() if not _sync_plain(k) and _Probe(hash(k), k) not in obj}
-            carried = self._carried(obj, unknown) if unknown else {}
+            unknown = {id(k) for k in held.values() if not _sync_plain(k) and not self._stored(obj, k)}
+            carried = self._carried(obj, unknown) if unknown and type(obj) is not _co.OrderedDict else {}
             if type(obj) is set:   # changed in place, as the test did
                 for gone in held.keys() - set(wanted):
                     k = held[gone]
@@ -1500,14 +1523,33 @@ class ExecCodec(Codec):
                     stand_in.hashes = known if old else now
                     new[k] = raw[n][1]
             if new is not obj:
-                obj.clear()
-                obj.update(new)
+                # only an OrderedDict asks for hashes here. One stored under an unknown hash is not found by the
+                # candidate's lookups in plain Python, nor under this one
+                stand_in.hashes = {**now, **{i: known[i] for i in self._objects(held.values())}, **{i: object.__hash__(m)
+                                   for i, m in objects.items() if i in unknown}}
+                self._replace(obj, new)
+
+    @staticmethod
+    def _stored(obj, k):
+        """Whether obj holds the key k under the hash k has now."""
+        return _Probe(hash(k), k) in obj
+
+    def _ordered(self, x):
+        if type(x) is not _co.OrderedDict:
+            return list(dict.items(x))
+        # walking an OrderedDict looks up each key by its hash: the known one, without asking the candidate
+        objects = self._objects(dict.keys(x))
+        if objects:
+            with _StandIn(objects.values(), self._known_hashes(objects)):
+                if all(self._stored(x, k) for k in dict.keys(x)):
+                    return _od_items(x)
+        return _od_items(x)
 
     def _carried(self, obj, ids):
         """id -> a set of only that key of obj, holding the hash stored in obj, for keys stored under a hash nobody
         here knows (it changed in the very request that stored them). A set copied from a set or dict, a set
         difference, set.update, dict.fromkeys(set) and dict.update(dict) copy stored hashes and ask for none."""
-        rest, out = set(obj), {}
+        rest, out = set(obj if type(obj) is set else dict.copy(obj)), {}   # a plain dict: from another, set() hashes
         for k in list(rest):       # set.pop takes them in the set's own order
             before = rest.copy() if id(k) in ids else None
             if rest.pop() is not k:
