@@ -4339,5 +4339,41 @@ class MarkerFileOfTheBase(unittest.TestCase):
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
 
+class WorkflowListing404(unittest.TestCase):
+    """Break test of bbd2b78, H1: a 404 for the listing was read as "no workflow files", but GitHub also sends one for
+    a commit it does not find ("No commit found for the ref ..."). The commit's tree says which it is."""
+
+    def probe(self, refused, with_files=True):
+        class NotFound(FakeApi):
+            def call(self, method, path, body=None):
+                result = super().call(method, path, body)
+                if method == "GET" and "/contents/.github/workflows?ref=" in path and path[-40:] in refused:
+                    return 404, {"message": "No commit found for the ref"}
+                return result
+
+        api = NotFound()
+        api.history = [TIP, "c" * 40, BASE, "d" * 40]
+        api.commit_trees = {sha: f"{i + 1:x}" * 40 for i, sha in enumerate(api.history)}
+        api.tree_listing = {"ab" * 20: [("workflows", "tree", "cd" * 20)] if with_files else [("x", "blob", "cd" * 20)]}
+        for i, sha in enumerate(api.history):
+            api.tree_listing[api.commit_trees[sha]] = [(".github", "tree", "ab" * 20),
+                                                       ("README.md", "blob", f"{i + 1:x}e" * 20)]
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    def test_a_404_for_a_commit_whose_tree_has_workflow_files_cannot_probe(self):
+        for label, refused in (("the tip", [TIP]), ("a candidate", [BASE]), ("every", [TIP, "c" * 40, BASE, "d" * 40])):
+            with self.subTest(refused=label):
+                api, canary, code = self.probe(refused)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("answered 404 for .github/workflows at", canary.failure)
+                self.assertIn("No commit found for the ref", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_control_a_404_for_commits_whose_trees_have_none_is_none(self):
+        api, canary, code = self.probe([TIP, "c" * 40, BASE, "d" * 40], with_files=False)
+        self.assertEqual(code, 0, canary.failure)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

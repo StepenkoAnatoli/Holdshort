@@ -861,7 +861,7 @@ class StrictCanary:
         # none has the tip's workflow files, _overlay_base looks for one the marker commit can carry them over.
         tip_tree, sha = self._tree_and_first_parent(tip)
         self._require(sha is not None, f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)")
-        tip_workflows = self._workflows(tip)
+        tip_workflows = self._workflows(tip, tip_tree)
         nearer = None
         others = []  # (sha, depth, tree) of the commits whose workflow files are not the tip's
         marker_differs = False  # a commit was passed over for its marker file
@@ -871,7 +871,7 @@ class StrictCanary:
             self._require(sha != tip, "picked base equals main's tip, so the head could not be stale")
             tree, parent = self._tree_and_first_parent(sha)
             if tree != tip_tree:
-                if self._workflows(sha) != tip_workflows:
+                if self._workflows(sha, tree) != tip_workflows:
                     others.append((sha, depth, tree))
                 elif self._marker(tree) != self._marker(tip_tree):
                     marker_differs = True
@@ -968,12 +968,19 @@ class StrictCanary:
         self._require(is_commit_id(parent), "history entry carried no commit id")
         return tree, parent
 
-    def _workflows(self, sha: str) -> tuple:
-        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none."""
+    def _workflows(self, sha: str, tree: str) -> tuple:
+        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none. GitHub answers 404 both for a
+        path the commit does not have and for a commit it does not find, so a 404 counts as "none" only when the
+        commit's own tree has none; otherwise the question is unanswered and the run cannot probe."""
         status, listing = self._get(f"/repos/{self.repo}/contents/.github/workflows?ref={sha}",
                                     f"contents/.github/workflows@{sha[:7]}")
         if status == 404:
-            return ()
+            if self._split_tree(tree)[1] is None:
+                return ()
+            raise EnvironmentBlocked(
+                f"cannot probe: GitHub answered 404 for {WORKFLOWS_PATH} at {sha[:7]} "
+                f"({_field(listing, 'message')!r}), but that commit's tree has it. Run again"
+            )
         self._require(status == 200 and isinstance(listing, list),
                       f"GET contents/.github/workflows@{sha[:7]} -> HTTP {status}")
         return tuple(sorted((str(_field(e, "name")), str(_field(e, "sha"))) for e in listing))
