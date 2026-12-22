@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import ast
 import os
+import py_compile
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -30,10 +32,21 @@ DOC_TOOLS = (
     "tools/usage_snapshot.py",
 )
 
+# The tools that build their parser from _doc() on every run, each with a command that gets
+# past the parser and neither writes a file nor reaches the network.
+PARSER_TOOLS = {
+    "tools/eval_pool.py": ("plan",),
+    "tools/openrouter_prices.py": ("--check", "no-such-sheet.json"),
+    "tools/pr_overlap.py": ("--repo", "no-such-repo", "HEAD"),
+    "tools/qualification_table.py": ("--check", "--table", "no-such-table.md", "no-such-folder"),
+    "tools/score_reservation_fixtures.py": ("--responses", "no-such-file.json"),
+    "tools/usage_snapshot.py": ("--session", "no-such-file.jsonl"),
+}
+
 
 # Tools left as they are, each with the reason. A frozen calibration protocol pins this file
 # by hash (docs/orchestration/2026-12-01-fable-review-runs/launch/protocol-cal11.json and
-# others), so changing it needs the owner's amendment; until then its --help fails under -OO.
+# others), so changing it needs the owner's amendment; until then no run of it works under -OO.
 EXEMPT = {
     "tools/calibration/observations.py": "hash pinned by frozen calibration protocols",
 }
@@ -45,20 +58,25 @@ def _tool_files() -> list:
                   if not p.name.startswith("test_") and "__pycache__" not in p.parts)
 
 
-# The one _doc() every tool carries, letter for letter. It parses with compile(optimize=0):
-# from Python 3.14 ast.parse follows -OO and drops the docstring too, which a run of these
-# tests on an older Python cannot see. So a tool's _doc() is compared with this text, not
-# searched for a call that looks right.
+# The one _doc() every tool carries, letter for letter. The comparison covers what these
+# tests cannot see on every Python: that ast.parse drops the docstring from Python 3.14 on.
+# It must never raise: six tools call it on every run, so an error there would stop runs
+# that need no help text at all.
 REFERENCE_DOC = '''def _doc() -> str:
-    """This module's docstring, read from the source when python -OO has stripped __doc__.
+    """This module's docstring, also when python -OO has stripped it. Never raises.
 
-    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
-    the docstring from the tree as well."""
-    if __doc__ is not None:
-        return __doc__
-    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
-                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
-    return ast.get_docstring(tree, clean=False) or ""'''
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except (NameError, OSError, SyntaxError, ValueError):  # no __file__, or no source there
+            pass
+    return doc or "No help text.\\n\\nPython -OO stripped it, and the source could not be read."'''
 
 
 def _parse(source: str) -> ast.Module:
@@ -87,12 +105,15 @@ def doc_reads(source: str) -> tuple:
     return sorted(bad), has_doc
 
 
-def _run(rel: str, *args: str, optimize: bool) -> subprocess.CompletedProcess:
+def _python(args: list, cwd: Path = REPO) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "PYTHONOPTIMIZE"}
     env["PYTHONIOENCODING"] = "utf-8"
-    flags = ["-OO"] if optimize else []
-    return subprocess.run([sys.executable, *flags, str(REPO / rel), *args], cwd=REPO, env=env,
-                          capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    return subprocess.run([sys.executable, *args], cwd=cwd, env=env, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=120)
+
+
+def _run(rel: str, *args: str, optimize: bool) -> subprocess.CompletedProcess:
+    return _python([*(["-OO"] if optimize else []), str(REPO / rel), *args])
 
 
 class OptimizedPythonTests(unittest.TestCase):
@@ -123,17 +144,19 @@ class OptimizedPythonTests(unittest.TestCase):
 
     def test_only_the_reference_doc_is_accepted(self):
         self.assertEqual(doc_reads(REFERENCE_DOC), ([], True))
-        head, tail = REFERENCE_DOC.split("    tree = compile(")
-        rest = tail.split("optimize=0)")[1]
+        call = REFERENCE_DOC[REFERENCE_DOC.index("compile(\n"):REFERENCE_DOC.index(", clean=False)")]
         read = 'Path(__file__).read_text(encoding="utf-8")'
         dummy = '    compile("pass", "x", "exec", optimize=0)\n'
+        first = '    doc = globals().get("__doc__")\n'
         for name, unsound in {
-            "ast.parse": head + f"    tree = ast.parse({read})" + rest,
-            "a dummy compile, then parse by name":
-                head + dummy + "    from ast import parse\n" + f"    tree = parse({read})" + rest,
+            "ast.parse": REFERENCE_DOC.replace(call, f"ast.parse({read})"),
+            "a dummy compile, then parse by name": REFERENCE_DOC.replace(call, f"parse({read})").replace(
+                first, dummy + "    from ast import parse\n" + first),
             "a dummy compile, no fallback": "def _doc() -> str:\n" + dummy + "    return __doc__",
             "no optimize": REFERENCE_DOC.replace(", optimize=0)", ")"),
-            "optimize=2": REFERENCE_DOC.replace("optimize=0)\n", "optimize=2)\n"),
+            "optimize=2": REFERENCE_DOC.replace("optimize=0)", "optimize=2)"),
+            "the bare name": REFERENCE_DOC.replace('globals().get("__doc__")', "__doc__"),
+            "no except": REFERENCE_DOC.replace("ValueError)", "KeyError)"),
         }.items():
             with self.subTest(name):
                 self.assertNotEqual(unsound, REFERENCE_DOC)
@@ -151,6 +174,51 @@ class OptimizedPythonTests(unittest.TestCase):
                 source = (REPO / rel).read_text(encoding="utf-8")
                 first = ast.get_docstring(_parse(source), clean=False).split("\n")[0]
                 self.assertIn(first.split()[0], optimized.stdout)
+
+    def test_profilers_show_the_tools_own_help_under_python_oo(self):
+        for rel in DOC_TOOLS:
+            first = ast.get_docstring(_parse((REPO / rel).read_text(encoding="utf-8")), clean=False).split()[:3]
+            with tempfile.TemporaryDirectory() as tmp:
+                for launcher in (["-m", "cProfile"], ["-m", "trace", "--count", "-C", tmp]):
+                    with self.subTest(tool=rel, launcher=launcher[1]):
+                        run = _python(["-OO", *launcher, str(REPO / rel), "--help"])
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn(" ".join(first), " ".join(run.stdout.split()))
+                        self.assertNotIn("Built-in functions", run.stdout)
+
+    def test_a_tool_without_its_source_still_runs_under_python_oo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # the repository by links, with each tool's -OO .pyc beside its source: __file__ is
+            # then the .pyc, which is all _doc() sees when there is no source
+            root = Path(tmp).resolve() / "repo"
+            (root / "tools" / "calibration").mkdir(parents=True)
+            for top in (Path("."), Path("tools"), Path("tools/calibration")):
+                for entry in (REPO / top).iterdir():
+                    if entry.name not in (".git", "__pycache__", "tools", "calibration"):
+                        (root / top / entry.name).symlink_to(entry, entry.is_dir())
+            for rel in DOC_TOOLS:
+                pyc = root / (rel + "c")
+                py_compile.compile(str(REPO / rel), cfile=str(pyc), doraise=True, optimize=2)
+                with self.subTest(tool=rel, run="--help"):
+                    run = _python(["-OO", str(pyc), "--help"], cwd=root)
+                    self.assertEqual((run.returncode, run.stderr), (0, ""))
+                    self.assertIn("No help text.", run.stdout)
+                if rel in PARSER_TOOLS:
+                    with self.subTest(tool=rel, run="a command"):
+                        plain = _python([str(root / rel), *PARSER_TOOLS[rel]], cwd=root)
+                        self.assertNotIn("Traceback", plain.stderr)
+                        run = _python(["-OO", str(pyc), *PARSER_TOOLS[rel]], cwd=root)
+                        self.assertEqual((run.returncode, run.stdout, run.stderr),
+                                         (plain.returncode, plain.stdout, plain.stderr))
+            run = _python(["-OO", str(root / "tools/calibration/provenance.pyc"), "x"], cwd=root)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn("the source could not be read", run.stderr)
+
+    def test_a_tool_run_without_a_file_name_still_runs_under_python_oo(self):
+        source = str(REPO / "tools/usage_snapshot.py")  # the one that needs __file__ for nothing else
+        code = f"exec(open({source!r}, encoding='utf-8').read())"
+        run = _python(["-OO", "-c", code, "--help"])
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
 
     def test_provenance_usage_error_is_the_same_under_python_oo(self):
         rel = "tools/calibration/provenance.py"

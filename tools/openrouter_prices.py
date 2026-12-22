@@ -90,15 +90,20 @@ from typing import Iterable, Optional
 
 
 def _doc() -> str:
-    """This module's docstring, read from the source when python -OO has stripped __doc__.
+    """This module's docstring, also when python -OO has stripped it. Never raises.
 
-    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
-    the docstring from the tree as well."""
-    if __doc__ is not None:
-        return __doc__
-    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
-                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
-    return ast.get_docstring(tree, clean=False) or ""
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except (NameError, OSError, SyntaxError, ValueError):  # no __file__, or no source there
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
 
 
 try:
