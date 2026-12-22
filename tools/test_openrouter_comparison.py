@@ -1528,9 +1528,9 @@ class OpenRouterRun(Temp):
             return 0
 
         cases = {"start renamed": (start_renamed, "not a cell of this run's schedule"),
-                 "start of another cell": (start_other_cell, "not the one its cell id schedules"),
-                 "end of another profile": (end_other_profile, "profile or sequence"),
-                 "end of another sequence": (end_other_sequence, "profile or sequence"),
+                 "start of another cell": (start_other_cell, "its cell is not the one the runner writes"),
+                 "end of another profile": (end_other_profile, "its profile_id is not the one the runner writes"),
+                 "end of another sequence": (end_other_sequence, "its sequence is not the one the runner writes"),
                  "end twice": (end_twice, "second end"), "start twice": (start_twice, "second start"),
                  "second run-start": (second_run_start, "is a second run-start"),
                  "no run-start": (no_run_start, "is not a run-start")}
@@ -1593,6 +1593,91 @@ class OpenRouterRun(Temp):
         fx.runner(live=False).run()
         fx.runner(live=False).export()
         fx.runner(live=False).rescore()
+
+    # Fields of a journaled attribution record that are the provider's answer or the clock, or that
+    # usage_attribution.export itself checks (schema_version); every other record field is copied and listed.
+    ANSWERED_ATTRIBUTION = {"observed_model", "model_match", "started_at", "completed_at", "latency_ms", "interrupted",
+                            "counters", "schema_version"}
+    # _base fields that are not copied from the manifest, schedule or profile: the row kind, the cell id (the key,
+    # checked against the schedule) and sent (the call's outcome).
+    UNCOPIED_BASE = {"event", "cell_id", "sent"}
+
+    def test_the_scheduled_field_table_names_every_copied_field(self):
+        """SCHEDULED_FIELDS lists every field a start or end copies: every non-null field of the runner's _base end
+        (the copied ones) plus the prompt digest, every attribution record field that is not the answer, and the
+        start's cell and prompt digest. A field added to _base or to the attribution record without an entry fails
+        here (#317 review: one table, not one field at a time)."""
+        fx = build(self, profiles=[or_profile(), deepseek_profile()])
+        runner = fx.runner(live=False)
+        base = runner._base(runner.schedule[0])
+        copied = {k for k, v in base.items() if v is not None} - self.UNCOPIED_BASE
+        end = set(rn.SCHEDULED_FIELDS["end"])
+        self.assertEqual({k for k in end if "." not in k}, copied | {"prompt_sha256"})
+        self.assertEqual({k.split(".", 1)[1] for k in end if k.startswith("attribution.")},
+                         set(rn.ua.RECORD_FIELDS) - self.ANSWERED_ATTRIBUTION)
+        self.assertEqual(set(rn.SCHEDULED_FIELDS["start"]), {"cell", "prompt_sha256"})
+        for cell in runner.schedule:  # every path has a computed value for every scheduled cell
+            values = runner._scheduled_fields(cell)
+            self.assertTrue(all(path in values for kind in rn.SCHEDULED_FIELDS.values() for path in kind))
+
+    @staticmethod
+    def another(value):
+        """A different value of the same JSON type."""
+        if isinstance(value, bool):
+            return not value
+        if isinstance(value, int):
+            return value + 1
+        if isinstance(value, str):  # a hex digest stays hex
+            return value[:-1] + ("b" if value[-1:] != "b" else "c")
+        if isinstance(value, dict):  # one of its values changed, its keys kept
+            key = next(k for k, v in value.items() if isinstance(v, (int, str)) and not isinstance(v, bool))
+            return {**value, key: OpenRouterRun.another(value[key])}
+        raise AssertionError(f"no other value for {value!r}")
+
+    def test_every_scheduled_field_edited_in_a_saved_row_refuses_everywhere(self):
+        """Generated from SCHEDULED_FIELDS: each field, edited in a start and in an end of a real dry-run journal
+        across two profiles on two providers, refuses resume, export and re-score in words with its line, every byte
+        unchanged (#317 review: an end's provider changed to the other profile's passed and was exported). The
+        runner's own journal still resumes, exports and re-scores."""
+        from unittest import mock
+        for kind, paths in rn.SCHEDULED_FIELDS.items():
+            for path in paths:
+                for action in ("run", "export", "rescore"):
+                    with self.subTest(kind=kind, field=path, action=action):
+                        def change(rows, kind=kind, path=path):
+                            index = (next(i for i, r in enumerate(rows) if r["event"] == "start") if kind == "start"
+                                     else self.first_completed_end(rows))
+                            target, key = rows[index], path
+                            if "." in path:
+                                outer, key = path.split(".")
+                                target = target[outer]
+                            if path == "provider":  # the review's repro: the other profile's provider
+                                target[key] = "anthropic"
+                            elif path in ("attribution.clock", "attribution.boundary"):  # another allowed value
+                                allowed = rn.ua.CLOCKS if key == "clock" else rn.ua.BOUNDARIES
+                                target[key] = next(v for v in allowed if v != target[key])
+                            else:
+                                target[key] = self.another(target[key])
+                            return index
+                        fx, line = self.two_profile_journal(lambda rows: change(rows) + 1)
+                        before = self.snapshot2(fx)
+                        with mock.patch.object(rn.Runner, "_transport_for",
+                                               side_effect=AssertionError("a cell was sent")):
+                            with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*its {path} is not"):
+                                getattr(fx.runner(live=False), action)()
+                        self.assertEqual(self.snapshot2(fx), before)
+        fx, _ = self.two_profile_journal(lambda rows: (0, 0))
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
+    def snapshot2(self, fx) -> dict:
+        out = {}
+        for top in (fx.evidence, fx.private):
+            for path in sorted(top.rglob("*")) if top.exists() else ():
+                if path.is_file():
+                    out[str(path)] = path.read_bytes()
+        return out
 
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has

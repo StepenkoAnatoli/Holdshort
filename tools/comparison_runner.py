@@ -480,6 +480,38 @@ def _check_score_shapes(events: list) -> None:
                              "and the run cannot resume")
 
 
+# Every field a journaled start or end copies from the manifest, the schedule or the profile (not from the provider's
+# answer or the clock), by row kind; "a.b" is key b of the row's object a. _check_rows compares each with the value
+# the runner computes for the row's scheduled cell (Runner._scheduled_fields), so a saved row that names another
+# provider, model, profile or cell refuses, whatever field was edited (#317 review). Every function that computes one
+# (_base, render_prompt, _settings_record, _attribution) is unchanged since the runner was introduced, so a journal
+# the runner wrote has the same values; a field a legacy row lacks is not compared, and an end's prompt_sha256 and
+# attribution are compared only when not null (a cell refused before it was sent has neither). Not listed, because
+# they are not copied: the cell id (the row's key, checked against the schedule), timestamps, a start's charge (the
+# ledger's) and reservation (the pricing code that computes it changed between versions, so an older row's is
+# honestly different; its type is checked at load), and everything the provider answered.
+SCHEDULED_FIELDS = {
+    "start": ("cell", "prompt_sha256"),
+    "end": ("sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model", "packet_sha256",
+            "prompt_sha256", "attribution.run_id", "attribution.task_id", "attribution.policy_sha256",
+            "attribution.requested_model", "attribution.settings", "attribution.clock", "attribution.boundary"),
+}
+NULLABLE_SCHEDULED = {("end", "prompt_sha256"), ("end", "attribution")}
+_ABSENT = object()
+
+
+def _field(row: dict, path: str):
+    """A row's value at "a" or "a.b"; _ABSENT when a part is missing; None when an object on the way is null."""
+    value = row
+    for part in path.split("."):
+        if value is None:
+            return None
+        if not isinstance(value, dict) or part not in value:
+            return _ABSENT
+        value = value[part]
+    return value
+
+
 EVIDENCE_FILES = ("run.json", "cells.jsonl", "attribution.jsonl", "report.md")
 
 # What reading a malformed row raises: caught per row by Journal.reading and refused with the row's line.
@@ -2060,6 +2092,18 @@ class Runner:
             raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
                              "smoke run and a full run never share a run id: start a new run id")
 
+    def _scheduled_fields(self, cell: dict) -> dict:
+        """The value of every SCHEDULED_FIELDS path for a scheduled cell, computed as the runner computes it."""
+        base, profile = self._base(cell), self.profiles[cell["profile_id"]]
+        prompt = cp.render_prompt(self.bodies[cell["order_condition"]], base["cell_id"])
+        values = {"cell": cell, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                  "attribution.run_id": self.run_id, "attribution.task_id": base["cell_id"],
+                  "attribution.policy_sha256": base["packet_sha256"], "attribution.requested_model": profile["model"],
+                  "attribution.settings": self._settings_record(profile), "attribution.clock": "utc+monotonic",
+                  "attribution.boundary": "transport"}
+        values.update({k: base[k] for k in SCHEDULED_FIELDS["end"] if "." not in k and k != "prompt_sha256"})
+        return values
+
     def _check_rows(self, use: str = "resumed") -> None:
         """One run-start, first; each start and end on a cell of this run's schedule, exactly, and once among the rows
         read from the file. Run by validate_journal and by export, so a saved row that names another cell never
@@ -2079,11 +2123,14 @@ class Runner:
                 cell = scheduled.get(event["cell_id"])
                 if cell is None:
                     raise RunRefused("its cell id is not a cell of this run's schedule")
-                if event["event"] == "start" and event["cell"] != cell:
-                    raise RunRefused("its cell is not the one its cell id schedules")
-                if event["event"] == "end" and (event["profile_id"], event["sequence"]) != (cell["profile_id"],
-                                                                                           cell["sequence"]):
-                    raise RunRefused("its profile or sequence is not that of the cell its cell id schedules")
+                kind, expected = event["event"], self._scheduled_fields(cell)
+                for path in SCHEDULED_FIELDS[kind]:
+                    value = _field(event, path)
+                    if value is _ABSENT or (value is None and (kind, path.split(".")[0]) in NULLABLE_SCHEDULED):
+                        continue  # a legacy row without it, or a cell refused before it was sent
+                    if json.dumps(value, sort_keys=True) != json.dumps(expected[path], sort_keys=True):
+                        raise RunRefused(f"its {path} is not the one the runner writes for the cell its cell id "
+                                         "schedules")
                 if (event["event"], event["cell_id"]) in seen and index < self.journal.loaded:
                     raise RunRefused(f"it is a second {event['event']} for its cell")
                 seen.add((event["event"], event["cell_id"]))
