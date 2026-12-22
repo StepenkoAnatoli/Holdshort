@@ -2113,7 +2113,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
-    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2). Each argument
+    other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2); the preflight
+    asks that this process's /proc/self/fd and /proc/locks read, that /proc's listing leaves out the owner's entry
+    alone, and that a pid beginning with the owner's digits is not hidden, and in either row that open() given a
+    descriptor of the hidden entry, and a descriptor past PATH_MAX given as the path, are answered as hidden (the break
+    test of 3779ba3, H7 and H8: a stand-in that hid more, or those not, passed it). Each argument
     is converted once, where and as the real call converts it, and what it answered then is both what the stand-in
     reads and what the real call is given (Codex's ninety-second review: an object with __index__ for the owner's pid
     was compared as it was, and found it; its ninety-third: it was converted to be checked and passed on as it was,
@@ -2720,6 +2724,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
         with open(*args, **kwargs) as f:
             return os.fstat(f.fileno())
 
+    def opened_by_descriptor():  # open() given a descriptor of the hidden entry that the real os.open opened, which
+        # FileIO converts (TapFile: the break test of 3779ba3, H7, a TapFile that hid nothing passed the preflight)
+        fd = real_open(f"{target}/stat", os.O_RDONLY)
+        try:
+            with open(fd, closefd=False):
+                pass
+        finally:
+            os.close(fd)
+
     reads_of = [opened, lambda: pathlib.Path(f"{target}/stat").read_text(),
                 lambda: os.close(os.open(f"{target}/stat", os.O_RDONLY)),
                 lambda: os.stat(target), lambda: os.lstat(target), lambda: os.readlink(f"{target}/exe"),
@@ -2748,7 +2761,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  # a walk past PATH_MAX (the break test of 15e763d, H3), from a descriptor of the deep directory
                  lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd)),
                  # from a descriptor whose name is past PATH_MAX (the break test of e195b9a, H4)
-                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd), past=True)]
+                 lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd), past=True),
+                 # and that descriptor given as the path (the break test of 3779ba3, H7: one read as no name passed)
+                 lambda: at_deep(lambda fd: os.stat(fd), past=True), lambda: at_deep(os.listdir, past=True),
+                 opened_by_descriptor]
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
     if dev_fd:  # a name into /proc through /dev/fd (the break test of 5768d51, H4)
@@ -3095,6 +3111,21 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing ({how}) shows the owner, or not this "
                                  "process")
         pathlib.Path("/proc/self/status").read_text()  # its own view as it is: raises if not
+        # and nothing else of /proc hidden: this process's own descriptors and the lock table read as they are, each
+        # entry the real listing shows both before and after the stand-in's is in the stand-in's, the owner's alone
+        # left out, and a pid that begins with the owner's digits is not the owner's (the break test of 3779ba3, H8: a
+        # stand-in that hid /proc/self/fd and /proc/locks too, or every pid that begins with the owner's, passed)
+        try:
+            os.listdir("/proc/self/fd")
+            pathlib.Path("/proc/locks").read_text()
+        except OSError as e:
+            raise SystemExit(f"hide_from_proc({mode!r}): a read of /proc outside the owner's entry was refused: {e!r}")
+        before, shown, after = set(real_listdir("/proc")), set(os.listdir("/proc")), set(real_listdir("/proc"))
+        if (before & after) - shown != (before & after) & {str(owner)}:
+            raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing left out {sorted((before & after) - shown)}, "
+                             "not the owner's entry alone")
+        if any(hidden(name) for name in (f"/proc/{owner}0", f"/proc/{owner}0/stat", f"/proc/{owner}x")):
+            raise SystemExit(f"hide_from_proc({mode!r}): a pid that begins with the owner's ({owner}) is hidden")
     for fd in (root, exe_dir, proc_dir):
         if fd >= 0:
             os.close(fd)
