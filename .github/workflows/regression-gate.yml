@@ -369,8 +369,11 @@ jobs:
   # has no final release (on 2026-12-22, 3.15 resolved to the final 3.15.2). On 3.15 the
   # crash suite runs once more with PYTHON_LAZY_IMPORTS=all, the opt-in that defers each top-level import to the first
   # use of the name it binds: the suite's child programs check what happens at set points of their run, and a deferred
-  # import once moved into those windows (tools/test_watchdog_crash.py, SETTLE_IMPORTS). The pid namespace and seccomp
-  # tests are told to fail rather than skip, as in watchdog-containment. Not a required context.
+  # import once moved into those windows (tools/test_watchdog_crash.py, SETTLE_IMPORTS). Not every process there defers
+  # its imports: those started with -E or -I (the keeper, B3's reaper, the probes) do not read the variable, and REUSE
+  # and CLEANUP_PROBE turn lazy imports off before their own imports, so the supervisor's code does not run with them
+  # deferred. The pid namespace and seccomp tests are told to fail rather than skip, as in watchdog-containment. Not a
+  # required context.
   newer-python:
     name: newer-python (${{ matrix.python }})
     runs-on: ubuntu-24.04
@@ -399,7 +402,7 @@ jobs:
           HOLDSHORT_REQUIRE_PIDNS: "1"
           HOLDSHORT_REQUIRE_SECCOMP: "1"
         run: python tools/test_watchdog_crash.py
-      - name: The same with every top-level import deferred (PYTHON_LAZY_IMPORTS=all)
+      - name: The same with PYTHON_LAZY_IMPORTS=all in the environment
         if: ${{ !cancelled() && matrix.python == '3.15' }}
         env:
           HOLDSHORT_REQUIRE_PIDNS: "1"

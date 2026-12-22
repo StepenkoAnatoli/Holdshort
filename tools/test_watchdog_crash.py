@@ -1556,14 +1556,15 @@ class Crash(unittest.TestCase):
 # binds a and leaves a.b to its first use, so B3's `import ctypes._layout` was still refused by its guard.
 SETTLE_IMPORTS = r'''
 def settle_imports():
-    """From here on every import this process makes is made where it is written, and none made before is left
-    deferred: lazy imports are turned off for the rest of this process (mode "normal", and a filter that makes an
-    explicit `lazy import` eager too), then each lazy binding left in a loaded module is resolved (getattr on its
-    module, which replaces the binding there) until none is left. Called before a program's own imports, it leaves only
-    the interpreter's startup to resolve, whose deferred imports (site's, the standard library's) name whole modules or
-    their attributes, which a binding's resolution completes. Only this process changes: what it starts inherits the
-    environment, and the setting with it, unchanged. Before Python 3.15 there is nothing to do. A binding whose import
-    fails raises here, as its import would have where it is written."""
+    """From here on every import this process makes is made where it is written: lazy imports are turned off for the
+    rest of this process (mode "normal", and a filter that makes an explicit `lazy import` eager too). Then each lazy
+    binding left in a module that sys.modules holds is resolved (getattr on its module, which replaces the binding
+    there) until none is left. Called before a program's own imports, that leaves only what the interpreter's startup
+    deferred. Two limits: a binding in a namespace sys.modules does not hold (the globals of a wrapper that runs the
+    program with runpy) stays deferred, and a deferred `import a.b`, resolved, binds a and leaves a.b unimported. Only
+    this process changes: what it starts inherits the environment, and the setting with it, unchanged. Before Python
+    3.15 there is nothing to do. A binding whose import fails raises here, as its import would have where it is
+    written."""
     import sys, types
     lazy = getattr(types, "LazyImportType", None)
     if lazy is None:
