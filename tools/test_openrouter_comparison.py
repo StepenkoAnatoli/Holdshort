@@ -1472,6 +1472,80 @@ class OpenRouterRun(Temp):
         fx.runner(live=False).run()
         self.assertIn("Echoed reasoning effort: `medium`", (fx.evidence / "report.md").read_text(encoding="utf-8"))
 
+    def test_every_start_and_end_names_its_scheduled_cell_once(self):
+        """Every start and end a resume reads names a cell of the run's schedule, a start's cell exactly as scheduled
+        and an end's profile and sequence those of its cell, once each, and the journal has one run-start, first. A
+        hand-edited row that breaks this refuses with its line before any cell is sent or any line appended (a start
+        renamed away from its cell would otherwise have that cell re-sent), and the same for export and re-score
+        where they read the row (#195 follow-up: every row the runner reads back)."""
+        from unittest import mock
+
+        def unfinished(rows):
+            last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+            del rows[last_start + 1:]
+            return last_start
+
+        def start_renamed(rows):
+            index = unfinished(rows)
+            rows[index]["cell_id"] += "-x"
+            return index
+
+        def start_other_cell(rows):
+            index = unfinished(rows)
+            rows[index]["cell"]["repeat"] += 1
+            return index
+
+        def end_other_profile(rows):
+            unfinished(rows)
+            index = self.first_completed_end(rows)
+            rows[index]["profile_id"] = "or-elsewhere"
+            return index
+
+        def end_twice(rows):
+            unfinished(rows)
+            rows.append(copy.deepcopy(rows[self.first_completed_end(rows)]))
+            return len(rows) - 1
+
+        def start_twice(rows):
+            index = unfinished(rows)
+            rows.append(copy.deepcopy(rows[index]))
+            return len(rows) - 1
+
+        def second_run_start(rows):
+            unfinished(rows)
+            rows.append(copy.deepcopy(rows[0]))
+            return len(rows) - 1
+
+        def no_run_start(rows):
+            unfinished(rows)
+            del rows[0]
+            return 0
+
+        cases = {"start renamed": (start_renamed, "not a cell of this run's schedule"),
+                 "start of another cell": (start_other_cell, "not the one its cell id schedules"),
+                 "end of another profile": (end_other_profile, "profile or sequence"),
+                 "end twice": (end_twice, "second end"), "start twice": (start_twice, "second start"),
+                 "second run-start": (second_run_start, "is a second run-start"),
+                 "no run-start": (no_run_start, "is not a run-start")}
+        for name, (change, why) in cases.items():
+            with self.subTest(case=name):
+                fx, line = self.journal_with(change)
+                if name == "no run-start":  # else the evidence guard refuses first (it finds this run's evidence)
+                    fx.evidence = fx.evidence.parent / "evidence-fresh"
+                before = self.snapshot(fx)
+                with mock.patch.object(rn.Runner, "_transport_for", side_effect=AssertionError("a cell was sent")):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        fx.runner(live=False).run()
+                self.assertEqual(self.snapshot(fx), before)  # no line appended, no raw file, no evidence
+                if name != "no run-start":  # re-score refuses a journal with no run-start in its own words
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        fx.runner(live=False).rescore()
+                    self.assertEqual(self.snapshot(fx), before)
+        # the runner's own journal, interrupted mid-run, still resumes: its unfinished cell is recorded interrupted
+        fx, _ = self.journal_with(unfinished)
+        fx.runner(live=False).run()
+        self.assertEqual([c["status"] for c in fx.cells()].count("interrupted"), 1)
+
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
         calls and usd present (an explicit null usd is valid, a missing one is not), a nonce is a string when

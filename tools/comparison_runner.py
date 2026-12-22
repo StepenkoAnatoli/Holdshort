@@ -493,6 +493,7 @@ class Journal:
         self.path = path
         self.guard = guard or (lambda directory: directory)
         self.events = []
+        self.sources = {}  # id(an end built in memory) -> the journaled start it was built from
         self.load()
 
     def load(self) -> None:
@@ -550,7 +551,9 @@ class Journal:
         return next((e for e in self.events if e["event"] == kind), None)
 
     def line_of(self, event) -> Optional[int]:
-        """The journal line an event was read from or appended as (one event per line, in order)."""
+        """The journal line an event was read from or appended as (one event per line, in order); for an end built
+        in memory from a start (an interrupted cell's, before it is journaled), the start's line."""
+        event = self.sources.get(id(event), event)
         return next((number for number, e in enumerate(self.events, 1) if e is event), None)
 
     @contextlib.contextmanager
@@ -958,7 +961,9 @@ def _attribution_record(record) -> bool:
 # under Journal.reading, and export writes no evidence until the whole build, report included, succeeded.
 # Round 15 (F1, F2): the totals and the case detail have separate cross-row baselines; resume and re-score first run
 # validate_journal, the exact export projection built read-only in a private scratch directory, and a row-specific
-# refusal raised while reading a row gets the row's line.
+# refusal raised while reading a row gets the row's line. validate_journal also reads every row as the run will: one
+# run-start, first; each start and end names a scheduled cell exactly, once; unfinished starts' interrupted ends, the
+# totals and the stop scans are built in memory before resume journals anything.
 # Legacy shapes accepted: a run-start without smoke, a start without charge (before round 8), an end without
 # provider_cost_check (before PR #138).
 JOURNAL_KINDS = ("run-start", "start", "end")
@@ -1373,11 +1378,13 @@ class Runner:
                 "cache_write_input_tokens": None, "provider_reported_cost_usd": None, "response_fingerprint": None,
                 "provider_cost_check": None}
 
-    def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
+    def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], *, journal=True,
+             **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
                  # every reason through the one bounder; builders with guidance already fit it, remedy first
                  "reason": None if reason is None else _fit("", str(reason))}
-        self.journal.append(event)
+        if journal:
+            self.journal.append(event)
         return event
 
     def _settings_record(self, profile: dict) -> dict:
@@ -1412,14 +1419,16 @@ class Runner:
             # model id was already set aside above, so it cannot discard valid counters here.
             return build(None)
 
-    def _record_interrupted(self, start: dict) -> dict:
+    def _record_interrupted(self, start: dict, journal: bool = True) -> dict:
+        """The end of a cell whose start was journaled and whose end never was: journaled, or (journal=False, for
+        validate_journal) built in memory only."""
         cell = start["cell"]
         base = self._base(cell)
         profile = self.profiles[cell["profile_id"]]
         started = _instant_of(start["started_at"])
         record = self._attribution(base, profile, None, started, None, None, interrupted=True)
         return self._end(base, "interrupted", "interrupted",
-                         "the run stopped while this request was in flight; it is never re-sent",
+                         "the run stopped while this request was in flight; it is never re-sent", journal=journal,
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
                          spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"},
                          provider_cost_check=self._interrupted_cost_check(profile))
@@ -1594,6 +1603,9 @@ class Runner:
         header = self.journal.first("run-start")
         self.guard_evidence(header)
         if header is None:
+            if self.journal.events:  # the runner writes its run-start first: these rows belong to no run
+                raise RunRefused("run journal line 1 is not a run-start, and the journal has no run-start; it is kept "
+                                 "as found and the run cannot resume")
             header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                       "smoke": self.smoke, "started_at": self.wall_fn().isoformat()}
@@ -1997,23 +2009,66 @@ class Runner:
         return run
 
     def validate_journal(self) -> None:
-        """The read-only pass a resume and a re-score run first, before anything is sent, appended or written: the
-        exact export projection of the journal as it stands (each end's exported cell, its attribution rebuilt, the
-        report), built in a private scratch directory that is then removed. A row the load checks did not catch
-        refuses here with its line (GPT round 15 of #195, F2)."""
+        """The read-only pass a resume and a re-score run first, before anything is sent, appended or written. It
+        reads every row the way the run will (GPT round 15 of #195, F2):
+        - each start and end names a cell of this run's schedule (its cell id, and a start's cell exactly as
+          scheduled; an end's profile and sequence those of its cell), at most one start and one end per cell, so a
+          cell is never re-sent because its rows name another;
+        - each unfinished start's interrupted end is built in memory, as resume would journal it;
+        - the totals and the provider and profile stop scans are read;
+        - the exact export projection of the journal with those ends (each end's exported cell, its attribution
+          rebuilt, the private scan, the report) is built in a private scratch directory that is then removed.
+        A row the load checks did not catch refuses here with its line."""
         header = self.journal.first("run-start")
-        if header is None or not any(e["event"] == "end" for e in self.journal.events):
+        if header is None:
             return
-        self._guard(self.run_dir)
-        scratch = Path(tempfile.mkdtemp(prefix=".validate-", dir=self.run_dir))
+        for number, event in enumerate(self.journal.events, 1):
+            if (number == 1) != (event["event"] == "run-start"):
+                raise RunRefused(f"run journal line {number} {'is not' if number == 1 else 'is a second'} run-start; "
+                                 "the runner writes one, first, so the journal is kept as found and the run cannot "
+                                 "resume")
+        scheduled = {self._cell_id(cell): cell for cell in self.schedule}
+        seen = set()
+        for event in self.journal.events:
+            if event["event"] == "run-start":
+                continue
+            with self.journal.reading(event, "resumed"):
+                cell = scheduled.get(event["cell_id"])
+                if cell is None:
+                    raise RunRefused("its cell id is not a cell of this run's schedule")
+                if event["event"] == "start" and event["cell"] != cell:
+                    raise RunRefused("its cell is not the one its cell id schedules")
+                if event["event"] == "end" and (event["profile_id"], event["sequence"]) != (cell["profile_id"],
+                                                                                           cell["sequence"]):
+                    raise RunRefused("its profile or sequence is not that of the cell its cell id schedules")
+                if (event["event"], event["cell_id"]) in seen:
+                    raise RunRefused(f"it is a second {event['event']} for its cell")
+                seen.add((event["event"], event["cell_id"]))
+        ends = self.journal.ends()
         try:
-            self._build_evidence(scratch, header["started_at"])
+            for cell_id, start in self.journal.starts().items():
+                if cell_id not in ends:
+                    with self.journal.reading(start, "resumed"):
+                        ends[cell_id] = self._record_interrupted(start, journal=False)
+                        self.journal.sources[id(ends[cell_id])] = start
+            for end in ends.values():
+                with self.journal.reading(end, "resumed"):
+                    _settled(end)
+            self._provider_stops()
+            self._profile_stops()
+            self._guard(self.run_dir)
+            scratch = Path(tempfile.mkdtemp(prefix=".validate-", dir=self.run_dir))
+            try:
+                self._build_evidence(scratch, header["started_at"], ends=list(ends.values()))
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
         finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+            self.journal.sources.clear()
 
-    def _build_evidence(self, directory: Path, exported_at: str) -> dict:
-        """Write run.json, cells.jsonl, attribution.jsonl and report.md into `directory`; returns the run record."""
-        ends = sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
+    def _build_evidence(self, directory: Path, exported_at: str, ends: Optional[list] = None) -> dict:
+        """Write run.json, cells.jsonl, attribution.jsonl and report.md into `directory`, from the journal's ends (or
+        `ends`); returns the run record."""
+        ends = sorted(self.journal.ends().values() if ends is None else ends, key=lambda e: e["sequence"])
         header = self.journal.first("run-start")
         cells, records = [], []
         for end in ends:
