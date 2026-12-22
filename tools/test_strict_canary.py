@@ -4364,6 +4364,33 @@ class MarkerFileOfTheBase(unittest.TestCase):
         others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
         self.assert_base(self.api({BASE: "77" * 20}, others), self.B1)
 
+    def test_a_marker_on_main_with_no_usable_base_is_the_alarm_not_cannot_probe(self):
+        # Break test of 25e3cfd: strict mode off, a canary merge accepted (its answer perhaps lost), main still at that
+        # merge. No earlier commit has the marker, so none can be the base, and the run said "cannot probe".
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        for overlay in (False, True):
+            with self.subTest(overlay=overlay):
+                api = self.api({TIP: "77" * 20}, others if overlay else None)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("PROTECTION REGRESSED", canary.failure)
+                self.assertIn(sc.MARKER_PATH, canary.failure)
+                self.assertIn("Revert that merge", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_marker_kept_on_main_on_purpose_fails_no_run_after_the_next_commit(self):
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        kept = "77" * 20
+        for overlay in (False, True):
+            workflows = others if overlay else None
+            with self.subTest(overlay=overlay, main="at the commit that added it"):
+                canary, code = run_probe(self.api({TIP: kept}, workflows))
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("on purpose, run again once main has a later commit", canary.failure)
+            for marked, base in (((TIP, self.X), self.X), ((TIP, self.X, BASE), BASE)):
+                with self.subTest(overlay=overlay, commits_with_it=len(marked)):
+                    self.assert_base(self.api({sha: kept for sha in marked}, workflows), base)
+
     def test_when_no_other_commit_is_left_the_run_cannot_probe_and_says_why(self):
         for workflows in ({}, {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}):
             with self.subTest(overlay=bool(workflows)):

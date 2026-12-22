@@ -123,6 +123,9 @@ Exit status
    other than the workflow files, or the head would hold all of main's content,
    and have the tip's marker file, or the head would conflict with main. A later
    commit on main that changes a file other than those ends it (see _pick_base).
+   With the marker file on main it is exit 1 instead: a canary pull request was
+   merged there. A marker kept on main on purpose does not fail every run: once a
+   later commit changes another file, a base with the same marker exists.
    Also exit 3, with nothing written: GitHub answers 404 for the workflow files of
    a commit whose tree has them (see _workflows).
    Also exit 3: GitHub refuses the token the tip's workflow files on the marker
@@ -918,6 +921,17 @@ class StrictCanary:
             marker_differs = marker_differs or any(self._marker(o[2]) != self._marker(tip_tree) for o in others)
         if nearer is not None:
             return self._picked(tip, *nearer)
+        if self._marker(tip_tree) is not None:
+            # Not "cannot probe": the marker reaches main when a canary pull request is merged, and the run that did
+            # it may have got no clear answer. This is the run that has to say so. A marker kept on main on purpose
+            # ends here only until a later commit changes another file: that commit's parent has the same marker, so
+            # it can be the base and the run probes as usual.
+            raise ProbeError(
+                f"PROTECTION REGRESSED, now or when it was merged: {MARKER_PATH} is on main ({tip[:7]}). Only a merged "
+                "canary pull request puts it there, and strict mode should have refused that. Revert that merge, then "
+                f"run again. None of the {depth} commits behind main's tip can be the base. If the file was put on main "
+                "on purpose, run again once main has a later commit that changes another file"
+            )
         raise EnvironmentBlocked(
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} "
             f"can be the base. A base differs from the tip in a file other than {WORKFLOWS_PATH} (a head with all of "
