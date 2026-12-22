@@ -45,29 +45,39 @@ def _tool_files() -> list:
                   if not p.name.startswith("test_") and "__pycache__" not in p.parts)
 
 
-def _reads_source_unoptimized(func: ast.FunctionDef) -> bool:
-    """Whether a _doc() parses its source with compile(..., optimize=0). From Python 3.14
-    ast.parse follows -OO and drops the docstring too, so it does not count."""
-    calls = [n for n in ast.walk(func) if isinstance(n, ast.Call)]
-    compiles = any(isinstance(c.func, ast.Name) and c.func.id == "compile"
-                   and any(k.arg == "optimize" and isinstance(k.value, ast.Constant)
-                           and k.value.value == 0 for k in c.keywords) for c in calls)
-    parses = any(isinstance(c.func, ast.Attribute) and c.func.attr == "parse" for c in calls)
-    return compiles and not parses
+# The one _doc() every tool carries, letter for letter. It parses with compile(optimize=0):
+# from Python 3.14 ast.parse follows -OO and drops the docstring too, which a run of these
+# tests on an older Python cannot see. So a tool's _doc() is compared with this text, not
+# searched for a call that looks right.
+REFERENCE_DOC = '''def _doc() -> str:
+    """This module's docstring, read from the source when python -OO has stripped __doc__.
+
+    compile(optimize=0), not ast.parse: from Python 3.14 ast.parse follows -OO and drops
+    the docstring from the tree as well."""
+    if __doc__ is not None:
+        return __doc__
+    tree = compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                   ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
+    return ast.get_docstring(tree, clean=False) or ""'''
+
+
+def _parse(source: str) -> ast.Module:
+    """The source's tree with its docstrings, also when these tests run under -OO."""
+    return compile(source, "<source>", "exec", ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0)
 
 
 def doc_reads(source: str) -> tuple:
     """(lines reading __doc__ outside a sound _doc(), whether a _doc function exists).
 
     Any read of __doc__ counts, a bare name or an attribute (cls.__doc__): under -OO each
-    is None. A _doc() that does not read its source unoptimized counts at its def line."""
-    tree = ast.parse(source)
+    is None. A _doc() that is not REFERENCE_DOC counts at its def line."""
+    tree = _parse(source)
     inside, bad = set(), set()
     has_doc = False
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_doc":
             has_doc = True
-            if _reads_source_unoptimized(node):
+            if ast.get_source_segment(source, node) == REFERENCE_DOC:
                 inside |= {id(n) for n in ast.walk(node)}
             else:
                 bad.add(node.lineno)
@@ -96,27 +106,39 @@ class OptimizedPythonTests(unittest.TestCase):
             if has_doc:
                 uses_doc.add(rel)
         self.assertEqual(found, {}, "these read __doc__, which python -OO sets to None; "
-                                    "read it through a _doc() like tools/pr_overlap.py's")
+                                    "read it through a _doc() that is REFERENCE_DOC")
         self.assertEqual(uses_doc, set(DOC_TOOLS), "DOC_TOOLS must list every tool with a _doc()")
         for rel in EXEMPT:  # an exemption that no longer holds is dropped, not kept
             self.assertTrue(doc_reads((REPO / rel).read_text(encoding="utf-8"))[0], rel)
 
     def test_the_check_sees_every_kind_of_docstring_read(self):
-        sound = ('def _doc():\n'
-                 '    return __doc__ or ast.get_docstring(compile(s, f, "exec", 1024, optimize=0))\n')
-        src = ('"""Doc."""\n' + sound +
+        src = ('"""Doc."""\n' + REFERENCE_DOC + '\n'
                'a = __doc__.split()\n'
                'class K:\n    """K."""\n'
                'b = K.__doc__\n'
                'def f():\n    print(__doc__)\n')
-        self.assertEqual(doc_reads(src), ([4, 7, 9], True))
+        after = 2 + REFERENCE_DOC.count("\n")  # the line _doc() ends on
+        self.assertEqual(doc_reads(src), ([after + 1, after + 4, after + 6], True))
         self.assertEqual(doc_reads('x = 1\n'), ([], False))
-        for unsound in ('def _doc():\n    return __doc__ or ast.get_docstring(ast.parse(s))\n',
-                        'def _doc():\n    return __doc__ or ast.get_docstring(compile(s, f, "exec", 1024))\n',
-                        'def _doc():\n    return __doc__ or ast.get_docstring(compile(s, f, "exec", 1024, optimize=2))\n',
-                        'def _doc():\n    return __doc__\n'):
-            with self.subTest(unsound=unsound):
-                self.assertEqual(doc_reads(unsound), ([1, 2], True))
+
+    def test_only_the_reference_doc_is_accepted(self):
+        self.assertEqual(doc_reads(REFERENCE_DOC), ([], True))
+        head, tail = REFERENCE_DOC.split("    tree = compile(")
+        rest = tail.split("optimize=0)")[1]
+        read = 'Path(__file__).read_text(encoding="utf-8")'
+        dummy = '    compile("pass", "x", "exec", optimize=0)\n'
+        for name, unsound in {
+            "ast.parse": head + f"    tree = ast.parse({read})" + rest,
+            "a dummy compile, then parse by name":
+                head + dummy + "    from ast import parse\n" + f"    tree = parse({read})" + rest,
+            "a dummy compile, no fallback": "def _doc() -> str:\n" + dummy + "    return __doc__",
+            "no optimize": REFERENCE_DOC.replace(", optimize=0)", ")"),
+            "optimize=2": REFERENCE_DOC.replace("optimize=0)\n", "optimize=2)\n"),
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(unsound, REFERENCE_DOC)
+                bad, has_doc = doc_reads(unsound)
+                self.assertEqual((bad[:1], has_doc), ([1], True))
 
     def test_help_is_the_same_under_python_oo(self):
         for rel in DOC_TOOLS:
@@ -127,7 +149,7 @@ class OptimizedPythonTests(unittest.TestCase):
                 self.assertEqual((optimized.returncode, optimized.stdout, optimized.stderr),
                                  (plain.returncode, plain.stdout, plain.stderr))
                 source = (REPO / rel).read_text(encoding="utf-8")
-                first = ast.get_docstring(ast.parse(source), clean=False).split("\n")[0]
+                first = ast.get_docstring(_parse(source), clean=False).split("\n")[0]
                 self.assertIn(first.split()[0], optimized.stdout)
 
     def test_provenance_usage_error_is_the_same_under_python_oo(self):
