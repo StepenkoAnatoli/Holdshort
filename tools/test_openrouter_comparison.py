@@ -35,11 +35,13 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import math
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -310,6 +312,143 @@ class OpenRouterRequest(Temp):
                 self.assertEqual((caught.exception.reason, str(caught.exception), caught.exception.identity),
                                  ("malformed-response", ct.TOO_DEEP, identity))
 
+    def test_a_tool_counter_nested_past_the_bound_keeps_the_body_and_its_identity_check(self):
+        # Break test of d4d926a (B2): the identity check a document refused for its depth still gets walked a usage
+        # counter with a recursive helper, so one nested past about 335 containers (3.10) or 500 (3.15) raised
+        # RecursionError out of the transport: the cell was a transport error and its paid body was lost. 700 deep
+        # still parses through json.loads on every interpreter; the walk keeps its own stack now.
+        for leaf, identity in (([], "exact"), ([1], "mismatch")):
+            for key in ("server_tool_use", "web_search_requests"):
+                with self.subTest(key=key, identity=identity):
+                    counter = leaf
+                    for _ in range(699):
+                        counter = [counter]
+                    doc = or_doc()
+                    doc["usage"][key] = counter
+                    transport, _ = self.call(respond=lambda body, doc=doc: doc)
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        transport("p")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure), failure.identity),
+                                     ("malformed-response", ct.TOO_DEEP, identity))
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+
+    def test_the_usage_walk_answers_as_before_on_shallow_documents(self):
+        # Break test of d4d926a (B2): _nonzero and tool_use_problem keep their own stack now. On documents within the
+        # bound they answer exactly as the recursive versions did (kept below as they were on d4d926a).
+        def old_nonzero(value) -> bool:
+            if value is None:
+                return False
+            if isinstance(value, dict):
+                return any(old_nonzero(v) for v in value.values())
+            if isinstance(value, list):
+                return any(old_nonzero(v) for v in value)
+            if type(value) in (int, float):
+                return value != 0
+            return True
+
+        def old_tool_use_problem(doc):
+            for item in doc.get("output") or []:
+                kind = item.get("type") if isinstance(item, dict) else None
+                if kind not in ct.PLAIN_OUTPUT_ITEMS:
+                    return (f"the reply has a {ct._provider_token(kind)} output item (a tool or search the request "
+                            "never asked for)")
+            stack = [doc.get("usage")]
+            while stack:
+                node = stack.pop()
+                if not isinstance(node, dict):
+                    continue
+                for key, value in node.items():
+                    if type(key) is str and any(m in key for m in ct.TOOL_USAGE_MARKERS) and old_nonzero(value):
+                        return (f"the reply's usage reports {ct._provider_token(key)} (a tool or search the request "
+                                "never asked for)")
+                    stack.append(value)
+            return None
+
+        rng = random.Random(291)
+        leaves = (None, 0, 0.0, -0.0, 1, -3, 2.5, float("nan"), True, False, "", "x", "0", [], {})
+        keys = ("a", "b", "server_tool_use", "server_tool_use_details", "web_search_requests", "tool_calls")
+
+        def value(depth):
+            if depth == 0 or rng.random() < 0.3:
+                return copy.deepcopy(rng.choice(leaves))
+            if rng.random() < 0.4:
+                return [value(depth - 1) for _ in range(rng.randrange(4))]
+            return {rng.choice(keys): value(depth - 1) for _ in range(rng.randrange(5))}
+        for _ in range(3000):
+            usage = value(rng.randrange(1, 8))
+            output = [rng.choice(({"type": "message"}, {"type": "reasoning"}, {"type": "web_search_call"}, "x"))
+                      for _ in range(rng.randrange(3) * (rng.random() < 0.3))]
+            doc = {"usage": usage, "output": output}
+            self.assertEqual(ct._nonzero(usage), old_nonzero(usage), usage)
+            self.assertEqual(ct.tool_use_problem(doc), old_tool_use_problem(doc), doc)
+
+    def test_every_identity_check_of_a_document_refused_for_its_depth_walks_it_without_recursion(self):
+        # Break test of d4d926a (B2): each HTTP transport whose document refused for its depth still gets an identity
+        # check (_identify_too_deep), with a value 20000 containers deep under each key that check reads: the top level
+        # of the document, its usage, and OpenRouter's router metadata. No recursive walk reaches that on any
+        # interpreter. json.loads cannot take such a body on every one, so the transports' own json.loads is given
+        # the document instead; the rest of the call is the transports' own.
+        def chain(depth, leaf):
+            value = leaf
+            for _ in range(depth - 1):
+                value = [value]
+            return value
+        zero, one = chain(20000, []), chain(20000, [1])
+        marked = 0  # a chain of tool counters: a walk that started again at each of them would be quadratic
+        for _ in range(2000):
+            marked = {"server_tool_use": marked}
+        markers = ("server_tool_use", "server_tool_use_details", "web_search_requests")
+        luna = {"max_output_tokens": 10}
+        transports = (
+            ("openai", base.openai_doc(model="gpt-6-luna"), lambda http: ct.openai_transport(
+                "gpt-6-luna", luna, key="k", timeout_s=1, opener=http)),
+            ("arena", base.openai_doc(model="gpt-6-luna"), lambda http: ct.arena_transport(
+                "gpt-6-luna", luna, key="k", timeout_s=1, opener=http)),
+            ("arena-router", base.probe_as("arena-router"), lambda http: ct.arena_router_transport(
+                "coding-router-preview", "arena-router", {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+                key="k", timeout_s=1, opener=http)),
+            ("openrouter", or_doc(), lambda http: ct.openrouter_transport(
+                "openai/gpt-6-luna", {"max_output_tokens": 2000, "reasoning_effort": "low"}, LUNA_ROUTE, key="k",
+                timeout_s=1, opener=http)))
+
+        def cases(name, doc):
+            # (where, the answer, whether the check must find a mismatch there)
+            for key in set(doc) | {"model", "provider", "output", "usage", "service_tier", "openrouter_metadata"}:
+                for deep in (zero, one):
+                    yield key, {**doc, key: deep}, key == "model"
+            for key in set(doc.get("usage") or {}) | set(markers):
+                for deep in (zero, one, marked):
+                    yield (f"usage.{key}", {**doc, "usage": {**(doc.get("usage") or {}), key: deep}},
+                           name == "openrouter" and key in markers and deep is one)
+            meta = doc.get("openrouter_metadata")
+            if isinstance(meta, dict):
+                for key in set(meta) | {"endpoints", "attempts", "attempt", "is_byok", "pipeline"}:
+                    for deep in (zero, one):
+                        yield f"openrouter_metadata.{key}", {**doc, "openrouter_metadata": {**meta, key: deep}}, False
+                yield "openrouter_metadata.endpoints.available", {
+                    **doc, "openrouter_metadata": {**meta, "endpoints": {**meta["endpoints"], "available": one}}}, False
+        count = 0
+        for name, doc, build in transports:
+            for where, answer, mismatch in cases(name, doc):
+                count += 1
+                with self.subTest(name=name, where=where):
+                    loads = types.SimpleNamespace(dumps=json.dumps, loads=lambda text, answer=answer: answer)
+                    with mock.patch.object(ct, "json", loads), \
+                            mock.patch.object(ct, "_nonzero", wraps=ct._nonzero) as walk, \
+                            self.assertRaises(ct.TransportFailure) as caught:
+                        build(base.RawBody(b"{}"))("p")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure)), ("malformed-response", ct.TOO_DEEP))
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+                    self.assertIn(failure.identity, ("exact", "dated", "mismatch"))
+                    if mismatch:
+                        self.assertEqual(failure.identity, "mismatch")
+                    elif name != "openrouter":  # these read only the top-level model
+                        self.assertEqual(failure.identity, "exact")
+                    self.assertLessEqual(walk.call_count, len(markers) + 1)
+        self.assertGreater(count, 100)
+
     def test_the_request_is_pinned(self):
         transport, http = self.call()
         result = transport("prompt text")
@@ -554,6 +693,27 @@ class OpenRouterRun(Temp):
         self.assertEqual({c["provider_reported_cost_usd"] for c in cells}, {0.001})
         self.assertEqual(len(fx.http["openrouter"].requests), 20)
         self.assertTrue(all(r["url"] == ct.OPENROUTER_ENDPOINT for r in fx.http["openrouter"].requests))
+
+    def test_an_answer_with_a_tool_counter_nested_past_the_bound_is_kept_with_its_identity(self):
+        # Break test of d4d926a (B2): through the runner, the cell of an answer whose tool counter nests 700 deep was
+        # "transport raised RecursionError" with no raw file. It is a malformed response now, sent, its reservation
+        # kept, its paid body in the private raw file, and its identity checked; the profile stops at it.
+        def respond(body):
+            doc = or_doc(model=body["model"])
+            doc["usage"]["server_tool_use"] = base.nested(700)
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=respond)
+        fx.runner().run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first, rest = cells[0], cells[1:]
+        self.assertEqual((first["status"], first["reason_code"], first["reason"], first["sent"]),
+                         ("failed", "malformed-response", ct.TOO_DEEP, True))
+        self.assertEqual(first["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertEqual((first["identity_check"], first["observed_model"]), ("exact", "openai/gpt-6-luna"))
+        raws = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(fx.private.rglob("raw/*.json"))]
+        self.assertEqual([sorted(r["response"]) for r in raws], [["unparsed_body", "unparsed_body_bytes"]])
+        self.assertTrue(rest and all(c["status"] == "refused" and not c["sent"] for c in rest))
+        self.assertEqual(len(fx.http["openrouter"].requests), 1)
 
     def test_a_reported_cost_above_the_list_charge_settles_at_it_and_stops_the_profile(self):
         """A charge the row does not bound (a plugin an administrator enforces, say) shows as usage.cost above the

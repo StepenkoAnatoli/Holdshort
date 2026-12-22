@@ -540,7 +540,8 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
 
 def _openai_identity(doc: dict, requested, expected_observed, identity_fn) -> tuple:
     """(observed, identity, why) for a Responses document, as parse_openai checks it: the top-level model, and what
-    the identity check reads (which walks nothing recursively), so a document refused for its depth is checked too."""
+    the profile's identity check reads. No check recurses (OpenRouter's walk of usage keeps its own stack:
+    tool_use_problem, _nonzero), so a document refused for its depth is checked too, however deep."""
     observed = doc.get("model") if type(doc.get("model")) is str else None
     mismatch_why = None
     if identity_fn is not None:
@@ -553,9 +554,9 @@ def _openai_identity(doc: dict, requested, expected_observed, identity_fn) -> tu
 
 
 def _identify_too_deep(failure: TransportFailure, requested, *, expected_observed=None, identity_fn=None) -> None:
-    """A Responses document _post_json refused for its depth still gets its top level's identity check, as one with
-    malformed usage does, so an answer from another model json.loads parsed stops its profile however deeply it nests
-    (break test of fd17a8b)."""
+    """A Responses document _post_json refused for its depth still gets the identity check parse_openai gives it, as
+    one with malformed usage does, so an answer from another model json.loads parsed stops its profile however deeply
+    it nests (break test of fd17a8b; for OpenRouter's tool counters, of d4d926a)."""
     doc = failure.__dict__.pop("document", None)
     if isinstance(doc, dict):
         failure.observed_model, failure.identity, _ = _openai_identity(doc, requested, expected_observed, identity_fn)
@@ -882,15 +883,24 @@ TOOL_USAGE_MARKERS = ("web_search", "server_tool")
 
 
 def _nonzero(value) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, dict):
-        return any(_nonzero(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_nonzero(v) for v in value)
-    if type(value) in (int, float):
-        return value != 0
-    return True  # a bool, a string or anything else unreadable counts as use
+    """Whether a usage value shows use: anywhere inside it, a nonzero number, or anything but a number, None or a
+    container. It keeps a stack, not the call stack, so it reads a value of any depth: a document refused for its
+    depth still gets OpenRouter's identity check (_identify_too_deep; break test of d4d926a, B2)."""
+    stack = [value]
+    while stack:
+        value = stack.pop()
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif type(value) in (int, float):
+            if value != 0:
+                return True
+        else:
+            return True  # a bool, a string or anything else unreadable counts as use
+    return False
 
 
 def tool_use_problem(doc: dict) -> Optional[str]:
@@ -905,8 +915,11 @@ def tool_use_problem(doc: dict) -> Optional[str]:
         if not isinstance(node, dict):
             continue
         for key, value in node.items():
-            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS) and _nonzero(value):
-                return f"the reply's usage reports {_provider_token(key)} (a tool or search the request never asked for)"
+            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS):
+                if _nonzero(value):
+                    return (f"the reply's usage reports {_provider_token(key)} (a tool or search the request never "
+                            "asked for)")
+                continue  # all zero, so no counter inside it is nonzero: each value is read once, at any depth
             stack.append(value)
     return None
 
