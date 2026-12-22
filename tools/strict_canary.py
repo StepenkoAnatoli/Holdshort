@@ -116,7 +116,8 @@ Exit status
    reported as such rather than as a pass or as a regression.
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
    first-parent line has the tip's .github/workflows and a tree other than the
-   tip's. That holds after a merge that changed the workflow files until main
+   tip's. That can follow a merge that changed the workflow files, or commits
+   that change no file (every tree is then the tip's), and holds until main
    has a later commit that changes files but not the workflow files: another
    workflow change, or a commit that changes no file, leaves it in place (see
    _pick_base).
@@ -866,9 +867,9 @@ class StrictCanary:
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
             "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
             "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
-            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This follows a merge "
-            "that changed .github/workflows; run again once main has a later commit that changes files but not "
-            ".github/workflows"
+            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This can follow a merge "
+            "that changed .github/workflows, or commits that change no file; run again once main has a later commit "
+            "that changes files but not .github/workflows"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:

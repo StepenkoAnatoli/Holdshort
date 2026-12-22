@@ -4009,6 +4009,18 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 self.assertNotIn("once main has a commit after it", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
+    def test_the_cannot_probe_message_does_not_assume_a_workflow_change(self):
+        # GPT review of 4b1eede, P3: the message said "This follows a merge that changed .github/workflows" for a
+        # history whose commits all have one tree and one set of workflow files, where no merge changed them.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {sha: "1" * 40 for sha in api.history}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertNotIn("This follows a merge", canary.failure)
+        self.assertIn("can follow a merge that changed .github/workflows, or commits that change no file",
+                      canary.failure)
+
     def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
         # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
         # rate limit's 403 or 429) that way passed every test: when every listing is refused, () == () takes a base
