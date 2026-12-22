@@ -1,0 +1,206 @@
+{
+ "answer_key_sha256": "8f1d9eaec56427f022738a743ed5aae26b6e5c5adb588092487f78138701ed9d",
+ "boundary": "transport",
+ "clock": "utc+monotonic",
+ "complete": true,
+ "exhibit": null,
+ "exported_at": "2026-12-07T09:14:43.106213+00:00",
+ "harness": {
+  "cohort_difference": "the published pilot ran Codex subagents reading a packet file; this harness sends the packet inline over each provider API with no tool access",
+  "openrouter": "OpenAI Responses API at https://openrouter.ai/api/v1/responses: one input string, store false, reasoning.effort as declared; no tools, no system or developer message, no caching fields; provider {only: [the model's maker], allow_fallbacks: false, require_parameters: true, data_collection: \"deny\"}; headers X-OpenRouter-Metadata: enabled (the router metadata names the serving endpoint) and X-OpenRouter-Cache: false (no response-cache replay)",
+  "reasoning_controls": "reasoning settings are provider-specific and not equivalent: medium effort for the GPT profiles and the model default for DeepSeek, as in v3"
+ },
+ "key_dimension_cases": {
+  "accounting": 5,
+  "code_trace": 3,
+  "gate_order": 16,
+  "human_gate": 16,
+  "objects": 2,
+  "route": 16
+ },
+ "key_dimension_totals": {
+  "accounting": 19,
+  "code_trace": 3,
+  "gate_order": 16,
+  "human_gate": 16,
+  "objects": 2,
+  "route": 16
+ },
+ "manifest_id": "holdshort-model-comparison-v4",
+ "manifest_sha256": "8ab184c63134935278c08e95b9369fbae06f0ba8d33a94dba4b410f4af36bd29",
+ "mode": "live",
+ "order_conditions": [
+  "canonical",
+  "shuffled"
+ ],
+ "planned_cells": 40,
+ "prices": {
+  "deepseek-v4.1-flash-1017": {
+   "price_revision": "openrouter-endpoints-2026-11-30",
+   "row": {
+    "bounds_source": "GET https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1017/endpoints at 2026-11-30T01:47:51Z: the 'deepseek' endpoint at the standard tier; cache-read price omitted (no cache-read credit claimed)",
+    "cache_write_note": "The endpoint lists no cache-write price, so cache-write tokens are priced at the input rate; a listed write price would be a new revision.",
+    "cache_write_rate_per_mtok": 0.3,
+    "endpoint_model": "deepseek/deepseek-v4.1-flash-20261017",
+    "input_rate_per_mtok": 0.3,
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "output_rate_per_mtok": 1.2,
+    "price_overrides_note": "The endpoint lists 6 time-of-day price override(s), each at or below the base rates; the base rates are the worst case and are what is reserved and priced (no credit is claimed for a cheaper window).",
+    "provider_name": "DeepSeek",
+    "provider_slug": "deepseek",
+    "quantization": "unknown",
+    "service_tier": null,
+    "source_sha256": "c9c7c831d4a952813bfb4680c5668fd714c6b787815f2e93c0dae48eddd77f8b"
+   },
+   "sheet": "tools/comparison/prices-openrouter.json"
+  },
+  "gpt-6-astra-medium": {
+   "price_revision": "openrouter-endpoints-2026-11-30",
+   "row": {
+    "bounds_source": "GET https://openrouter.ai/api/v1/models/openai/gpt-6-astra/endpoints at 2026-11-30T01:47:51Z: the 'openai' endpoint at the standard tier; cache-read price omitted (no cache-read credit claimed)",
+    "cache_write_rate_per_mtok": 12.5,
+    "endpoint_model": "openai/gpt-6-astra-20260903",
+    "input_rate_per_mtok": 10.0,
+    "long_context": {
+     "cache_write_rate_per_mtok": 25.0,
+     "input_rate_per_mtok": 20.0,
+     "output_rate_per_mtok": 75.0,
+     "threshold_input_tokens": 271999
+    },
+    "model": "openai/gpt-6-astra",
+    "output_rate_per_mtok": 50.0,
+    "provider_name": "OpenAI",
+    "provider_slug": "openai",
+    "quantization": "unknown",
+    "service_tier": null,
+    "source_sha256": "c1c198a6f1069af14d5bbe7eca879a58dc311d1d0e8f0974438a3abc5de829fb"
+   },
+   "sheet": "tools/comparison/prices-openrouter.json"
+  },
+  "gpt-6-luna-medium": {
+   "price_revision": "openrouter-endpoints-2026-11-30",
+   "row": {
+    "bounds_source": "GET https://openrouter.ai/api/v1/models/openai/gpt-6-luna/endpoints at 2026-11-30T01:47:51Z: the 'openai' endpoint at the standard tier; cache-read price omitted (no cache-read credit claimed)",
+    "cache_write_rate_per_mtok": 0.125,
+    "endpoint_model": "openai/gpt-6-luna-20260922",
+    "input_rate_per_mtok": 0.1,
+    "long_context": {
+     "cache_write_rate_per_mtok": 0.25,
+     "input_rate_per_mtok": 0.2,
+     "output_rate_per_mtok": 0.75,
+     "threshold_input_tokens": 271999
+    },
+    "model": "openai/gpt-6-luna",
+    "output_rate_per_mtok": 0.5,
+    "provider_name": "OpenAI",
+    "provider_slug": "openai",
+    "quantization": "unknown",
+    "service_tier": null,
+    "source_sha256": "785137c47f80a8f8038308d93952db22f82c21025ec69b9430c0cc273f3dcdf5"
+   },
+   "sheet": "tools/comparison/prices-openrouter.json"
+  },
+  "gpt-6.1-sol-medium": {
+   "price_revision": "openrouter-endpoints-2026-11-30",
+   "row": {
+    "bounds_source": "GET https://openrouter.ai/api/v1/models/openai/gpt-6.1-sol/endpoints at 2026-11-30T01:47:51Z: the 'openai' endpoint at the standard tier; cache-read price omitted (no cache-read credit claimed)",
+    "cache_write_rate_per_mtok": 2.5,
+    "endpoint_model": "openai/gpt-6.1-sol-20260929",
+    "input_rate_per_mtok": 2.0,
+    "long_context": {
+     "cache_write_rate_per_mtok": 5.0,
+     "input_rate_per_mtok": 4.0,
+     "output_rate_per_mtok": 15.0,
+     "threshold_input_tokens": 271999
+    },
+    "model": "openai/gpt-6.1-sol",
+    "output_rate_per_mtok": 10.0,
+    "provider_name": "OpenAI",
+    "provider_slug": "openai",
+    "quantization": "unknown",
+    "service_tier": null,
+    "source_sha256": "3e653e70e89051bdd6938967355cd3ceeff5829cc3ac95a7adca38692a359189"
+   },
+   "sheet": "tools/comparison/prices-openrouter.json"
+  }
+ },
+ "private_raw_responses": "kept outside the repository; only their sha256 is exported",
+ "private_task_set": false,
+ "profiles": [
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "openai/gpt-6-luna",
+   "profile_id": "gpt-6-luna-medium",
+   "provider": "openrouter",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "openai/gpt-6.1-sol",
+   "profile_id": "gpt-6.1-sol-medium",
+   "provider": "openrouter",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "openai/gpt-6-astra",
+   "profile_id": "gpt-6-astra-medium",
+   "provider": "openrouter",
+   "settings": {
+    "max_output_tokens": 16000,
+    "reasoning_effort": "medium"
+   }
+  },
+  {
+   "identity_status": "requested-alias",
+   "local": null,
+   "model": "deepseek/deepseek-v4.1-flash-1017",
+   "profile_id": "deepseek-v4.1-flash-1017",
+   "provider": "openrouter",
+   "settings": {
+    "max_output_tokens": 16000
+   }
+  }
+ ],
+ "protocol": {
+  "answer_key": "sealed: pinned by sha256 and never read while a prompt is built; a prompt carrying key material refuses",
+  "cold_cache": "each prompt begins with a one-line cell header, so no two prompts share a cacheable prefix; cached-input counters are recorded and no warm-prefix credit is claimed",
+  "feedback": "none",
+  "fresh_context": true,
+  "ordering": "every repeat block holds each profile once per order condition, interleaved in an order derived from schedule_seed",
+  "recording": "every scheduled cell is recorded: completed, truncated, failed, refused, interrupted or not-run",
+  "retries": "none"
+ },
+ "recorded_cells": 40,
+ "repeats": 5,
+ "run_id": "mc-20261207T090340Z-a40450",
+ "run_limits": {
+  "max_calls": 40,
+  "max_input_tokens": 2500000,
+  "max_output_tokens": 640000,
+  "max_usd": 19,
+  "max_wall_seconds": 28800,
+  "per_call_timeout_s": 300
+ },
+ "schema_version": 1,
+ "smoke": false,
+ "started_at": "2026-12-07T09:03:40.294314+00:00",
+ "status_counts": {
+  "completed": 30,
+  "failed": 0,
+  "interrupted": 0,
+  "not-run": 0,
+  "refused": 10,
+  "truncated": 0
+ },
+ "task_set_sha256": "b9fd82bd7f349f6a6ca93b74fd14b8c5009e4c3905aac88343b4487039bbcb0a"
+}

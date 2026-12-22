@@ -24,6 +24,7 @@ import importlib.util
 import copy
 import io
 import json
+import locale
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,14 @@ def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str] | None = No
         argv += ["--", *cmd]
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                           cwd=cwd or REPO)
+
+
+def on_stderr(text: str) -> str:
+    """text as a child Python writes it to a piped stderr in this environment: the locale's encoding, with what it
+    cannot hold backslash-escaped (Python's fixed stderr error handler). Unchanged under UTF-8; under an ASCII locale
+    with Python's UTF-8 mode off (LC_ALL=C, PYTHONUTF8=0) an em dash arrives as \\u2014."""
+    encoding = locale.getpreferredencoding(False)
+    return text.encode(encoding, "backslashreplace").decode(encoding)
 
 
 class Watchdog(unittest.TestCase):
@@ -131,7 +140,7 @@ class Watchdog(unittest.TestCase):
             state = Path(td) / "state.json"
             result = run_watchdog(state, "missing", "--timeout", "10", cmd=["holdshort-no-such-command-xyz"])
             self.assertEqual(result.returncode, 3, result.stdout + result.stderr)  # never 1: that grants a repair
-            self.assertIn("FAIL-CLOSED — command not found", result.stderr)
+            self.assertIn(on_stderr("FAIL-CLOSED — command not found"), result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
 

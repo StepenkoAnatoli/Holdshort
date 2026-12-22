@@ -292,6 +292,21 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def run(args) -> int:
     try:
         if args.acl_json is not None:
@@ -302,21 +317,21 @@ def run(args) -> int:
             root = args.root if args.root is not None else default_root()
             reason = na_reason(root)
             if reason is not None:
-                print(f"custody_acl: {reason}")
+                _say(f"custody_acl: {reason}")
                 return 0
             facts = gather(root)
         for line in fact_lines(facts):
-            print(line)
+            _say(line)
         problems = evaluate(facts)
         if problems:
-            print(f"custody_acl: {len(problems)} object(s) outside the lockdown — "
-                  f"DO NOT COMMIT until fixed:")
+            _say(f"custody_acl: {len(problems)} object(s) outside the lockdown — "
+                 f"DO NOT COMMIT until fixed:")
             for p in problems:
-                print(f"  - {p}")
-            print(FIX_HINT)
+                _say(f"  - {p}")
+            _say(FIX_HINT)
             return len(problems)      # the count IS the exit code (see the contract)
-        print(f"custody_acl: clean ({len(facts['objects'])} object(s): only {facts['user']}, "
-              "inheritance broken on the tree, dirs keep inheritable FullControl)")
+        _say(f"custody_acl: clean ({len(facts['objects'])} object(s): only {facts['user']}, "
+             "inheritance broken on the tree, dirs keep inheritable FullControl)")
         return 0
     except (FailClosed, OSError) as e:
         print(f"custody_acl: FAIL-CLOSED — {e}", file=sys.stderr)

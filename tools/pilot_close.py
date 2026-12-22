@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -128,6 +130,26 @@ def split_arg(s, sep=":"):
     return [x for x in s.split(sep) if x]
 
 
+def _folded(path: str) -> str:
+    """path as a case-insensitive filesystem compares names: Unicode case folding after canonical decomposition (macOS
+    folds case and normalization by default, Windows case)."""
+    return unicodedata.normalize("NFD", os.path.normcase(path)).casefold()
+
+
+def _one_file(a: Path, b: Path) -> bool:
+    """Whether names a and b reach one file: the same path once symlinks are resolved and case is folded (either may
+    not exist yet), or, where both exist, one file under two names (os.path.samefile: a hard link). Folding is applied
+    on every filesystem: "sheet.CSV" and its CSV "sheet.csv" are one entry on a case-insensitive one, and neither
+    realpath nor samefile can show that before either exists; on a case-sensitive filesystem the refusal of two names
+    that differ only in case is the safe side."""
+    if _folded(os.path.realpath(a)) == _folded(os.path.realpath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
                         sheet_path: Path, prices=None) -> dict:
     """Session-close sheet mode: regenerate/refresh the live-fill sheet from the
@@ -165,16 +187,45 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
         missed = [{"line": None, "task_id": None, "kind": "missing-assignments",
                    "detail": "current ledger cannot be assigned to evaluation cells"}]
 
+    # Each file is written beside itself and moved over the old one only once complete
+    # (live_fill_tally.replace_atomically), so a failed write leaves the evidence as it was. Its backslashreplace writes
+    # a lone surrogate from the ledger as its \udcXX JSON escape (the sheet reloads to the identical value; a CSV cell
+    # shows the escape); real Unicode stays UTF-8.
+    import csv as _csv
+    import io as _io
+    import live_fill_tally as lft  # noqa: E402
+
+    def csv_text(doc: dict) -> str:
+        out = _io.StringIO(newline="")
+        w = _csv.DictWriter(out, fieldnames=gf.CSV_FIELDS)
+        w.writeheader()
+        w.writerows(gf.csv_rows(doc))
+        return out.getvalue()
+
+    csv_path = sheet_path.with_suffix(".csv")
+    # The CSV is replaced after the sheet. Where both names reach one file (a sheet named *.csv, or *.CSV on a
+    # case-insensitive filesystem, or a symlink from one name to the other), the CSV's write put the CSV rendering over
+    # the committed sheet and the close reported success. That is refused here, before either write below, as is a hard link between them (replace_atomically
+    # refuses that too, at its first write).
+    if _one_file(sheet_path, csv_path):
+        raise OSError(f"{sheet_path} and its CSV {csv_path} are one file: writing the CSV would replace the sheet, so "
+                      "neither is written")
     if action == "generated-skeleton" or filled_lines:
         sheet_path.parent.mkdir(parents=True, exist_ok=True)
-        sheet_path.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-                              encoding="utf-8")
-        csv_path = sheet_path.with_suffix(".csv")
-        import csv as _csv
-        with csv_path.open("w", encoding="utf-8", newline="") as fh:
-            w = _csv.DictWriter(fh, fieldnames=gf.CSV_FIELDS)
-            w.writeheader()
-            w.writerows(gf.csv_rows(sheet))
+        text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        lft.replace_atomically(sheet_path, lambda fh: fh.write(text))
+        rendered = csv_text(sheet)
+        lft.replace_atomically(csv_path, lambda fh: fh.write(rendered), newline="")
+    elif sheet_path.is_file():
+        # The CSV is derived from the committed sheet, so it is rebuilt whenever it is missing or differs from that
+        # sheet, not only when this close filled new lines: a close whose sheet write completed but whose CSV write
+        # failed is repaired by a retry on the same ledger, which fills nothing new. A sheet the tally refuses gets
+        # no CSV, as before.
+        committed = json.loads(sheet_path.read_text(encoding="utf-8"))
+        if not lft.check_integrity(committed, prices):
+            rendered = csv_text(committed)
+            if not csv_path.is_file() or csv_path.read_bytes() != rendered.encode("utf-8", "backslashreplace"):
+                lft.replace_atomically(csv_path, lambda fh: fh.write(rendered), newline="")
 
     import live_fill_tally as lft  # noqa: E402
     summary = lft.tally_summary(sheet, prices)
@@ -203,6 +254,21 @@ def embed_sheet_markdown(summary: dict) -> str:
         for v in summary["problems"]:
             lines.append(f"- {v.get('detail', str(v)) if isinstance(v, dict) else v}")
     return "\n".join(lines)
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def main(argv=None) -> int:
@@ -240,11 +306,11 @@ def main(argv=None) -> int:
             sheet_violations = len(sheet_summary["problems"])
         sheet_violations += len(sheet_summary["ledger_lines_unplaced"])
     if args.markdown:
-        print(markdown(closure))
+        _say(markdown(closure))
         if sheet_summary is not None:
-            print(embed_sheet_markdown(sheet_summary))
+            _say(embed_sheet_markdown(sheet_summary))
     else:
-        print(json.dumps(closure, indent=2, sort_keys=True))
+        _say(json.dumps(closure, indent=2, sort_keys=True))
 
     base_ok = closure["pilot_totals"]["accounting_status"] == "intact"
     sheet_ok = args.with_sheet and sheet_violations == 0

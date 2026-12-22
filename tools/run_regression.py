@@ -97,6 +97,7 @@ REPO_ROOT = TOOLS.parent
 CHECKS = [
     ("hook_wiring", [sys.executable, "tools/check_hook_wiring.py"]),
     ("validate_skills", [sys.executable, "tools/validate_skills.py"]),
+    ("test_review_evidence", [sys.executable, "tools/test_review_evidence.py"]),
     ("decision_fixtures", [sys.executable, "tests/holdshort_decisions.py"]),
     ("test_reservation_fixtures", [sys.executable, "tools/test_reservation_fixtures.py"]),
     ("test_live_dispatcher", [sys.executable, "tools/test_live_dispatcher.py"]),
@@ -176,6 +177,7 @@ CHECKS = [
     ("test_watch_app_db_secrets", [sys.executable, "tools/test_watch_app_db_secrets.py"]),
     ("test_generic_host", [sys.executable, "tools/test_generic_host.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
+    ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
 ]
 
 
