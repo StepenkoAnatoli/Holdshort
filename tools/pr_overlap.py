@@ -78,7 +78,7 @@ def _doc() -> str:
             doc = ast.get_docstring(compile(
                 Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
                 ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
-        except (NameError, OSError, SyntaxError, ValueError):  # no __file__, or no source there
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
             pass
     return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
 

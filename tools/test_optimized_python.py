@@ -74,7 +74,7 @@ REFERENCE_DOC = '''def _doc() -> str:
             doc = ast.get_docstring(compile(
                 Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
                 ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
-        except (NameError, OSError, SyntaxError, ValueError):  # no __file__, or no source there
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
             pass
     return doc or "No help text.\\n\\nPython -OO stripped it, and the source could not be read."'''
 
@@ -105,10 +105,27 @@ def doc_reads(source: str) -> tuple:
     return sorted(bad), has_doc
 
 
+def _can_symlink() -> bool:
+    """Whether this host makes file and folder links: Windows needs a privilege (or Developer Mode)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            for name, folder in (("file", False), ("folder", True)):
+                (Path(tmp) / name).symlink_to(Path(tmp) / "target", folder)
+        except (OSError, NotImplementedError):
+            return False
+        return True
+
+
+# The caller's PYTHON* settings that a child run keeps: where Python lives and where it writes
+# bytecode. The others (PYTHONVERBOSE, PYTHONINSPECT, PYTHONWARNINGS, ...) change what a run
+# prints or how it ends, which these tests compare.
+KEPT_SETTINGS = {"PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"}
+
+
 def _python(args: list, cwd: Path = REPO) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONOPTIMIZE"}
-    env["PYTHONIOENCODING"] = "utf-8"
-    return subprocess.run([sys.executable, *args], cwd=cwd, env=env, capture_output=True,
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON") or k.upper() in KEPT_SETTINGS}
+    env.update(PYTHONIOENCODING="utf-8", COLUMNS="80")  # argparse wraps its help to COLUMNS
+    return subprocess.run([sys.executable, *args], cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
                           encoding="utf-8", errors="replace", timeout=120)
 
 
@@ -156,7 +173,7 @@ class OptimizedPythonTests(unittest.TestCase):
             "no optimize": REFERENCE_DOC.replace(", optimize=0)", ")"),
             "optimize=2": REFERENCE_DOC.replace("optimize=0)", "optimize=2)"),
             "the bare name": REFERENCE_DOC.replace('globals().get("__doc__")', "__doc__"),
-            "no except": REFERENCE_DOC.replace("ValueError)", "KeyError)"),
+            "a list of errors": REFERENCE_DOC.replace("except Exception:", "except (OSError, ValueError):"),
         }.items():
             with self.subTest(name):
                 self.assertNotEqual(unsound, REFERENCE_DOC)
@@ -186,6 +203,8 @@ class OptimizedPythonTests(unittest.TestCase):
                         self.assertIn(" ".join(first), " ".join(run.stdout.split()))
                         self.assertNotIn("Built-in functions", run.stdout)
 
+    @unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege or "
+                                         "Developer Mode)")
     def test_a_tool_without_its_source_still_runs_under_python_oo(self):
         with tempfile.TemporaryDirectory() as tmp:
             # the repository by links, with each tool's -OO .pyc beside its source: __file__ is
@@ -194,7 +213,7 @@ class OptimizedPythonTests(unittest.TestCase):
             (root / "tools" / "calibration").mkdir(parents=True)
             for top in (Path("."), Path("tools"), Path("tools/calibration")):
                 for entry in (REPO / top).iterdir():
-                    if entry.name not in (".git", "__pycache__", "tools", "calibration"):
+                    if entry.name not in (".git", "__pycache__", "tools", "calibration") and entry.suffix != ".pyc":
                         (root / top / entry.name).symlink_to(entry, entry.is_dir())
             for rel in DOC_TOOLS:
                 pyc = root / (rel + "c")
@@ -214,11 +233,34 @@ class OptimizedPythonTests(unittest.TestCase):
             self.assertEqual(run.returncode, 2, run.stderr)
             self.assertIn("the source could not be read", run.stderr)
 
-    def test_a_tool_run_without_a_file_name_still_runs_under_python_oo(self):
-        source = str(REPO / "tools/usage_snapshot.py")  # the one that needs __file__ for nothing else
-        code = f"exec(open({source!r}, encoding='utf-8').read())"
-        run = _python(["-OO", "-c", code, "--help"])
-        self.assertEqual((run.returncode, run.stderr), (0, ""))
+    def test_doc_never_raises_whatever_file_says(self):
+        """Six tools call _doc() on every run, so an error there would stop runs that need no help."""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, broken = Path(tmp) / "binary.py", Path(tmp) / "broken.py"
+            binary.write_bytes(b"\xf3\x00")
+            broken.write_text("def (", encoding="utf-8")
+            files = {"None": None, "a number": 7, "missing": tmp + "/none.py", "a folder": tmp,
+                     "binary": str(binary), "not Python": str(broken), "a null byte": "a\0b"}
+            for rel in DOC_TOOLS:
+                source = (REPO / rel).read_text(encoding="utf-8")
+                func = next(n for n in _parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_doc")
+                for name, file in {**files, "not set": None}.items():
+                    with self.subTest(tool=rel, file=name):
+                        scope = {"ast": ast, "Path": Path} if name == "not set" else \
+                            {"ast": ast, "Path": Path, "__file__": file}
+                        exec(ast.get_source_segment(source, func), scope)
+                        self.assertTrue(scope["_doc"]().startswith("No help text.\n\n"))
+
+    def test_a_tool_run_by_other_code_still_runs_under_python_oo(self):
+        # the tools that need __file__ for nothing but _doc(), so they run without a real one
+        for rel in ("tools/calibration/provenance.py", "tools/openrouter_prices.py", "tools/pr_overlap.py",
+                    "tools/usage_snapshot.py"):
+            for scope in ("{'__name__': '__main__'}", "{'__name__': '__main__', '__file__': None}"):
+                with self.subTest(tool=rel, scope=scope):
+                    code = f"from pathlib import Path; exec(Path({rel!r}).read_text(encoding='utf-8'), {scope})"
+                    run = _python(["-OO", "-c", code, "--help"])
+                    self.assertEqual((run.returncode, run.stderr), (0, ""))
+                    self.assertIn("No help text.", run.stdout)
 
     def test_provenance_usage_error_is_the_same_under_python_oo(self):
         rel = "tools/calibration/provenance.py"
