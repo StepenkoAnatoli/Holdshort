@@ -4460,7 +4460,7 @@ print(json.dumps({p: [ord(m.group()) for m in re.finditer(p, chars)] for p in js
   // (?: (?= (?! (?<= (?<! \xHH and a negated class are translated since #214 (check_secrets.py's generic-sk-key uses
   // them), but only where the translation is exact: a negated class under (?i) or with \s, a negative lookaround that is
   // not one class or is under (?i), and other (? groups stay refused
-  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '(?i)[^a]', '[^\\s]', '(?<!a)', '(?<![a]b)', '(?i)(?<![a])',
+  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '(?i)[^a]', '[^\\s]', '(?<!a)', '(?<![a]b)', '(?<![\\s])', '(?![a\\s])', '(?i)(?<![a])',
     '(?P<n>a)', '(?#c)', '\\x4', '[a[b]]', '[ab', 'a\\']) {
     assert.throws(() => route.pythonRegex(bad), /^Error: credential pattern .* is not translated$/, bad);
   }

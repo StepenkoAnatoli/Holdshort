@@ -376,7 +376,7 @@ export function pythonRegex(source) {
       if (e === undefined) refuse('a trailing backslash');
       let piece;
       if (e === 's') {
-        if (negated) refuse(`\\s in a negated class`);
+        if (negated || negativeAround) refuse(`\\s in a negated class or a negative lookaround`);
         piece = cls === null ? `[${PY_SPACE_ITEMS}]` : PY_SPACE_ITEMS;
       } else if (e === 'b' && cls === null) piece = PY_BOUNDARY;
       else if (e === 'x' && /^[0-9A-Fa-f]{2}$/.test(src.slice(k + 1, k + 3))) { piece = `\\x${src.slice(k + 1, k + 3)}`; k += 2; }
