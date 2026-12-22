@@ -820,6 +820,26 @@ class AsciiLocale(unittest.TestCase):
         self.assertEqual(done.stderr, expected)
 
 
+    def test_l7_a_key_beside_kept_non_ascii_output_is_still_redacted(self):
+        # what L1 keeps (a letter such as an e-acute, no longer U+FFFD) is a word character to the redaction's \b, so
+        # an sk- key the command wrote right after one reached the state file and the package unredacted
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            key_bytes = b"sk-" + b"Q" * 30
+            child = [sys.executable, "-c", "import os; os.write(1, b'cl\\xc3\\xa9' + b'sk-' + b'Q' * 30 + b'\\n'); "
+                     "raise SystemExit(1)"]
+            done = in_locale([sys.executable, str(TOOL), "--task-id", "t", "--state", str(root / "s.json"),
+                              "--timeout", "30", "--allowance", "0", "--", *child], ASCII_LOCALE)
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            for name in ("s.json", "s.blocked.json"):
+                with self.subTest(file=name):
+                    data = (root / name).read_bytes()
+                    self.assertNotIn(key_bytes, data)
+                    self.assertIn(b"[REDACTED-generic-sk-key]", data)
+                    tail = json.loads(data.decode("utf-8"))
+                    tail = tail["log_tail"] if "log_tail" in tail else tail["history"][0]["log_tail"]
+                    self.assertIn("cl\N{LATIN SMALL LETTER E WITH ACUTE}[REDACTED-generic-sk-key]", tail)
+
 class ConsoleStreams(unittest.TestCase):
     """safe_print on streams that are not a console's: no bytes underneath, no encoding, or no stream at all."""
 
@@ -846,6 +866,18 @@ class ConsoleStreams(unittest.TestCase):
         with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):  # pythonw
             wd.safe_print("a \N{EM DASH} b")
             wd.safe_print("a \N{EM DASH} b", file=sys.stderr)
+
+    def test_l8_on_windows_a_lone_surrogate_is_escaped_not_written_as_a_byte(self):
+        # Windows names files in UTF-16 (PEP 529: surrogatepass), so a lone U+DCFF in a name is a code unit of it, and
+        # writing it as the byte 0xFF names another file. Branch only: os.name stands in for Windows, the stream for
+        # its piped stderr (cp1252, backslashreplace); the real Windows console and argv are not modelled here.
+        buf = io.BytesIO()
+        stream = io.TextIOWrapper(buf, encoding="cp1252", errors="backslashreplace")
+        with patch.object(wd.os, "name", "nt"):
+            wd.safe_print("package: st" + chr(0xDCFF) + ".blocked.json", file=stream)
+        stream.flush()
+        self.assertNotIn(b"st\xff.", buf.getvalue())
+        self.assertIn(b"st\\udcff.blocked.json", buf.getvalue())
 
 
 if __name__ == "__main__":

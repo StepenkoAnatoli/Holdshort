@@ -40,7 +40,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = [
     ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("openai-style-key", re.compile(r"sk-proj-[A-Za-z0-9_\-]{16,}")),
-    ("generic-sk-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{24,}\b")),
+    # re.ASCII: \b is a boundary of the ASCII token, whatever letter is next to it. Unicode \b counts a letter such
+    # as an e-acute as part of the word, so a key written right after or before one went undetected and unredacted
+    # (under the C locale host_execution kept that letter as U+FFFD, a non-word character, until it kept the text)
+    ("generic-sk-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{24,}\b", re.ASCII)),
     ("key-assignment", re.compile(
         r"""(?i)\b(api_?key|secret|token|password)\b['"\s]*[=:]\s*["']?[A-Za-z0-9_\-]{12,}""")),
     ("bearer-token", re.compile(r"(?i)authorization['\"]?\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9_\-\.]{16,}")),

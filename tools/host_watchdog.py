@@ -60,13 +60,15 @@ def sanitize(value):
 
 
 def _console_errors(err):
-    """Encode error handler for a console line: a surrogate escape (U+DC80..U+DCFF, how Python holds a byte of a path
-    or argument that the locale cannot decode) becomes that byte again, and any other character the console cannot
-    hold becomes a backslash escape (\\u2014)."""
+    """Encode error handler for a console line: a surrogate escape (U+DC80..U+DCFF, how Python on POSIX holds a byte of
+    a path or argument that the locale cannot decode) becomes that byte again, and any other character the console
+    cannot hold becomes a backslash escape (\\u2014)."""
     if not isinstance(err, UnicodeEncodeError):
         raise err
     ch = err.object[err.start]
-    if 0xDC80 <= ord(ch) <= 0xDCFF:
+    # POSIX only: Windows names files in UTF-16 (its filesystem errors are surrogatepass, PEP 529), so a lone
+    # U+DC80..U+DCFF there is a code unit of the name, not an escaped byte, and is escaped like any other character
+    if os.name != "nt" and 0xDC80 <= ord(ch) <= 0xDCFF:
         return bytes([ord(ch) - 0xDC00]), err.start + 1
     return ascii(ch)[1:-1], err.start + 1
 

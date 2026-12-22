@@ -171,6 +171,20 @@ class Redact(unittest.TestCase):
                                      f"{name} over-redacted a known miss")
                     self.assertEqual(hits, [])
 
+    # R10 ------------------------------------------------------------------
+    def test_r10_a_key_beside_a_non_ascii_letter_is_still_redacted(self):
+        # \b of a str pattern is Unicode-aware: a letter such as an e-acute or a CJK character counts as part of the
+        # word, so an sk- key written right after or before one was not matched (host_execution keeps such letters
+        # under the C locale since it decodes ASCII-locale output as UTF-8). The boundary is the ASCII token's.
+        key = "sk-" + "Q" * 30
+        for before, after in (("cl\N{LATIN SMALL LETTER E WITH ACUTE}", ""), ("", "\N{LATIN SMALL LETTER E WITH ACUTE}"),
+                              ("\N{CJK UNIFIED IDEOGRAPH-65E5}", "\N{CJK UNIFIED IDEOGRAPH-65E5}")):
+            with self.subTest(before=ascii(before), after=ascii(after)):
+                red, hits = rt.redact(before + key + after)
+                self.assertNotIn(key, red)
+                self.assertEqual(red, before + "[REDACTED-generic-sk-key]" + after)
+                self.assertEqual(hits, [("generic-sk-key", 1)])
+
     # R8 -------------------------------------------------------------------
     def test_r8_redacted_output_scans_clean(self):
         text = " ".join([FAKE_FG, FAKE_CLASSIC, FAKE_OAUTH, FAKE_UTS, FAKE_STS,
