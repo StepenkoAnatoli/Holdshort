@@ -1315,6 +1315,9 @@ class PrOverlapTests(unittest.TestCase):
         self.assertEqual(_exit_code(result_with(ran=0), ""), 5)
         self.assertEqual(_exit_code(result_with(ran=0, skip=[self]), ""), 0)
         self.assertEqual(_exit_code(result_with(ran=0, error=True), ""), 1)
+        expected_failure = result_with()
+        expected_failure.addExpectedFailure(self, (None, None, None))
+        self.assertEqual(_exit_code(expected_failure, ""), 1)
         # And the file's own entry point applies it, on one plain test.
         here = TOOLS / "test_pr_overlap.py"
 
@@ -1333,6 +1336,104 @@ class PrOverlapTests(unittest.TestCase):
         run = entry("test_nothing")
         self.assertEqual(run.returncode, 1)
         self.assertIn(b"named but not a test ['test_nothing']", run.stderr)
+
+    def _entry_with(self, patch: str, *args: str, expected: str | None = None) -> tuple:
+        """This file's own entry point, run on a copy with `patch` put before it: its exit
+        status, stderr and stdout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("pr_overlap.py", "git_env.py"):
+                (Path(tmp) / name).write_bytes((TOOLS / name).read_bytes())
+            source = Path(__file__).read_text(encoding="utf-8")
+            main = '\nif __name__ == "__main__":\n'
+            self.assertEqual(source.count(main), 1)
+            copy = Path(tmp) / "test_pr_overlap.py"
+            copy.write_text(source.replace(main, "\n" + textwrap.dedent(patch) + "\n" + main), encoding="utf-8")
+            env = self._child_env()
+            env.pop("HOLDSHORT_EXPECTED_SKIPS", None)
+            if expected is not None:
+                env["HOLDSHORT_EXPECTED_SKIPS"] = expected
+            run = subprocess.run([sys.executable, "-s", str(copy), *args], stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=600, env=env)
+            return run.returncode, run.stderr.decode("utf-8", "replace"), run.stdout.decode("utf-8", "replace")
+
+    # Two quick tests of this file, replaced in a copy by ones that print and then fail.
+    FAIL_TWO = """
+        def _fail(self):
+            seen = "a-local"
+            print("printed-by-the-test")
+            self.fail("on purpose")
+        PrOverlapTests.test_usage_errors_exit_3 = PrOverlapTests.test_glob_and_json = _fail
+        """
+    TWO = ("PrOverlapTests.test_glob_and_json", "PrOverlapTests.test_usage_errors_exit_3")
+
+    def test_an_expected_failure_fails_the_run_and_is_named(self):
+        mark = """
+            for _name in ("test_glob_and_json", "test_usage_errors_exit_3"):
+                setattr(PrOverlapTests, _name, unittest.expectedFailure(getattr(PrOverlapTests, _name)))
+            """
+        code, err, _ = self._entry_with(textwrap.dedent(self.FAIL_TWO) + textwrap.dedent(mark), *self.TWO)
+        self.assertEqual(code, 1, err)
+        self.assertIn("expected failures count as failures here: "
+                      "['test_glob_and_json', 'test_usage_errors_exit_3']", err)
+        code, err, _ = self._entry_with(mark, self.TWO[1])  # it passes: an unexpected success
+        self.assertEqual(code, 1, err)
+
+    def test_a_full_run_with_the_list_set_must_start_every_test(self):
+        keep_one = """
+            def load_tests(loader, tests, pattern):
+                return unittest.TestSuite([PrOverlapTests("test_usage_errors_exit_3")])
+            """
+        code, err, _ = self._entry_with(keep_one, expected="")
+        self.assertEqual(code, 1, err)
+        self.assertIn("never ran ['test_a_branch_already_merged_has_no_changes_of_its_own'", err)
+        self.assertNotIn("'test_usage_errors_exit_3'", err)
+        self.assertEqual(self._entry_with(keep_one)[0], 0)  # no list, no check
+        for chosen in (("PrOverlapTests.test_usage_errors_exit_3",), ("-k", "test_usage_errors")):
+            with self.subTest(chosen=chosen):  # a chosen part of the file is held to no more
+                code, err, _ = self._entry_with("", *chosen, expected="")
+                self.assertEqual(code, 0, err)
+        only_one = """
+            for _name in [n for n in vars(PrOverlapTests) if n.startswith("test_") and n != "test_usage_errors_exit_3"]:
+                delattr(PrOverlapTests, _name)
+            """
+        for chosen in ((), ("PrOverlapTests",)):
+            with self.subTest(chosen=chosen):
+                code, err, _ = self._entry_with(only_one, *chosen, expected="")
+                self.assertEqual(code, 0, err)
+
+    def test_the_entry_point_keeps_unittests_own_options(self):
+        code, err, out = self._entry_with(self.FAIL_TWO, *self.TWO)
+        self.assertEqual((code, "FAILED (failures=2)" in err, "printed-by-the-test" in out), (1, True, True), err)
+        self.assertIn(" ... FAIL", err)  # verbose unless -q says otherwise
+        code, err, _ = self._entry_with(self.FAIL_TWO, "-f", *self.TWO)
+        self.assertEqual((code, "FAILED (failures=1)" in err), (1, True), err)
+        passing = 'PrOverlapTests.test_glob_and_json = lambda self: print("printed-by-the-test")'
+        for option, shown in (((), True), (("-b",), False)):  # a passing test: a failing one's output is shown anyway
+            code, err, out = self._entry_with(passing, *option, self.TWO[0])
+            self.assertEqual((code, "printed-by-the-test" in out), (0, shown), err)
+        code, err, _ = self._entry_with(self.FAIL_TWO, "--locals", *self.TWO)
+        self.assertEqual((code, "seen = 'a-local'" in err), (1, True), err)
+        code, err, _ = self._entry_with(self.FAIL_TWO, "-q", *self.TWO)
+        self.assertEqual((code, " ... FAIL" in err), (1, False), err)
+
+    def test_every_ci_step_that_runs_this_file_lists_its_skips(self):
+        """A step that runs this file, itself or through the gate, without
+        HOLDSHORT_EXPECTED_SKIPS lets a new skip pass there unseen."""
+        text = (TOOLS.parent / ".github/workflows/regression-gate.yml").read_text(encoding="utf-8")
+        found = []
+        for step in text.split("\n      - ")[1:]:
+            lines = [line for line in step.splitlines() if not line.lstrip().startswith("#")]
+            if any("python tools/test_pr_overlap.py" in line or "python tools/run_regression.py" in line
+                   for line in lines):
+                name = lines[0].partition("name: ")[2]
+                lists = [line.partition(":")[2] for line in lines if line.lstrip().startswith("HOLDSHORT_EXPECTED_SKIPS:")]
+                with self.subTest(step=name):
+                    self.assertEqual(len(lists), 1)
+                    names = lists[0].partition("  #")[0].strip().strip('"').split(",")
+                    self.assertEqual([n for n in names if not hasattr(PrOverlapTests, n)], [])
+                    self.assertEqual(len(names), len(set(names)))
+                found.append(name)
+        self.assertEqual(len(found), 5, found)
 
     def test_the_tool_runs_in_the_ascii_console_tests_ignore_the_user_site(self):
         """The ASCII-console tests require the tool's stderr to be empty, so they start it
@@ -1392,7 +1493,7 @@ def _skipped_name(test) -> str:
 
 
 def _skip_mismatch(result: unittest.TestResult, expected: str | None,
-                   ran: set | None = None, known: set | None = None) -> str:
+                   ran: set | None = None, known: set | None = None, full: bool = False) -> str:
     """With HOLDSHORT_EXPECTED_SKIPS set (comma-separated test names, as CI sets it for
     each platform), what differs between the tests that skipped and those named; "" when
     they match or the variable is unset. A test that starts skipping on a platform, or
@@ -1400,6 +1501,7 @@ def _skip_mismatch(result: unittest.TestResult, expected: str | None,
     tests that ran (`ran`, when given) are held to the list, so a run of a few named
     tests is not failed for the rest; a listed name that is no test at all (`known`, when
     given) still fails it, so a renamed or deleted test cannot leave the list silently.
+    A `full` run, with nothing chosen on the command line, must have run every known test.
     An empty value means no test may skip; unset means no check."""
     if expected is None:
         return ""
@@ -1407,9 +1509,11 @@ def _skip_mismatch(result: unittest.TestResult, expected: str | None,
     problems = []
     if known is not None and want - known:
         problems.append(f"named but not a test {sorted(want - known)}")
+    got = {_skipped_name(test) for test, _ in result.skipped}
+    if full and known is not None and ran is not None and known - ran - got:
+        problems.append(f"never ran {sorted(known - ran - got)}")
     if ran is not None:
         want &= ran
-    got = {_skipped_name(test) for test, _ in result.skipped}
     if got != want:
         problems.append(f"skipped but not expected {sorted(got - want)}, "
                         f"expected but not skipped {sorted(want - got)}")
@@ -1417,11 +1521,12 @@ def _skip_mismatch(result: unittest.TestResult, expected: str | None,
 
 
 def _exit_code(result: unittest.TestResult, mismatch: str) -> int:
-    """The entry point's exit status: 1 if a test failed or errored, or the skips are not
-    those expected; 5 if no test ran or skipped (on every Python this file supports,
+    """The entry point's exit status: 1 if a test failed or errored, as expected or not
+    (unittest passes an expected failure, which would hide a real one), or the skips are
+    not those expected; 5 if no test ran or skipped (on every Python this file supports,
     3.10 and 3.11 included, whose unittest.main exits 0 there); else 0. A class fixture
     that errors with no test run exits 1, not 5."""
-    if not result.wasSuccessful() or mismatch:
+    if not result.wasSuccessful() or result.expectedFailures or mismatch:
         return 1
     return 5 if result.testsRun == 0 and not result.skipped else 0
 
@@ -1436,12 +1541,20 @@ class _RecordingResult(unittest.TextTestResult):
         super().startTest(test)
 
 
+class _Runner(unittest.TextTestRunner):
+    """Given to unittest.main as a class: it ignores -f, -b, -q and --locals for an object."""
+    resultclass = _RecordingResult
+
+
 if __name__ == "__main__":
-    program = unittest.main(exit=False, testRunner=unittest.TextTestRunner(
-        verbosity=2, resultclass=_RecordingResult))
+    program = unittest.main(verbosity=2, exit=False, testRunner=_Runner)
     known = {name for name in vars(PrOverlapTests) if name.startswith("test_")}
     mismatch = _skip_mismatch(program.result, os.environ.get("HOLDSHORT_EXPECTED_SKIPS"),
-                              ran=_RecordingResult.started, known=known)
+                              ran=_RecordingResult.started, known=known,
+                              full=not program.testNames and not program.testNamePatterns)
     if mismatch:
         print(mismatch, file=sys.stderr)
+    if program.result.expectedFailures:
+        print("expected failures count as failures here: "
+              f"{sorted({_skipped_name(test) for test, _ in program.result.expectedFailures})}", file=sys.stderr)
     sys.exit(_exit_code(program.result, mismatch))
