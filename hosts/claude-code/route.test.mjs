@@ -4390,7 +4390,7 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
   const corpus = [
     ...Object.values(SECRET), 'plain text', 'a token: short', 'TOKEN=' + pad(12), 'Token := ' + pad(11), 'passWORD: "' + pad(14) + '"',
     `secret'  : '${pad(12)}`, 'xapi_key=' + pad(12), 'apikey=' + pad(12), 'ApiKey: ' + pad(30), 'my_token=' + pad(20), 'tokenizer=' + pad(20),
-    'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
+    'sk-' + pad(24), 'sk-' + pad(23), 'ask-' + pad(30), 'é' + 'sk-' + pad(30), 'sk-' + pad(23, 'A') + '-é', 'sk-' + pad(24, 'A') + '-é', 'sk-' + pad(30) + 'é', '_sk-' + pad(30),
     'sk-' + 'ant-' + pad(19), 'sk-' + 'ant-' + pad(20), 'sk-' + 'proj-' + pad(15), 'sk-' + 'proj-' + pad(16), 'ſecret=' + pad(12), 'toKen=' + pad(12),
     'authorization: bearer ' + pad(16), 'Authorization="Bearer ' + pad(15), "authorization' = 'BEARER  " + pad(20, 'a.b-'), 'Authorization: Basic ' + pad(20),
     'password\n=\n' + pad(12), 'token=\u00a0' + pad(12), '١token=' + pad(12), 'token٢=' + pad(12), 'Ⅻsk-' + pad(30), 'api_key=' + pad(11) + 'é' + pad(3),
@@ -4406,15 +4406,11 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
   // beyond it only where a \b next to a non-ASCII letter or digit is read as a boundary (a Python of another Unicode
   // version may read it so), or where U+FEFF separates, or an unassigned code point
   const beyond = corpus.flatMap((s, i) => got[i].flatMap((hit, k) => (hit && !pyGot[i][k] ? [`${route.SECRET_PATTERNS[k].name} ${JSON.stringify(s)}`] : [])));
+  // (a key beside a non-ASCII letter or digit is no longer beyond: check_secrets.py's generic-sk-key reads a non-ASCII
+  // neighbour as a boundary since #214's break test (F1))
   assert.deepEqual(beyond, [
-    `generic-sk-key ${JSON.stringify('é' + 'sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(30) + 'é')}`,
-    `key-assignment ${JSON.stringify('١token=' + pad(12))}`, `generic-sk-key ${JSON.stringify('Ⅻsk-' + pad(30))}`,
-    `key-assignment ${JSON.stringify('token\ufeff=' + pad(12))}`, `bearer-token ${JSON.stringify(`authorization:\ufeffbearer\ufeff${pad(16)}`)}`, `key-assignment ${JSON.stringify(`api_key=\ufeff"${pad(12)}`)}`,
-    `generic-sk-key ${JSON.stringify('\u0130sk-' + pad(30))}`, `generic-sk-key ${JSON.stringify('sk-' + pad(24) + '\u0131')}`,
-    `generic-sk-key ${JSON.stringify('\u2c00sk-' + pad(30))}`,
-    // U+1E030 is a letter from Unicode 15.0 (Python 3.12): to Python 3.10 and 3.11 it is unassigned, so not a word
-    // character, and their \b reads a boundary before it as this adapter does (break test of #193: H10)
-    ...(py('import re, json; print(json.dumps(bool(re.match(r"\\w", chr(0x1e030)))))') ? [`generic-sk-key ${JSON.stringify('sk-' + pad(24, 'A') + '\u{1e030}')}`] : [])
+    `key-assignment ${JSON.stringify('١token=' + pad(12))}`,
+    `key-assignment ${JSON.stringify('token\ufeff=' + pad(12))}`, `bearer-token ${JSON.stringify(`authorization:\ufeffbearer\ufeff${pad(16)}`)}`, `key-assignment ${JSON.stringify(`api_key=\ufeff"${pad(12)}`)}`
   ]);
 });
 
@@ -4444,8 +4440,16 @@ print(json.dumps({p: [ord(m.group()) for m in re.finditer(p, chars)] for p in js
   for (const piece of pieces) {
     const js = members(route.pythonRegex(piece));
     const missed = py[piece].filter((c) => !js.has(c));
-    assert.deepEqual(missed, [], `${piece}: Python matches ${hex(missed)}${missed.length > 8 ? ' ...' : ''}, the adapter does not`);
+    assert.equal(missed.length, 0, `${piece}: Python matches ${hex(missed)}${missed.length > 8 ? ' ...' : ''}, the adapter does not`);
+    // a piece with no (?i) and no \s is translated exactly, so nothing beyond Python either: for a negated class, as for a
+    // class inside a negative lookaround, matching more would mean the pattern matches less
+    if (!piece.startsWith('(?i)') && !piece.includes('\\s')) {
+      const pySet = new Set(py[piece]);
+      const extra = [...js].filter((c) => !pySet.has(c));
+      assert.equal(extra.length, 0, `${piece}: the adapter matches ${hex(extra)}${extra.length > 8 ? ' ...' : ''}, Python does not`);
+    }
   }
+  assert.ok([...pieces].some((piece) => piece.startsWith('[^')), `a negated class is among the checked pieces: ${[...pieces].join(' ')}`);
   const sure = members(new RegExp(route.PY_WORD.sure, 'u'));
   const maybe = members(new RegExp(route.PY_WORD.maybe, 'u'));
   const w = new Set(py['\\w']);
@@ -4453,7 +4457,11 @@ print(json.dumps({p: [ord(m.group()) for m in re.finditer(p, chars)] for p in js
   assert.deepEqual(py['\\w'].filter((c) => !maybe.has(c)), [], 'every Python word character is a possible one');
   assert.ok(pieces.size >= 10, [...pieces].join(' '));
   // what is read with another meaning in JavaScript, or not checked above, is refused rather than translated
-  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '[^a]', '(?:a)', '[a[b]]', '[ab', 'a\\']) {
+  // (?: (?= (?! (?<= (?<! \xHH and a negated class are translated since #214 (check_secrets.py's generic-sk-key uses
+  // them), but only where the translation is exact: a negated class under (?i) or with \s, a negative lookaround that is
+  // not one class or is under (?i), and other (? groups stay refused
+  for (const bad of ['a.b', '^sk-', 'sk-$', '\\d{4}', '\\w+', '(?i)[^a]', '[^\\s]', '(?<!a)', '(?<![a]b)', '(?<![\\s])', '(?![a\\s])', '(?i)(?<![a])',
+    '(?P<n>a)', '(?#c)', '\\x4', '[a[b]]', '[ab', 'a\\']) {
     assert.throws(() => route.pythonRegex(bad), /^Error: credential pattern .* is not translated$/, bad);
   }
 });

@@ -352,8 +352,10 @@ function readJsonBytes(path, what, regular = false) {
 // - \b: Python's word characters (letters, numbers, '_') differ between Unicode versions, and any of them may be the
 //   Python at hand, so a position is a boundary when it is one for some set between the sure word characters (ASCII's)
 //   and the possible ones (those plus every non-ASCII code point): only more boundaries, so only more matches
+// - (?: (?= (?! (?<= (?<! and \xHH mean the same in both; a negated class is exact only without \s and (?i), so it is
+//   refused there, and a negative lookaround holds one exact class: anything wider inside it would match less
 // - anything else that is not a literal, a class, a group, an alternation or a quantifier is refused at load, rather
-//   than read with JavaScript's meaning (., ^, $, other escapes)
+//   than read with JavaScript's meaning (., ^, $, other escapes, other (? groups)
 export const PY_WORD = Object.freeze({ sure: '[A-Za-z0-9_]', maybe: '[A-Za-z0-9_\\P{ASCII}]' });
 const PY_SPACE_ITEMS = '\\s\\x1c-\\x1f\\x85\\p{Cn}';
 const PY_BOUNDARY = `(?:(?<=${PY_WORD.maybe})(?!${PY_WORD.sure})|(?<!${PY_WORD.sure})(?=${PY_WORD.maybe}))`;
@@ -364,6 +366,8 @@ export function pythonRegex(source) {
   const refuse = (why) => { throw new Error(`credential pattern ${JSON.stringify(source)}: ${why} is not translated`); };
   let out = '';
   let cls = null;   // the raw text of the class being read, or null outside one
+  let negated = false;   // the class being read is negated
+  let negativeAround = false;   // inside (?<! or (?!, which holds one class
   for (let k = 0; k < src.length; k += 1) {
     const ch = src[k];
     if (ch === '\\') {
@@ -371,33 +375,59 @@ export function pythonRegex(source) {
       k += 1;
       if (e === undefined) refuse('a trailing backslash');
       let piece;
-      if (e === 's') piece = cls === null ? `[${PY_SPACE_ITEMS}]` : PY_SPACE_ITEMS;
-      else if (e === 'b' && cls === null) piece = PY_BOUNDARY;
+      if (e === 's') {
+        if (negated || negativeAround) refuse(`\\s in a negated class or a negative lookaround`);
+        piece = cls === null ? `[${PY_SPACE_ITEMS}]` : PY_SPACE_ITEMS;
+      } else if (e === 'b' && cls === null) piece = PY_BOUNDARY;
+      else if (e === 'x' && /^[0-9A-Fa-f]{2}$/.test(src.slice(k + 1, k + 3))) { piece = `\\x${src.slice(k + 1, k + 3)}`; k += 2; }
       else if (/[A-Za-z0-9]/.test(e)) refuse(`\\${e}`);
       else if ('^$\\.*+?()[]{}|/'.includes(e) || (e === '-' && cls !== null)) piece = `\\${e}`;
       else piece = e;   // \" and the like: the character itself
       if (cls === null) out += piece; else cls += piece;
     } else if (cls !== null) {
       if (ch === ']') {
-        out += `[${cls}${fold && /A-Z|a-z|[iI]/.test(cls) ? PY_I : ''}]`;
+        out += `[${negated ? '^' : ''}${cls}${fold && /A-Z|a-z|[iI]/.test(cls) ? PY_I : ''}]`;
         cls = null;
+        negated = false;
+        if (negativeAround) {   // one class, then the lookaround's close
+          if (src[k + 1] !== ')') refuse('a negative lookaround that is not one class');
+          out += ')';
+          k += 1;
+          negativeAround = false;
+        }
       } else if (ch === '[') refuse('a nested [');
       else cls += ch;
     } else if (ch === '[') {
-      if (src[k + 1] === '^') refuse('a negated class');
+      if (src[k + 1] === '^') {
+        if (fold) refuse('a negated class under (?i)');
+        negated = true;
+        k += 1;
+      }
       cls = '';
-    } else if ('.^$'.includes(ch)) refuse(ch);
-    else if (ch === '(' && src[k + 1] === '?') refuse('a (? group');
+    } else if (negativeAround) refuse('a negative lookaround that is not one class');
+    else if ('.^$'.includes(ch)) refuse(ch);
+    else if (ch === '(' && src[k + 1] === '?') {
+      const group = ['(?<!', '(?<=', '(?:', '(?=', '(?!'].find((g) => src.startsWith(g, k));
+      if (!group) refuse('a (? group');
+      out += group;
+      k += group.length - 1;
+      if (group === '(?<!' || group === '(?!') {
+        if (fold) refuse('a negative lookaround under (?i)');
+        if (src[k + 1] !== '[') refuse('a negative lookaround that is not one class');
+        negativeAround = true;
+      }
+    }
     else if (fold && (ch === 'i' || ch === 'I')) out += `[i${PY_I}]`;
     else out += ch;
   }
   if (cls !== null) refuse('an unterminated class');
+  if (negativeAround) refuse('an unterminated negative lookaround');
   return new RegExp(out, fold ? 'iu' : 'u');
 }
 export const SECRET_PATTERNS = [
   ['anthropic-key', 'sk-ant-[A-Za-z0-9_\\-]{20,}'],
   ['openai-style-key', 'sk-proj-[A-Za-z0-9_\\-]{16,}'],
-  ['generic-sk-key', '\\bsk-[A-Za-z0-9_\\-]{24,}\\b'],
+  ['generic-sk-key', '(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\\-]{24,}(?:\\b|(?=[^\\x00-\\x7f]))'],
   ['key-assignment', '(?i)\\b(api_?key|secret|token|password)\\b[\'"\\s]*[=:]\\s*["\']?[A-Za-z0-9_\\-]{12,}'],
   ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}']
 ].map(([name, python]) => Object.freeze({ name, python, re: pythonRegex(python) }));
