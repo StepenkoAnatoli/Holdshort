@@ -2148,7 +2148,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     os.readlink, a false follow_symlinks, O_NOFOLLOW or O_CREAT | O_EXCL (open()'s "x" too: the break test of
     e195b9a, H3), unless the name ends in "/", which follows it
     for every call; a descriptor given as the path names its own file, and open() with an opener is asked where the
-    opener opens it), and it is hidden if any directory or link it passes through is.
+    opener opens it), and it is hidden if any directory or link it passes through is. The walk ends where the
+    kernel's ends: at a part it cannot read (absent, say), or one not a directory with more to walk, the real call
+    then giving the kernel's own error; and it is never normalised by its characters alone (the break test of
+    3779ba3, H3 and H11: a link and then ".." into a plain directory's proc/self was refused as /proc/self, and a name
+    through an absent part or a file was walked on into /proc).
     So a name into /proc through a link (/dev/fd/..,
     /proc/self/root/proc, /dev/stdin) is hidden as /proc is, and so is one that passes through the owner's entry and
     leaves it (/proc/<pid>/.., /proc/self/root/proc/<pid>/cwd/.), while a link into /proc read as a link is not (the
@@ -2227,6 +2231,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
     to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
                                            for name in ("proc", "entry", "pipe:[1]", "alias"))
     past_name = "e" * 200  # under the deepest directory, one whose name is past PATH_MAX (H4)
+    entry_name = "self" if refused else str(owner)
+    plain = os.path.join(links, "plain")  # a plain proc/<entry> under it, reached through a link and "..", which a
+    climb = [plain]  # name normalised as written takes for /proc's (H3); the link's target this deep under it
     deep = [links]  # the directories down to one of 4094 bytes (H3): with one more part, a name past PATH_MAX; read by
     # a descriptor of it, never by a link, whose 4094-byte target XFS would refuse (the break test of e195b9a, H1)
 
@@ -2252,6 +2259,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
                 tried(os.unlink, "p", dir_fd=fd)
             finally:
                 os.close(fd)
+        tried(os.unlink, os.path.join(plain, "proc", entry_name))
+        tried(os.unlink, os.path.join(plain, "up"))
+        for name in (os.path.join(plain, "proc"), *reversed(climb)):
+            tried(os.rmdir, name)
         for name in (to_proc, to_entry, bracketed, alias, *reversed(deep)):
             tried(os.rmdir if name in deep else os.unlink, name)
     atexit.register(unlinked)
@@ -2259,6 +2270,13 @@ def hide_from_proc(mode: str, owner: int) -> None:
         for link, text in ((to_proc, "/proc"), (to_entry, "/proc/self" if refused else f"/proc/{owner}"),
                            (bracketed, "/proc"), (alias, "pipe:[1]")):
             os.symlink(text, link)
+        for _ in range(len([part for part in plain.split("/") if part]) + 2):
+            os.mkdir(climb[-1])
+            climb.append(os.path.join(climb[-1], "x"))
+        climb.pop()
+        os.mkdir(os.path.join(plain, "proc"))
+        os.close(os.open(os.path.join(plain, "proc", entry_name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        os.symlink(climb[-1], os.path.join(plain, "up"))
         while len(os.fsencode(deep[-1])) < 4094:  # in bytes, as the kernel counts; parts of 1 to 200 ("d"s)
             more = 4094 - len(os.fsencode(deep[-1]))
             deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
@@ -2290,7 +2308,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
         that /proc's own links give what is no file, pipe:[...], names nothing in /proc), the last part only where
         FOLLOW or where NAME ends in "/", which follows it for every call; 40 links end the walk (Codex's
         eighty-seventh review), and so does a part too long to ask about (ENAMETOOLONG), the walk then taken to reach
-        the hidden entry (the break test of 15e763d, H3)."""
+        the hidden entry (the break test of 15e763d, H3); a part that cannot be read (absent, say) ends it, and so does
+        one not a directory with more to walk, where the kernel's walk ends (the break test of 3779ba3, H11)."""
         follow = follow or name.endswith("/")
         todo, here, passed, hops = [part for part in name.split("/") if part], "/", {"/"}, 0
         while todo:
@@ -2304,25 +2323,30 @@ def hide_from_proc(mode: str, owner: int) -> None:
             there = os.path.join(here, part)
             passed.add(there)
             try:
-                link = (bool(todo) or follow) and stat.S_ISLNK(real_lstat(there).st_mode)
+                kind = real_lstat(there).st_mode if todo or follow else None
+                link = kind is not None and stat.S_ISLNK(kind)
                 target = readlink(there) if link else ""
-            except OSError as e:  # absent, or not readable: walked on as written; past PATH_MAX: the hidden entry
-                # (one part past NAME_MAX, ENAMETOOLONG too, is left to the call: H5)
+            except OSError as e:  # past PATH_MAX: the hidden entry; else (absent, not readable, one part past
+                # NAME_MAX: H5) the kernel's walk ends here, with its own error, which the real call gives (the break
+                # test of 3779ba3, H11: the walk went on as written, into /proc)
                 if e.errno == errno.ENAMETOOLONG and len(os.fsencode(there)) >= 4096:
                     return passed | {f"/proc/{owner}"}, there
-                link, target = False, ""
+                return passed, there
             if link and hops < 40:
                 hops += 1
                 todo[:0] = [part for part in target.split("/") if part]
                 here = "/" if target.startswith("/") else here
                 continue
+            if todo and kind is not None and not stat.S_ISDIR(kind):  # not a directory, with more to walk: the
+                # kernel's ENOTDIR here (H11)
+                return passed, there
             here = there
         return passed, here
 
     def absolute(path: object, listing: bool, dir_fd: object = None, follow: bool = True) -> tuple:
         """Each name PATH reaches (as the real call converts it: a str or bytes, a descriptor, or None for a listing
-        of the working directory), from DIR_FD (None, or a descriptor), walked (walked()) and normalised (//proc and
-        /proc/../proc too), and the name it ends at."""
+        of the working directory), from DIR_FD (None, or a descriptor), walked (walked(): //proc and /proc/../proc
+        too, as the kernel walks them, never by their characters alone), and the name it ends at."""
         if path is None:  # no path given: a listing reads the working directory
             path = "." if listing else ""
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
@@ -2339,8 +2363,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
-        passed, end = walked(name, follow)
-        return passed | {"/" + os.path.normpath(name).lstrip("/")}, end
+        return walked(name, follow)  # not normalised as written too (the break test of 3779ba3, H3: a link and then
+        # ".." into a plain directory's proc/self were refused, as /proc/self, which the kernel does not reach)
 
     def hidden(name: str) -> bool:
         if name != "/proc" and not name.startswith("/proc/"):
@@ -2797,6 +2821,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
             if e.errno != errno.ENAMETOOLONG:
                 raise
 
+        plain_entry = os.lstat(os.path.join(plain, "proc", entry_name))  # a plain file, through a link and ".."
+        got = os.stat(f"{plain}/up/" + "../" * (len(climb) - 1) + f"proc/{entry_name}")  # where the kernel goes (H3)
+        if (got.st_dev, got.st_ino) != (plain_entry.st_dev, plain_entry.st_ino):
+            raise SystemExit(f"hide_from_proc({mode!r}): a name through a link and \"..\" reached another file")
         named = real_open(exe, os.O_RDONLY)  # open()'s files named as given: a descriptor by the int, a name by the str
         try:  # (the break test of 3779ba3, H2: a descriptor was named by the stand-in's tap)
             with open(named, "rb", closefd=False) as by_fd, open(exe, encoding="latin-1") as by_name:
@@ -3039,6 +3067,18 @@ def hide_from_proc(mode: str, owner: int) -> None:
     finally:
         os.close(exe_file)
         os.close(devnull)
+    def parts(name):
+        return len([part for part in name.split("/") if part])
+    for name, expected in ((f"{nothing}/..{'/..' * parts(links)}{target}", errno.ENOENT),  # through an absent part,
+                           (f"{exe}/..{'/..' * parts(os.path.dirname(exe))}{target}", errno.ENOTDIR)):  # and a file,
+        try:  # and then ".." into /proc: the kernel's own error there, not the stand-in's answer (H11)
+            os.stat(name)
+        except OSError as e:
+            if e.errno == expected:
+                continue
+            raise SystemExit(f"hide_from_proc({mode!r}): {name} was answered {e!r}, not as the kernel answers it "
+                             f"({errno.errorcode[expected]})") from None
+        raise SystemExit(f"hide_from_proc({mode!r}): {name} was found")
     for number, made in enumerate((  # what the real call refuses, refused as it is, not answered as hidden
             lambda: os.stat(file=target), lambda: os.listdir(f"{target[1:]}/fd", dir_fd=root),  # keywords
             lambda: opened_stat(f"{target}/stat", 5), lambda: os.stat(os.path.relpath(target), dir_fd=1.5),
