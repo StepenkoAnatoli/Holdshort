@@ -4009,6 +4009,30 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 self.assertNotIn("once main has a commit after it", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
+    def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
+        # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
+        # rate limit's 403 or 429) that way passed every test: when every listing is refused, () == () takes a base
+        # whose workflow files were never seen, and when some are, the run says "none of the ... commits" (exit 3).
+        for refused in ("the tip's", "the candidates'", "every"):
+            for answer in ((403, {"message": "API rate limit exceeded"}), (429, {}), (200, {})):
+                with self.subTest(listing=refused, status=answer[0]):
+                    class Refused(FakeApi):
+                        def call(self, method, path, body=None):
+                            result = super().call(method, path, body)
+                            if method == "GET" and "/contents/.github/workflows?ref=" in path and (
+                                    refused == "every" or path.endswith(TIP) == (refused == "the tip's")):
+                                return answer
+                            return result
+
+                    api = Refused()
+                    api.history = [TIP, self.X, BASE, self.B1]
+                    api.workflow_listing = {BASE: OTHER_WORKFLOWS}
+                    canary, code = run_probe(api)
+                    self.assertEqual(code, 1, canary.failure)
+                    sha = self.X if refused == "the candidates'" else TIP
+                    self.assertIn(f"GET contents/.github/workflows@{sha[:7]} -> HTTP {answer[0]}", canary.failure)
+                    self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
         canary, code = run_probe(api)
