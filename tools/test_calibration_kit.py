@@ -8412,13 +8412,14 @@ class Docs(unittest.TestCase):
         # checkout --link refuses (it has a .git directory) after the README was put right; the README's step 3 is the
         # one source of that guidance. A file under docs/orchestration/**/reports/ is a record and keeps what it quoted;
         # this file holds the phrases its own checks look for.
-        names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True, timeout=60)
+        # read as bytes: under GIT_TRACE=1 git's stderr may hold bytes text=True cannot decode
+        names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, timeout=60)
         self.assertEqual(names.returncode, 0, names.stderr)
         records = re.compile(r"^docs/orchestration/(?:[^/]+/)*reports/")
         near = re.compile(r"\binstall.{0,150}?\bhistory-?less checkout|\bhistory-?less checkout.{0,150}?\binstall", re.I)
         denies = re.compile(r"\b(?:do not|don't|never|not|no) install|\bno install site|\brefuse[sd]?\b", re.I)
         found = []
-        for name in filter(None, names.stdout.split("\0")):
+        for name in map(os.fsdecode, filter(None, names.stdout.split(b"\0"))):
             if records.match(name) or name == "tools/test_calibration_kit.py":
                 continue
             try:

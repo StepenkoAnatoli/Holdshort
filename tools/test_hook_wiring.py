@@ -123,13 +123,14 @@ class HookWiring(unittest.TestCase):
         empty.write_text("", encoding="utf-8")
         env["GIT_CONFIG_SYSTEM"] = str(empty)
         # sanity: git really sees the global value here
+        # (git's output is read as bytes: under GIT_TRACE=1 its stderr may hold bytes text=True cannot decode)
         seen = subprocess.run(["git", "config", "--global", "--get", "core.hooksPath"],
-                              cwd=self.root, env=env, capture_output=True, text=True, check=True)
-        self.assertEqual(seen.stdout.strip(), ".githooks",
+                              cwd=self.root, env=env, capture_output=True, check=True)
+        self.assertEqual(seen.stdout.strip(), b".githooks",
                          f"fixture setup failed: global config not visible: {seen.stdout!r}")
         # the repo-local query the check itself makes must stay EMPTY.
         localq = subprocess.run(["git", "config", "--local", "--get", "core.hooksPath"],
-                                cwd=self.root, env=env, capture_output=True, text=True)
+                                cwd=self.root, env=env, capture_output=True)
         self.assertNotEqual(localq.returncode, 0)
         # This test targets LOCAL-view semantics (global config is not wiring).
         # On a GitHub runner GITHUB_ACTIONS=true is inherited by the CLI
