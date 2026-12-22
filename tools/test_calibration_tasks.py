@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2062,6 +2063,197 @@ class T20_ProviderValuesCannotStopPublication(unittest.TestCase):
         self.assertEqual([e["cost-micro"] for e in settled], [250000] * 4)
         self.assertEqual(self.results["spent-total-usd"], 1.0)
 
+
+
+class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
+    """Break test of 77f302e, items 2 to 5: a second --models A replaced the first result of A, an --out with a run in it
+    was overwritten, --max-tokens bent the protocol and still qualified, and any error but a spent budget left no
+    results.json for the calls already paid. Offline, as T20: no network, a dummy key, a temporary state root."""
+    A, B = "x-ai/grok-a", "x-ai/grok-b"
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.dir = Path(self._td.name)
+        self.requests = []
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def main(self, *argv, out="o", hook=None, printer=None, ntasks=3):
+        """Run main(); every reply is right. hook(n) runs before the n-th request is answered. Returns the exit code or
+        the exception; results.json, if any, is in self.results."""
+        C = load("cal_whole_t24", GROK / "openrouter_calibrate.py")
+        C._VERIFIED = {"ok": True}
+        proto = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        order = proto["task-order"] = proto["task-order"][:ntasks]
+        proto["repeat-panel"] = {**proto["repeat-panel"], "tasks": [order[0]["id"]], "min-matching": 1}
+        cats = {c: sum(t["category"] == c for t in order) for c in {t["category"] for t in order}}
+        proto["categories"] = {c: {"tasks": n, "min-pass": n} for c, n in cats.items()}
+        proto["total-min-pass"] = ntasks
+        tasks = [{"id": t["id"], "category": t["category"], "prompt": "p", "v2": True, "tests": TESTS6, "files": {}} for t in order]
+        test, want = self, C.headroom_probe()[1]
+
+        class Transport:
+            def open(self, req, timeout=None):
+                model = json.loads(req.data)["model"]
+                test.requests.append(json.loads(req.data))
+                if hook:
+                    hook(sum(type(r) is dict for r in test.requests))
+                raw = json.dumps({"id": "g", "model": model, "provider": "xAI", "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                                  "choices": [{"message": {"content": want}, "finish_reason": "stop"}]}).encode()
+
+                class Response:
+                    status = 200
+                    read = lambda self, n=-1: raw
+                    __enter__ = lambda self: self
+                    __exit__ = lambda self, *exc: False
+                return Response()
+        C.OR.TEST_STATE_ROOT = self.dir / "state-root"
+        C.OR.OPENER_FACTORY = Transport
+        prices = {m: {"input-per-mtok": 1.0, "output-per-mtok": 1.0} for m in (self.A, self.B)}
+        args = ["--out", str(self.dir / out), "--request-log", str(self.dir / "requests.jsonl"), *argv]
+        try:
+            with mock.patch.object(C, "load_protocol", return_value=(proto, "0" * 64)), mock.patch.object(C, "check_grader", return_value={}), \
+                    mock.patch.object(C, "load_tasks", return_value=tasks), mock.patch.object(C.SG, "sandbox_status", return_value=(True, "")), \
+                    mock.patch.object(C, "provider_limit_problem", side_effect=lambda f: self.requests.append("key") and None), \
+                    mock.patch.object(C.OR, "live_prices", side_effect=lambda m: self.requests.append("prices") or prices), \
+                    mock.patch.object(C, "grade_reply", return_value={"outcome": "pass", "detail": ""}), \
+                    mock.patch.dict(os.environ, {C.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), mock.patch("builtins.print", side_effect=printer):
+                rc = C.main(args, launch={"protocol-sha256": "0" * 64, "sources": {}})
+        except BaseException as exc:
+            rc = exc
+        res = self.dir / out / "results.json"
+        self.results = json.loads(res.read_text()) if res.exists() else None
+        self.requests = [r for r in self.requests if type(r) is dict] if not isinstance(rc, SystemExit) else self.requests
+        return rc
+
+    def test_the_control_two_models_qualify_in_a_whole_run(self):
+        self.assertEqual(self.main("--models", self.A, self.B), 0)
+        self.assertEqual({m: r["label"] for m, r in self.results["models"].items()}, {self.A: "smoke-qualified", self.B: "smoke-qualified"}, self.results)
+        self.assertIs(self.results["complete"], True)
+        self.assertEqual(len(self.requests), 10)
+
+    def test_a_model_named_twice_is_refused_before_any_call(self):
+        for models in ((self.A, self.A), (self.A, self.B, self.A)):
+            rc = self.main("--models", *models)
+            self.assertIsInstance(rc, SystemExit)
+            self.assertIn("more than once", str(rc))
+            self.assertEqual((self.requests, self.results), ([], None))
+
+    def test_a_folder_that_holds_a_run_is_refused_before_any_call(self):
+        self.assertEqual(self.main("--models", self.A), 0)
+        first = {p: p.read_bytes() for p in sorted((self.dir / "o").rglob("*")) if p.is_file()}
+        self.requests = []
+        rc = self.main("--models", self.B)
+        self.assertIn("already holds", str(rc))
+        self.assertEqual(self.requests, [])
+        self.assertEqual({p: p.read_bytes() for p in sorted((self.dir / "o").rglob("*")) if p.is_file()}, first)
+        for name in ("run.json", "results.json", "protocol.json", "prices.json", "replies"):
+            with self.subTest(name):
+                d = self.dir / ("only-" + name)
+                d.mkdir()
+                (d / name).mkdir() if name == "replies" else (d / name).write_text("{}")
+                self.assertIn("already holds", str(self.main("--models", self.A, out=d.name)))
+        (self.dir / "empty").mkdir()
+        self.assertEqual(self.main("--models", self.A, out="empty"), 0)
+
+    def test_no_option_bends_the_protocol(self):
+        for value in ("20000", "5999", "0", "-1"):
+            with self.subTest(value):
+                rc = self.main("--models", self.A, "--max-tokens", value)
+                self.assertIn("6000", str(rc))
+                self.assertEqual((self.requests, self.results), ([], None))
+        self.assertEqual(self.main("--models", self.A, "--max-tokens", "6000", "--budget-usd", "1", "--allow-no-provider-limit"), 0)
+        self.assertEqual({r["max_tokens"] for r in self.requests[1:]}, {6000})
+        # every option is one of these: a new one has to be thought about here
+        src = (GROK / "openrouter_calibrate.py").read_text(encoding="utf-8")
+        self.assertEqual(sorted(re.findall(r'ap\.add_argument\("(--[a-z-]+)"', src)),
+                         ["--allow-no-provider-limit", "--budget-usd", "--extra-tasks", "--ledger", "--max-tokens", "--models", "--out",
+                          "--private-dir", "--protocol", "--request-log", "--task-dir", "--validate-only"])
+
+    def test_whatever_ends_a_run_the_paid_part_is_kept_and_does_not_qualify(self):
+        def fail(exc):
+            def hook(n):
+                if n == 8:   # the first model is done (5 requests); the second is at its second task
+                    raise exc
+            return hook
+
+        def full(n):
+            if n == 8:
+                shutil.rmtree(self.dir / self.out / "replies")   # the next reply cannot be written
+                (self.dir / self.out / "replies").write_text("")
+
+        def term(n):
+            if n == 8:
+                self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_DFL, "SIGTERM ends the run at once")
+                signal.raise_signal(signal.SIGTERM)
+        for name, hook, kind in (("^C", fail(KeyboardInterrupt()), KeyboardInterrupt), ("no space for a reply", full, OSError), ("SIGTERM", term, SystemExit),
+                                 ("a bug", fail(ZeroDivisionError()), None)):
+            with self.subTest(name):
+                self.out, self.requests = "r-" + name[-5:], []
+                before = signal.getsignal(signal.SIGTERM)
+                rc = self.main("--models", self.A, self.B, out=self.out, hook=hook)
+                self.assertIs(signal.getsignal(signal.SIGTERM), before)
+                if kind is None and rc == 0:
+                    continue   # the client reports it as that request's error
+                self.assertIsInstance(rc, kind or ZeroDivisionError)
+                self.assertIs(self.results["complete"], False)
+                a, b = self.results["models"][self.A], self.results["models"][self.B]
+                self.assertEqual((a["label"], len(a["attempts"])), ("smoke-qualified", 3))
+                self.assertIn(b["label"], ("not-qualified", "invalid-run"))
+                self.assertTrue(any("incomplete run" in r for r in b["reasons"]), b["reasons"])
+                self.assertGreaterEqual(len(b["attempts"]), 1)
+                self.assertGreater(self.results["spent-total-usd"], 0)
+                with self.assertRaises(SystemExit) as refused:
+                    self.policy(self.dir / self.out)
+                self.assertIn("incomplete", str(refused.exception))
+
+    def test_a_closed_stdout_does_not_end_a_paid_run(self):
+        self.assertEqual(self.main("--models", self.A, printer=BrokenPipeError()), 0)
+        self.assertEqual((self.results["complete"], self.results["models"][self.A]["label"]), (True, "smoke-qualified"))
+
+    def test_a_run_killed_outright_leaves_the_models_it_finished_marked_incomplete(self):
+        seen = {}
+
+        def look(n):
+            p = self.dir / "o" / "results.json"
+            seen[n] = json.loads(p.read_text()) if p.exists() else None
+        self.assertEqual(self.main("--models", self.A, self.B, hook=look), 0)
+        self.assertEqual((seen[1]["complete"], seen[1]["models"]), (False, {}))
+        self.assertEqual((seen[6]["complete"], sorted(seen[6]["models"])), (False, [self.A]))
+
+    def test_a_disk_the_run_has_filled_still_takes_the_results(self):
+        C = load("cal_room_t24", GROK / "openrouter_calibrate.py")
+        with mock.patch.object(C.OR, "spent_usd", side_effect=[0.0, 0.5, OSError("ledger")]):
+            kept = C._Results(self.dir, self.dir / "ledger", {"models": {}}, 1 << 20)
+            room = self.dir / "results.room"
+            self.assertEqual(room.stat().st_size, 1 << 20)
+
+            def fsync(fd):
+                if room.exists():
+                    raise OSError(28, "No space left on device")
+            with mock.patch.object(C.os, "fsync", side_effect=fsync):
+                kept.doc["models"]["a"] = {}
+                kept.save()
+            self.assertEqual(json.loads((self.dir / "results.json").read_text())["models"], {"a": {}})
+            kept.finish(True)
+        doc = json.loads((self.dir / "results.json").read_text())
+        self.assertEqual((doc["complete"], doc["spent-total-usd"], sorted(p.name for p in self.dir.iterdir())), (True, 0.5, ["results.json"]))
+
+    def policy(self, cal):
+        P = load("cal_policy_t24", GROK / "openrouter_run_policy.py")
+        return P.build(mock.Mock(calibration=cal))
+
+    def test_the_policy_generator_refuses_an_incomplete_run_first(self):
+        d = self.dir / "cal"
+        d.mkdir()
+        (d / "protocol.json").write_text("{}")
+        for extra in ({"complete": False}, {"complete": "yes"}, {"complete": True, "stopped": "budget"}):
+            with self.subTest(extra):
+                (d / "results.json").write_text(json.dumps({"protocol-sha256": hashlib.sha256(b"{}").hexdigest(), **extra}))
+                with self.assertRaises(SystemExit) as refused:
+                    self.policy(d)
+                self.assertIn("incomplete", str(refused.exception))
 
 class T21_AnErrorOnAnyChoiceIsNeverGraded(unittest.TestCase):
     """#188 (the coordinator on the 2bae03c merge, point b): calibrate looked for a provider error on the first choice

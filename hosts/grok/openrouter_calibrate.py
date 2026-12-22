@@ -40,6 +40,7 @@ import math
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -690,6 +691,60 @@ def provider_limit_problem(key_status) -> str | None:
     return None
 
 
+RUN_FILES = ("results.json", "run.json", "protocol.json", "prices.json", "replies")   # what a run writes in --out
+
+
+def _say(text: str) -> None:
+    """Progress on stdout. A closed stdout (`... | head`) never ends a run that has been paid for."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+class _Results:
+    """results.json, written whole (a new file renamed over it) at the start, after each model and on any way out, so
+    paid calls are never without a record (break test of 77f302e, item 5: ^C, a full disk or a closed stdout left
+    none). "complete" is true only once every model has been run to its end: openrouter_run_policy.py takes no other.
+    Room for it is set aside at the start, so that a disk the run has filled still takes it."""
+
+    def __init__(self, out: Path, ledger: Path, doc: dict, room: int):
+        self.path, self.spare, self.ledger, self.doc = out / "results.json", out / "results.room", ledger, doc
+        self.spare.write_bytes(b"\0" * room)
+        doc["complete"] = False
+        self.save()
+
+    def save(self) -> bytes:
+        self.doc["saved-at"] = OR.now_iso()
+        try:
+            self.doc["spent-total-usd"] = OR.spent_usd(self.ledger)
+        except Exception:   # a ledger that cannot be read may be what ends the run: the results are still kept
+            self.doc.setdefault("spent-total-usd", None)
+        raw = json.dumps(self.doc, indent=2, sort_keys=True).encode()
+        tmp = self.path.with_suffix(".tmp")
+        for attempt in (0, 1):
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                break
+            except OSError:
+                if attempt or not self.spare.exists():
+                    raise
+                self.spare.unlink()
+        os.replace(tmp, self.path)
+        return raw
+
+    def finish(self, complete: bool) -> bytes:
+        self.doc["complete"] = complete
+        if complete:
+            self.doc["finished-at"] = OR.now_iso()
+        raw = self.save()
+        self.spare.unlink(missing_ok=True)
+        return raw
+
+
 def main(argv=None, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+")
@@ -726,7 +781,17 @@ def main(argv=None, launch: dict | None = None) -> int:
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
     if not (isinstance(args.budget_usd, (int, float)) and math.isfinite(args.budget_usd) and args.budget_usd > 0):
         raise SystemExit("refusing a real run: --budget-usd must be a finite number greater than 0")
+    twice = sorted({m for m in args.models if args.models.count(m) > 1})
+    if twice:   # results are kept per model: the second run of one replaced the first (break test of 77f302e, item 2)
+        raise SystemExit(f"refusing a real run: --models names {', '.join(twice)} more than once; one run gives a model one "
+                         "result")
+    held = [n for n in RUN_FILES if os.path.lexists(args.out / n)]
+    if held:   # never written over: a not-qualified result became smoke-qualified (item 3)
+        raise SystemExit(f"refusing a real run: --out {args.out} already holds a run ({', '.join(held)}); give a new folder")
     protocol, proto_sha = load_protocol(args.protocol, launch.get("protocol-sha256"))
+    if args.max_tokens != protocol["request"]["max-tokens"]:   # (item 4)
+        raise SystemExit(f"refusing a real run: --max-tokens {args.max_tokens} is not the protocol's "
+                         f"{protocol['request']['max-tokens']}; no option changes what the protocol pins")
     grader_sha = check_grader(protocol, launch["sources"])   # before the task store, the sandbox probe and any request
     tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
     man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
@@ -757,7 +822,11 @@ def main(argv=None, launch: dict | None = None) -> int:
     if check_grader(protocol, launch["sources"]) != grader_sha:  # unchanged since the first check (re-read before requests)
         raise SystemExit("refusing a real run: the execution-path files changed during start-up")
     prices = OR.live_prices(args.models)
-    (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
+    try:
+        with open(args.out / "prices.json", "x", encoding="utf-8") as fh:   # x: another run may have started here since
+            fh.write(json.dumps(prices, indent=2))
+    except FileExistsError:
+        raise SystemExit(f"refusing a real run: --out {args.out} already holds a run (prices.json); give a new folder")
     probe_prompt, probe_want = headroom_probe()
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
     run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "execution-path-sha256": grader_sha,
@@ -771,45 +840,59 @@ def main(argv=None, launch: dict | None = None) -> int:
     (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
     run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
     (args.out / "run.json").write_bytes(run_bytes)
-    print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
-          f"stop-at ${args.stop_at:.2f}", flush=True)
+    _say(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
+         f"stop-at ${args.stop_at:.2f}")
     results = {"protocol-sha256": proto_sha, "execution-path-sha256": grader_sha,
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
-    for model in args.models:
-        attempts, repeats, probe, exhausted = [], [], None, False
-        try:
-            # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
-            # cannot spend the budget it needs
-            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            probe = _probe_record(r, probe_want)
-            for t in protocol["task-order"]:
-                rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
-                attempts.append(rec)
-                print(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
-            for tid in protocol["repeat-panel"]["tasks"]:
-                rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
-                repeats.append(rec)
-                print(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
-        except OR.BudgetError as exc:
-            print(f"STOP: {exc}")
-            results["stopped"] = str(exc)
-            exhausted = True
-        c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
-        all_recs = attempts + repeats + ([probe] if probe else [])
-        results["models"][model] = {**c, "status": c["label"], "headroom": probe,
-                                    "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
-                                    "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
-                                    "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
-                                    "attempts": attempts, "repeats": repeats}
-        print(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
-              f" => {c['label']} {c['reasons']}", flush=True)
-        if exhausted:
-            break
-    results["finished-at"] = OR.now_iso()
-    results["spent-total-usd"] = OR.spent_usd(args.ledger)
-    raw = json.dumps(results, indent=2, sort_keys=True).encode()
-    (args.out / "results.json").write_bytes(raw)
-    print(f"results.json sha256 {hashlib.sha256(raw).hexdigest()}; ledger total ${results['spent-total-usd']:.6f}")
+    kept = _Results(args.out, args.ledger, results, len(args.models) << 20)
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+    try:
+        before = signal.signal(signal.SIGTERM, stop)
+    except ValueError:   # not the main thread
+        before = None
+    try:
+        for model in args.models:
+            attempts, repeats, probe, exhausted = [], [], None, False
+            try:
+                # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
+                # cannot spend the budget it needs
+                r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+                probe = _probe_record(r, probe_want)
+                for t in protocol["task-order"]:
+                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
+                    attempts.append(rec)
+                    _say(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+                for tid in protocol["repeat-panel"]["tasks"]:
+                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
+                    repeats.append(rec)
+                    _say(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+            except OR.BudgetError as exc:
+                _say(f"STOP: {exc}")
+                results["stopped"] = str(exc)
+                exhausted = True
+            finally:   # whatever ends the run, what this model has so far is kept; cut short, it is "incomplete run"
+                c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
+                all_recs = attempts + repeats + ([probe] if probe else [])
+                results["models"][model] = {
+                    **c, "status": c["label"], "headroom": probe,
+                    "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
+                    "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
+                    "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
+                    "attempts": attempts, "repeats": repeats}
+                kept.save()
+            _say(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
+                 f" => {c['label']} {c['reasons']}")
+            if exhausted:
+                break
+        raw = kept.finish(complete="stopped" not in results)
+    finally:
+        if before is not None:
+            signal.signal(signal.SIGTERM, before)
+    spent = results["spent-total-usd"]
+    _say(f"results.json sha256 {hashlib.sha256(raw).hexdigest()}; ledger total "
+         + ("unknown (the ledger cannot be read)" if spent is None else f"${spent:.6f}"))
     return 0 if "stopped" not in results else 2
 
 

@@ -131,6 +131,10 @@ def build(args) -> dict:
     cal = args.calibration
     results = json.loads((cal / "results.json").read_text(encoding="utf-8"))
     protocol = json.loads((cal / "protocol.json").read_text(encoding="utf-8"))
+    # a run cut short (its budget, ^C, an error) keeps its results but qualifies no model, one it finished included
+    # (break test of 77f302e, item 5). Every results.json of the pinned calibration code says so itself
+    if results.get("complete", True) is not True or "stopped" in results:
+        raise SystemExit("refusing: results.json is of an incomplete run, which qualifies no model")
     if results.get("protocol-sha256") != sha(cal / "protocol.json"):
         raise SystemExit("calibration results do not match protocol.json (hash differs)")
     res_pins = results.get("execution-path-sha256")

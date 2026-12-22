@@ -374,7 +374,13 @@ opt-in OpenRouter real mode described below.
     `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
     outcome classes, no silent retries), verifies every execution-path file
     against the protocol's `execution-path-sha256` and runs exactly those
-    verified bytes. Raw replies are saved under the run's
+    verified bytes. It refuses, before any request, a model named twice, an
+    `--out` that already holds a run, and a `--max-tokens` other than the
+    protocol's. `results.json` is written at the start, after each model and
+    on any way out (a spent budget, `^C`, `SIGTERM`, an error; a closed
+    stdout does not end the run), with `complete: true` only when every model
+    ran to its end. `openrouter_run_policy.py` refuses an incomplete run,
+    also for a model that had finished in it. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later. A reply is never
     graded when the spend ledger would read it as failed: a provider error at
     the top level or on any choice (`openrouter.provider_error()` is the
