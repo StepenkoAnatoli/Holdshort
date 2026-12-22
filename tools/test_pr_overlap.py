@@ -1416,24 +1416,50 @@ class PrOverlapTests(unittest.TestCase):
         code, err, _ = self._entry_with(self.FAIL_TWO, "-q", *self.TWO)
         self.assertEqual((code, " ... FAIL" in err), (1, False), err)
 
-    def test_every_ci_step_that_runs_this_file_lists_its_skips(self):
-        """A step that runs this file, itself or through the gate, without
-        HOLDSHORT_EXPECTED_SKIPS lets a new skip pass there unseen."""
-        text = (TOOLS.parent / ".github/workflows/regression-gate.yml").read_text(encoding="utf-8")
+    @staticmethod
+    def _ci_steps(text: str) -> list:
+        """(name, HOLDSHORT_EXPECTED_SKIPS values) of each step of a workflow that runs this
+        file, itself or through the gate; comment lines do not count."""
         found = []
         for step in text.split("\n      - ")[1:]:
-            lines = [line for line in step.splitlines() if not line.lstrip().startswith("#")]
+            lines = [line.strip() for line in step.splitlines() if not line.lstrip().startswith("#")]
             if any("python tools/test_pr_overlap.py" in line or "python tools/run_regression.py" in line
                    for line in lines):
-                name = lines[0].partition("name: ")[2]
-                lists = [line.partition(":")[2] for line in lines if line.lstrip().startswith("HOLDSHORT_EXPECTED_SKIPS:")]
-                with self.subTest(step=name):
-                    self.assertEqual(len(lists), 1)
-                    names = lists[0].partition("  #")[0].strip().strip('"').split(",")
-                    self.assertEqual([n for n in names if not hasattr(PrOverlapTests, n)], [])
-                    self.assertEqual(len(names), len(set(names)))
-                found.append(name)
-        self.assertEqual(len(found), 5, found)
+                found.append((lines[0].partition("name: ")[2] or lines[0],
+                              [line.partition(":")[2].partition("  #")[0].strip().strip('"')
+                               for line in lines if line.startswith("HOLDSHORT_EXPECTED_SKIPS:")]))
+        return found
+
+    def _check_ci_steps(self, text: str) -> None:
+        steps = self._ci_steps(text)
+        self.assertGreaterEqual(len(steps), 5, f"steps that run this file are no longer found: {steps}")
+        for name, lists in steps:
+            self.assertEqual(len(lists), 1, (
+                f"the step {name!r} runs tools/test_pr_overlap.py (itself or through tools/run_regression.py), so a "
+                "new skip there would pass unseen. Add HOLDSHORT_EXPECTED_SKIPS to its env, once: the tests that may "
+                "skip there, comma-separated. On Linux with git 2.38 or later that is "
+                "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"))
+            names = [n for n in lists[0].split(",") if n]
+            self.assertEqual([n for n in names if not hasattr(PrOverlapTests, n)], [], f"no such test, in {name!r}")
+            self.assertEqual(len(names), len(set(names)), f"a test is listed twice in {name!r}")
+
+    def test_every_ci_step_that_runs_this_file_lists_its_skips(self):
+        """A step that runs this file without HOLDSHORT_EXPECTED_SKIPS lets a new skip pass
+        there unseen. Another step is welcome, with its own list."""
+        text = (TOOLS.parent / ".github/workflows/regression-gate.yml").read_text(encoding="utf-8")
+        self._check_ci_steps(text)
+        skips = '          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"\n'
+        step = ("\n      - name: One more gate\n        env:\n          HOLDSHORT_REQUIRE_LATIN1: \"1\"\n" + skips +
+                "        run: python tools/run_regression.py\n")
+        self._check_ci_steps(text + step)
+        for bad, says in ((step.replace(skips, ""), "'One more gate' runs .* Add HOLDSHORT_EXPECTED_SKIPS to its env"),
+                          (step.replace(skips, skips + skips), "to its env, once"),
+                          (step.replace("without_merge", "no_merge"), "no such test, in 'One more gate'"),
+                          (step.replace('the_check"', 'the_check,test_glob_and_json,test_glob_and_json"'), "listed twice")):
+            with self.subTest(says=says), self.assertRaisesRegex(AssertionError, says):
+                self._check_ci_steps(text + bad)
+        with self.assertRaisesRegex(AssertionError, "no longer found"):
+            self._check_ci_steps(text.replace("\n      - ", "\n     - "))
 
     def test_the_tool_runs_in_the_ascii_console_tests_ignore_the_user_site(self):
         """The ASCII-console tests require the tool's stderr to be empty, so they start it
