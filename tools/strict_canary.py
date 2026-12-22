@@ -1727,13 +1727,13 @@ class StrictCanary:
         return True
 
     def _quiet_get(self, path: str) -> tuple[int, object]:
-        """A cleanup lookup: retried as any read is, then judged by the caller
-        (an unanswered lookup is a cleanup failure, since something may be left
-        behind). A transport failure that outlasts the retries reads as status 0."""
+        """A cleanup lookup: retried as any read is, then judged by the caller.
+        A transport failure that outlasts the retries reads as status 0, and
+        counts as any other answer that is not a listing does: a cleanup
+        failure for every lookup but the closed listing (_closed_pr_found)."""
         try:
             return self._retrying_get(path)
         except TransportError as exc:
-            self.cleanup_failed = True
             return 0, {"message": str(exc)}
 
     def _quiet(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:

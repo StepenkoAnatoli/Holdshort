@@ -4195,5 +4195,63 @@ class WorkflowOverlay(unittest.TestCase):
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
 
+class UnreadClosedListing(unittest.TestCase):
+    """After a lost pull request create and an empty open listing, the closed listing is the one cleanup lookup whose
+    failure is not by itself a cleanup failure."""
+
+    FAILURES = ("transport", 503, 502, 403, 404, "malformed")
+
+    def _lost(self, failure, with_status):
+        class Lost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    raise sc.TransportError("POST pulls: lost", status=201 if with_status else None)
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path or failure is None:
+                        return 200, []
+                    if failure == "transport":
+                        raise sc.TransportError("GET pulls: TimeoutError: timed out")
+                    return (200, {}) if failure == "malformed" else (failure, {"message": "no"})
+                return super().call(method, path, body)
+
+        api = Lost()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
+    def test_no_answer_and_an_error_answer_are_judged_alike(self):
+        # An exhausted transport retry set cleanup_failed; an exhausted 503 on the same read did not.
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure, create="no answer"):
+                api, canary, code = self._lost(failure, with_status=False)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.cleanup_failed, canary.cleanup)
+                self.assertTrue(any("absence not proven" in entry for entry in canary.cleanup), canary.cleanup)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+            with self.subTest(failure=failure, create="2xx"):  # the pull request exists: never settled unread
+                api, canary, code = self._lost(failure, with_status=True)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_control_every_other_unanswered_cleanup_lookup_is_a_cleanup_failure(self):
+        for needle in ("state=open", "/git/ref/heads/"):
+            with self.subTest(lookup=needle):
+                class Unanswered(FakeApi):
+                    def call(self, method, path, body=None):
+                        closed = any(c[0] == "PATCH" for c in self.calls)
+                        if method == "GET" and needle in path and closed:
+                            self.calls.append((method, path, body))
+                            raise sc.TransportError("GET: TimeoutError: timed out")
+                        return super().call(method, path, body)
+
+                api = Unanswered()
+                canary, code, _ = run_probe_clocked(api)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
