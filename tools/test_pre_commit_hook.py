@@ -238,7 +238,7 @@ if mode in ("unlink-tmpdir", "unlink-tmpdir lock-parent"):
     # The TMPDIR the hook was given is a link: it goes while the gate runs.
     os.unlink(os.environ["TMPDIR"])
 if mode in ("move-parent", "move-worktree", "move-worktree remake", "move-worktree deep-entry",
-            "move-worktree wait"):
+            "move-worktree wait", "move-worktree file", "move-worktree link"):
     # The hook's directory, or the worktree, moved within TMPDIR's directory while the gate runs in it.
     here = os.getcwd()
     parent = os.path.dirname(here)
@@ -246,6 +246,10 @@ if mode in ("move-parent", "move-worktree", "move-worktree remake", "move-worktr
         os.rename(parent, os.path.join(os.path.dirname(parent), "moved-" + os.path.basename(parent)))
     else:
         os.rename(here, os.path.join(os.path.dirname(parent), "moved-worktree"))
+    if mode == "move-worktree file":
+        open(here, "w").close()
+    if mode == "move-worktree link":
+        os.symlink(os.path.join(os.path.dirname(parent), "moved-worktree"), here)
     if mode == "move-worktree remake":
         os.mkdir(here)
 if mode in ("move-tmpdir", "move-tmpdir remake"):
@@ -2104,7 +2108,7 @@ class FailClosed(HookCase):
         """The hook says, once, that the worktree was moved, and names it as it made it. Returns
         the name of the directory it made it in."""
         self.assertEqual(output.count("pre-commit: the gate's temporary worktree was moved or removed while "
-                                      "the gate ran: what was moved is left where it was moved"), 1, output)
+                                      "the gate ran: what was moved may be left where it was moved"), 1, output)
         made = re.search(r"the hook made it as (holdshort-pre-commit\.[A-Za-z0-9]{6})/\1 "
                          + re.escape(TMP_WHERE) + " — commit refused", output)
         self.assertIsNotNone(made, "the refusal names the worktree as the hook made it\n" + output)
@@ -2174,6 +2178,22 @@ class FailClosed(HookCase):
         self.assertEqual(sorted(os.listdir(s.tmpdir)), ["moved-worktree"], output)
         self.assertIn(f"pre-commit: interrupted by SIGTERM (exit {128 + signal.SIGTERM}) — commit refused", output)
         self.assert_said_moved(output)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
+    def test_a_gate_that_leaves_no_directory_where_its_worktree_was_refuses_the_commit(self):
+        """GPT's review of d0904a9, R58-F2: a gate that moved the worktree and put a file at its
+        path, or a link to where it moved it, was taken for one that did not move it: the commit
+        was made with the moved directory left. The limit the hook states named a directory made
+        there alone. What is there is no directory of its own, so the hook tells the two apart."""
+        for mode in ("move-worktree file", "move-worktree link"):
+            with self.subTest(mode=mode):
+                s, done, head, where = self.moved_by_the_gate(mode)
+                output = done.stdout + done.stderr
+                self.assertEqual(sorted(os.listdir(where)), ["moved-worktree"], output)
+                self.assertEqual(len(s.worktrees()), 1, "the worktree's entry is dropped")
+                self.assertEqual(done.returncode, 1, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
+                self.assert_said_moved(output)
 
     @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
     def test_a_gate_that_moves_its_worktree_and_remakes_its_path_is_a_stated_limit(self):

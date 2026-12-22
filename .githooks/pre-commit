@@ -388,10 +388,14 @@ cleanup() {
   # and before the removal, on every way out that comes here: said after a removal
   # that had left nothing, it was lost where the removal failed or a signal ended
   # the hook (GPT's review of d0904a9, R58-F1). It needs no fork.
-  if [ -n "$WT_MADE" ] && gone "$WT"; then
+  # Nor is a link, or anything there but a directory, the worktree the hook made
+  # (R58-F2). git empties the directory such a link leads to as it removes the
+  # worktree, so what was moved is said to be what may be left.
+  if [ -n "$WT_MADE" ] \
+    && { gone "$WT" || [ -L "$WT" ] || { [ -e "$WT" ] && [ ! -d "$WT" ]; }; }; then
     WT_MOVED=1
     echo "pre-commit: the gate's temporary worktree was moved or removed while the gate ran:" \
-         "what was moved is left where it was moved, the gate's checkout in it; the hook made" \
+         "what was moved may be left where it was moved, the gate's checkout in it; the hook made" \
          "it as $WT_MADE in $TMPWHERE — commit refused" >&2
   fi
   WT_MADE=""
@@ -606,14 +610,14 @@ TMPWHERE='the directory $TMPDIR named as the hook started'
 # being read as an option, and the dot keeps a newline that ends the path.
 #
 # Where the gate moves the directory TMPDIR led to, the hook's directory or the
-# worktree, the worktree is gone from its path once the gate has run, and the
-# commit is refused (see cleanup() above; break test of 060ba3e, H4, and of
-# 403d915, H2). A stated limit: a gate that moves it and makes a directory again
-# at the worktree's path is not told from one that did not move it. The removal
-# by that path removes the new directory, git drops the worktree's entry, and the
-# commit is made with the moved checkout left and nothing naming it. Telling the
-# two apart would take a handle on the worktree held through the gate, which bash
-# cannot hold and remove by.
+# worktree, the worktree is gone from its path once the gate has run, or a file or
+# a link is there, and the commit is refused (see cleanup() above; break test of
+# 060ba3e, H4, and of 403d915, H2; GPT's review of d0904a9, R58-F2). A stated
+# limit: a gate that moves it and leaves a directory at the worktree's path, made
+# or moved there, is not told from one that did not move it. The removal by that
+# path removes the new directory, git drops the worktree's entry, and the commit
+# is made with the moved checkout left and nothing naming it. The hook looks at
+# what is at the path, not at which directory it is.
 case "$TMPBASE" in
   /*) ;;
   *) TMPBASE="./$TMPBASE" ;;
