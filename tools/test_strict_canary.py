@@ -4399,7 +4399,8 @@ class WorkflowListing404(unittest.TestCase):
 
 class MainMovesBackDuringTheRun(unittest.TestCase):
     """Break test of bbd2b78, H6: when main returned to the base's content after the base was picked, the head was never
-    `behind` and the run said "either strict mode is off, or protection is blocking"."""
+    `behind`, and the failure did not say that main had moved. Break test of 7f2bcd2, F2: ending such a run as exit 3
+    hid a strict mode that is off, whose signs were seen before main moved back. It stays a failure, and says so."""
 
     NEW = "12" * 20
 
@@ -4436,28 +4437,33 @@ class MainMovesBackDuringTheRun(unittest.TestCase):
 
     BACK = [(".github", "tree", "a1" * 20), ("README.md", "blob", "3e" * 20)]  # BASE's README, the tip's workflows
 
-    def test_main_back_at_the_bases_content_cannot_probe(self):
-        for overlay in (False, True):
-            with self.subTest(overlay=overlay):
-                api, canary, code = self.probe(self.BACK, overlay=overlay)
-                self.assertEqual(code, 3, canary.failure)
-                self.assertIn("main moved from aaaaaaa to 1212121 during the run", canary.failure)
-                self.assertNotIn("strict mode is off", canary.failure)
-                self.assertNotIn("PASS", sc.render(canary))
-                self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
-                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+    def test_main_back_at_the_bases_content_is_still_a_failure_and_says_main_moved(self):
+        reverted = [(".github", "tree", "a2" * 20), self.BACK[1]]  # with the overlay: BASE's own workflow files
+        for overlay, root in ((False, self.BACK), (True, self.BACK), (True, reverted)):
+            for state in ("unstable", "clean", "blocked"):
+                with self.subTest(overlay=overlay, state=state):
+                    api, canary, code = self.probe(root, state=state, overlay=overlay)
+                    self.assertEqual(code, 1, canary.failure)
+                    self.assertIn("either strict mode is off", canary.failure)
+                    self.assertIn("Main moved from aaaaaaa to 1212121 during the run", canary.failure)
+                    self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
+                    self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
 
-    def test_control_every_other_head_that_is_not_behind_is_still_a_failure(self):
-        elsewhere = [self.BACK[0], ("README.md", "blob", "4e" * 20)]
-        other_workflows = [(".github", "tree", "a2" * 20), self.BACK[1]]
-        for label, root, fail in (("main did not move", None, None), ("moved to other content", elsewhere, None),
-                                  ("other workflow files", other_workflows, None),
-                                  ("the tip cannot be read", self.BACK, "tip"),
-                                  ("its commit cannot be read", self.BACK, "commit")):
+    def test_nothing_is_said_when_main_did_not_move_or_cannot_be_read(self):
+        for label, root, fail in (("main did not move", None, None), ("the tip cannot be read", self.BACK, "tip")):
             with self.subTest(case=label):
                 api, canary, code = self.probe(root, fail=fail)
                 self.assertEqual(code, 1, canary.failure)
                 self.assertIn("either strict mode is off", canary.failure)
+                self.assertNotIn("Main moved", canary.failure)
+
+    def test_a_refreshed_head_behind_again_says_main_moved(self):
+        api = FakeApi(refreshed_state="behind")
+        api.main_tip_after_refresh = self.NEW
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("blanket block", canary.failure)
+        self.assertIn("Main moved from aaaaaaa to 1212121 during the run", canary.failure)
 
 
 class RefusalReason(unittest.TestCase):
