@@ -121,6 +121,8 @@ Exit status
    first-parent line differs from the tip in a file other than the workflow
    files, so a head cut from any of them would hold all of main's content. A
    later commit on main that changes such a file ends it (see _pick_base).
+   Also exit 3: main came back to the base's content during the run, so the head
+   could not be `behind` (_main_back_at_base).
    Also exit 3: GitHub refuses the token the tip's workflow files on the marker
    commit, which it carries only when no base has them (_overlay_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
@@ -798,6 +800,12 @@ class StrictCanary:
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
         state, _ = self._wait_state({STATE_BEHIND}, "stale head")
+        if state != STATE_BEHIND and (moved := self._main_back_at_base(tip, base)):
+            raise EnvironmentBlocked(
+                f"cannot probe: main moved from {tip[:7]} to {moved[:7]} during the run and now has no content the "
+                f"throwaway head lacks (cut from {base[:7]}), so GitHub reports {state!r}, not {STATE_BEHIND!r}. "
+                "Nothing was proven about strict mode either way; run again"
+            )
         self._require(
             state == STATE_BEHIND,
             f"head never reported {STATE_BEHIND!r} (last state {state!r}): either strict mode is "
@@ -819,6 +827,22 @@ class StrictCanary:
                 f"rather than to a blanket block — {self._pending_work()}"
             )
         self._step("refreshed-state", f"mergeable_state={state!r}, mergeable={mergeable!r}")
+
+    def _main_back_at_base(self, tip: str, base: str) -> str | None:
+        """Main's tip now, when it moved since the base was picked and holds no more than the head was built from;
+        else None. Asked only once the head was not reported `behind`; a read that fails answers None, so that it
+        never replaces that failure."""
+        try:
+            now = self._main_tip()
+            if now is None or now == tip:
+                return None
+            rest, workflows = self._split_tree(self._tree_and_first_parent(base)[0])
+            if self.workflow_overlay:
+                workflows = self.workflow_overlay[0]["sha"]
+            same = self._split_tree(self._tree_and_first_parent(now)[0]) == (rest, workflows)
+            return now if same else None
+        except (ProbeError, EnvironmentBlocked, TransportError):
+            return None
 
     def _pending_work(self) -> str:
         """What the refreshed head is actually waiting on. Without this a failed

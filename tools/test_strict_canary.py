@@ -4375,5 +4375,68 @@ class WorkflowListing404(unittest.TestCase):
         self.assertEqual(code, 0, canary.failure)
 
 
+class MainMovesBackDuringTheRun(unittest.TestCase):
+    """Break test of bbd2b78, H6: when main returned to the base's content after the base was picked, the head was never
+    `behind` and the run said "either strict mode is off, or protection is blocking"."""
+
+    NEW = "12" * 20
+
+    def probe(self, new_root, state="unstable", overlay=False, fail=None):
+        """Main is at TIP until the pull request is open, then at NEW, whose root tree lists `new_root`."""
+        new, x = self.NEW, "c" * 40
+
+        class Moves(FakeApi):
+            def call(self, method, path, body=None):
+                opened = any(c[0] == "POST" and c[1].endswith("/pulls") for c in self.calls)
+                if method == "GET" and opened:
+                    if path.endswith("/commits/main"):
+                        self.calls.append((method, path, body))
+                        return (500, {}) if fail == "tip" else (200, {"sha": new if new_root else TIP})
+                    if path.endswith(f"/git/commits/{new}"):
+                        self.calls.append((method, path, body))
+                        return (404, {}) if fail == "commit" else (
+                            200, {"sha": new, "tree": {"sha": "9" * 40}, "parents": [{"sha": TIP}]})
+                return super().call(method, path, body)
+
+        api = Moves(states=("unknown", state))
+        api.history = [TIP, x, BASE]
+        api.commit_trees = {TIP: "1" * 40, x: "2" * 40, BASE: "3" * 40}
+        github = lambda i: (".github", "tree", i * 20)
+        api.tree_listing = {"1" * 40: [github("a1"), ("README.md", "blob", "1e" * 20)],
+                            "2" * 40: [github("a2" if overlay else "a1"), ("README.md", "blob", "2e" * 20)],
+                            "3" * 40: [github("a2" if overlay else "a1"), ("README.md", "blob", "3e" * 20)],
+                            "9" * 40: new_root or [],
+                            "a1" * 20: [("workflows", "tree", "b1" * 20)], "a2" * 20: [("workflows", "tree", "b2" * 20)]}
+        if overlay:
+            api.workflow_listing = {x: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    BACK = [(".github", "tree", "a1" * 20), ("README.md", "blob", "3e" * 20)]  # BASE's README, the tip's workflows
+
+    def test_main_back_at_the_bases_content_cannot_probe(self):
+        for overlay in (False, True):
+            with self.subTest(overlay=overlay):
+                api, canary, code = self.probe(self.BACK, overlay=overlay)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("main moved from aaaaaaa to 1212121 during the run", canary.failure)
+                self.assertNotIn("strict mode is off", canary.failure)
+                self.assertNotIn("PASS", sc.render(canary))
+                self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_control_every_other_head_that_is_not_behind_is_still_a_failure(self):
+        elsewhere = [self.BACK[0], ("README.md", "blob", "4e" * 20)]
+        other_workflows = [(".github", "tree", "a2" * 20), self.BACK[1]]
+        for label, root, fail in (("main did not move", None, None), ("moved to other content", elsewhere, None),
+                                  ("other workflow files", other_workflows, None),
+                                  ("the tip cannot be read", self.BACK, "tip"),
+                                  ("its commit cannot be read", self.BACK, "commit")):
+            with self.subTest(case=label):
+                api, canary, code = self.probe(root, fail=fail)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("either strict mode is off", canary.failure)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
