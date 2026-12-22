@@ -1552,7 +1552,9 @@ class Chan:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
                 if issubclass(type(exc), ProtocolError):   # isinstance would read the exception's own __class__
-                    exc = ValueError("the result cannot be sent to the grader: " + str(exc))
+                    # its class can be a candidate's own subclass (ours can be caught from a refused callback argument)
+                    text = _guarded(lambda: _cut(str(exc), 4000), _type_name(type(exc)))
+                    exc = ValueError("the result cannot be sent to the grader: " + text)
                 args = _read_args(exc)
                 if args is not None:
                     _register_shared(*args)

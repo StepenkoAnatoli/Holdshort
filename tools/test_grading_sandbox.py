@@ -3965,6 +3965,15 @@ class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
                     self.passes(code, "        with self.assertRaises(Exception) as c:\n            boom('" + name + "')\n"
                                 "        self.assertEqual(type(c.exception).__name__, '" + name + "')\n", "boom")
 
+    def test_a_candidates_subclass_of_the_graders_own_error(self):
+        # the class of a refused callback argument's error can be caught and subclassed
+        for exc in BASES:
+            with self.subTest(exc=exc):
+                self.passes("def boom(cb):\n    try:\n        cb(1 << 40000)\n    except Exception as e:\n        P = type(e)\n"
+                            "    class E(P):\n        def __str__(self):\n            raise " + exc + "(1)\n    raise E()\n",
+                            "        with self.assertRaises(ValueError) as c:\n            boom(lambda x: None)\n"
+                            "        self.assertIn('cannot be sent to the grader: E', str(c.exception))\n", "boom")
+
     def test_a_warnings_message_category_and_file_name(self):
         for exc in BASES:
             code = ("import warnings\ndef bad(*a, **k):\n    raise " + exc + "(1)\n"
