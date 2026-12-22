@@ -292,12 +292,8 @@ class SpawnWorker(unittest.TestCase):
         _git(worktree, "commit", "-qm", "work", env=self.env)
         _git(self.repo, "merge", "--no-ff", "-m", "merge", branch, env=self.env)
 
-    # S11 ---------------------------------------------------------------------
-    # git writes ref names as raw bytes. cleanup decoded `git branch --merged` with the locale codec and strict
-    # errors, so any merged branch whose name is not UTF-8 (b"caf\xe9", a Latin-1 e-acute) raised
-    # UnicodeDecodeError in every locale, after the worktree was already removed: the registry kept a worker
-    # with no checkout and its merged branch was never deleted.
-    def test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8(self):
+    def _branch_not_utf8(self) -> None:
+        """Make a branch named b"caf\\xe9", or skip where the platform cannot hold that name."""
         # Only a name this platform cannot hold may skip. Any failure of `git branch` once did: a decode error out of
         # _git (it read git's trace as text), or a refs directory git could not write to.
         try:
@@ -310,6 +306,14 @@ class SpawnWorker(unittest.TestCase):
             if os.strerror(errno.EILSEQ) not in str(e):  # what APFS answers for the loose ref's file name
                 raise
             self.skipTest(f"this platform cannot hold a ref name that is not UTF-8 ({e!r})")
+
+    # S11 ---------------------------------------------------------------------
+    # git writes ref names as raw bytes. cleanup decoded `git branch --merged` with the locale codec and strict
+    # errors, so any merged branch whose name is not UTF-8 (b"caf\xe9", a Latin-1 e-acute) raised
+    # UnicodeDecodeError in every locale, after the worktree was already removed: the registry kept a worker
+    # with no checkout and its merged branch was never deleted.
+    def test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8(self):
+        self._branch_not_utf8()
         rec = self._spawn(task_id="a3f9c1d2")
         self._commit_and_merge(Path(rec["path"]), rec["branch"])
         done = sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
@@ -1205,7 +1209,8 @@ class SpawnWorker(unittest.TestCase):
 
     # S42 ---------------------------------------------------------------------
     # S11 took every failure of `git branch <name>` for a platform that cannot hold the name, so one with another cause
-    # (here a lock file left beside the ref) skipped the test instead of failing it.
+    # (here a branch of that name already there, which git refuses whatever its ref storage: files or reftable) skipped
+    # the test instead of failing it.
     def test_s42_s11_skips_only_where_the_name_cannot_be_held(self):
         s11 = self.test_s11_cleanup_reads_a_merged_branch_whose_name_is_not_utf8
         refused = AssertionError(f"git branch failed: fatal: cannot lock ref: {os.strerror(errno.EILSEQ)}")
@@ -1213,11 +1218,8 @@ class SpawnWorker(unittest.TestCase):
         with self.subTest("the name cannot be held"), mock.patch.dict(globals(), {"_git": git}):
             with self.assertRaisesRegex(unittest.SkipTest, "cannot (hold|name) a ref"):
                 s11()
-        try:
-            (self.repo / ".git" / "refs" / "heads" / os.fsdecode(b"caf\xe9.lock")).write_text("")
-        except (UnicodeError, OSError) as e:
-            self.skipTest(f"this platform cannot name a file that is not UTF-8 ({e!r})")
-        with self.subTest("another failure"), self.assertRaisesRegex(AssertionError, "File exists"):
+        self._branch_not_utf8()  # skips here only where the platform cannot hold the name, so S11 itself skips too
+        with self.subTest("another failure"), self.assertRaisesRegex(AssertionError, "already exists"):
             try:
                 s11()
             except unittest.SkipTest as e:

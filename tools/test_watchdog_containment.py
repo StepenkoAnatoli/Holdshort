@@ -155,9 +155,11 @@ def _exists(pid: int) -> bool:
 
 
 def alive(pid: int) -> bool:
-    """True while the process exists and is not a zombie. An end is only ever read from the system saying so; anything
-    else (a `ps` that fails or hangs, an unreadable /proc entry, a refused OpenProcess) raises Unanswered: read as an
-    end, it passed the containment tests with the process still running."""
+    """True while the process exists and is not a zombie. An end is read from the system's answer; a question left
+    unanswered (a `ps` that fails or hangs, an unreadable /proc entry, a refused OpenProcess) raises Unanswered: read as
+    an end, it passed the containment tests with the process still running. The limit: on Linux the answer is what this
+    process's /proc shows, so where /proc is masked or shows another PID namespace, a process that runs has no entry
+    there and still reads as ended."""
     if WINDOWS:
         import ctypes
         from ctypes import wintypes
@@ -495,9 +497,23 @@ class Launch(unittest.TestCase):
             self.assertFalse(state.exists(), "nothing ran, so no attempt is recorded")
 
 
+def ps_problem() -> str | None:
+    """Why this system has no `ps` that can be asked about a process, or None. Asked about this process, which runs: a
+    `ps` that is not there or cannot be started, or that fails or says nothing (one without -p), cannot be asked. One that answers, even
+    wrongly, or that hangs is no reason to skip: the test that uses it then fails."""
+    try:
+        ps = subprocess.run(["ps", "-o", "stat=", "-p", str(os.getpid())], capture_output=True, timeout=PS_TIMEOUT)
+    except OSError as e:
+        return f"no ps on this system: {e!r}"
+    if ps.returncode or not ps.stdout.strip():
+        return f"ps -o stat= -p PID does not work on this system: exit {ps.returncode}, {ps.stdout!r} {ps.stderr!r}"
+    return None
+
+
 class Alive(unittest.TestCase):
-    """Each platform's branch of alive() is chosen by patching LINUX and WINDOWS, so A1 runs on every POSIX system and
-    A2 and A3 everywhere."""
+    """Each platform's branch of alive() is chosen by patching LINUX and WINDOWS, so A1 runs on every POSIX system (the
+    test that asks the system's own `ps` only where there is one, except on macOS, which needs it) and A2 and A3
+    everywhere."""
 
     def on(self, linux: bool = False, windows: bool = False) -> None:
         for name, value in (("LINUX", linux), ("WINDOWS", windows)):
@@ -536,6 +552,9 @@ class Alive(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
     def test_a1_macos_an_end_is_read_from_esrch_or_from_ps(self):
+        why = None if MACOS else ps_problem()  # only macOS's alive() asks ps: elsewhere it may be missing
+        if why:
+            self.skipTest(why)
         self.on()
         p = self.sleeper()
         self.assertTrue(alive(p.pid))
@@ -544,6 +563,19 @@ class Alive(unittest.TestCase):
         p.wait()
         self.ps("exit 1")  # not needed any more: the kernel says there is no such process
         self.assertFalse(alive(p.pid))
+
+    @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
+    def test_a1_a_ps_that_answers_wrongly_or_hangs_is_no_reason_to_skip(self):
+        for body, reason in (("exit 1", "does not work"), ("exit 0", "does not work"), ("echo Z", None), ("echo S", None)):
+            with self.subTest(ps=body):
+                self.ps(body)
+                said = ps_problem()
+                self.assertTrue(said is None if reason is None else said and reason in said, said)
+        self.ps("exec sleep 30")
+        with mock.patch.dict(globals(), {"PS_TIMEOUT": 0.5}), self.assertRaises(subprocess.TimeoutExpired):
+            ps_problem()
+        with tempfile.TemporaryDirectory() as empty, mock.patch.dict(os.environ, {"PATH": empty}):
+            self.assertIn("no ps on this system", ps_problem())
 
     @unittest.skipIf(WINDOWS, "ps and signals are POSIX")
     def test_a1_macos_a_process_that_ends_before_ps_looks_has_ended(self):
