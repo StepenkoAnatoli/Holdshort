@@ -174,8 +174,9 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
 
-#: How far behind `main` the throwaway head is cut from. Any ancestor works;
-#: going a couple of commits back makes the staleness unambiguous in the log.
+#: How far behind `main` the throwaway head is cut from, where that commit
+#: qualifies (see _pick_base): a couple of commits back makes the staleness
+#: unambiguous in the log. Where it does not, another commit is looked for.
 STALE_BASE_DEPTH = 2
 #: How far back main's first-parent line the base may go to find a commit whose
 #: .github/workflows are main's tip's and whose content is not: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
