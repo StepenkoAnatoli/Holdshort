@@ -1663,6 +1663,28 @@ class Cli(unittest.TestCase):
                     with self.assertRaises(TypeError):
                         read_all(make(stream))
                     self.assertEqual(stream.parts,[rows,b""])
+            # A read that fails before the stream gave it anything, or once the stream ended, did not find nothing yet
+            # either: a nothing_yet() that took a missing `newdata` for None, or an empty one, waited for ever, and
+            # passed every test (break test of 406c6a6).
+            class Broken(Parts):  # its first read raises a TypeError of its own
+                def read(self, *size):
+                    part = super().read(*size)
+                    if isinstance(part,Exception):
+                        raise part
+                    return part
+            class Unfinished(codecs.StreamReader):  # keeps the first byte, and cannot decode it when the stream ends
+                asked = 0
+                def decode(self, data, errors="strict"):
+                    self.asked += 1
+                    if self.asked==2:
+                        raise TypeError("ends inside a character")
+                    return "",0
+            for label,make,stream in [("the stream's own TypeError",utf8,Broken(TypeError("its own"),rows,b"")),
+                                      ("a decoder's TypeError at the end",Unfinished,Parts(b"\xc3",b"",rows,b""))]:
+                with self.subTest(refused=label), mock.patch("time.sleep"):
+                    with self.assertRaises(TypeError):
+                        read_all(make(stream))
+                    self.assertEqual(stream.parts,[rows,b""])
         finally:
             os.close(read)
             os.close(write)
