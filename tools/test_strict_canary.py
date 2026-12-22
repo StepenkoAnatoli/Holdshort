@@ -4252,6 +4252,20 @@ class UnreadClosedListing(unittest.TestCase):
                 self.assertTrue(canary.cleanup_failed)
                 self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
 
+    def test_the_alarm_names_a_number_only_an_incomplete_merged_entry_bears(self):
+        # A merged full match with no number, a full match #99 that is not merged, and an incomplete #99 that is: the
+        # first was reported as "(number not readable)" before the evidence under #99 was looked at.
+        full = {"state": "closed", "merged_at": None}
+        listing = [dict(full, number=None, merged_at=ReviewRound071af82.MERGED_AT), dict(full, number=99),
+                   {"raw": True, "number": 99, "state": "closed", "merged_at": ReviewRound071af82.MERGED_AT}]
+        for with_status in (True, False):
+            for order in (listing, listing[::-1]):
+                with self.subTest(with_status=with_status, first=order[0]["number"]):
+                    api, canary, code = ReviewRound071af82._lost(self, order, with_status)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(canary.merged)
+                    self.assertIn("PROTECTION REGRESSED: pull request #99 of this run", canary.failure)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1585,14 +1585,6 @@ class StrictCanary:
         # canary pull request that was merged is the regression this probe
         # exists to catch, never "already closed", and the alarm does not wait
         # for the rest of the listing to be consistent.
-        merged = [pull for pull in closed if _merged(pull)]
-        if merged:
-            # Name the pull request to revert by a readable number when any
-            # merged match of this run has one.
-            numbers = [_field(pull, "number") for pull in merged
-                       if positive_int(_field(pull, "number"))]
-            self._merged_found(f"#{numbers[0]}" if numbers else "(number not readable)")
-            return "settled"
         opened = open_listing if isinstance(open_listing, list) else []
         # Identifying the pull request is separate from settling it. Every
         # positive-int number a full match of this run bears names a pull
@@ -1603,13 +1595,19 @@ class StrictCanary:
         # is evidence: 99.0 == 99 in Python, but a malformed number says
         # nothing about #99.
         ours = {_field(pull, "number") for pull in closed if positive_int(_field(pull, "number"))}
+        merged = [pull for pull in closed if _merged(pull)]
         evidence = [
             pull for listing in (opened, pulls) for pull in listing
             if isinstance(pull, dict) and positive_int(_field(pull, "number"))
             and _field(pull, "number") in ours and _merged(pull)
         ]
-        if evidence:
-            self._merged_found(f"#{_field(evidence[0], 'number')}")
+        if merged or evidence:
+            # Name the pull request to revert by a readable number when any
+            # merged entry has one, a full match first; "not readable" is only
+            # for when none does.
+            numbers = [_field(pull, "number") for pull in merged + evidence
+                       if positive_int(_field(pull, "number"))]
+            self._merged_found(f"#{numbers[0]}" if numbers else "(number not readable)")
             return "settled"
         # Settling a pull request as already closed keeps the strict gate:
         # exactly one full match, with a usable number.
