@@ -325,7 +325,8 @@ jobs:
         run: python tools/test_watchdog_crash.py
 
   # The newest Pythons this repository supports (requires-python is 3.10 or later), which no other job runs: the
-  # other jobs run 3.12, and gate-older-toolchain 3.10. 3.15 is a pre-release here (allow-prereleases). On 3.15 the
+  # other jobs run 3.12, and gate-older-toolchain 3.10. allow-prereleases takes a version's newest pre-release while it
+  # has no final release (on 2026-12-22, 3.15 resolved to the final 3.15.2). On 3.15 the
   # crash suite runs once more with PYTHON_LAZY_IMPORTS=all, the opt-in that defers each top-level import to the first
   # use of the name it binds: the suite's child programs check what happens at set points of their run, and a deferred
   # import once moved into those windows (tools/test_watchdog_crash.py, SETTLE_IMPORTS). The pid namespace and seccomp
