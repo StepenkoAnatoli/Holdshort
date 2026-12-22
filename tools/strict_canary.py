@@ -134,8 +134,9 @@ Exit status
    3: cleanup's lookups (one that never answers is a cleanup failure, exit 1,
    and the branch is left in place, with one exception: after a pull request
    create that got no answer at all and an empty open listing, a closed
-   listing that never answers is reported as "absence not proven" and the
-   branch delete is left to the ownership checks, as step 6 says), the reads that only gather evidence of
+   listing that cannot be read (no answer, an error status such as 403, 404 or
+   502, or a malformed one) is reported as "absence not proven" and the branch
+   delete is left to the ownership checks, as step 6 says), the reads that only gather evidence of
    update-branch's provenance (one that never answers leaves ownership
    unresolved) and the diagnostic check-runs listing added to a failed positive
    control (one that never answers is said so; the verdict stays).
@@ -655,6 +656,7 @@ class StrictCanary:
         self.head: str | None = None
         # Tree entries that put the tip's workflow files on the marker commit; empty when the base has them.
         self.workflow_overlay: list[dict] = []
+        self.closed_lookup = "the closed listing not read"  # how _closed_pr_found's read went, for the report
         self.branch_created = False  # this run created the ref, once
         # The head this run expects its branch to point at: the marker commit
         # once the ref is created, then the head update-branch was seen to move
@@ -1516,14 +1518,14 @@ class StrictCanary:
                 if closed == "unsettled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open one of this run was found, "
-                        f"and the closed listing shows one it does not settle ({reads} reads over "
-                        f"{self.poll_timeout:g}s); nothing was closed"
+                        f"and the closed listing shows one it does not settle ({reads} reads of the open "
+                        f"listing over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                     )
                 elif closed != "settled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open or closed pull request of "
-                        f"this run was found by head, base and title ({reads} reads over "
-                        f"{self.poll_timeout:g}s); nothing was closed"
+                        f"this run was found by head, base and title ({reads} reads of the open listing "
+                        f"over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                     )
             elif (closed := self._closed_pr_found(pulls)) == "unsettled":
                 # The create got no answer, and the closed listing shows a
@@ -1532,8 +1534,8 @@ class StrictCanary:
                 # absence is no longer the question.
                 self._unresolved(
                     f"no open pull request of this run was found after its create response was "
-                    f"lost, and the closed listing shows one it does not settle ({reads} reads "
-                    f"over {self.poll_timeout:g}s); nothing was closed"
+                    f"lost, and the closed listing shows one it does not settle ({reads} reads of the "
+                    f"open listing over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                 )
             elif closed != "settled":
                 # The create got no answer: a pull request may exist all the
@@ -1541,7 +1543,8 @@ class StrictCanary:
                 # the regression; a closed one needs no closing.
                 self.cleanup.append(
                     f"no pull request of this run found after its create response was lost "
-                    f"({reads} reads over {self.poll_timeout:g}s; absence not proven)"
+                    f"({reads} reads of the open listing over {self.poll_timeout:g}s; {self.closed_lookup}; "
+                    "absence not proven)"
                 )
 
     def _this_runs_prs(self, pulls) -> list:
@@ -1577,7 +1580,10 @@ class StrictCanary:
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
         if status != 200 or not isinstance(pulls, list):
+            why = "a malformed answer" if status == 200 else f"HTTP {status}" if status else "no answer"
+            self.closed_lookup = f"the closed listing could not be read ({why})"
             return "absent"
+        self.closed_lookup = "one read of the closed listing"
         closed = self._this_runs_prs(pulls)
         if not closed:
             return "absent"

@@ -4266,6 +4266,27 @@ class UnreadClosedListing(unittest.TestCase):
                     self.assertTrue(canary.merged)
                     self.assertIn("PROTECTION REGRESSED: pull request #99 of this run", canary.failure)
 
+    def test_the_report_says_how_each_listing_was_read(self):
+        # "(N reads over Xs; absence not proven)" counted the open listing's reads only and did not say the closed one
+        # had not been read at all.
+        said = {None: "one read of the closed listing", "transport": "could not be read (no answer)",
+                503: "could not be read (HTTP 503)", 502: "could not be read (HTTP 502)",
+                403: "could not be read (HTTP 403)", 404: "could not be read (HTTP 404)",
+                "malformed": "could not be read (a malformed answer)"}
+        for failure, expected in said.items():
+            for with_status in (True, False):
+                with self.subTest(failure=failure, with_status=with_status):
+                    api, canary, code = self._lost(failure, with_status)
+                    text = sc.render(canary)
+                    self.assertIn(expected, text)
+                    # With no answer to the create, the open listing is read once more before the branch delete.
+                    reads = len(api.calls_matching("GET", "state=open")) - (0 if with_status else 1)
+                    self.assertGreater(reads, 1)
+                    self.assertIn(f"({reads} reads of the open listing over ", text)
+        docs = " ".join(sc.__doc__.split())
+        self.assertNotIn("a closed listing that never answers", docs)
+        self.assertIn("a closed listing that cannot be read (no answer, an error status such as 403, 404 or 502", docs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
