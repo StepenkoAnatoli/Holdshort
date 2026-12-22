@@ -735,7 +735,9 @@ SAFE_PRINT = ("import os, sys; sys.path.insert(0, sys.argv[1]); import host_watc
               "        wd.safe_print(line, file=f)\n")
 
 def in_locale(argv: list, settings: dict, **kw) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
+    # PYTHONUNBUFFERED is kept: the order test (L4) must hold with the children's streams buffered and unbuffered
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("LC_", "LANG", "PYTHON")) or k == "PYTHONUNBUFFERED"}
     env.update(settings)
     return subprocess.run(argv, capture_output=True, timeout=120, env=env, cwd=REPO, **kw)
 
