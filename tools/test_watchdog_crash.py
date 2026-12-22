@@ -2133,14 +2133,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
     keyword it takes none of, a descriptor where it takes none, a float) is passed to it so, to be refused where it
     would be. Open() converts its arguments itself: a descriptor is read where FileIO converts it, and a name where
     FileIO opens it, with the flags it made of the mode, by the stand-in's opener, or by the caller's where one is
-    given. Os.kill and os.pidfd_open convert the pid first, so the stand-in converts it before the real call, which
-    converts the rest. The owner's pid, and a name or descriptor the stand-in hides, are passed on as a pid of no
-    process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that the real call
-    refuses what it refuses of the rest as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL for
-    flags it refuses); for a name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A warning the
+    given; the file it returns is named by the file as given (the break test of 3779ba3, H2: a descriptor's file was
+    named by the stand-in's tap). Os.kill and os.pidfd_open convert the pid first, so the stand-in converts it before
+    the real call, which converts the rest. The owner's pid, and a name or descriptor the stand-in hides, are passed on
+    as a pid of no process (2**31 - 1), a name of nothing (/proc/2147483647/none) or a descriptor not open, so that the
+    real call refuses what it refuses of the rest as it would: for a pid, its answer is the stand-in's (ESRCH, or EINVAL
+    for flags it refuses); for a name, the stand-in answers then, ENOENT, or EACCES in the "hidden" row. A warning the
     conversion gives is given where the real call gives it, but names a line of the stand-in. A pid of 0 or below (a
-    process group, or every process) is left to the real call as it is: the owner's pid is hidden, not its place in
-    a process group.
+    process group, or every process) is left to the real call as it is: the owner's pid is hidden, not its place in a
+    process group.
     A name is walked
     as the kernel walks it, part by part, each link read with the real os.lstat and os.readlink and its target
     followed as a name, whatever the target holds (its last part only by a call that follows it, not os.lstat,
@@ -2607,11 +2608,16 @@ def hide_from_proc(mode: str, owner: int) -> None:
                     raise
             given["opener"] = opener
             try:
-                return real(**given)
+                opened = real(**given)
             except OSError:
                 if tap is not None and tap.hidden:
                     raise hidden_by(tap.hidden) from None
                 raise
+            if tap is not None:  # named as FileIO names it, by the file as given, not the tap (the break test of
+                # 3779ba3, H2: open(fd).name was the tap, which json.dumps refuses)
+                raw = getattr(opened, "buffer", opened)
+                getattr(raw, "raw", raw).name = tap.given
+            return opened
         return call
 
     def gone(real):  # os.kill and os.pidfd_open: the owner's pid passed on as a pid of no process, which the real
@@ -2790,6 +2796,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
         except OSError as e:
             if e.errno != errno.ENAMETOOLONG:
                 raise
+
+        named = real_open(exe, os.O_RDONLY)  # open()'s files named as given: a descriptor by the int, a name by the str
+        try:  # (the break test of 3779ba3, H2: a descriptor was named by the stand-in's tap)
+            with open(named, "rb", closefd=False) as by_fd, open(exe, encoding="latin-1") as by_name:
+                names_given = [by_fd.name, by_name.name]
+        finally:
+            os.close(named)
+        if names_given != [named, exe] or type(names_given[0]) is not int:
+            raise SystemExit(f"hide_from_proc({mode!r}): open()'s files were named {names_given!r}, not as given")
 
         def no_follow(name, flags):  # an opener that adds O_NOFOLLOW (the break test of 15e763d, H4)
             return os.open(name, flags | os.O_NOFOLLOW)
