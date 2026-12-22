@@ -28,7 +28,10 @@ manual cleanup and reports it:
    left untouched). The marker commit is made with the git data API before the
    ref, with a nonce only this invocation knows, so its sha is this run's own;
    the ref is created at it and read until it is seen there. The compare below
-   names that commit rather than the branch.
+   names that commit rather than the branch. The older commit is one with the
+   tip's .github/workflows; when none has them (after a merge that changed
+   them), the marker commit carries the tip's, because GitHub refuses a job's
+   token a branch whose workflow files differ from main's.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
@@ -115,13 +118,11 @@ Exit status
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
-   first-parent line has the tip's .github/workflows and a tree other than the
-   tip's. That can follow a merge that changed the workflow files, or commits
-   that change no file (every tree is then the tip's). A later commit on main
-   that changes files but not the workflow files ends it. A commit that changes
-   no file leaves it in place, and so does another workflow change, unless that
-   one brings back the workflow files of an earlier commit in the scan (a
-   revert) whose tree is not the new tip's (see _pick_base).
+   first-parent line differs from the tip in a file other than the workflow
+   files, so a head cut from any of them would hold all of main's content. A
+   later commit on main that changes such a file ends it (see _pick_base).
+   Also exit 3: GitHub refuses the token the tip's workflow files on the marker
+   commit, which it carries only when no base has them (_overlay_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
@@ -173,16 +174,18 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: is the visible trace of a protection regression, so keep the path clearly
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
+WORKFLOWS_PATH = ".github/workflows"
 
 #: How far behind `main` the throwaway head is cut from, where that commit
 #: qualifies (see _pick_base): a couple of commits back makes the staleness
 #: unambiguous in the log. Where it does not, another commit is looked for.
 STALE_BASE_DEPTH = 2
 #: How far back main's first-parent line the base may go to find a commit whose
-#: .github/workflows are main's tip's and whose content is not: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
-#: from main's (that needs the `workflows` permission, which such a token never
-#: has), so a workflow change within STALE_BASE_DEPTH would otherwise block every
-#: run (#293 on main, 2026-12-21).
+#: .github/workflows are main's tip's and whose content is not: a job's
+#: GITHUB_TOKEN cannot create a branch whose workflow files differ from main's
+#: (that needs the `workflows` permission, which such a token never has), so a
+#: workflow change within STALE_BASE_DEPTH would otherwise block every run (#293
+#: on main, 2026-12-21). The same bound holds for a base to overlay them on.
 STALE_BASE_SCAN = 20
 
 #: Must equal the branch-protection required context, which is also the CI job's
@@ -650,6 +653,8 @@ class StrictCanary:
         self.pr_created_unnumbered = False
         self.pr_url: str | None = None
         self.head: str | None = None
+        # Tree entries that put the tip's workflow files on the marker commit; empty when the base has them.
+        self.workflow_overlay: list[dict] = []
         self.branch_created = False  # this run created the ref, once
         # The head this run expects its branch to point at: the marker commit
         # once the ref is created, then the head update-branch was seen to move
@@ -848,36 +853,83 @@ class StrictCanary:
         # .github/workflows differ from main's is refused to a job's token, STALE_BASE_SCAN) and its tree is not
         # the tip's: a merge whose branch already held main changes no file, and a head cut from that branch is
         # behind main by a commit but by no content, which GitHub does not report as `behind` (run 50849202747).
-        # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip.
+        # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip. When
+        # none has the tip's workflow files, _overlay_base looks for one the marker commit can carry them over.
         tip_tree, sha = self._tree_and_first_parent(tip)
         self._require(sha is not None, f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)")
         tip_workflows = self._workflows(tip)
         nearer = None
+        others = []  # (sha, depth, tree) of the commits whose workflow files are not the tip's
         depth = 0
         while sha is not None and depth < STALE_BASE_SCAN:
             depth += 1
             self._require(sha != tip, "picked base equals main's tip, so the head could not be stale")
             tree, parent = self._tree_and_first_parent(sha)
-            if tree != tip_tree and self._workflows(sha) == tip_workflows:
-                if depth >= STALE_BASE_DEPTH:
+            if tree != tip_tree:
+                if self._workflows(sha) != tip_workflows:
+                    others.append((sha, depth, tree))
+                elif depth >= STALE_BASE_DEPTH:
                     return self._picked(tip, sha, depth)
-                nearer = (sha, depth)
+                else:
+                    nearer = (sha, depth)
             sha = parent
+        if nearer is None and others:
+            nearer = self._overlay_base(tip_tree, others)
         if nearer is not None:
             return self._picked(tip, *nearer)
         raise EnvironmentBlocked(
-            f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
-            "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
-            "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
-            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This can follow a merge "
-            "that changed .github/workflows, or commits that change no file; run again once main has a later commit "
-            "that changes files but not .github/workflows"
+            f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} "
+            f"differs from it in a file other than {WORKFLOWS_PATH}. A head cut from one of them would hold all of "
+            "main's content, which GitHub does not report as behind it. Run again once main has a later commit "
+            "that changes such a file"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
         self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]} ({depth} back on main's first-parent "
-                                  "line, the tip's workflow files)")
+                                  f"line, the tip's workflow files{' overlaid' if self.workflow_overlay else ''})")
         return tip, base
+
+    def _overlay_base(self, tip_tree: str, others: list) -> tuple[str, int] | None:
+        """The base to take when no commit has the tip's workflow files: the marker commit then carries the tip's
+        over it. It must differ from the tip in something else, or the head would hold all of main's content. Same
+        depth order as _pick_base; None when no commit differs that way."""
+        tip_rest, tip_workflows = self._split_tree(tip_tree)
+        nearer = None
+        for sha, depth, tree in others:
+            if self._split_tree(tree)[0] != tip_rest:
+                nearer = (sha, depth)
+                if depth >= STALE_BASE_DEPTH:
+                    break
+        if nearer is not None:
+            # A null sha removes the path: the tip has no workflow files and the base does.
+            self.workflow_overlay = [{"path": WORKFLOWS_PATH, "mode": "040000", "type": "tree", "sha": tip_workflows}]
+        return nearer
+
+    def _split_tree(self, tree: str) -> tuple[dict, str | None]:
+        """A root tree as (everything but the workflow files, the workflow files' tree id or None)."""
+        rest = self._tree_entries(tree)
+        github = rest.get(".github")
+        if github is None or github[0] != "040000":
+            return rest, None
+        del rest[".github"]
+        inner = self._tree_entries(github[1])
+        workflows = inner.pop("workflows", None)
+        rest.update({f".github/{name}": entry for name, entry in inner.items()})
+        return rest, workflows[1] if workflows else None
+
+    def _tree_entries(self, tree: str) -> dict:
+        status, payload = self._get(f"/repos/{self.repo}/git/trees/{tree}", f"git/trees/{tree[:7]}")
+        self._require(status == 200, f"GET git/trees/{tree[:7]} -> HTTP {status}")
+        entries = _field(payload, "tree")
+        # A partial or malformed listing must not count as a difference from the tip.
+        self._require(isinstance(entries, list) and not _field(payload, "truncated"),
+                      f"git/trees/{tree[:7]} carried no full entry list")
+        found = {}
+        for entry in entries:
+            name, sha = _field(entry, "path"), _field(entry, "sha")
+            self._require(isinstance(name, str) and is_commit_id(sha), f"git/trees/{tree[:7]} carried a malformed entry")
+            found[name] = (_field(entry, "mode"), sha)
+        return found
 
     def _tree_and_first_parent(self, sha: str) -> tuple[str, str | None]:
         status, commit = self._get(f"/repos/{self.repo}/git/commits/{sha}", f"git/commits/{sha[:7]}")
@@ -933,6 +985,7 @@ class StrictCanary:
             raise
         if status >= 500:
             self.branch_create_unknown = self.head
+        self._require_overlay_allowed("the throwaway branch", status, payload)
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot create the throwaway branch (HTTP {status}: {_field(payload, 'message')!r}): the "
@@ -959,9 +1012,10 @@ class StrictCanary:
             {
                 "base_tree": base_tree,
                 "tree": [{"path": MARKER_PATH, "mode": "100644", "type": "blob",
-                          "content": marker_text(self.run_id, self.nonce)}],
+                          "content": marker_text(self.run_id, self.nonce)}] + self.workflow_overlay,
             },
         )
+        self._require_overlay_allowed("the marker tree", status, tree)
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot build the marker commit (HTTP {status}): the token needs `contents: write`"
@@ -979,11 +1033,22 @@ class StrictCanary:
                 "parents": [base],
             },
         )
+        self._require_overlay_allowed("the marker commit", status, payload)
         self._require(200 <= status < 300, f"POST git/commits -> HTTP {status}: {payload}")
         sha = _field(payload, "sha")
         self._require(is_commit_id(sha), "marker commit carried no commit id")
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
+
+    def _require_overlay_allowed(self, what: str, status: int, payload) -> None:
+        """A write that carries main's workflow files and is refused ends the run as cannot probe. GitHub refuses a
+        write the token may not make with 401, 403 or, hiding it, 404. Nothing is tried in its place."""
+        if self.workflow_overlay and status in (401, 403, 404):
+            raise EnvironmentBlocked(
+                f"cannot probe: GitHub refused {what} with main's {WORKFLOWS_PATH} on it (HTTP {status}: "
+                f"{_field(payload, 'message')!r}), and no earlier commit on main has those files. Run again once "
+                "main has a later commit that changes files but not the workflow files"
+            )
 
     def _wait_ref(self, expected: str) -> object:
         """Read the throwaway branch ref until it names `expected`, within
