@@ -1,0 +1,72 @@
+== kept counterexamples and controls on the fix
+pf k-trailing-nons@3779ba3 rc=1 2s: Ran 1 test in 0.955s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-trailing-310@3779ba3 rc=1 1s: Ran 1 test in 1.119s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-bracket-nons@3779ba3 rc=1 1s: Ran 1 test in 0.994s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-bracket-310@3779ba3 rc=1 2s: Ran 1 test in 0.921s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-st89-no-trailing@3779ba3 rc=1 2s: Ran 1 test in 0.886s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-st89-trailing-single@3779ba3 rc=1 1s: Ran 1 test in 1.179s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-st89-bracket@3779ba3 rc=1 1s: Ran 1 test in 0.889s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-st89-pattern@3779ba3 rc=1 2s: Ran 1 test in 0.998s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-nons@3779ba3 rc=0 1s: Ran 1 test in 0.958s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-strict@3779ba3 rc=0 1s: Ran 1 test in 0.967s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-310@3779ba3 rc=0 1s: Ran 1 test in 0.885s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-313@3779ba3 rc=0 2s: Ran 1 test in 1.138s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-314@3779ba3 rc=0 2s: Ran 1 test in 1.464s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-315@3779ba3 rc=0 4s: Ran 1 test in 1.652s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-cwd-root@3779ba3 rc=0 2s: Ran 1 test in 0.988s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-ascii@3779ba3 rc=0 2s: Ran 1 test in 1.065s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-control-flaky10@3779ba3 rc=0 12s: Ran 1 test in 1.291s OK Ran 1 test in 0.826s OK Ran 1 test in 0.865s OK Ran 1 test in 0.968s OK Ran 1 test in 0.756s OK Ran 1 test in 0.704s OK Ran 1 test in 0.654s OK Ran 1 test in 0.806s OK Ran 1 test in 0.712s OK Ran 1 test in 0.696s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-h3-empty@3779ba3 rc=0 1s: Ran 1 test in 0.508s OK (skipped=3)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-h3-foreign@3779ba3 rc=0 1s: Ran 1 test in 0.610s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-h1-alias-cwd-nons@3779ba3 rc=1 1s: Ran 1 test in 0.910s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h1-alias-cwd-310@3779ba3 rc=1 1s: Ran 1 test in 1.040s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h5-readlink-link@3779ba3 rc=0 1s: Ran 1 test in 0.870s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h3-root-dirfd@3779ba3 rc=1 1s: Ran 1 test in 0.819s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-no-walk@3779ba3 rc=1 1s: Ran 1 test in 0.925s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-follow-always@3779ba3 rc=1 1s: Ran 1 test in 0.903s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-ends-only@3779ba3 rc=1 1s: Ran 1 test in 0.917s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-inject-root@3779ba3 rc=1 2s: Ran 1 test in 1.118s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-no-fdpath@3779ba3 rc=1 2s: Ran 1 test in 1.422s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-no-dirfd@3779ba3 rc=1 2s: Ran 1 test in 1.278s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-cwd-dirfd-root@3779ba3 rc=1 1s: Ran 1 test in 0.719s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-dirfd-sweep@3779ba3 rc=1 1s: Ran 1 test in 0.955s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-others@3779ba3 rc=1 1s: Ran 1 test in 1.162s FAILED (failures=4, skipped=1)  | fails 4 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-alias@3779ba3 rc=1 1s: Ran 1 test in 0.904s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-osopen@3779ba3 rc=1 1s: Ran 1 test in 0.785s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-listdir@3779ba3 rc=1 1s: Ran 1 test in 0.674s FAILED (failures=1, skipped=1)  | fails 1 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-fdholder@3779ba3 rc=1 1s: Ran 1 test in 0.720s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-rewrite@3779ba3 rc=1 2s: Ran 1 test in 0.812s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-view@3779ba3 rc=1 2s: Ran 1 test in 1.235s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-holder@3779ba3 rc=1 1s: Ran 1 test in 0.939s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h1old@3779ba3 rc=1 1s: Ran 1 test in 0.929s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h2old@3779ba3 rc=1 1s: Ran 1 test in 0.910s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-h7old@3779ba3 rc=1 2s: Ran 1 test in 1.179s FAILED (failures=3)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-glob-313@3779ba3 rc=0 2s: Ran 1 test in 0.912s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-glob-314@3779ba3 rc=1 2s: Ran 1 test in 1.269s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-fileio@3779ba3 rc=0 1s: Ran 1 test in 0.857s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-getpgid@3779ba3 rc=0 1s: Ran 1 test in 0.871s OK (skipped=1)  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-locks-strict@3779ba3 rc=1 2s: Ran 1 test in 1.334s FAILED (failures=4)  | fails 4 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf k-whole-strict@3779ba3 rc=0 223s: Ran 89 tests in 223.099s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-whole-strict-310@3779ba3 rc=0 222s: Ran 89 tests in 222.447s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-whole-strict-314@3779ba3 rc=0 233s: Ran 89 tests in 232.644s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-whole-strict-315@3779ba3 rc=0 225s: Ran 89 tests in 224.573s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-direct-probe89@3779ba3 rc=0 0s:  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+
+== the PATH_MAX byte fixture (a452f2f)
+pf b-mb-strict@3779ba3 rc=0 1s: Ran 1 test in 1.358s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-nons@3779ba3 rc=0 2s: Ran 1 test in 1.212s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-310@3779ba3 rc=0 2s: Ran 1 test in 1.079s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-315@3779ba3 rc=0 1s: Ran 1 test in 1.005s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-ascii@3779ba3 rc=0 2s: Ran 1 test in 1.113s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-ascii-310@3779ba3 rc=0 1s: Ran 1 test in 1.036s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-c-utf8mode@3779ba3 rc=0 1s: Ran 1 test in 0.894s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-c-utf8mode-315@3779ba3 rc=0 1s: Ran 1 test in 0.980s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-undone-mb@3779ba3 rc=1 2s: Ran 1 test in 1.076s FAILED (failures=2)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf b-deeplen@3779ba3 rc=0 1s:  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-no-toolong@3779ba3 rc=1 2s: Ran 1 test in 0.804s FAILED (failures=2, skipped=1)  | fails 2 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf b-mb-deep-sweep@3779ba3 rc=1 1s: Ran 1 test in 0.850s FAILED (failures=3, skipped=1)  | fails 3 | CONTAINMENT: empty, removed  | tree dirty: 1
+pf b-mb-whole-strict@3779ba3 rc=0 222s: Ran 89 tests in 221.522s OK  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf b-mb-whole-strict-ascii@3779ba3 rc=1 175s: Ran 89 tests in 174.765s FAILED (failures=17)  | fails 17 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-inj93@3779ba3 rc=0 11s:  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+pf k-inj95-310@3779ba3 rc=0 10s:  | fails 0 | CONTAINMENT: empty, removed  | tree dirty: 0
+QUEUE 97k DONE

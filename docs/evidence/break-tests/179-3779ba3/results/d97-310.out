@@ -1,0 +1,54 @@
+#### h2.py
+== as it is
+["int", "int", "int", "json ok"]
+== hidden
+["int", "TapFile", "int", "json TypeError"]
+== hidden, outside the PID view
+["int", "TapFile", "int", "json TypeError"]
+== namespace
+["int", "int", "int", "json ok"]
+#### h3.py
+== as it is
+["kernel reaches the plain file: True", "stat found", "open found"]
+== hidden
+["kernel reaches the plain file: True", "stat PermissionError 13", "open PermissionError 13"]
+== hidden, outside the PID view
+["kernel reaches the plain file: True", "stat FileNotFoundError 2", "open FileNotFoundError 2"]
+== namespace
+["kernel reaches the plain file: True", "stat found", "open found"]
+#### h4.py
+== as it is
+/proc/32142/stat found
+/proc/32142 found
+== hidden
+["/proc/self/stat", "PermissionError", 13, "/proc", "a stand-in: /proc refused"]
+["/proc/self", "PermissionError", 13, "/proc", "a stand-in: /proc refused"]
+== hidden, outside the PID view
+["/proc/32142/stat", "FileNotFoundError", 2, "/proc/32142", "a stand-in: no such process in this PID view"]
+["/proc/32142", "FileNotFoundError", 2, "/proc/32142", "a stand-in: no such process in this PID view"]
+== namespace
+["/proc/32142/stat", "FileNotFoundError", 2, "/proc/32142/stat", "No such file or directory"]
+["/proc/32142", "FileNotFoundError", 2, "/proc/32142", "No such file or directory"]
+#### h5.py
+== as it is
+made
+== hidden
+SystemExit: hide_from_proc('hidden'): the preflight's links could not be made in /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/tmp/hide-from-proc-8m8vzue3: OSError(36
+== hidden, outside the PID view
+SystemExit: hide_from_proc('hidden, outside the PID view'): the preflight's links could not be made in /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/tmp/hide-from-pro
+== namespace
+made
+#### h11.py
+== as it is
+["/nonexistent-h11/../proc/32142", "FileNotFoundError", 2]
+["/etc/hostname/../../proc/32142", "NotADirectoryError", 20]
+== hidden
+["/nonexistent-h11/../proc/self", "PermissionError", 13]
+["/etc/hostname/../../proc/self", "PermissionError", 13]
+== hidden, outside the PID view
+["/nonexistent-h11/../proc/32142", "FileNotFoundError", 2]
+["/etc/hostname/../../proc/32142", "FileNotFoundError", 2]
+== namespace
+["/nonexistent-h11/../proc/32142", "FileNotFoundError", 2]
+["/etc/hostname/../../proc/32142", "NotADirectoryError", 20]
+CONTAINMENT: empty, removed

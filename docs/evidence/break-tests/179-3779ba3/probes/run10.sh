@@ -1,0 +1,7 @@
+sleep 300 & ow=$!
+for mode in "as it is" "hidden" "hidden, outside the PID view"; do echo "h10 $mode: $(/tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt178/py/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12 -I /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/run1.py /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/review "$mode" $ow /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/h10.py 2>&1 | tail -1)"; done
+kill $ow
+coproc OW { exec /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt178/py/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12 -c "import threading,time,os; t=threading.Thread(target=time.sleep,args=(300,),daemon=True); t.start(); print(t.native_id, flush=True); time.sleep(300)"; }
+read -u ${OW[0]} tid; owpid=$OW_PID
+for mode in "as it is" "hidden, outside the PID view"; do echo "h12 $mode:"; H_TID=$tid /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt178/py/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12 -I /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/run1.py /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/review "$mode" $owpid /tmp/claude-0/-home-user-holdshort/b3bdeecf-38fa-5a12-b69c-9ad1133f790e/scratchpad/bt97/hyp/h12.py 2>&1 | tail -2; done
+kill $owpid

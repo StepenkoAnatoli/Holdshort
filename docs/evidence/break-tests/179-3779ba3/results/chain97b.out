@@ -1,0 +1,7 @@
+chain97b start 07:58:10Z
+baseline 2 on 3779ba3: rc=0 2206s CONTAINMENT: empty, removed  | REGRESSION GATE: all checks PASS | failures 0 | executed 239 | tree dirty: 0
+baseline 3 on 3779ba3: rc=0 2127s CONTAINMENT: empty, removed  | REGRESSION GATE: all checks PASS | failures 0 | executed 239 | tree dirty: 0
+queue97k done 09:38:08Z
+flaky python3.12: 20 of 20 OK
+flaky python3.10: 10 of 10 OK
+CHAIN 97b DONE 09:38:47Z

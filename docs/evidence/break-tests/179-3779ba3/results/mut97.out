@@ -1,0 +1,14 @@
+h1-blind@nons: Ran 1 test in 1.490s OK 
+h1-blind@strict: Ran 1 test in 1.396s OK 
+h1-pidns@nons: Ran 1 test in 1.100s OK 
+h1-pidns@strict: Ran 1 test in 1.175s OK 
+h1-none@nons: Ran 1 test in 1.272s FAILED (failures=2) 
+    FAIL: test_a_recording_hook_is_removed_only_once_its_owner_has_ended (__main__.GroupIdReuse.test_a_recording_hook_is_removed_only_once_its_owner_has_ended) (sweeper='as it is')
+    FAIL: test_a_recording_hook_is_removed_only_once_its_owner_has_ended (__main__.GroupIdReuse.test_a_recording_hook_is_removed_only_once_its_owner_has_ended) (sweeper='once the owner has ended')
+h1-none@strict: Ran 1 test in 1.410s FAILED (failures=2) 
+    FAIL: test_a_recording_hook_is_removed_only_once_its_owner_has_ended (__main__.GroupIdReuse.test_a_recording_hook_is_removed_only_once_its_owner_has_ended) (sweeper='as it is')
+    FAIL: test_a_recording_hook_is_removed_only_once_its_owner_has_ended (__main__.GroupIdReuse.test_a_recording_hook_is_removed_only_once_its_owner_has_ended) (sweeper='once the owner has ended')
+h7-tapfile@nons: Ran 1 test in 1.114s OK 
+h7-deep-fd@nons: Ran 1 test in 1.612s OK 
+h8-hide-more@nons: Ran 1 test in 1.214s OK 
+h8-no-boundary@nons: Ran 1 test in 1.041s OK 
