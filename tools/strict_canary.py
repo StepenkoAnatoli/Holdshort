@@ -28,7 +28,10 @@ manual cleanup and reports it:
    left untouched). The marker commit is made with the git data API before the
    ref, with a nonce only this invocation knows, so its sha is this run's own;
    the ref is created at it and read until it is seen there. The compare below
-   names that commit rather than the branch.
+   names that commit rather than the branch. The older commit is one with the
+   tip's .github/workflows; when none has them (after a merge that changed
+   them), the marker commit carries the tip's, because GitHub refuses a job's
+   token a branch whose workflow files differ from main's.
 2. Put a green `regression-gate` check run on that head SHA. This precondition
    is what makes the probe mean anything: the refusal must not be explainable as
    "the required check never reported". The check run is created through the API
@@ -41,7 +44,8 @@ manual cleanup and reports it:
 3. Assert the head really is behind `main` (compare API) and that GitHub reports
    the pull request as `behind` (the stale state itself).
 4. Attempt the merge. Strict mode must refuse it — HTTP 405, the status the
-   2026-10-11 test observed.
+   2026-10-11 test observed, with the message that names the required check
+   (MERGE_REFUSED_MESSAGE). A 405 for any other reason proves nothing (exit 1).
 5. Positive control: `update-branch` (the remedy used that day), a fresh green
    check on the new head, and then assert the pull request leaves `behind` and
    becomes mergeable (`clean`, or `unstable` when some non-required check is
@@ -115,13 +119,17 @@ Exit status
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
-   first-parent line has the tip's .github/workflows and a tree other than the
-   tip's. That can follow a merge that changed the workflow files, or commits
-   that change no file (every tree is then the tip's). A later commit on main
-   that changes files but not the workflow files ends it. A commit that changes
-   no file leaves it in place, and so does another workflow change, unless that
-   one brings back the workflow files of an earlier commit in the scan (a
-   revert) whose tree is not the new tip's (see _pick_base).
+   first-parent line can be the base: it must differ from the tip in a file
+   other than the workflow files, or the head would hold all of main's content,
+   and have the tip's marker file, or the head would conflict with main. A later
+   commit on main that changes a file other than those ends it (see _pick_base).
+   With the marker file on main it is exit 1 instead: a canary pull request was
+   merged there. A marker kept on main on purpose does not fail every run: once a
+   later commit changes another file, a base with the same marker exists.
+   Also exit 3, with nothing written: GitHub answers 404 for the workflow files of
+   a commit whose tree has them (see _workflows).
+   Also exit 3: GitHub refuses the token the tip's workflow files on the marker
+   commit, which it carries only when no base has them (_overlay_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
@@ -129,12 +137,13 @@ Exit status
    outage says nothing about branch protection (run 48322412573 ended with exit
    1 on one `GET commits/<sha>/check-runs -> HTTP 500`). Writes are never
    retried, and the merge attempt keeps its own rules: a 2xx is a regression and
-   only HTTP 405 is the refusal. Three kinds of read are retried but never exit
+   only HTTP 405 naming the required check is the refusal. Three kinds of read are retried but never exit
    3: cleanup's lookups (one that never answers is a cleanup failure, exit 1,
    and the branch is left in place, with one exception: after a pull request
    create that got no answer at all and an empty open listing, a closed
-   listing that never answers is reported as "absence not proven" and the
-   branch delete is left to the ownership checks, as step 6 says), the reads that only gather evidence of
+   listing that cannot be read (no answer, an error status such as 403, 404 or
+   502, or a malformed one) is reported as "absence not proven" and the branch
+   delete is left to the ownership checks, as step 6 says), the reads that only gather evidence of
    update-branch's provenance (one that never answers leaves ownership
    unresolved) and the diagnostic check-runs listing added to a failed positive
    control (one that never answers is said so; the verdict stays).
@@ -173,16 +182,18 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: is the visible trace of a protection regression, so keep the path clearly
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
+WORKFLOWS_PATH = ".github/workflows"
 
 #: How far behind `main` the throwaway head is cut from, where that commit
 #: qualifies (see _pick_base): a couple of commits back makes the staleness
 #: unambiguous in the log. Where it does not, another commit is looked for.
 STALE_BASE_DEPTH = 2
 #: How far back main's first-parent line the base may go to find a commit whose
-#: .github/workflows are main's tip's and whose content is not: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
-#: from main's (that needs the `workflows` permission, which such a token never
-#: has), so a workflow change within STALE_BASE_DEPTH would otherwise block every
-#: run (#293 on main, 2026-12-21).
+#: .github/workflows are main's tip's and whose content is not: a job's
+#: GITHUB_TOKEN cannot create a branch whose workflow files differ from main's
+#: (that needs the `workflows` permission, which such a token never has), so a
+#: workflow change within STALE_BASE_DEPTH would otherwise block every run (#293
+#: on main, 2026-12-21). The same bound holds for a base to overlay them on.
 STALE_BASE_SCAN = 20
 
 #: Must equal the branch-protection required context, which is also the CI job's
@@ -196,6 +207,8 @@ CHECK_NAME = "regression-gate"
 #: failing" — it reports `blocked`, not `unstable`, when a *required* check is the
 #: obstacle, so it cannot be read as strict mode still refusing.
 STATE_BEHIND = "behind"
+#: The head conflicts with its base. It hides whether the head would be `behind`.
+STATE_DIRTY = "dirty"
 STATE_CLEAN = "clean"
 STATE_UNSTABLE = "unstable"
 STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
@@ -204,6 +217,11 @@ STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
 #: token cannot merge at all, which makes any refusal meaningless — an
 #: inconclusive probe, not a pass.
 MERGE_REFUSED_STATUS = 405
+#: What GitHub says with it when strict mode refuses a head whose required check is
+#: green (every live run read so far; the final period is not compared). A 405 also
+#: answers a merge method the repository forbids, a base that just moved, a conflict
+#: or another rule, and none of those shows that staleness was refused.
+MERGE_REFUSED_MESSAGE = f'Required status check "{CHECK_NAME}" is expected'
 
 #: The read-back lists the head's `regression-gate` runs page by page to find the
 #: one the probe created (filter=all: not only the latest run of the name). A
@@ -588,11 +606,12 @@ def pr_title(run_id: str) -> str:
     return f"[canary] strict-mode stale-base refusal probe ({run_id}) — throwaway, auto-closed"
 
 
-def pr_body(run_id: str, branch: str, head: str, base: str) -> str:
+def pr_body(run_id: str, branch: str, head: str, base: str, overlay: bool = False) -> str:
     return (
         "**Throwaway. Opened, probed, and closed automatically by `tools/strict_canary.py`.**\n"
         "\n"
-        f"Run `{run_id}` — branch `{branch}`, head `{head[:7]}`, cut from `{base[:7]}` on `main`.\n"
+        f"Run `{run_id}` — branch `{branch}`, head `{head[:7]}`, cut from `{base[:7]}` on `main`"
+        + (f",\nwith `main`'s current `{WORKFLOWS_PATH}` over it" if overlay else "") + ".\n"
         "\n"
         "It exists to prove Layer 3 of the protection stack is still live: with a green\n"
         "`regression-gate` check sitting on a head that is *behind* `main`, the merge API\n"
@@ -650,6 +669,10 @@ class StrictCanary:
         self.pr_created_unnumbered = False
         self.pr_url: str | None = None
         self.head: str | None = None
+        # Tree entries that put the tip's workflow files on the marker commit; empty when the base has them.
+        self.workflow_overlay: list[dict] = []
+        self.tree_cache: dict[str, dict] = {}
+        self.closed_lookup = "the closed listing not read"  # how _closed_pr_found's read went, for the report
         self.branch_created = False  # this run created the ref, once
         # The head this run expects its branch to point at: the marker commit
         # once the ref is created, then the head update-branch was seen to move
@@ -790,10 +813,19 @@ class StrictCanary:
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
         state, _ = self._wait_state({STATE_BEHIND}, "stale head")
+        if state == STATE_DIRTY:
+            raise ProbeError(
+                f"the throwaway head conflicts with main (last state {state!r}), so strict mode was not tested"
+                + (f": the marker commit carries main's {WORKFLOWS_PATH} over {base[:7]}, which conflicts when a "
+                   "workflow file was moved elsewhere since then, or when main changes those files again during the run"
+                   if self.workflow_overlay else "")
+                + self._main_moved_note(tip)
+            )
         self._require(
             state == STATE_BEHIND,
             f"head never reported {STATE_BEHIND!r} (last state {state!r}): either strict mode is "
-            "off, or protection is blocking this pull request for some other reason",
+            "off, or protection is blocking this pull request for some other reason"
+            + ("" if state == STATE_BEHIND else self._main_moved_note(tip)),
         )
         self._step("stale-state", f"mergeable_state={STATE_BEHIND!r}")
         self._attempt_merge()
@@ -809,8 +841,20 @@ class StrictCanary:
                 f"after refresh the pull request reports {state!r} (mergeable={mergeable!r}), not "
                 f"{' or '.join(STATE_MERGEABLE)}: the refusal cannot be attributed to staleness "
                 f"rather than to a blanket block — {self._pending_work()}"
+                + (self._main_moved_note(tip) if state == STATE_BEHIND else "")
             )
         self._step("refreshed-state", f"mergeable_state={state!r}, mergeable={mergeable!r}")
+
+    def _main_moved_note(self, tip: str) -> str:
+        """For a failure already found: that main moved since the base was picked, "" when it did not or cannot be
+        read. It only adds to the message. A run in which main came back to the base's content cannot show `behind`,
+        but GitHub may have reported the head as not behind while main still had more, which is what a strict mode
+        that is off looks like: so the failure stands, and the next run tells the two apart."""
+        now = self._main_tip()
+        if now is None or now == tip:
+            return ""
+        return (f". Main moved from {tip[:7]} to {now[:7]} during the run: if it now has no content this head lacks, "
+                "that alone can explain the state. Run again; a second failure with main still is not explained by it")
 
     def _pending_work(self) -> str:
         """What the refreshed head is actually waiting on. Without this a failed
@@ -848,36 +892,112 @@ class StrictCanary:
         # .github/workflows differ from main's is refused to a job's token, STALE_BASE_SCAN) and its tree is not
         # the tip's: a merge whose branch already held main changes no file, and a head cut from that branch is
         # behind main by a commit but by no content, which GitHub does not report as `behind` (run 50849202747).
-        # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip.
+        # Its marker file must be the tip's as well (_marker).
+        # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip. When
+        # none has the tip's workflow files, _overlay_base looks for one the marker commit can carry them over.
         tip_tree, sha = self._tree_and_first_parent(tip)
         self._require(sha is not None, f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)")
-        tip_workflows = self._workflows(tip)
+        tip_workflows = self._workflows(tip, tip_tree)
         nearer = None
+        others = []  # (sha, depth, tree) of the commits whose workflow files are not the tip's
+        marker_differs = False  # a commit was passed over for its marker file
         depth = 0
         while sha is not None and depth < STALE_BASE_SCAN:
             depth += 1
             self._require(sha != tip, "picked base equals main's tip, so the head could not be stale")
             tree, parent = self._tree_and_first_parent(sha)
-            if tree != tip_tree and self._workflows(sha) == tip_workflows:
-                if depth >= STALE_BASE_DEPTH:
+            if tree != tip_tree:
+                if self._workflows(sha, tree) != tip_workflows:
+                    others.append((sha, depth, tree))
+                elif self._marker(tree) != self._marker(tip_tree):
+                    marker_differs = True
+                elif depth >= STALE_BASE_DEPTH:
                     return self._picked(tip, sha, depth)
-                nearer = (sha, depth)
+                else:
+                    nearer = (sha, depth)
             sha = parent
+        if nearer is None and others:
+            nearer = self._overlay_base(tip_tree, others)
+            marker_differs = marker_differs or any(self._marker(o[2]) != self._marker(tip_tree) for o in others)
         if nearer is not None:
             return self._picked(tip, *nearer)
+        if self._marker(tip_tree) is not None:
+            # Not "cannot probe": the marker reaches main when a canary pull request is merged, and the run that did
+            # it may have got no clear answer. This is the run that has to say so. A marker kept on main on purpose
+            # ends here only until a later commit changes another file: that commit's parent has the same marker, so
+            # it can be the base and the run probes as usual.
+            raise ProbeError(
+                f"PROTECTION REGRESSED, now or when it was merged: {MARKER_PATH} is on main ({tip[:7]}). Only a merged "
+                "canary pull request puts it there, and strict mode should have refused that. Revert that merge, then "
+                f"run again. None of the {depth} commits behind main's tip can be the base. If the file was put on main "
+                "on purpose, run again once main has a later commit that changes another file"
+            )
         raise EnvironmentBlocked(
-            f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
-            "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
-            "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
-            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This can follow a merge "
-            "that changed .github/workflows, or commits that change no file; run again once main has a later commit "
-            "that changes files but not .github/workflows"
+            f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} "
+            f"can be the base. A base differs from the tip in a file other than {WORKFLOWS_PATH} (a head with all of "
+            f"main's content is not reported as `behind`) and has the tip's {MARKER_PATH} (the marker conflicts with "
+            "main otherwise)" + ("; at least one was passed over for its marker file" if marker_differs else "")
+            + ". Run again once main has a later commit that changes a file other than those"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
         self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]} ({depth} back on main's first-parent "
-                                  "line, the tip's workflow files)")
+                                  f"line, the tip's workflow files{' overlaid' if self.workflow_overlay else ''})")
         return tip, base
+
+    def _overlay_base(self, tip_tree: str, others: list) -> tuple[str, int] | None:
+        """The base to take when no commit has the tip's workflow files: the marker commit then carries the tip's
+        over it. It must differ from the tip in something else, or the head would hold all of main's content. Same
+        depth order as _pick_base; None when no commit differs that way."""
+        tip_rest, tip_workflows = self._split_tree(tip_tree)
+        nearer = None
+        for sha, depth, tree in others:
+            if self._split_tree(tree)[0] != tip_rest and self._marker(tree) == self._marker(tip_tree):
+                nearer = (sha, depth)
+                if depth >= STALE_BASE_DEPTH:
+                    break
+        if nearer is not None:
+            # A null sha removes the path: the tip has no workflow files and the base does.
+            self.workflow_overlay = [{"path": WORKFLOWS_PATH, "mode": "040000", "type": "tree", "sha": tip_workflows}]
+        return nearer
+
+    def _split_tree(self, tree: str) -> tuple[dict, str | None]:
+        """A root tree as (everything but the workflow files, the workflow files' tree id or None)."""
+        rest = self._tree_entries(tree)
+        github = rest.get(".github")
+        if github is None or github[0] != "040000":
+            return rest, None
+        del rest[".github"]
+        inner = self._tree_entries(github[1])
+        workflows = inner.pop("workflows", None)
+        rest.update({f".github/{name}": entry for name, entry in inner.items()})
+        return rest, workflows[1] if workflows else None
+
+    def _marker(self, tree: str) -> tuple | None:
+        """The marker file's (mode, blob id) in a root tree, None when it has none. A base must have the tip's: the
+        marker commit writes that file, so where main changed it after the base (a canary pull request merged by a
+        regression, then its revert) the head conflicts with main and is never `behind`."""
+        folder, name = MARKER_PATH.split("/")
+        entry = self._tree_entries(tree).get(folder)
+        return self._tree_entries(entry[1]).get(name) if entry and entry[0] == "040000" else None
+
+    def _tree_entries(self, tree: str) -> dict:
+        """A tree's entries as name -> (mode, id), read once: a tree id names one content."""
+        if tree in self.tree_cache:
+            return dict(self.tree_cache[tree])
+        status, payload = self._get(f"/repos/{self.repo}/git/trees/{tree}", f"git/trees/{tree[:7]}")
+        self._require(status == 200, f"GET git/trees/{tree[:7]} -> HTTP {status}")
+        entries = _field(payload, "tree")
+        # A partial or malformed listing must not count as a difference from the tip.
+        self._require(isinstance(entries, list) and not _field(payload, "truncated"),
+                      f"git/trees/{tree[:7]} carried no full entry list")
+        found = {}
+        for entry in entries:
+            name, sha = _field(entry, "path"), _field(entry, "sha")
+            self._require(isinstance(name, str) and is_commit_id(sha), f"git/trees/{tree[:7]} carried a malformed entry")
+            found[name] = (_field(entry, "mode"), sha)
+        self.tree_cache[tree] = found
+        return dict(found)
 
     def _tree_and_first_parent(self, sha: str) -> tuple[str, str | None]:
         status, commit = self._get(f"/repos/{self.repo}/git/commits/{sha}", f"git/commits/{sha[:7]}")
@@ -894,12 +1014,19 @@ class StrictCanary:
         self._require(is_commit_id(parent), "history entry carried no commit id")
         return tree, parent
 
-    def _workflows(self, sha: str) -> tuple:
-        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none."""
+    def _workflows(self, sha: str, tree: str) -> tuple:
+        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none. GitHub answers 404 both for a
+        path the commit does not have and for a commit it does not find, so a 404 counts as "none" only when the
+        commit's own tree has none; otherwise the question is unanswered and the run cannot probe."""
         status, listing = self._get(f"/repos/{self.repo}/contents/.github/workflows?ref={sha}",
                                     f"contents/.github/workflows@{sha[:7]}")
         if status == 404:
-            return ()
+            if self._split_tree(tree)[1] is None:
+                return ()
+            raise EnvironmentBlocked(
+                f"cannot probe: GitHub answered 404 for {WORKFLOWS_PATH} at {sha[:7]} "
+                f"({_field(listing, 'message')!r}), but that commit's tree has it. Run again"
+            )
         self._require(status == 200 and isinstance(listing, list),
                       f"GET contents/.github/workflows@{sha[:7]} -> HTTP {status}")
         return tuple(sorted((str(_field(e, "name")), str(_field(e, "sha"))) for e in listing))
@@ -933,6 +1060,7 @@ class StrictCanary:
             raise
         if status >= 500:
             self.branch_create_unknown = self.head
+        self._require_overlay_allowed("the throwaway branch", status, payload)
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot create the throwaway branch (HTTP {status}: {_field(payload, 'message')!r}): the "
@@ -959,9 +1087,10 @@ class StrictCanary:
             {
                 "base_tree": base_tree,
                 "tree": [{"path": MARKER_PATH, "mode": "100644", "type": "blob",
-                          "content": marker_text(self.run_id, self.nonce)}],
+                          "content": marker_text(self.run_id, self.nonce)}] + self.workflow_overlay,
             },
         )
+        self._require_overlay_allowed("the marker tree", status, tree)
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot build the marker commit (HTTP {status}): the token needs `contents: write`"
@@ -979,11 +1108,23 @@ class StrictCanary:
                 "parents": [base],
             },
         )
+        self._require_overlay_allowed("the marker commit", status, payload)
         self._require(200 <= status < 300, f"POST git/commits -> HTTP {status}: {payload}")
         sha = _field(payload, "sha")
         self._require(is_commit_id(sha), "marker commit carried no commit id")
         self.head = sha
         self._step("marker-commit", f"{MARKER_PATH} at {sha[:7]}")
+
+    def _require_overlay_allowed(self, what: str, status: int, payload) -> None:
+        """A write that carries main's workflow files and is refused ends the run as cannot probe. GitHub refuses a
+        write the token may not make with 401, 403 or, hiding it, 404. Nothing is tried in its place."""
+        if self.workflow_overlay and status in (401, 403, 404):
+            raise EnvironmentBlocked(
+                f"cannot probe: GitHub refused {what} with main's {WORKFLOWS_PATH} on it (HTTP {status}: "
+                f"{_field(payload, 'message')!r}). Either the token may not write workflow files, and no earlier commit "
+                "on main that can be used has main's: run again once a commit that changes other files follows main's "
+                "last workflow change. Or the token lacks `contents: write`, or is rate limited: see GitHub's message"
+            )
 
     def _wait_ref(self, expected: str) -> object:
         """Read the throwaway branch ref until it names `expected`, within
@@ -1140,7 +1281,7 @@ class StrictCanary:
                     "title": pr_title(self.run_id),
                     "head": self.branch,
                     "base": "main",
-                    "body": pr_body(self.run_id, self.branch, self.head, base),
+                    "body": pr_body(self.run_id, self.branch, self.head, base, bool(self.workflow_overlay)),
                 },
             )
         except TransportError as exc:
@@ -1223,6 +1364,11 @@ class StrictCanary:
             status == MERGE_REFUSED_STATUS,
             f"inconclusive: the merge was refused with HTTP {status} ({message!r}), but the "
             f"strict-mode refusal observed on 2026-10-11 was {MERGE_REFUSED_STATUS}",
+        )
+        self._require(
+            message.strip().rstrip(".") == MERGE_REFUSED_MESSAGE,
+            f"inconclusive: the merge was refused (HTTP {status}), but not for a reason that proves strict mode: "
+            f"GitHub said {message!r}, not {MERGE_REFUSED_MESSAGE!r}",
         )
         self._step("merge-refused", f"HTTP {status}: {message}")
 
@@ -1451,14 +1597,14 @@ class StrictCanary:
                 if closed == "unsettled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open one of this run was found, "
-                        f"and the closed listing shows one it does not settle ({reads} reads over "
-                        f"{self.poll_timeout:g}s); nothing was closed"
+                        f"and the closed listing shows one it does not settle ({reads} reads of the open "
+                        f"listing over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                     )
                 elif closed != "settled":
                     self._unresolved(
                         f"the pull request was created (2xx) but no open or closed pull request of "
-                        f"this run was found by head, base and title ({reads} reads over "
-                        f"{self.poll_timeout:g}s); nothing was closed"
+                        f"this run was found by head, base and title ({reads} reads of the open listing "
+                        f"over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                     )
             elif (closed := self._closed_pr_found(pulls)) == "unsettled":
                 # The create got no answer, and the closed listing shows a
@@ -1467,8 +1613,8 @@ class StrictCanary:
                 # absence is no longer the question.
                 self._unresolved(
                     f"no open pull request of this run was found after its create response was "
-                    f"lost, and the closed listing shows one it does not settle ({reads} reads "
-                    f"over {self.poll_timeout:g}s); nothing was closed"
+                    f"lost, and the closed listing shows one it does not settle ({reads} reads of the "
+                    f"open listing over {self.poll_timeout:g}s; {self.closed_lookup}); nothing was closed"
                 )
             elif closed != "settled":
                 # The create got no answer: a pull request may exist all the
@@ -1476,7 +1622,8 @@ class StrictCanary:
                 # the regression; a closed one needs no closing.
                 self.cleanup.append(
                     f"no pull request of this run found after its create response was lost "
-                    f"({reads} reads over {self.poll_timeout:g}s; absence not proven)"
+                    f"({reads} reads of the open listing over {self.poll_timeout:g}s; {self.closed_lookup}; "
+                    "absence not proven)"
                 )
 
     def _this_runs_prs(self, pulls) -> list:
@@ -1512,7 +1659,10 @@ class StrictCanary:
         head = urllib.parse.quote(f"{owner}:{self.branch}", safe=":/")
         status, pulls = self._quiet_get(f"/repos/{self.repo}/pulls?head={head}&state=closed&per_page=100")
         if status != 200 or not isinstance(pulls, list):
+            why = "a malformed answer" if status == 200 else f"HTTP {status}" if status else "no answer"
+            self.closed_lookup = f"the closed listing could not be read ({why})"
             return "absent"
+        self.closed_lookup = "one read of the closed listing"
         closed = self._this_runs_prs(pulls)
         if not closed:
             return "absent"
@@ -1520,14 +1670,6 @@ class StrictCanary:
         # canary pull request that was merged is the regression this probe
         # exists to catch, never "already closed", and the alarm does not wait
         # for the rest of the listing to be consistent.
-        merged = [pull for pull in closed if _merged(pull)]
-        if merged:
-            # Name the pull request to revert by a readable number when any
-            # merged match of this run has one.
-            numbers = [_field(pull, "number") for pull in merged
-                       if positive_int(_field(pull, "number"))]
-            self._merged_found(f"#{numbers[0]}" if numbers else "(number not readable)")
-            return "settled"
         opened = open_listing if isinstance(open_listing, list) else []
         # Identifying the pull request is separate from settling it. Every
         # positive-int number a full match of this run bears names a pull
@@ -1538,13 +1680,19 @@ class StrictCanary:
         # is evidence: 99.0 == 99 in Python, but a malformed number says
         # nothing about #99.
         ours = {_field(pull, "number") for pull in closed if positive_int(_field(pull, "number"))}
+        merged = [pull for pull in closed if _merged(pull)]
         evidence = [
             pull for listing in (opened, pulls) for pull in listing
             if isinstance(pull, dict) and positive_int(_field(pull, "number"))
             and _field(pull, "number") in ours and _merged(pull)
         ]
-        if evidence:
-            self._merged_found(f"#{_field(evidence[0], 'number')}")
+        if merged or evidence:
+            # Name the pull request to revert by a readable number when any
+            # merged entry has one, a full match first; "not readable" is only
+            # for when none does.
+            numbers = [_field(pull, "number") for pull in merged + evidence
+                       if positive_int(_field(pull, "number"))]
+            self._merged_found(f"#{numbers[0]}" if numbers else "(number not readable)")
             return "settled"
         # Settling a pull request as already closed keeps the strict gate:
         # exactly one full match, with a usable number.
@@ -1662,13 +1810,13 @@ class StrictCanary:
         return True
 
     def _quiet_get(self, path: str) -> tuple[int, object]:
-        """A cleanup lookup: retried as any read is, then judged by the caller
-        (an unanswered lookup is a cleanup failure, since something may be left
-        behind). A transport failure that outlasts the retries reads as status 0."""
+        """A cleanup lookup: retried as any read is, then judged by the caller.
+        A transport failure that outlasts the retries reads as status 0, and
+        counts as any other answer that is not a listing does: a cleanup
+        failure for every lookup but the closed listing (_closed_pr_found)."""
         try:
             return self._retrying_get(path)
         except TransportError as exc:
-            self.cleanup_failed = True
             return 0, {"message": str(exc)}
 
     def _quiet(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:

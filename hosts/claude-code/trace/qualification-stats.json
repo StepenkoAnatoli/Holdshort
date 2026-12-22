@@ -530,7 +530,7 @@
   "ledger-sha256": "b8c5c213d952099929ed6490290770ecc8bcf77c3bcb2db4b3b00242332ebd2f",
   "outcome-records": 24,
   "outcomes-counted": 22,
-  "policy-revision": "host-policy-9",
+  "policy-revision": "host-policy-10",
   "proposals": [],
   "stats": {
     "cc-fable-high": {
@@ -620,6 +620,7 @@
       "observed": [],
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
+        "inexact-tokens": 0,
         "negative-delta": 0,
         "reset": 14,
         "spanning": 10,
@@ -642,6 +643,7 @@
       ],
       "ratified-at": "2026-10-18T01:23:32Z",
       "skipped": {
+        "inexact-tokens": 0,
         "negative-delta": 0,
         "reset": 7,
         "spanning": 11,

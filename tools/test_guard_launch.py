@@ -13,6 +13,7 @@
   G12. a repository, worktree and git directory whose names begin or end in whitespace are judged
   G13. a repository under a directory whose name holds a line separator (CR, U+2028) is judged
   G14. a worktree on a branch that only strips to the worker's branch is REFUSED
+  G15. G10 holds with git's trace (GIT_TRACE=1) on stderr
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -62,10 +63,14 @@ def _env(tmp: Path) -> dict:
 
 
 def _git(cwd: Path, *args: str, env: dict):
-    proc = subprocess.run(["git", *args], cwd=cwd, env=env,
-                          capture_output=True, text=True)
+    # Read as bytes: with GIT_TRACE=1 in the environment git writes its arguments to stderr as raw bytes, a path
+    # or ref name that is not UTF-8 (or not ASCII, in an ASCII locale) included, and text=True failed to decode them.
+    # stdout is read as Python reads a path; stderr is left as bytes, and escaped only in a failure's message.
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    proc.stdout = proc.stdout.decode(sys.getfilesystemencoding(), "surrogateescape")
     if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
+        why = proc.stderr.decode("utf-8", "backslashreplace")
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{why}")
     return proc
 
 
@@ -285,6 +290,14 @@ class GuardLaunch(unittest.TestCase):
         r = self._run(*self._base(other), "--task-id", TASK, "--branch", BRANCH)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("right worktree area, wrong task", r.stderr)
+
+    # G15 ---------------------------------------------------------------------
+    # With GIT_TRACE=1 exported, git writes each command to stderr, its arguments as raw bytes. The tests read that
+    # stderr as text with strict errors, so G10 raised UnicodeDecodeError and the commit hook refused every commit.
+    def test_g15_a_repository_whose_path_is_not_utf8_is_judged_under_git_trace(self):
+        self.env = dict(self.env, GIT_TRACE="1")
+        self._judge_under(b"r\xe9po", self.env)
+        self.assertIn(b"trace: ", _git(self.repo, "rev-parse", "HEAD", env=self.env).stderr, "git's trace was on")
 
 
 if __name__ == "__main__":
