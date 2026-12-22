@@ -2110,7 +2110,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
     review), or the sweeper exits non-zero and its row fails. It is Python-level, and covers only the calls named here
     as builtins, io, os and 3.10's pathlib accessor bind them when it is made: not a copy bound elsewhere before it
-    (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
+    (glob's on 3.13; an opener given to open() that calls such a copy of os.open: GPT's review of 3779ba3), io.FileIO,
+    a native call (os.DirEntry's is_dir(), is_file() and stat(), which follow a link natively: the break test of
+    3779ba3, H10) or another process (ps) (GPT's eighty-second review). Outside the PID
     view it hides the owner's own entries (its pid's, and each of its other threads' /proc/<tid>: the break test of
     3779ba3, H12) and its pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
