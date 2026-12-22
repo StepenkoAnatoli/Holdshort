@@ -88,6 +88,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -2761,23 +2762,27 @@ class FailClosed(HookCase):
                               output)
                 self.assert_no_leftovers(s, output=output)
 
-    @unittest.skipUnless(hasattr(signal, "SIGRTMIN") and sys.platform.startswith("linux"),
-                         "the numbers below Python's SIGRTMIN that the C library keeps are Linux's")
+    @unittest.skipUnless(hasattr(signal, "SIGRTMIN") and sys.platform.startswith("linux")
+                         and platform.libc_ver()[0] == "glibc",
+                         "the numbers below Python's SIGRTMIN that the hook names are those glibc keeps on Linux")
     def test_a_signal_bash_cannot_trap_is_a_stated_limit(self):
-        """Break test of 403d915, H1: on Linux, signals 32 and 33, below the SIGRTMIN the C
-        library gives programs, end the hook at once with the worktree left and nothing naming it:
+        """Break test of 403d915, H1: on Linux with glibc, signals 32 and 33, below the SIGRTMIN
+        it gives programs, end the hook at once with the worktree left and nothing naming it:
         a trap for one is set unsaid and never runs. The hook's comment named only KILL and STOP
         as signals it cannot trap. This fails if the numbers from 32 to below SIGRTMIN that a bash
-        script's trap does not catch are not the ones the hook names."""
+        script's trap does not catch are not the ones the hook names. Such a signal must be what
+        ended the script: a bash that failed for another cause had counted as one that could not
+        trap it (GPT's review of d0904a9, R58-F3)."""
         uncaught = set()
         for number in range(32, int(signal.SIGRTMIN)):
             done = subprocess.run(["bash", "-c", f"trap 'echo caught' {number}; kill -{number} $$; echo alive"],
                                   capture_output=True, text=True)
             if "caught" not in done.stdout.split():
-                self.assertNotEqual(done.returncode, 0, f"signal {number}: {done.stdout}{done.stderr}")
+                self.assertEqual(done.returncode, -number, f"signal {number} itself ends the script it is not "
+                                                           f"trapped in: {done.stdout}{done.stderr}")
                 uncaught.add(number)
         text = " ".join(HOOK.read_text(encoding="utf-8").replace("#", " ").split())
-        stated = re.search(r"KILL and STOP cannot be trapped, nor, on Linux, signals (\d+) and (\d+),", text)
+        stated = re.search(r"KILL and STOP cannot be trapped, nor, on Linux with glibc, signals (\d+) and (\d+),", text)
         self.assertIsNotNone(stated, "the hook names the signals below RTMIN it cannot trap")
         self.assertEqual(uncaught, {int(n) for n in stated.groups()})
 

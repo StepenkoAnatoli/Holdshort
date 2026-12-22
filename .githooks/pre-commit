@@ -488,11 +488,12 @@ left_behind() {
 # instruction run again and again. Sent by another process, each runs the EXIT
 # trap as bash ends the hook, which removes the worktree, or names it first. QUIT
 # is left alone: bash running a script went on after it (bash 5.2.21). KILL and
-# STOP cannot be trapped, nor, on Linux, signals 32 and 33, which the C library
-# (glibc) keeps for its own threads, below the RTMIN it gives programs (34): a
+# STOP cannot be trapped, nor, on Linux with glibc, signals 32 and 33, which that
+# C library keeps for its own threads, below the RTMIN it gives programs (34): a
 # trap for one is set unsaid and never runs, and either ends the hook at once,
 # as KILL does, the worktree and the hook's directory left and nothing naming
-# them (break test of 403d915, H1).
+# them (break test of 403d915, H1). Which another C library keeps was not checked
+# (GPT's review of d0904a9, R58-F3).
 # A signal this system lacks is skipped; its number, which the exit status holds
 # (128 + n), is the system's.
 #
