@@ -4180,10 +4180,16 @@ class S69_TheRunnerIsAsStrictAsBefore(unittest.TestCase):
         for fields in (["a", "_0"], ["_1"], ["_01"], ["_00", "a"], ["_"], ["__"], ["_-0"], ["_ 0"], ["_0 "], ["_fields"], ["_make"],
                        ["_replace"], ["_asdict"], ["__class__"], ["__new__"], ["a", "_x"], ["_1", "_1"], ["a", "a"],
                        ["a", "_\uff11"], ["a", "_\u0661"], ["a", "_\u00b9"], ["class"], ["a b"], [""], [0], [None],
-                       ["f", "\uff46"], ["\uff2eone"],           # one name, and a keyword, once Python normalizes them
+                       ["f", "\uff46"],                          # one name, once Python normalizes them
                        ["c%d" % i for i in range(65)]):
             with self.subTest(fields=fields[:3]):
                 self.refused(nt(fields), "bad namedtuple")
+        # None written with a fullwidth N: Python 3.13 refuses it as a name, older versions build a plain namedtuple.
+        # Never anything else (before the sweep, 3.13's SyntaxError left the decoder)
+        try:
+            self.assertEqual(c.dec_value(nt(["\uff2eone"]))._fields, ("\uff2eone",))
+        except g["ProtocolError"] as e:
+            self.assertIn("bad namedtuple", str(e))
         for name in ("", "a b", "class", "a\n", 5, None, "_x()"):
             with self.subTest(name=name):
                 self.refused(nt(["a"], name), "bad namedtuple")
