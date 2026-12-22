@@ -450,8 +450,10 @@ def _write_private(path: Path, data: bytes) -> str:
 def _check_score_shapes(events: list) -> None:
     """Every scored end of one run was scored against one key: the same per-dimension totals, and, where per-case
     detail is kept, the same case ids each with the same per-dimension totals. The report takes its denominators
-    and case list from the first scored cell and indexes every other by them (GPT round 14 of #195, F2)."""
-    first = None
+    and case list from the first scored cell and indexes every other by them (GPT round 14 of #195, F2). The
+    totals and the case detail have separate baselines, each the first row that holds it: a legacy row without case
+    detail sets no case baseline, so every later case map is still compared (GPT round 15 of #195, F1)."""
+    first = first_cases = None
     for number, event in enumerate(events, 1):
         score = event.get("score") if event.get("event") == "end" else None
         if not score:
@@ -464,12 +466,53 @@ def _check_score_shapes(events: list) -> None:
             raise RunRefused(f"run journal line {number} cannot be read ({type(error).__name__}); it is kept as "
                              "found and the run cannot resume") from None
         if first is None:
-            first = (number, shape)
-        elif shape[0] != first[1][0] or None not in (shape[1], first[1][1]) and shape[1] != first[1][1]:
-            raise RunRefused(f"run journal line {number} holds a score whose totals or cases differ from line "
-                             f"{first[0]}'s; one run is scored against one key, so the journal is kept as found and "
-                             "the run cannot resume")
+            first = (number, shape[0])
+        elif shape[0] != first[1]:
+            raise RunRefused(f"run journal line {number} holds a score whose totals differ from line {first[0]}'s; one "
+                             "run is scored against one key, so the journal is kept as found and the run cannot resume")
+        if shape[1] is None:
+            continue  # a legacy row without case detail
+        if first_cases is None:
+            first_cases = (number, shape[1])
+        elif shape[1] != first_cases[1]:
+            raise RunRefused(f"run journal line {number} holds per-case detail whose cases or totals differ from line "
+                             f"{first_cases[0]}'s; one run is scored against one key, so the journal is kept as found "
+                             "and the run cannot resume")
 
+
+# Every field a journaled start or end copies from the manifest, the schedule or the profile (not from the provider's
+# answer or the clock), by row kind; "a.b" is key b of the row's object a. _check_rows compares each with the value
+# the runner computes for the row's scheduled cell (Runner._scheduled_fields), so a saved row that names another
+# provider, model, profile or cell refuses, whatever field was edited (#317 review). Every function that computes one
+# (_base, render_prompt, _settings_record, _attribution) is unchanged since the runner was introduced, so a journal
+# the runner wrote has the same values; a field a legacy row lacks is not compared, and an end's prompt_sha256 and
+# attribution are compared only when not null (a cell refused before it was sent has neither). Not listed, because
+# they are not copied: the cell id (the row's key, checked against the schedule), timestamps, a start's charge (the
+# ledger's) and reservation (the pricing code that computes it changed between versions, so an older row's is
+# honestly different; its type is checked at load), and everything the provider answered.
+SCHEDULED_FIELDS = {
+    "start": ("cell", "prompt_sha256"),
+    "end": ("sequence", "repeat", "order_condition", "profile_id", "provider", "requested_model", "packet_sha256",
+            "prompt_sha256", "attribution.run_id", "attribution.task_id", "attribution.policy_sha256",
+            "attribution.requested_model", "attribution.settings", "attribution.clock", "attribution.boundary"),
+}
+NULLABLE_SCHEDULED = {("end", "prompt_sha256"), ("end", "attribution")}
+_ABSENT = object()
+
+
+def _field(row: dict, path: str):
+    """A row's value at "a" or "a.b"; _ABSENT when a part is missing; None when an object on the way is null."""
+    value = row
+    for part in path.split("."):
+        if value is None:
+            return None
+        if not isinstance(value, dict) or part not in value:
+            return _ABSENT
+        value = value[part]
+    return value
+
+
+EVIDENCE_FILES = ("run.json", "cells.jsonl", "attribution.jsonl", "report.md")
 
 # What reading a malformed row raises: caught per row by Journal.reading and refused with the row's line.
 ROW_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError, ZeroDivisionError, OverflowError)
@@ -482,6 +525,8 @@ class Journal:
         self.path = path
         self.guard = guard or (lambda directory: directory)
         self.events = []
+        self.loaded = 0
+        self.sources = {}  # id(an end built in memory) -> the journaled start it was built from
         self.load()
 
     def load(self) -> None:
@@ -505,6 +550,7 @@ class Journal:
             events.append(event)
         _check_score_shapes(events)
         self.events = events
+        self.loaded = len(events)  # the rows read from the file; later ones this process appended
 
     @contextlib.contextmanager
     def locked(self):
@@ -539,7 +585,9 @@ class Journal:
         return next((e for e in self.events if e["event"] == kind), None)
 
     def line_of(self, event) -> Optional[int]:
-        """The journal line an event was read from or appended as (one event per line, in order)."""
+        """The journal line an event was read from or appended as (one event per line, in order); for an end built
+        in memory from a start (an interrupted cell's, before it is journaled), the start's line."""
+        event = self.sources.get(id(event), event)
         return next((number for number, e in enumerate(self.events, 1) if e is event), None)
 
     @contextlib.contextmanager
@@ -549,8 +597,11 @@ class Journal:
         #195, F2)."""
         try:
             yield
-        except RunRefused:
-            raise
+        except RunRefused as refusal:
+            if "journal line" in str(refusal):
+                raise
+            # a row-specific refusal (an export field too long, say) gets the row's line (GPT round 15 of #195, F2)
+            raise RunRefused(f"run journal line {self.line_of(event)} cannot be {use}: {refusal}") from None
         except ROW_ERRORS as error:
             raise RunRefused(f"run journal line {self.line_of(event)} cannot be {use} ({type(error).__name__}); it "
                              "is kept as found and nothing is written") from None
@@ -942,6 +993,11 @@ def _attribution_record(record) -> bool:
 # (_score_record) and, across rows, against one key (_check_score_shapes); an attribution record must rebuild through
 # usage_attribution.export unchanged. A field none of these names still fails closed: every reader of a row runs
 # under Journal.reading, and export writes no evidence until the whole build, report included, succeeded.
+# Round 15 (F1, F2): the totals and the case detail have separate cross-row baselines; resume and re-score first run
+# validate_journal, the exact export projection built read-only in a private scratch directory, and a row-specific
+# refusal raised while reading a row gets the row's line. validate_journal also reads every row as the run will: one
+# run-start, first; each start and end names a scheduled cell exactly, once; unfinished starts' interrupted ends, the
+# totals and the stop scans are built in memory before resume journals anything.
 # Legacy shapes accepted: a run-start without smoke, a start without charge (before round 8), an end without
 # provider_cost_check (before PR #138).
 JOURNAL_KINDS = ("run-start", "start", "end")
@@ -1356,11 +1412,13 @@ class Runner:
                 "cache_write_input_tokens": None, "provider_reported_cost_usd": None, "response_fingerprint": None,
                 "provider_cost_check": None}
 
-    def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], **fields):
+    def _end(self, base: dict, status: str, reason_code: Optional[str], reason: Optional[str], *, journal=True,
+             **fields):
         event = {**base, **fields, "status": status, "reason_code": reason_code,
                  # every reason through the one bounder; builders with guidance already fit it, remedy first
                  "reason": None if reason is None else _fit("", str(reason))}
-        self.journal.append(event)
+        if journal:
+            self.journal.append(event)
         return event
 
     def _settings_record(self, profile: dict) -> dict:
@@ -1395,14 +1453,16 @@ class Runner:
             # model id was already set aside above, so it cannot discard valid counters here.
             return build(None)
 
-    def _record_interrupted(self, start: dict) -> dict:
+    def _record_interrupted(self, start: dict, journal: bool = True) -> dict:
+        """The end of a cell whose start was journaled and whose end never was: journaled, or (journal=False, for
+        validate_journal) built in memory only."""
         cell = start["cell"]
         base = self._base(cell)
         profile = self.profiles[cell["profile_id"]]
         started = _instant_of(start["started_at"])
         record = self._attribution(base, profile, None, started, None, None, interrupted=True)
         return self._end(base, "interrupted", "interrupted",
-                         "the run stopped while this request was in flight; it is never re-sent",
+                         "the run stopped while this request was in flight; it is never re-sent", journal=journal,
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
                          spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"},
                          provider_cost_check=self._interrupted_cost_check(profile))
@@ -1577,16 +1637,16 @@ class Runner:
         header = self.journal.first("run-start")
         self.guard_evidence(header)
         if header is None:
+            if self.journal.events:  # the runner writes its run-start first: these rows belong to no run
+                raise RunRefused("run journal line 1 is not a run-start, and the journal has no run-start; it is kept "
+                                 "as found and the run cannot resume")
             header = {"event": "run-start", "run_id": self.run_id, "mode": "live" if self.live else "dry-run",
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                       "smoke": self.smoke, "started_at": self.wall_fn().isoformat()}
             self.journal.append(header)
-        elif (header["manifest_sha256"] != self.manifest["manifest_sha256"]
-              or header["mode"] != ("live" if self.live else "dry-run")):
-            raise RunRefused("this run id was started with a different manifest digest or mode; start a new run")
-        elif bool(header.get("smoke", False)) != self.smoke:
-            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
-                             "smoke run and a full run never share a run id: start a new run id")
+        else:
+            self._check_run_start(header, "resume")
+            self.validate_journal()  # before anything is sent, appended or written
         with self.journal.reading(header, "resumed"):
             run_start = _instant_of(header["started_at"])
         ends = self.journal.ends()
@@ -1884,11 +1944,8 @@ class Runner:
                              "re-score")
         with self.journal.locked():  # never while a run on this id is writing
             header = self.journal.first("run-start")
-            if header is None:
-                raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
-                                 "re-score")
-            if header["manifest_sha256"] != self.manifest["manifest_sha256"]:
-                raise RunRefused("this run id was recorded under a different manifest digest")
+            self._check_run_start(header, "re-score", follow_mode=True)
+            self.validate_journal()  # the journaled rows as exported, before any is re-scored
             if not self._evidence_explicit:
                 self.evidence_dir = Path(self._default_evidence(header["mode"] == "live"))
             existing = self.evidence_dir / "run.json"
@@ -1959,8 +2016,135 @@ class Runner:
     # -- export
 
     def export(self) -> dict:
-        """Write the tracked-evidence projection: whitelisted metadata only."""
-        ends = sorted(self.journal.ends().values(), key=lambda e: e["sequence"])
+        """Write the tracked-evidence projection: whitelisted metadata only.
+
+        Every file is built, the report included, in a staging directory beside the evidence; the evidence directory
+        is written only once the whole build succeeded, so a row no validator caught leaves no partial evidence (GPT
+        round 14 of #195, F2)."""
+        self._check_run_start(self.journal.first("run-start"), "export")
+        self._check_rows("exported")  # the rows resume and re-score refuse, refused here too (#317 review)
+        exported_at = self.wall_fn().isoformat()
+        self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
+        try:
+            run = self._build_evidence(staging, exported_at)
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            for name in EVIDENCE_FILES:
+                os.replace(staging / name, self.evidence_dir / name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return run
+
+    def validate_journal(self) -> None:
+        """The read-only pass a resume and a re-score run first, before anything is sent, appended or written. It
+        reads every row the way the run will (GPT round 15 of #195, F2):
+        - each start and end names a cell of this run's schedule (its cell id, and a start's cell exactly as
+          scheduled; an end's profile and sequence those of its cell), at most one start and one end per cell, so a
+          cell is never re-sent because its rows name another;
+        - each unfinished start's interrupted end is built in memory, as resume would journal it;
+        - the totals and the provider and profile stop scans are read;
+        - the exact export projection of the journal with those ends (each end's exported cell, its attribution
+          rebuilt, the private scan, the report) is built in a private scratch directory that is then removed.
+        A row the load checks did not catch refuses here with its line."""
+        header = self.journal.first("run-start")
+        if header is None:
+            return
+        self._check_rows()
+        ends = self.journal.ends()
+        try:
+            for cell_id, start in self.journal.starts().items():
+                if cell_id not in ends:
+                    with self.journal.reading(start, "resumed"):
+                        ends[cell_id] = self._record_interrupted(start, journal=False)
+                        self.journal.sources[id(ends[cell_id])] = start
+            for end in ends.values():
+                with self.journal.reading(end, "resumed"):
+                    _settled(end)
+            self._provider_stops()
+            self._profile_stops()
+            self._guard(self.run_dir)
+            scratch = Path(tempfile.mkdtemp(prefix=".validate-", dir=self.run_dir))
+            try:
+                self._build_evidence(scratch, header["started_at"], ends=list(ends.values()))
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+        finally:
+            self.journal.sources.clear()
+
+    def _check_run_start(self, header, use: str, follow_mode: bool = False) -> None:
+        """The journal's identity, checked by resume, export and re-score through this one function (#317 review):
+        a run-start whose run_id, manifest_id and manifest_sha256 are this runner's (every run-start the runner
+        wrote carries all three), and, unless `follow_mode` (re-score, which sends nothing and takes the run's mode
+        and smoke from the journal), the same mode and smoke setting (a run-start without smoke predates --smoke and
+        is a full run)."""
+        if header is None:
+            raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to {use}")
+        if (header.get("run_id"), header.get("manifest_id"), header["manifest_sha256"]) != (
+                self.run_id, self.manifest["manifest_id"], self.manifest["manifest_sha256"]):
+            raise RunRefused(f"this run id was started with a different manifest digest, manifest id or run id; "
+                             f"nothing to {use}: start a new run")
+        if follow_mode:
+            return
+        if header["mode"] != ("live" if self.live else "dry-run"):
+            raise RunRefused(f"this run id was started as a {header['mode']} run; a live run and a dry run never "
+                             f"share a run id: nothing to {use}")
+        if bool(header.get("smoke", False)) != self.smoke:
+            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
+                             "smoke run and a full run never share a run id: start a new run id")
+
+    def _scheduled_fields(self, cell: dict) -> dict:
+        """The value of every SCHEDULED_FIELDS path for a scheduled cell, computed as the runner computes it."""
+        base, profile = self._base(cell), self.profiles[cell["profile_id"]]
+        try:
+            prompt = cp.render_prompt(self.bodies[cell["order_condition"]], base["cell_id"])
+        except cp.PacketError:
+            # a cell id longer than a prompt can carry (a legal manifest can schedule one): the runner refuses or
+            # skips such a cell before it renders a prompt, so no row it writes holds a digest, and one that does
+            # is refused (break test of #317 at ef33246, H1)
+            prompt = None
+        values = {"cell": cell, "prompt_sha256": prompt and hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                  "attribution.run_id": self.run_id, "attribution.task_id": base["cell_id"],
+                  "attribution.policy_sha256": base["packet_sha256"], "attribution.requested_model": profile["model"],
+                  "attribution.settings": self._settings_record(profile), "attribution.clock": "utc+monotonic",
+                  "attribution.boundary": "transport"}
+        values.update({k: base[k] for k in SCHEDULED_FIELDS["end"] if "." not in k and k != "prompt_sha256"})
+        return values
+
+    def _check_rows(self, use: str = "resumed") -> None:
+        """One run-start, first; each start and end on a cell of this run's schedule, exactly, and once among the rows
+        read from the file. Run by validate_journal and by export, so a saved row that names another cell never
+        reaches the evidence. A second row this process appended itself is the runner's own re-send, which the
+        no-resend guard stops and its tests pin; export does not refuse it, so that run's record is kept."""
+        for number, event in enumerate(self.journal.events, 1):
+            if (number == 1) != (event["event"] == "run-start"):
+                raise RunRefused(f"run journal line {number} {'is not' if number == 1 else 'is a second'} run-start; "
+                                 "the runner writes one, first, so the journal is kept as found and the run cannot "
+                                 "resume")
+        scheduled = {self._cell_id(cell): cell for cell in self.schedule}
+        seen = set()
+        for index, event in enumerate(self.journal.events):
+            if event["event"] == "run-start":
+                continue
+            with self.journal.reading(event, use):
+                cell = scheduled.get(event["cell_id"])
+                if cell is None:
+                    raise RunRefused("its cell id is not a cell of this run's schedule")
+                kind, expected = event["event"], self._scheduled_fields(cell)
+                for path in SCHEDULED_FIELDS[kind]:
+                    value = _field(event, path)
+                    if value is _ABSENT or (value is None and (kind, path.split(".")[0]) in NULLABLE_SCHEDULED):
+                        continue  # a legacy row without it, or a cell refused before it was sent
+                    if json.dumps(value, sort_keys=True) != json.dumps(expected[path], sort_keys=True):
+                        raise RunRefused(f"its {path} is not the one the runner writes for the cell its cell id "
+                                         "schedules")
+                if (event["event"], event["cell_id"]) in seen and index < self.journal.loaded:
+                    raise RunRefused(f"it is a second {event['event']} for its cell")
+                seen.add((event["event"], event["cell_id"]))
+
+    def _build_evidence(self, directory: Path, exported_at: str, ends: Optional[list] = None) -> dict:
+        """Write run.json, cells.jsonl, attribution.jsonl and report.md into `directory`, from the journal's ends (or
+        `ends`); returns the run record."""
+        ends = sorted(self.journal.ends().values() if ends is None else ends, key=lambda e: e["sequence"])
         header = self.journal.first("run-start")
         cells, records = [], []
         for end in ends:
@@ -1988,7 +2172,7 @@ class Runner:
                "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                "task_set_sha256": self.manifest["task_set"]["sha256"],
                "answer_key_sha256": self.manifest["answer_key"]["sha256"],
-               "started_at": header["started_at"], "exported_at": self.wall_fn().isoformat(),
+               "started_at": header["started_at"], "exported_at": exported_at,
                "planned_cells": len(self.schedule), "recorded_cells": len(ends),
                "complete": len(ends) == len(self.schedule), "status_counts": counts,
                "repeats": self.manifest["repeats"],
@@ -2010,31 +2194,20 @@ class Runner:
         if scan is not None:
             run = scan.scrub(run)
             run["private_text_redactions"] = scan.count
-        # Every file is built, the report included, in a staging directory beside the evidence; the evidence
-        # directory is written only once the whole build succeeded, so a row no validator caught leaves no partial
-        # evidence (GPT round 14 of #195, F2).
-        self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
-        try:
-            def write(name: str, text: str) -> None:
-                (staging / name).write_text(text, encoding="utf-8")
-            write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
-            write("cells.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells))
-            write("attribution.jsonl", ua.to_jsonl(records))
-            report = self._report(ends, staging, case_detail=detail)
-            if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
-                backstop = self.private_text()
-                report = backstop.scrub_text(report)
-                if backstop.count:
-                    run["private_text_redactions"] += backstop.count
-                    write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
-                    report = self.private_text().scrub_text(self._report(ends, staging, case_detail=detail))
-            write("report.md", report)
-            self.evidence_dir.mkdir(parents=True, exist_ok=True)
-            for name in ("run.json", "cells.jsonl", "attribution.jsonl", "report.md"):
-                os.replace(staging / name, self.evidence_dir / name)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        def write(name: str, text: str) -> None:
+            (directory / name).write_text(text, encoding="utf-8")
+        write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+        write("cells.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cells))
+        write("attribution.jsonl", ua.to_jsonl(records))
+        report = self._report(ends, directory, case_detail=detail)
+        if scan is not None:  # a backstop: the report is built from scanned evidence and the harness's own text
+            backstop = self.private_text()
+            report = backstop.scrub_text(report)
+            if backstop.count:
+                run["private_text_redactions"] += backstop.count
+                write("run.json", json.dumps(run, indent=1, sort_keys=True) + "\n")
+                report = self.private_text().scrub_text(self._report(ends, directory, case_detail=detail))
+        write("report.md", report)
         return run
 
     def _report(self, ends: list, directory: Path, **options) -> str:
