@@ -4009,6 +4009,57 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 self.assertNotIn("once main has a commit after it", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
+    def test_the_cannot_probe_message_does_not_assume_a_workflow_change(self):
+        # GPT review of 4b1eede, P3: the message said "This follows a merge that changed .github/workflows" for a
+        # history whose commits all have one tree and one set of workflow files, where no merge changed them.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {sha: "1" * 40 for sha in api.history}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertNotIn("This follows a merge", canary.failure)
+        self.assertIn("can follow a merge that changed .github/workflows, or commits that change no file",
+                      canary.failure)
+
+    def test_a_revert_of_the_workflow_change_ends_cannot_probe(self):
+        # Break test of 4b1eede, F2: the module docstring said another workflow change leaves exit 3 in place. One that
+        # brings the earlier workflow files back does not: X changed them, TIP reverts X (so TIP's tree is BASE's), and
+        # B1, before X, has the tip's workflow files again.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+        docs = " ".join(sc.__doc__.split())
+        self.assertNotIn("another workflow change, or a commit that changes no file, leaves it in place", docs)
+        self.assertIn("another workflow change, unless that one brings back the workflow files", docs)
+
+    def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
+        # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
+        # rate limit's 403 or 429) that way passed every test: when every listing is refused, () == () takes a base
+        # whose workflow files were never seen, and when some are, the run says "none of the ... commits" (exit 3).
+        for refused in ("the tip's", "the candidates'", "every"):
+            for answer in ((403, {"message": "API rate limit exceeded"}), (429, {}), (200, {})):
+                with self.subTest(listing=refused, status=answer[0]):
+                    class Refused(FakeApi):
+                        def call(self, method, path, body=None):
+                            result = super().call(method, path, body)
+                            if method == "GET" and "/contents/.github/workflows?ref=" in path and (
+                                    refused == "every" or path.endswith(TIP) == (refused == "the tip's")):
+                                return answer
+                            return result
+
+                    api = Refused()
+                    api.history = [TIP, self.X, BASE, self.B1]
+                    api.workflow_listing = {BASE: OTHER_WORKFLOWS}
+                    canary, code = run_probe(api)
+                    self.assertEqual(code, 1, canary.failure)
+                    sha = self.X if refused == "the candidates'" else TIP
+                    self.assertIn(f"GET contents/.github/workflows@{sha[:7]} -> HTTP {answer[0]}", canary.failure)
+                    self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
     def test_a_refused_branch_creation_reports_githubs_own_reason(self):
         api = FakeApi(create_ref_status=403)
         canary, code = run_probe(api)

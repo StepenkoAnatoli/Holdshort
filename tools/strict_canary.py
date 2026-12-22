@@ -116,10 +116,12 @@ Exit status
    reported as such rather than as a pass or as a regression.
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
    first-parent line has the tip's .github/workflows and a tree other than the
-   tip's. That holds after a merge that changed the workflow files until main
-   has a later commit that changes files but not the workflow files: another
-   workflow change, or a commit that changes no file, leaves it in place (see
-   _pick_base).
+   tip's. That can follow a merge that changed the workflow files, or commits
+   that change no file (every tree is then the tip's). A later commit on main
+   that changes files but not the workflow files ends it. A commit that changes
+   no file leaves it in place, and so does another workflow change, unless that
+   one brings back the workflow files of an earlier commit in the scan (a
+   revert) whose tree is not the new tip's (see _pick_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
@@ -172,8 +174,9 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
 
-#: How far behind `main` the throwaway head is cut from. Any ancestor works;
-#: going a couple of commits back makes the staleness unambiguous in the log.
+#: How far behind `main` the throwaway head is cut from, where that commit
+#: qualifies (see _pick_base): a couple of commits back makes the staleness
+#: unambiguous in the log. Where it does not, another commit is looked for.
 STALE_BASE_DEPTH = 2
 #: How far back main's first-parent line the base may go to find a commit whose
 #: .github/workflows are main's tip's and whose content is not: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
@@ -866,9 +869,9 @@ class StrictCanary:
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
             "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
             "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
-            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This follows a merge "
-            "that changed .github/workflows; run again once main has a later commit that changes files but not "
-            ".github/workflows"
+            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This can follow a merge "
+            "that changed .github/workflows, or commits that change no file; run again once main has a later commit "
+            "that changes files but not .github/workflows"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
