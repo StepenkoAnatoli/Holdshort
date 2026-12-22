@@ -214,7 +214,7 @@ if mode == "fsmonitor":
     (RECORD.parent / "fsmonitor-probe").write_text("ran", encoding="utf-8")
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
-if mode == "wait":
+if mode in ("wait", "move-worktree wait"):
     # Says it has started, then waits for the test's go file (60 s at most) and passes.
     (RECORD.parent / "gate-started").write_text(str(os.getpid()), encoding="utf-8")
     deadline = time.monotonic() + 60
@@ -237,7 +237,8 @@ if mode == "lock-tmpdir":
 if mode in ("unlink-tmpdir", "unlink-tmpdir lock-parent"):
     # The TMPDIR the hook was given is a link: it goes while the gate runs.
     os.unlink(os.environ["TMPDIR"])
-if mode in ("move-parent", "move-worktree", "move-worktree remake"):
+if mode in ("move-parent", "move-worktree", "move-worktree remake", "move-worktree deep-entry",
+            "move-worktree wait"):
     # The hook's directory, or the worktree, moved within TMPDIR's directory while the gate runs in it.
     here = os.getcwd()
     parent = os.path.dirname(here)
@@ -261,7 +262,7 @@ if mode == "deep-worktree":
         os.chdir("d" * 250)
     os.fchdir(here)
     os.close(here)
-if mode == "deep-entry":
+if mode in ("deep-entry", "move-worktree deep-entry"):
     # The same tree in the worktree's entry, in the repository's common git directory: git cannot
     # delete the entry, and the hook does not try.
     here = os.open(".", os.O_RDONLY)
@@ -2099,6 +2100,16 @@ class FailClosed(HookCase):
         self.assertTrue(s.record.exists(), "precondition: the gate ran")
         return s, done, head, moved if mode.startswith("move-tmpdir") else s.tmpdir
 
+    def assert_said_moved(self, output: str) -> str:
+        """The hook says, once, that the worktree was moved, and names it as it made it. Returns
+        the name of the directory it made it in."""
+        self.assertEqual(output.count("pre-commit: the gate's temporary worktree was moved or removed while "
+                                      "the gate ran: what was moved is left where it was moved"), 1, output)
+        made = re.search(r"the hook made it as (holdshort-pre-commit\.[A-Za-z0-9]{6})/\1 "
+                         + re.escape(TMP_WHERE) + " — commit refused", output)
+        self.assertIsNotNone(made, "the refusal names the worktree as the hook made it\n" + output)
+        return made.group(1)
+
     @staticmethod
     def tidy_moved(s: Scratch, moved: Path) -> None:
         shutil.rmtree(moved, ignore_errors=True)
@@ -2123,12 +2134,7 @@ class FailClosed(HookCase):
                 output = done.stdout + done.stderr
                 self.assertEqual(done.returncode, 1, output)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
-                self.assertIn("pre-commit: the gate's temporary worktree was moved or removed while the gate "
-                              "ran (gate exit 0): what was moved is left where it was moved", output)
-                made = re.search(r"the hook made it as (holdshort-pre-commit\.[A-Za-z0-9]{6})/\1 "
-                                 + re.escape(TMP_WHERE) + " — commit refused", output)
-                self.assertIsNotNone(made, "the refusal names the worktree as the hook made it\n" + output)
-                name = made.group(1)
+                name = self.assert_said_moved(output)
                 if mode == "move-parent":
                     self.assertTrue((s.tmpdir / ("moved-" + name) / name).is_dir(), output)
                 elif mode.startswith("move-tmpdir"):
@@ -2136,6 +2142,38 @@ class FailClosed(HookCase):
                 self.assertEqual(len(s.worktrees()), 1, "the worktree's entry is dropped")
                 self.assertTrue(where.is_dir() and any(where.iterdir()),
                                 "precondition: what the gate moved is left where it moved it")
+
+    @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
+    def test_a_moved_worktree_is_said_where_the_removal_fails_too(self):
+        """GPT's review of d0904a9, R58-F1: the hook said that the worktree was moved only after a
+        removal that had left nothing. Where the gate also left the worktree's entry unable to be
+        removed, the refusal named the entry and nothing said that the worktree was moved."""
+        s, done, head, where = self.moved_by_the_gate("move-worktree deep-entry")
+        output = done.stdout + done.stderr
+        holder = s.repo / ".git" / "worktrees"
+        entries = [e for e in os.listdir(holder) if e.startswith("holdshort-pre-commit.")]
+        self.assertEqual(len(entries), 1, "precondition: the worktree's entry is left:\n" + output)
+        shutil.rmtree(holder / entries[0])
+        self.assertEqual(done.returncode, 1, output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
+        self.assertIn(f"could not remove the gate's temporary worktree: its entry worktrees/{entries[0]}", output)
+        self.assertEqual(sorted(os.listdir(where)), ["moved-worktree"], output)
+        self.assert_said_moved(output)
+
+    @POSIX_SIGNALS
+    def test_a_moved_worktree_is_said_where_a_signal_ends_the_hook_too(self):
+        """GPT's review of d0904a9, R58-F1, the same loss on another way out: a signal during the
+        gate that moved the worktree ended the hook before it looked, and nothing said that the
+        worktree was moved. The signal is still what the hook exits for."""
+        s = self.scratch()
+        head = s.out("rev-parse", "HEAD")
+        self.addCleanup(self.tidy_moved, s, Path(str(s.tmpdir) + "-moved"))
+        code, output = self.signal_during_the_gate(s, signal.SIGTERM, "move-worktree wait")
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head, output)
+        self.assertEqual(sorted(os.listdir(s.tmpdir)), ["moved-worktree"], output)
+        self.assertIn(f"pre-commit: interrupted by SIGTERM (exit {128 + signal.SIGTERM}) — commit refused", output)
+        self.assert_said_moved(output)
 
     @unittest.skipIf(sys.platform == "win32", "Windows does not rename a directory a process works in")
     def test_a_gate_that_moves_its_worktree_and_remakes_its_path_is_a_stated_limit(self):
@@ -2563,12 +2601,12 @@ class FailClosed(HookCase):
                 self.assert_no_leftovers(s)
                 self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
-    def signal_during_the_gate(self, s: Scratch, sig: int):
-        """git commit with a gate that waits; `sig` goes to the hook's bash alone while the gate
+    def signal_during_the_gate(self, s: Scratch, sig: int, mode: str = "wait"):
+        """git commit with a gate that waits (`mode`, the stub gate's); `sig` goes to the hook's bash alone while the gate
         runs, and the gate is let go. Returns the exit status and the whole output."""
         s.write("f.txt", "1\n2-x\n3\n")
         s.git("add", "f.txt")
-        s.set_gate("wait")
+        s.set_gate(mode)
         started, go = s.root / "gate-started", s.root / "gate-go"
         proc = subprocess.Popen(["git", "commit", "-m", "x"], cwd=s.repo, env=s.env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",

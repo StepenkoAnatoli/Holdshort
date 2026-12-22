@@ -330,6 +330,10 @@ ADMIN=""
 SIGNALLED=""
 CLEANING=""
 EXITING=""
+# The worktree as the hook made it, by its directory's name, set as the gate
+# starts and until cleanup() has looked for it; and whether it was moved.
+WT_MADE=""
+WT_MOVED=""
 # Removes the gate's worktree and the hook's temporary directory, and says what
 # it could not remove. A signal must not stop the removal half-way, so the
 # removal ignores the signals the hook traps (TRAPPED, below). The hook itself
@@ -372,6 +376,25 @@ gone() {
 }
 cleanup() {
   CLEANING=1
+  # The gate ran in the worktree the hook made. Shown gone from its path before
+  # anything is removed, it was moved or removed while the gate ran: the gate
+  # moved it, or the hook's directory, or a directory on TMPDIR's way. The removal
+  # by that path then finds nothing there, git drops the worktree's entry, and
+  # gone() takes the directory for gone: the commit was made with the moved
+  # checkout left and nothing naming it (break test of 403d915, H2). The hook says
+  # so, and names the worktree as it made it, by its directory's name in the
+  # directory $TMPDIR named as the hook started, as its other refusals name what
+  # they leave; and it refuses the commit (WT_MOVED, below). It is said here, once
+  # and before the removal, on every way out that comes here: said after a removal
+  # that had left nothing, it was lost where the removal failed or a signal ended
+  # the hook (GPT's review of d0904a9, R58-F1). It needs no fork.
+  if [ -n "$WT_MADE" ] && gone "$WT"; then
+    WT_MOVED=1
+    echo "pre-commit: the gate's temporary worktree was moved or removed while the gate ran:" \
+         "what was moved is left where it was moved, the gate's checkout in it; the hook made" \
+         "it as $WT_MADE in $TMPWHERE — commit refused" >&2
+  fi
+  WT_MADE=""
   # bash starts a `( )` subshell with the signals the shell traps back at their
   # defaults, until the subshell's own `trap ''` has run: one of them in that
   # window ends it before it has removed anything, and it is run again (break test
@@ -584,7 +607,7 @@ TMPWHERE='the directory $TMPDIR named as the hook started'
 #
 # Where the gate moves the directory TMPDIR led to, the hook's directory or the
 # worktree, the worktree is gone from its path once the gate has run, and the
-# commit is refused (see the gate's run below; break test of 060ba3e, H4, and of
+# commit is refused (see cleanup() above; break test of 060ba3e, H4, and of
 # 403d915, H2). A stated limit: a gate that moves it and makes a directory again
 # at the worktree's path is not told from one that did not move it. The removal
 # by that path removes the new directory, git drops the worktree's entry, and the
@@ -674,23 +697,9 @@ wt_git update-index --refresh >/dev/null \
 
 echo "pre-commit: running the regression gate on the content being committed" \
      "(tree ${TREE:0:12} $ON) in a temporary worktree"
+WT_MADE="${PARENT##*/}/${PARENT##*/}"
 GATE_EXIT=0
 (cd "$WT" && HOME="$WT" "$PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
-# The gate ran in the worktree the hook made. Shown gone from that path now, it
-# was moved or removed while the gate ran: the gate moved it, or the hook's
-# directory, or a directory on TMPDIR's way. The removal by that path would then
-# find nothing there, git would drop the worktree's entry, and gone() would take
-# the directory for gone, so the commit was made with the moved checkout left and
-# nothing naming it (break test of 403d915, H2). It is refused now, after the
-# removal, and the refusal says that what was moved is left where it was moved,
-# and names the worktree as the hook made it, by its directory's name in the
-# directory $TMPDIR named as the hook started, as the hook's other refusals name
-# what they leave: the removal clears PARENT, so its name is kept here (break
-# test of 403d915: the kept counterexample of 060ba3e's H4, rerun with H2's fix).
-WT_MOVED=""
-WT_MADE=""
-! gone "$WT" || { WT_MOVED=1; WT_MADE="${PARENT##*/}/${PARENT##*/}"; }
-
 if ! cleanup; then
   echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
        "was not removed — commit refused" >&2
@@ -700,16 +709,12 @@ if [ -n "$SIGNALLED" ]; then
   echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
   leave "$SIGNALLED"
 fi
-if [ -n "$WT_MOVED" ]; then
-  echo "pre-commit: the gate's temporary worktree was moved or removed while the gate ran" \
-       "(gate exit $GATE_EXIT): what was moved is left where it was moved, the gate's checkout" \
-       "in it; the hook made it as $WT_MADE in $TMPWHERE — commit refused" >&2
-  leave 1
-fi
 if [ "$GATE_EXIT" -ne 0 ]; then
   echo "pre-commit: regression gate FAILED (exit $GATE_EXIT) — commit refused" >&2
   leave 1
 fi
+# The gate passed, but its worktree was moved: cleanup() said so.
+[ -z "$WT_MOVED" ] || leave 1
 # Last, with nothing of the hook's left to remove: the index git reads once the
 # hook exits must hold the tree the gate checked. Read-only, and no lock: what
 # is staged after this check is not seen (see "A plain `git commit`" above).
