@@ -15,6 +15,7 @@
   T12. unambiguous_revision refuses special revision names (HEAD, ORIG_HEAD, the worktree forms), a name git reads
        from a file in its own directory, and a name that names nothing; an ordinary ref or commit id still resolves
   T13. revision_commit peels an annotated tag to its commit and refuses a name whose object is not a commit
+  T14. T7 holds with git's trace (GIT_TRACE=1) on stderr
 Run as part of the regression gate (tools/run_regression.py).
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -62,10 +64,14 @@ def _isolated_env(tmp: Path) -> dict:
 
 
 def _git(cwd: Path, *args: str, env: dict):
-    proc = subprocess.run(["git", *args], cwd=cwd, env=env,
-                          capture_output=True, text=True)
+    # Read as bytes: with GIT_TRACE=1 in the environment git writes its arguments to stderr as raw bytes, a path
+    # or ref name that is not UTF-8 (or not ASCII, in an ASCII locale) included, and text=True failed to decode them.
+    # stdout is read as Python reads a path; stderr is left as bytes, and escaped only in a failure's message.
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    proc.stdout = proc.stdout.decode(sys.getfilesystemencoding(), "surrogateescape")
     if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
+        why = proc.stderr.decode("utf-8", "backslashreplace")
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{why}")
     return proc
 
 
@@ -349,6 +355,19 @@ class TaskIds(unittest.TestCase):
                     self.assertIn(f"{name!r} names no commit", str(refused.exception))
             with self.assertRaises(ValueError):
                 ti.revision_commit("HEAD", run)
+
+    # T14 ---------------------------------------------------------------------
+    # With GIT_TRACE=1 exported, git writes each command to stderr, its arguments as raw bytes. The tests read that
+    # stderr as text with strict errors, so T7 raised UnicodeDecodeError and the commit hook refused every commit.
+    def test_t14_collect_taken_reads_names_that_are_not_utf8_under_git_trace(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            traced = dict(_isolated_env(tmp), GIT_TRACE="1")
+            repo = _repo_with_live_ids(_named(tmp, NOT_UTF8), traced, b"sr/b4e0/caf\xe9")
+            self.assertIn(b"trace: ", _git(repo, "rev-parse", "HEAD", env=traced).stderr, "git's trace was on")
+            with mock.patch.dict(os.environ, {"GIT_TRACE": "1"}):  # collect_taken's own git inherits it
+                taken = ti.collect_taken(repo, set(), set())
+            self.assertTrue({"a3f9", "b4e0"} <= taken, taken)
 
 
 if __name__ == "__main__":
