@@ -1163,6 +1163,19 @@ class Cli(unittest.TestCase):
                         pass
         readme = TOOL.with_name("review_evidence.md").read_text(encoding="utf-8")
         self.assertIn("is waited for like a stdin of bytes when it reads by `codecs.StreamReader`'s own `read`",readme)
+        # Over a text stream that has a .buffer the reader hands that on, and its bytes are read and waited for, where
+        # the README said that a reader over a text stream refuses the input (break test of 406c6a6).
+        for data,want in [(clean,0),(gapped,2)]:
+            with self.subTest(stdin="a codecs reader over a text stream with a .buffer",want=want):
+                read, write = os.pipe()
+                os.set_blocking(read,False)
+                def feed(seconds):
+                    os.write(write,data)
+                    os.close(write)
+                with os.fdopen(read,"r",encoding="latin-1") as text, mock.patch("time.sleep",side_effect=feed):
+                    self.assertEqual(main([PIN,PIN],reader(text),io.StringIO()),want)
+        self.assertIn("a reader over a text stream with no `.buffer`",readme)
+        self.assertIn("hands that on, and its bytes are read as UTF-8 instead",readme)
 
     @unittest.skipIf(os.name=="nt","O_NONBLOCK on a pipe and descriptor numbers past FD_SETSIZE are POSIX")
     def test_a_non_blocking_stdin_past_fd_setsize_is_read(self):
