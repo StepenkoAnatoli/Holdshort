@@ -1501,6 +1501,12 @@ class OpenRouterRun(Temp):
             rows[index]["profile_id"] = "or-elsewhere"
             return index
 
+        def end_other_sequence(rows):  # the #317 review's repro: a valid integer, its cell id left alone
+            unfinished(rows)
+            index = self.first_completed_end(rows)
+            rows[index]["sequence"] = 7
+            return index
+
         def end_twice(rows):
             unfinished(rows)
             rows.append(copy.deepcopy(rows[self.first_completed_end(rows)]))
@@ -1524,6 +1530,7 @@ class OpenRouterRun(Temp):
         cases = {"start renamed": (start_renamed, "not a cell of this run's schedule"),
                  "start of another cell": (start_other_cell, "not the one its cell id schedules"),
                  "end of another profile": (end_other_profile, "profile or sequence"),
+                 "end of another sequence": (end_other_sequence, "profile or sequence"),
                  "end twice": (end_twice, "second end"), "start twice": (start_twice, "second start"),
                  "second run-start": (second_run_start, "is a second run-start"),
                  "no run-start": (no_run_start, "is not a run-start")}
@@ -1537,9 +1544,14 @@ class OpenRouterRun(Temp):
                     with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
                         fx.runner(live=False).run()
                 self.assertEqual(self.snapshot(fx), before)  # no line appended, no raw file, no evidence
-                if name != "no run-start":  # re-score refuses a journal with no run-start in its own words
-                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
-                        fx.runner(live=False).rescore()
+                if name != "no run-start":  # re-score and export refuse a journal with no run-start in their words
+                    for action in ("rescore", "export"):
+                        with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                            getattr(fx.runner(live=False), action)()
+                        self.assertEqual(self.snapshot(fx), before)
+                else:
+                    with self.assertRaisesRegex(rn.RunRefused, "nothing to export"):
+                        fx.runner(live=False).export()
                     self.assertEqual(self.snapshot(fx), before)
         # the runner's own journal, interrupted mid-run, still resumes: its unfinished cell is recorded interrupted
         fx, _ = self.journal_with(unfinished)

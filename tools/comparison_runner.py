@@ -493,6 +493,7 @@ class Journal:
         self.path = path
         self.guard = guard or (lambda directory: directory)
         self.events = []
+        self.loaded = 0
         self.sources = {}  # id(an end built in memory) -> the journaled start it was built from
         self.load()
 
@@ -517,6 +518,7 @@ class Journal:
             events.append(event)
         _check_score_shapes(events)
         self.events = events
+        self.loaded = len(events)  # the rows read from the file; later ones this process appended
 
     @contextlib.contextmanager
     def locked(self):
@@ -1996,6 +1998,10 @@ class Runner:
         Every file is built, the report included, in a staging directory beside the evidence; the evidence directory
         is written only once the whole build succeeded, so a row no validator caught leaves no partial evidence (GPT
         round 14 of #195, F2)."""
+        if self.journal.first("run-start") is None:
+            raise RunRefused(f"no journal with a run-start for run {self.run_id!r} in this private directory; "
+                             "nothing to export")
+        self._check_rows("exported")  # the rows resume and re-score refuse, refused here too (#317 review)
         exported_at = self.wall_fn().isoformat()
         self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{self.evidence_dir.name}.export-", dir=self.evidence_dir.parent))
@@ -2022,28 +2028,7 @@ class Runner:
         header = self.journal.first("run-start")
         if header is None:
             return
-        for number, event in enumerate(self.journal.events, 1):
-            if (number == 1) != (event["event"] == "run-start"):
-                raise RunRefused(f"run journal line {number} {'is not' if number == 1 else 'is a second'} run-start; "
-                                 "the runner writes one, first, so the journal is kept as found and the run cannot "
-                                 "resume")
-        scheduled = {self._cell_id(cell): cell for cell in self.schedule}
-        seen = set()
-        for event in self.journal.events:
-            if event["event"] == "run-start":
-                continue
-            with self.journal.reading(event, "resumed"):
-                cell = scheduled.get(event["cell_id"])
-                if cell is None:
-                    raise RunRefused("its cell id is not a cell of this run's schedule")
-                if event["event"] == "start" and event["cell"] != cell:
-                    raise RunRefused("its cell is not the one its cell id schedules")
-                if event["event"] == "end" and (event["profile_id"], event["sequence"]) != (cell["profile_id"],
-                                                                                           cell["sequence"]):
-                    raise RunRefused("its profile or sequence is not that of the cell its cell id schedules")
-                if (event["event"], event["cell_id"]) in seen:
-                    raise RunRefused(f"it is a second {event['event']} for its cell")
-                seen.add((event["event"], event["cell_id"]))
+        self._check_rows()
         ends = self.journal.ends()
         try:
             for cell_id, start in self.journal.starts().items():
@@ -2064,6 +2049,34 @@ class Runner:
                 shutil.rmtree(scratch, ignore_errors=True)
         finally:
             self.journal.sources.clear()
+
+    def _check_rows(self, use: str = "resumed") -> None:
+        """One run-start, first; each start and end on a cell of this run's schedule, exactly, and once among the rows
+        read from the file. Run by validate_journal and by export, so a saved row that names another cell never
+        reaches the evidence. A second row this process appended itself is the runner's own re-send, which the
+        no-resend guard stops and its tests pin; export does not refuse it, so that run's record is kept."""
+        for number, event in enumerate(self.journal.events, 1):
+            if (number == 1) != (event["event"] == "run-start"):
+                raise RunRefused(f"run journal line {number} {'is not' if number == 1 else 'is a second'} run-start; "
+                                 "the runner writes one, first, so the journal is kept as found and the run cannot "
+                                 "resume")
+        scheduled = {self._cell_id(cell): cell for cell in self.schedule}
+        seen = set()
+        for index, event in enumerate(self.journal.events):
+            if event["event"] == "run-start":
+                continue
+            with self.journal.reading(event, use):
+                cell = scheduled.get(event["cell_id"])
+                if cell is None:
+                    raise RunRefused("its cell id is not a cell of this run's schedule")
+                if event["event"] == "start" and event["cell"] != cell:
+                    raise RunRefused("its cell is not the one its cell id schedules")
+                if event["event"] == "end" and (event["profile_id"], event["sequence"]) != (cell["profile_id"],
+                                                                                           cell["sequence"]):
+                    raise RunRefused("its profile or sequence is not that of the cell its cell id schedules")
+                if (event["event"], event["cell_id"]) in seen and index < self.journal.loaded:
+                    raise RunRefused(f"it is a second {event['event']} for its cell")
+                seen.add((event["event"], event["cell_id"]))
 
     def _build_evidence(self, directory: Path, exported_at: str, ends: Optional[list] = None) -> dict:
         """Write run.json, cells.jsonl, attribution.jsonl and report.md into `directory`, from the journal's ends (or
