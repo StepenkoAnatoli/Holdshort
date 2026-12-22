@@ -240,6 +240,37 @@ def _sync_is_namedtuple(t):
 _TYPE_MRO = type.__dict__["__mro__"].__get__
 _TYPE_DICT = type.__dict__["__dict__"].__get__
 _TYPE_NAME = type.__dict__["__name__"].__get__
+_TYPE_BASES = type.__dict__["__bases__"].__get__
+_TYPE_MODULE = type.__dict__["__module__"].__get__
+_EXC_BY_ID = {id(getattr(_bi, n)): n for n in EXC_NAMES if getattr(_bi, n).__name__ == n}   # not the aliases (IOError)
+
+
+def _cut(s, n):
+    """The first n characters of a str as an exact str: a str subclass may define its own __getitem__."""
+    return str.__getitem__(s, slice(n))
+
+
+def _type_name(t):
+    """A class's name, read without its metaclass (which can define __name__ or __getattribute__)."""
+    return _cut(_TYPE_NAME(t), None)
+
+
+def _type_module(t):
+    """A class's __module__ as an exact str, or "", read without its metaclass."""
+    try:
+        m = _TYPE_MODULE(t)
+    except AttributeError:
+        return ""
+    return _cut(m, None) if issubclass(type(m), str) else ""
+
+
+def _od_items(x):
+    """An OrderedDict's items in its own order. Walking one hashes its keys, which can run the candidate's __hash__
+    and fail; then the order its table has, which hashes nothing."""
+    try:
+        return list(_co.OrderedDict.items(x))
+    except BaseException:
+        return list(dict.items(x))
 
 
 def _sync_nt_shape(t):
@@ -591,6 +622,26 @@ class Codec:
         return {}
 
     # ------------------------------------------------------------------ encoding
+    # The executor also encodes outside a request's own handler (the sync block, an error reply), where an exception
+    # from candidate code ended it (GPT review of d8edf2a). So enc and enc_contents run none, except where what it
+    # raises is caught: an object's __hash__ (ref_meta), a tzinfo (_iso) and an OrderedDict's key hashes (_od_items).
+    # Types are compared with `is` (== and `in` ask a metaclass), a class's facts are read through type's own slots
+    # (_type_name and the like), isinstance is not asked (it reads __class__), and members are read through the
+    # builtin type's own methods. A caught __hash__ can still change the container being encoded: a dict, set or
+    # deque is read into a list first, since walking it would raise; a list is walked as it is, additions included.
+    def _iso(self, tag, x, d):
+        """A datetime or time as text. Its tzinfo can be the candidate's own class; one that raises leaves the value
+        without a text, so it travels as a reference to the candidate's object."""
+        try:
+            return {"~": tag, "v": x.isoformat()}
+        except BaseException:
+            return self._ref(x, d)
+
+    def _ref(self, x, d):
+        out = {"~": "R" if self.side == "executor" else "P", "h": self.export(x)}
+        out.update(self.ref_meta(x, d))
+        return out
+
     def enc(self, x, d=0):
         if d > MAX_DEPTH:
             raise ProtocolError("value nested too deeply")
@@ -607,7 +658,7 @@ class Codec:
             return x
         if t is float:
             return {"~": "f", "v": x.hex()}
-        if t in (list, dict, set, bytearray):
+        if t is list or t is dict or t is set or t is bytearray:
             if self.wrap:
                 self.wrapped = True   # a tuple around a container: check for a cycle (check_tuple_cycles)
             tid = self.tid_of.get(id(x))
@@ -678,39 +729,39 @@ class Codec:
         if t is _fr.Fraction:
             return {"~": "fr", "v": [self.enc(x.numerator), self.enc(x.denominator)]}
         if t is _dt.datetime:
-            return {"~": "dt", "v": x.isoformat()}
+            return self._iso("dt", x, d)
         if t is _dt.date:
             return {"~": "date", "v": x.isoformat()}
         if t is _dt.time:
-            return {"~": "tm", "v": x.isoformat()}
+            return self._iso("tm", x, d)
         if t is _dt.timedelta:
             return {"~": "td", "v": [x.days, x.seconds, x.microseconds]}
         if t is range:
             return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
         if t is _co.OrderedDict:
-            return {"~": "OD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+            return {"~": "OD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in _od_items(x)]}
         if t is _co.Counter:
-            return {"~": "CT", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+            return {"~": "CT", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
         if t is _co.defaultdict:
-            return {"~": "DD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+            return {"~": "DD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
         if t is _co.deque:
-            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in x], "m": x.maxlen}
-        if isinstance(x, tuple) and t.__bases__ == (tuple,) and isinstance(getattr(t, "_fields", None), tuple):
+            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in list(x)], "m": x.maxlen}
+        shape = _sync_nt_shape(t)
+        if shape is not None:
+            # the members it holds (what p[0] and p.x give), not what an __iter__ of its own yields
             self.wrap += 1
             try:
-                out = {"~": "NT", "n": t.__name__, "f": list(t._fields), "v": [self.enc(i, d + 1) for i in x]}
+                out = {"~": "NT", "n": _cut(shape[0], None), "f": list(shape[1]),
+                       "v": [self.enc(i, d + 1) for i in tuple.__iter__(x)]}
             finally:
                 self.wrap -= 1
             return self._written(out, x)
-        if t is type and issubclass(x, BaseException) and x.__module__ == "builtins" and getattr(_bi, x.__name__, None) is x:
-            return {"~": "X", "n": x.__name__}
+        if t is type and id(x) in _EXC_BY_ID:
+            return {"~": "X", "n": _EXC_BY_ID[id(x)]}
         back = self.proxy_handle(x)
         if back is not None:
             return {"~": back[0], "h": back[1]}
-        tag = "R" if self.side == "executor" else "P"
-        out = {"~": tag, "h": self.export(x)}
-        out.update(self.ref_meta(x, d))
-        return out
+        return self._ref(x, d)
 
     def _written(self, out, x):
         """out, the encoding of the tuple, frozenset or namedtuple x, marked as a copy of x (executor)."""
@@ -725,9 +776,9 @@ class Codec:
         if t is list:
             return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
         if t is dict:
-            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
         if t is set:
-            return {"~": "S", "v": [self.enc(i, d + 1) for i in x]}
+            return {"~": "S", "v": [self.enc(i, d + 1) for i in list(x)]}
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
 
     def sync_state(self):
@@ -1153,7 +1204,7 @@ class ExecCodec(Codec):
         return None
 
     def ref_meta(self, x, d=0):
-        meta = {"ty": type(x).__name__[:80]}
+        meta = {"ty": _cut(_type_name(type(x)), 80)}
         # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
         # computed once per object (when it is first handed to the runner); later references reuse it
         cache = self.__dict__.setdefault("hs_cache", {})
@@ -1168,16 +1219,16 @@ class ExecCodec(Codec):
                 meta["hs"] = None
             if h is not None:
                 cache[h] = meta["hs"]
-        if isinstance(x, type) and issubclass(x, BaseException):
+        if issubclass(type(x), type) and issubclass(x, BaseException):
             bases = []
-            for b in x.__bases__:
+            for b in _TYPE_BASES(x):
                 if b is object:
                     continue
                 if issubclass(b, BaseException):
                     # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
                     # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
                     bases.append(self.enc(b, d + 1))
-            meta["x"] = {"n": x.__name__[:80], "m": str(getattr(x, "__module__", ""))[:80], "b": bases}
+            meta["x"] = {"n": _cut(_type_name(x), 80), "m": _cut(_type_module(x), 80), "b": bases}
         return meta
 
 
@@ -1252,41 +1303,41 @@ def _is_candidate_object(v):
     return h is not None and CODEC.own.get(h) is v
 
 
+def _guarded(fn, fallback):
+    """fn(), a part of a reply that can run candidate code (a __str__, a property), or the fallback when that raises.
+    Any BaseException is caught: the request's own handler has already run, so a SystemExit here ended the executor
+    and the candidate's error was never forwarded (GPT review of d8edf2a). No deadline arrives as an exception in this
+    process: the runner stops waiting at its deadline and the host kills the sandbox, and the CPU limit is a signal
+    that kills. SharedLimit still ends the run."""
+    try:
+        return fn()
+    except SharedLimit:
+        os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+    except BaseException:
+        return fallback
+
+
 def _err(exc, args):
     """An error reply. args: what _read_args returned for exc."""
     t = type(exc)
-    try:
-        args = None if args is None else CODEC.enc_value(args)
-    except Exception:
-        args = None
-    try:
-        s = str(exc)[:4000]
-    except Exception:
-        s = t.__name__
-    try:
-        obj = CODEC.enc(exc) if t.__module__ != "builtins" else None
-    except Exception:
-        obj = None
-    try:
-        cls = CODEC.enc(t)
-    except Exception:
-        # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin
-        # base (the runner would refuse the whole chain as a protocol violation)
-        cls = {"~": "X", "n": next((c.__name__ for c in _MRO(t) if c.__module__ == "builtins"
-                                    and c.__name__ in EXC_NAMES and getattr(_bi, c.__name__, None) is c), "Exception")}
-    return {"cls": cls, "a": args, "s": s, "o": obj}
+    # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin base
+    # (the runner would refuse the whole chain as a protocol violation)
+    base = {"~": "X", "n": next((_EXC_BY_ID[id(c)] for c in _MRO(t) if id(c) in _EXC_BY_ID), "Exception")}
+    return {"a": None if args is None else _guarded(lambda: CODEC.enc_value(args), None),
+            "s": _guarded(lambda: _cut(str(exc), 4000), _cut(_type_name(t), 4000)),
+            "o": None if _type_module(t) == "builtins" else _guarded(lambda: CODEC.enc(exc), None),
+            "cls": _guarded(lambda: CODEC.enc(t), base)}
+
+
+def _warn_row(w):
+    cat = next(_EXC_BY_ID[id(c)] for c in _MRO(w.category) if id(c) in _EXC_BY_ID and issubclass(c, Warning))
+    line = int(w.lineno or 0)
+    return [cat, _cut(str(w.message), 4000), _cut(str(w.filename), 500), line if abs(line) < 1 << 31 else 0]
 
 
 def _warns(wlist):
     # forwarded as data: the nearest builtin warning class, the message text, file name and line
-    out = []
-    for w in wlist[:200]:
-        try:
-            cat = next(c for c in type.mro(w.category) if c.__module__ == "builtins" and issubclass(c, Warning))
-            out.append([cat.__name__, str(w.message)[:4000], str(w.filename)[:500], int(w.lineno or 0)])
-        except Exception:
-            out.append(["UserWarning", "unprintable warning", "?", 0])
-    return out
+    return [_guarded(lambda: _warn_row(w), ["UserWarning", "unprintable warning", "?", 0]) for w in wlist[:200]]
 
 
 _PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
@@ -1322,6 +1373,17 @@ def _register_shared(*values):
         pass
 
 
+def _environ():
+    """The environment as exact strings the runner accepts, or None when it cannot be read: a candidate can put any
+    object in place of os.environ."""
+    try:
+        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(os.environ).items()
+                 if issubclass(type(k), str) and issubclass(type(v), str)]
+        return {k: v for k, v in pairs if k and "=" not in k and "\0" not in k + v}
+    except BaseException:
+        return None
+
+
 class Chan:
     def __init__(self):
         self.buf = b""
@@ -1335,23 +1397,23 @@ class Chan:
         before the message leaves, including changes candidate code made while the value was encoded. The value
         names only tracked containers (see _register_shared), a tracked one stays tracked, and the block holds
         every tracked one, so a value never names an id that no block has defined. With check, a message that
-        would carry a cycle through a tuple as two tuples raises TupleCycle to the caller, and nothing is sent."""
+        would carry a cycle through a tuple as two tuples raises TupleCycle to the caller, and nothing is sent.
+        Candidate code cannot raise here (see Codec.enc, _environ and _take_out); shared data the codec refuses
+        (a ProtocolError: too deep, an integer too large) still ends the executor in Chan.handle's callers."""
         try:
             obj["s"] = CODEC.sync_state()
             if check:
                 CODEC.check_tuple_cycles(obj)
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
-        env = dict(os.environ)
-        if env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
+        env = _environ()
+        if env is not None and env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
             obj["env"] = env
             self.env_sent = env
         if self.depth <= 1:
-            text = self.out.getvalue()
+            text = self._take_out()
             if text:
                 obj["out"] = text[-65536:]
-                self.out.seek(0)
-                self.out.truncate()
         data = (dumps(obj) + "\n").encode()
         if len(data) > MAX_MSG + 1:
             # the runner refuses a message over MAX_MSG as a protocol violation (security-failure), so an honest
@@ -1363,6 +1425,18 @@ class Chan:
             n = os.write(OUT_FD, data)
             data = data[n:]
         CODEC.announced()   # its block held every tracked container: the next message's new ids start from here
+
+    def _take_out(self):
+        """The captured output, once. It is the candidate's sys.stdout, which it can close or give its own getvalue."""
+        try:
+            text = io.StringIO.getvalue(self.out)
+        except ValueError:   # closed: its text is gone; the next request gets a new one
+            text = ""
+            self.out = io.StringIO()
+        if text:
+            io.StringIO.seek(self.out, 0)
+            io.StringIO.truncate(self.out)
+        return text
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -1477,7 +1551,7 @@ class Chan:
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
-                if isinstance(exc, ProtocolError):
+                if issubclass(type(exc), ProtocolError):   # isinstance would read the exception's own __class__
                     exc = ValueError("the result cannot be sent to the grader: " + str(exc))
                 args = _read_args(exc)
                 if args is not None:
@@ -1488,7 +1562,7 @@ class Chan:
                 sys.stdout, sys.stderr = saved
                 try:
                     wctx.__exit__(None, None, None)
-                except Exception:
+                except BaseException:
                     pass
                 if wlist and reply is not None:
                     reply["w"] = _warns(wlist)

@@ -3678,31 +3678,41 @@ class S64_TheCycleCheckReadsWhatWasWritten(unittest.TestCase):
             self.e.check_tuple_cycles((k, b) if "_sync_children" in self.g else msg)
         self.assertEqual(ran, [])
 
-    def test_a_namedtuple_whose_iter_changes_is_checked_as_written(self):
-        b, reads = [], []
-
+    def test_a_namedtuples_own_iter_is_not_run(self):
+        # what is written, and so checked, is what the namedtuple holds (p[0]), not what its __iter__ yields
         def members(s):
-            reads.append(1)
-            return iter((b,) if len(reads) <= 2 else (0,))
-        k = self._shaped(__iter__=members)((0,))
-        b.append(k)                                    # its stored member is 0; what is written, twice, is b
+            raise AssertionError("the candidate's __iter__ ran")
+        K = self._shaped(__iter__=members)
+        b = []
+        k = K((b,))
+        b.append(k)
         self.refused([k, b])
+        self.setUp()
+        r = self.g["Codec"]("runner")
+        msg = _codec_send(self.g, self.e, K((5,)))
+        r.apply_sync(msg["s"])
+        self.assertEqual(r.dec_value(msg["ok"][0]), (5,))
 
     def test_a_message_sent_while_another_is_encoded_does_not_switch_the_check_off(self):
+        busy = []
+
+        class H:                                       # its __hash__ is asked for while it is encoded
+            def __hash__(s):
+                if not busy:
+                    busy.append(1)
+                    try:
+                        _codec_send(self.g, self.e, 1)  # a callback's own message; the candidate catches its error
+                    except self.g["ProtocolError"]:
+                        pass
+                return 1
+        x = self.g["Codec"].ref_meta
+        self.g["Codec"].ref_meta = lambda c, o, d=0: {"hs": hash(o)}   # as the executor's codec does
+        self.addCleanup(setattr, self.g["Codec"], "ref_meta", x)
         b = []
         t = (b,)
         b.append(t)
-        busy = []
-
-        def members(s):
-            if not busy:
-                busy.append(1)
-                try:
-                    _codec_send(self.g, self.e, 1)     # a callback's own message; the candidate catches its error
-                except self.g["ProtocolError"]:
-                    pass
-            return iter((0,))
-        self.refused([t, b, [self._shaped(__iter__=members)((0,))]])
+        self.refused([t, b, [H()]])
+        self.assertEqual(busy, [1])
 
     def test_without_a_cycle_a_namedtuple_in_two_places_is_sent_as_copies(self):
         r = self.g["Codec"]("runner")
@@ -3809,6 +3819,213 @@ class S65_ExceptionArgsAreReadOnce(unittest.TestCase):
                     "    for _ in range(90):\n        x = (x,)\n    raise E(t, x)\n",
                     "        b = []\n        with self.assertRaises(LookupError):\n            boom(b)\n"
                     "        self.assertIs(b[0][0], b)\n", "boom")
+
+
+def _exec_codec():
+    """The executor's own codec (ExecCodec, with ref_meta) and helpers, in-process: the part of STUB from LocalProxy to
+    the channel, without the sandbox set-up or the message loop."""
+    g = _codec()
+    src = SG.STUB
+    exec("import io, os, sys, warnings", g)
+    exec(compile(src[src.index("class LocalProxy:"):src.index("CHAN = Chan()")], "<stub>", "exec"), g)
+    return g
+
+
+BASES = ("SystemExit", "KeyboardInterrupt", "GeneratorExit", "ValueError")
+
+
+class S66_EncodingRunsNoCandidateCodeThatCanRaise(unittest.TestCase):
+    """GPT review of d8edf2a (P2): an exception from candidate code outside a request's own handler ended the
+    executor. The sync block is encoded there, so nothing a candidate can define may raise out of the encoder."""
+
+    def hostile(self, raise_):
+        """(name, object) for each hook the encoder could run."""
+        import collections, datetime
+        boom = lambda *a, **k: raise_()
+        Meta = type("Meta", (type,), {"__name__": property(boom), "__module__": property(boom), "__bases__": property(boom),
+                                      "__eq__": boom, "__hash__": type.__hash__, "_fields": property(boom)})
+        yield "metaclass", Meta("A", (), {})()
+        yield "exception class", Meta("B", (Exception,), {})
+        yield "__getattribute__", type("G", (), {"__getattribute__": boom})()
+        yield "__class__", type("C", (), {"__class__": property(boom)})()
+        yield "__hash__", type("H", (), {"__hash__": boom})()
+        yield "namedtuple", type("N", (tuple,), {"_fields": ("x",), "__iter__": boom, "__len__": boom,
+                                                "__getattribute__": boom, "__getitem__": boom})((1,))
+        yield "class name", type("Named", (), {})()
+        tz = type("Z", (datetime.tzinfo,), {"utcoffset": boom, "dst": boom, "tzname": boom})()
+        yield "datetime tzinfo", datetime.datetime(2020, 1, 1, tzinfo=tz)
+        yield "time tzinfo", datetime.time(1, tzinfo=tz)
+        armed = []
+        K = type("K", (), {"__hash__": lambda s: raise_() if armed else 1})
+        od = collections.OrderedDict({K(): 1})
+        armed.append(1)
+        yield "OrderedDict key", od
+        for T in (collections.OrderedDict, collections.Counter):
+            x = T()
+            x.items = boom
+            yield T.__name__ + ".items", x
+
+    def test_nothing_a_candidate_defines_raises_out_of_a_sync_block(self):
+        import builtins
+        for exc in BASES:
+            def raise_():
+                raise getattr(builtins, exc)(1)
+            for name, x in self.hostile(raise_):
+                with self.subTest(exc=exc, hook=name):
+                    g = _exec_codec()
+                    if name == "class name":
+                        type(x).__name__ = type("S", (str,), {"__getitem__": lambda *a: raise_()})("Named")
+                    e, r = g["CODEC"], g["Codec"]("runner")
+                    r.make_proxy = lambda tag, h, meta, d=0: object()
+                    held = []
+                    w = r.enc_value(held)
+                    e.apply_sync(r.sync_state())
+                    e.dec_value(w).append(x)
+                    raw = None
+                    try:
+                        raw = g["dumps"](e.sync_state())
+                    except BaseException as err:
+                        self.fail("the block raised " + type(err).__name__)
+                    r.apply_sync(g["loads"](raw))
+                    self.assertEqual(len(held), 1)
+
+    def test_a_hash_that_changes_the_container_being_encoded(self):
+        import collections
+        for make, add in ((dict, lambda c, x: c.__setitem__(x, 1)), (set, set.add), (list, list.append),
+                          (collections.deque, collections.deque.append)):
+            with self.subTest(make.__name__):
+                g = _exec_codec()
+                e = g["CODEC"]
+                c = make()
+                armed = []
+
+                class H:
+                    def __hash__(s):
+                        if armed:
+                            armed.pop()
+                            add(c, 7)
+                        return 1
+                add(c, H())
+                armed.append(1)
+                e.syncing = True
+                try:
+                    out = e.enc_contents(c) if make is not collections.deque else e.enc(c)
+                finally:
+                    e.syncing = False
+                self.assertEqual(armed, [])
+                self.assertEqual(len(out["v"]), 2 if make is list else 1)   # a list is walked as it grows (S52)
+
+    def test_ordinary_values_are_encoded_as_before(self):
+        import collections, datetime
+        P = collections.namedtuple("P", "x y")
+        e = _exec_codec()["CODEC"]
+        self.assertEqual(e.enc(P(1, 2)), {"~": "NT", "n": "P", "f": ["x", "y"], "v": [1, 2]})
+        self.assertEqual(e.enc(OSError), {"~": "X", "n": "OSError"})
+        self.assertEqual(e.enc(datetime.time(1, 2)), {"~": "tm", "v": "01:02:00"})
+        od = collections.OrderedDict([(1, 2), (3, 4)])
+        od.move_to_end(1)
+        self.assertEqual(e.enc(od), {"~": "OD", "v": [[3, 4], [1, 2]]})
+        E = type("E", (ValueError,), {"__module__": "solution"})
+        self.assertEqual(e.enc(E)["x"], {"n": "E", "m": "solution", "b": [{"~": "X", "n": "ValueError"}]})
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
+    """GPT review of d8edf2a (P2), end to end: an exception whose __str__ raises SystemExit ended the executor, so the
+    candidate's own error was never forwarded. Each case also makes the next request, which must still work."""
+
+    grade = S63_CyclesAreErrorsWhereverTheMessageCarriesThem.grade
+
+    def passes(self, code, body, names):
+        r = self.grade("def ping():\n    return 'pong'\n" + code, body + "        self.assertEqual(ping(), 'pong')\n",
+                       names + ", ping")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_gpts_repro(self):
+        self.passes("class E(Exception):\n    @property\n    def args(self):\n        raise SystemExit(1)\n"
+                    "    def __str__(self):\n        return str(self.args)\ndef boom():\n    raise E()\n",
+                    "        with self.assertRaises(E):\n            boom()\n", "E, boom")
+
+    def test_what_a_reply_reads_of_an_exception(self):
+        for exc in BASES:
+            code = ("def bad(*a, **k):\n    raise " + exc + "(1)\n"
+                    "class Str(Exception):\n    __str__ = bad\n"
+                    "class Args(Exception):\n    args = property(bad)\n"
+                    "class Both(Exception):\n    args = property(bad)\n    def __str__(self):\n        return str(self.args)\n"
+                    "class Hash(Exception):\n    __hash__ = bad\n"
+                    "class Attr(Exception):\n    __getattribute__ = bad\n"
+                    "class Cls(Exception):\n    __class__ = property(bad)\n"
+                    "class M(type):\n    __name__ = property(bad)\n    __module__ = property(bad)\n    __eq__ = bad\n"
+                    "    __hash__ = type.__hash__\n"
+                    "class Meta(Exception, metaclass=M):\n    pass\n"
+                    "ALL = {c: v for c, v in list(globals().items()) if c in ('Str', 'Args', 'Both', 'Hash', 'Attr', 'Cls', 'Meta')}\n"
+                    "def boom(name):\n    raise ALL[name]('x')\n")
+            for name in ("Str", "Args", "Both", "Hash", "Attr", "Cls", "Meta"):
+                with self.subTest(exc=exc, reads=name):
+                    self.passes(code, "        with self.assertRaises(Exception) as c:\n            boom('" + name + "')\n"
+                                "        self.assertEqual(type(c.exception).__name__, '" + name + "')\n", "boom")
+
+    def test_a_warnings_message_category_and_file_name(self):
+        for exc in BASES:
+            code = ("import warnings\ndef bad(*a, **k):\n    raise " + exc + "(1)\n"
+                    "ARMED = []\n"                    # warnings.warn asks for the text itself, inside the call
+                    "class W(UserWarning):\n    def __str__(self):\n        return bad() if ARMED else 'x'\n"
+                    "class F(str):\n    __str__ = bad\n    __getitem__ = bad\n"
+                    "def message():\n    warnings.warn(W('x'))\n    ARMED.append(1)\n    return 1\n"
+                    "def filename():\n    warnings.warn_explicit('x', UserWarning, F('f'), 1)\n    return 1\n")
+            for name in ("message", "filename"):
+                with self.subTest(exc=exc, part=name):
+                    self.passes(code, "        import warnings\n        with warnings.catch_warnings():\n"
+                                "            warnings.simplefilter('ignore')\n"
+                                "            self.assertEqual(" + name + "(), 1)\n", name)
+
+    def test_shared_data_holding_a_hostile_object(self):
+        for exc in BASES:
+            with self.subTest(exc=exc):
+                self.passes("import datetime\ndef bad(*a, **k):\n    raise " + exc + "(1)\n"
+                            "class M(type):\n    __name__ = property(bad)\n    __eq__ = bad\n    __hash__ = type.__hash__\n"
+                            "class A(metaclass=M):\n    __class__ = property(bad)\n    __hash__ = bad\n"
+                            "class Z(datetime.tzinfo):\n    utcoffset = bad\n"
+                            "def put(out):\n    out.append(A())\n    out.append(datetime.time(1, tzinfo=Z()))\n",
+                            "        out = []\n        put(out)\n        self.assertEqual(len(out), 2)\n", "put")
+
+    def test_a_closed_stdout_and_a_replaced_environment(self):
+        self.passes("import os, sys\ndef close():\n    print('gone')\n    sys.stdout.close()\n    return 1\n"
+                    "def show():\n    print('seen')\n    return 1\n",
+                    "        import contextlib, io\n        self.assertEqual(close(), 1)\n        buf = io.StringIO()\n"
+                    "        with contextlib.redirect_stdout(buf):\n            show()\n"
+                    "        self.assertEqual(buf.getvalue(), 'seen\\n')\n", "close, show")
+        for value in ("{'A': 1}", "None", "Bad()"):
+            with self.subTest(environ=value):
+                self.passes("import os\nclass Bad:\n    def keys(self):\n        raise SystemExit(1)\n"
+                            "def swap():\n    os.environ = " + value + "\n    return 1\n",
+                            "        self.assertEqual(swap(), 1)\n", "swap")
+
+    def test_the_text_of_an_ordinary_exception_is_unchanged(self):
+        self.passes("class E(Exception):\n    def __str__(self):\n        return 'y' * 5000\n"
+                    "class Q(Exception):\n    def __str__(self):\n        raise ValueError('no')\n"
+                    "def boom(q):\n    raise Q() if q else E()\n",
+                    "        with self.assertRaises(E) as c:\n            boom(False)\n"
+                    "        self.assertEqual(str(c.exception), 'y' * 4000)\n"
+                    "        with self.assertRaises(Q) as c:\n            boom(True)\n"
+                    "        self.assertEqual(str(c.exception), 'Q')\n", "E, Q, boom")
+
+    def test_a_str_that_never_returns_is_stopped_at_the_deadline(self):
+        code = ("class E(Exception):\n    def __str__(self):\n        while True:\n            try:\n"
+                "                while True:\n                    pass\n            except BaseException:\n"
+                "                pass\ndef boom():\n    raise E()\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import boom\n"
+                     "class T(unittest.TestCase):\n    def test_x(self):\n        with self.assertRaises(Exception):\n"
+                     "            boom()\n")], timeout=5)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["violations"], [])
+
+    def test_too_many_shared_containers_still_end_the_run(self):
+        r = self.grade("class E(Exception):\n    pass\ndef boom(out):\n    out.extend([] for _ in range(70000))\n"
+                       "    raise E(out)\n",
+                       "        out = []\n        try:\n            boom(out)\n        except BaseException:\n"
+                       "            pass\n        self.assertTrue(True)\n        boom([])\n", "boom")
+        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
 
 
 if __name__ == "__main__":
