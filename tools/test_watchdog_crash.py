@@ -2111,7 +2111,8 @@ def hide_from_proc(mode: str, owner: int) -> None:
     review), or the sweeper exits non-zero and its row fails. It is Python-level, and covers only the calls named here
     as builtins, io, os and 3.10's pathlib accessor bind them when it is made: not a copy bound elsewhere before it
     (glob's on 3.13), io.FileIO, a native call or another process (ps) (GPT's eighty-second review). Outside the PID
-    view it hides the owner's own entries and pid only: a file of /proc that names other processes reads as it is
+    view it hides the owner's own entries (its pid's, and each of its other threads' /proc/<tid>: the break test of
+    3779ba3, H12) and its pid only: a file of /proc that names other processes reads as it is
     (/proc/locks lists the owner's lock, which a PID namespace's own /proc leaves out), and calls on the owner's pid
     other than kill and pidfd_open (getpgid, getsid) still find it (the break test of e40e7c2, H2); the preflight
     asks that this process's /proc/self/fd and /proc/locks read, that /proc's listing leaves out the owner's entry
@@ -2371,7 +2372,18 @@ def hide_from_proc(mode: str, owner: int) -> None:
     def hidden(name: str) -> bool:
         if name != "/proc" and not name.startswith("/proc/"):
             return False
-        return refused or name == f"/proc/{owner}" or name.startswith(f"/proc/{owner}/")
+        if refused:
+            return True
+        pid = name[len("/proc/"):].split("/", 1)[0]  # outside the PID view the owner's own entries: its pid's, and
+        return pid == str(owner) or pid.isdigit() and threaded(pid)  # each of its other threads' (H12)
+
+    def threaded(tid: str) -> bool:  # a thread of the owner's other than its first, whose /proc/<tid> names the owner's
+        # process as /proc/<owner> does (the break test of 3779ba3, H12: it was read there), asked of the real os.lstat
+        try:
+            real_lstat(f"/proc/{owner}/task/{tid}")
+        except OSError:
+            return False
+        return True
 
     class Listing:  # os.scandir("/proc") outside the PID view: the owner's entry left out
         def __init__(self, entries):
@@ -3197,6 +3209,16 @@ def hide_from_proc(mode: str, owner: int) -> None:
                              "not the owner's entry alone")
         if any(hidden(name) for name in (f"/proc/{owner}0", f"/proc/{owner}0/stat", f"/proc/{owner}x")):
             raise SystemExit(f"hide_from_proc({mode!r}): a pid that begins with the owner's ({owner}) is hidden")
+        try:  # each of the owner's threads absent too, by its /proc/<tid> (H12)
+            tids = [tid for tid in real_listdir(f"/proc/{owner}/task") if tid != str(owner)]
+        except OSError:  # the owner has ended (a sweep once it has: the lock-owner test's last rows)
+            tids = []
+        for tid in tids:
+            try:
+                os.stat(f"/proc/{tid}/status")
+            except FileNotFoundError:
+                continue
+            raise SystemExit(f"hide_from_proc({mode!r}): the owner's thread {tid} was found at /proc/{tid}")
     for fd in (root, exe_dir, proc_dir):
         if fd >= 0:
             os.close(fd)
@@ -10355,7 +10377,8 @@ class GroupIdReuse(unittest.TestCase):
                 "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
                 "m = importlib.util.module_from_spec(spec)\n"
                 "spec.loader.exec_module(m)\n")
-        owner_code = load + ("import fcntl, os\n"
+        owner_code = load + ("import fcntl, os, threading\n"
+                             "threading.Thread(target=threading.Event().wait, daemon=True).start()  # a thread\n"
                              "files, fd = m.claim_hook(sys.argv[3])\n"
                              "for kind in ('pth', 'hook'):\n"
                              "    with open(files[kind], 'x') as f:\n"
@@ -10376,6 +10399,8 @@ class GroupIdReuse(unittest.TestCase):
         try:  # its first line read with a deadline (GPT's seventy-third review, F3: a readline with no bound)
             files = json.loads(ready_line(owner.stdout, LOCK_OWNER_READY, "the hook's owner"))
             self.assertEqual(sorted(files), ["hook", "lock", "part", "pth"], files)
+            self.assertEqual(len(os.listdir(f"/proc/{owner.pid}/task")), 2, "the owner runs no second thread, whose "
+                             "/proc/<tid> the outside row's stand-in must hide (the break test of 3779ba3, H12)")
             written = {kind: f"# the owner's {kind}\n".encode() for kind in files}
 
             def as_written() -> dict:  # each of the owner's files as it is now (None: gone)
