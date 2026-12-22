@@ -2063,6 +2063,7 @@ class ReadRetry(unittest.TestCase):
         # Break test of 9dde98c, F1: the needle above is used up by the tip's listing, so a candidate's own listing
         # read (in the walk's loop) was never failed.
         ("workflow files past the tip", f"/contents/.github/workflows?ref={'f' * 40}", 0),
+        ("tree listing", "/git/trees/", 0),  # break test of 7f2bcd2: a read without the retry passed every test
         ("branch ref", "/git/ref/heads/", 0),
         ("base commit", f"/git/commits/{BASE}", 1),  # since #202: read before the marker tree, after the walk's
         ("compare", "/compare/", 0),
@@ -4011,7 +4012,7 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 api.workflow_listing = listing
                 canary, code = run_probe(api)
                 self.assertEqual(code, 3, canary.failure)
-                self.assertIn("a later commit that changes such a file", canary.failure)
+                self.assertIn("a later commit that changes a file other than those", canary.failure)
                 self.assertNotIn("once main has a commit after it", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
@@ -4024,7 +4025,7 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 3, canary.failure)
         self.assertNotIn("This follows a merge", canary.failure)
-        self.assertIn("differs from it in a file other than .github/workflows", canary.failure)
+        self.assertIn("differs from the tip in a file other than .github/workflows", canary.failure)
 
     def test_a_revert_of_the_workflow_change_ends_cannot_probe(self):
         # Break test of 4b1eede, F2: the module docstring said another workflow change leaves exit 3 in place. One that
@@ -4039,7 +4040,7 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertEqual(self.parent_of_marker(api), [self.B1])
         docs = " ".join(sc.__doc__.split())
         self.assertNotIn("another workflow change, or a commit that changes no file, leaves it in place", docs)
-        self.assertIn("differs from the tip in a file other than the workflow files", docs)
+        self.assertIn("it must differ from the tip in a file other than the workflow files", docs)
 
     def test_a_revert_takes_the_commit_with_the_same_workflow_files_not_a_nearer_one(self):
         # The test above passes without the workflow comparison: its other bases fall out by tree or depth. Here X and
@@ -4135,6 +4136,17 @@ class WorkflowOverlay(unittest.TestCase):
         self.assertIn(sc.MARKER_PATH, [e["path"] for e in api.trees[0]["tree"]])
         self.assertTrue(any(s.startswith("base-picked") and "overlaid" in s for s in canary.steps), canary.steps)
 
+    def test_the_pull_requests_body_says_what_its_head_carries(self):
+        for changed, listing, said in (((BASE,), None, True), ((BASE,), {}, False)):
+            with self.subTest(overlay=said):
+                api = self.api(changed_outside=changed)
+                if listing is not None:
+                    api.workflow_listing = listing
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                body = [c[2]["body"] for c in api.calls_matching("POST", "/pulls")][0]
+                self.assertEqual("with `main`'s current `.github/workflows` over it." in body, said, body)
+
     def test_a_base_that_differs_only_in_workflow_files_is_never_overlaid(self):
         # Overlaid, such a base is the tip's own content plus the marker: not `behind` (run 50849202747).
         for changed, expected in (((self.B1,), self.B1), ((self.X,), self.X)):
@@ -4191,6 +4203,7 @@ class WorkflowOverlay(unittest.TestCase):
                     canary, code = run_probe(api)
                     self.assertEqual(code, 3, canary.failure)
                     self.assertIn("with main's .github/workflows on it", canary.failure)
+                    self.assertIn("lacks `contents: write`, or is rate limited", canary.failure)
                     self.assertIn("once a commit that changes other files follows main's last workflow change",
                                   canary.failure)
                     self.assertIn("Resource not accessible by integration", canary.failure)
@@ -4357,7 +4370,7 @@ class MarkerFileOfTheBase(unittest.TestCase):
                 api = self.api({sha: "77" * 20 for sha in (self.X, BASE, self.B1)}, workflows)
                 canary, code = run_probe(api)
                 self.assertEqual(code, 3, canary.failure)
-                self.assertIn("the marker would conflict with main there", canary.failure)
+                self.assertIn("at least one was passed over for its marker file", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
 

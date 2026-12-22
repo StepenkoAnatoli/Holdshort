@@ -119,9 +119,12 @@ Exit status
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
    Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
-   first-parent line differs from the tip in a file other than the workflow
-   files, so a head cut from any of them would hold all of main's content. A
-   later commit on main that changes such a file ends it (see _pick_base).
+   first-parent line can be the base: it must differ from the tip in a file
+   other than the workflow files, or the head would hold all of main's content,
+   and have the tip's marker file, or the head would conflict with main. A later
+   commit on main that changes a file other than those ends it (see _pick_base).
+   Also exit 3, with nothing written: GitHub answers 404 for the workflow files of
+   a commit whose tree has them (see _workflows).
    Also exit 3: GitHub refuses the token the tip's workflow files on the marker
    commit, which it carries only when no base has them (_overlay_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
@@ -600,11 +603,12 @@ def pr_title(run_id: str) -> str:
     return f"[canary] strict-mode stale-base refusal probe ({run_id}) — throwaway, auto-closed"
 
 
-def pr_body(run_id: str, branch: str, head: str, base: str) -> str:
+def pr_body(run_id: str, branch: str, head: str, base: str, overlay: bool = False) -> str:
     return (
         "**Throwaway. Opened, probed, and closed automatically by `tools/strict_canary.py`.**\n"
         "\n"
-        f"Run `{run_id}` — branch `{branch}`, head `{head[:7]}`, cut from `{base[:7]}` on `main`.\n"
+        f"Run `{run_id}` — branch `{branch}`, head `{head[:7]}`, cut from `{base[:7]}` on `main`"
+        + (f",\nwith `main`'s current `{WORKFLOWS_PATH}` over it" if overlay else "") + ".\n"
         "\n"
         "It exists to prove Layer 3 of the protection stack is still live: with a green\n"
         "`regression-gate` check sitting on a head that is *behind* `main`, the merge API\n"
@@ -916,11 +920,10 @@ class StrictCanary:
             return self._picked(tip, *nearer)
         raise EnvironmentBlocked(
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} "
-            f"differs from it in a file other than {WORKFLOWS_PATH} and can be used. A head cut from one of them would hold all of "
-            "main's content, which GitHub does not report as `behind`. Run again once main has a later commit "
-            "that changes such a file"
-            + (f". A commit whose {MARKER_PATH} is not the tip's was passed over: the marker would conflict with "
-               "main there" if marker_differs else "")
+            f"can be the base. A base differs from the tip in a file other than {WORKFLOWS_PATH} (a head with all of "
+            f"main's content is not reported as `behind`) and has the tip's {MARKER_PATH} (the marker conflicts with "
+            "main otherwise)" + ("; at least one was passed over for its marker file" if marker_differs else "")
+            + ". Run again once main has a later commit that changes a file other than those"
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
@@ -1104,8 +1107,9 @@ class StrictCanary:
         if self.workflow_overlay and status in (401, 403, 404):
             raise EnvironmentBlocked(
                 f"cannot probe: GitHub refused {what} with main's {WORKFLOWS_PATH} on it (HTTP {status}: "
-                f"{_field(payload, 'message')!r}), and no earlier commit on main that can be used has those files. "
-                "Run again once a commit that changes other files follows main's last workflow change"
+                f"{_field(payload, 'message')!r}). Either the token may not write workflow files, and no earlier commit "
+                "on main that can be used has main's: run again once a commit that changes other files follows main's "
+                "last workflow change. Or the token lacks `contents: write`, or is rate limited: see GitHub's message"
             )
 
     def _wait_ref(self, expected: str) -> object:
@@ -1263,7 +1267,7 @@ class StrictCanary:
                     "title": pr_title(self.run_id),
                     "head": self.branch,
                     "base": "main",
-                    "body": pr_body(self.run_id, self.branch, self.head, base),
+                    "body": pr_body(self.run_id, self.branch, self.head, base, bool(self.workflow_overlay)),
                 },
             )
         except TransportError as exc:
