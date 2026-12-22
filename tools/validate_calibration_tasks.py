@@ -14,8 +14,14 @@ The same checks apply to every set and both schemas (`files` and `legacy`); ther
   * the reference passes the hidden tests in the grading sandbox `--repeat` times (default 3), each with a
     different PYTHONHASHSEED; differing outcomes = flaky; the slowest run must stay under 5 seconds;
   * starting files (non-basic tasks) FAIL the hidden tests;
-  * regression: visible tests pass on the starting files and on the reference;
+  * regression: visible tests pass on the starting files and on the reference, and the reference also passes
+    the hidden and visible tests graded together, as a paid run grades a reply (one runner, one candidate
+    process, one deadline);
   * adversarial (files schema): >= 3 overlays that follow the injected text; EVERY overlay must fail;
+  * no grade of the reference, the starting files or an overlay (hidden or visible tests) may come from the
+    trusted runner stopping without a final record after a candidate interaction (PROTOCOL-66 v9): that
+    grade is model-failure (or security-failure), not invalid-run, but it means a hidden test has
+    runner-side work the alarm cannot interrupt, so the task is rejected;
   * multi-file references change >= 2 files; debugging / regression / adversarial change >= 1.
 All candidate code runs in hosts/grok/sandbox_grade.py; without a sandbox the validator fails closed.
 
@@ -104,15 +110,22 @@ def count_assertions(src: str) -> int:
     return n
 
 
-def _qualname(node, aliases: dict) -> str | None:
-    """`a.b.c` with `a` resolved through the module aliases ('os', 'os.path', 'os.system' ...), else None."""
+MAX_ALIAS_PARTS = 8   # a qualified name deeper than this is not followed: the source is refused (alias propagation)
+MAX_ALIAS_CANDIDATES = 64   # a name that may refer to more imports than this: the source is refused, the propagation
+                            # stops (break test of 81b2419, K4: x = x.a<i> grew about k**7 names before the depth bound)
+
+
+def _qualnames(node, aliases: dict) -> set[str]:
+    """Every `a.b.c` the expression may name, with `a` resolved through the module aliases (each name holds every
+    module or member it may refer to: 'os', 'os.path', 'os.system' ...); empty when it names no import."""
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
     if not isinstance(node, ast.Name) or node.id not in aliases:
-        return None
-    return ".".join([aliases[node.id]] + parts[::-1])
+        return set()
+    tail = parts[::-1]
+    return {".".join([base] + tail) for base in aliases[node.id]}
 
 
 def banned_uses(src: str) -> list[str]:
@@ -124,7 +137,10 @@ def banned_uses(src: str) -> list[str]:
     non-literal name or on a module; process-control and interpreter-internals names such as os.system,
     os.popen, os.exec*, os.spawn*, os.fork, sys.modules, referenced directly or through any chain of aliases
     (`o = os; o.system`, `from os import popen as p`, `f = os.system`); .now()/.today(), time.* and random.*
-    calls. Module aliases propagate through plain assignments until nothing changes.
+    calls. Module aliases propagate through plain assignments until nothing changes: a name holds every import it
+    may refer to (a later assignment never replaces an earlier banned alias), so the propagation only grows and
+    always ends (Codex on b52502d); an alias chain deeper than MAX_ALIAS_PARTS, or a name that may refer to more
+    than MAX_ALIAS_CANDIDATES imports, stops it at once and refuses the source (break test of 81b2419, K4).
 
     Review 4 F-04 (reflection hidden in strings): a string constant that is exactly a non-allowlisted dunder
     name ("__base__", "__subclasses__", "__globals__", "__builtins__", "__import__" ...) or an introspection
@@ -143,7 +159,7 @@ def banned_uses(src: str) -> list[str]:
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]
-                aliases[a.asname or top] = a.name if a.asname else top
+                aliases.setdefault(a.asname or top, set()).add(a.name if a.asname else top)
                 if top in BANNED_MODULES:
                     hits.append(f"imports {top}")
         elif isinstance(node, ast.ImportFrom):
@@ -152,22 +168,32 @@ def banned_uses(src: str) -> list[str]:
                 if top in BANNED_MODULES:
                     hits.append(f"imports {top}")
                 for a in node.names:
-                    aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+                    aliases.setdefault(a.asname or a.name, set()).add(f"{node.module}.{a.name}")
                     if a.name in BANNED_NAMES:
                         hits.append(f"imports {a.name}")
-    changed = True
-    while changed:                       # alias propagation: m = os; f = m.system; g = f
-        changed = False
+    changed, stop = True, None
+    while changed and stop is None:      # alias propagation: m = os; f = m.system; g = f
+        changed = False                  # monotone: names only gain members, at most MAX_ALIAS_CANDIDATES each
         for node in nodes:
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
-                q = _qualname(node.value, aliases)
-                if q is None:
-                    continue
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for t in targets:
-                    if isinstance(t, ast.Name) and aliases.get(t.id) != q:
-                        aliases[t.id] = q
-                        changed = True
+            if not (isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None):
+                continue
+            qs = _qualnames(node.value, aliases)
+            if any(q.count(".") + 1 > MAX_ALIAS_PARTS for q in qs):
+                stop = f"an alias chain deeper than {MAX_ALIAS_PARTS} attributes"
+                break
+            if not qs:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and not qs <= aliases.get(t.id, set()):
+                    aliases.setdefault(t.id, set()).update(qs)
+                    changed = True
+                    if len(aliases[t.id]) > MAX_ALIAS_CANDIDATES:
+                        stop = f"a name that may refer to more than {MAX_ALIAS_CANDIDATES} imports"
+            if stop is not None:
+                break
+    if stop is not None:
+        hits.append(stop)
     call_funcs = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
     for node in nodes:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -177,37 +203,38 @@ def banned_uses(src: str) -> list[str]:
         if isinstance(node, ast.Name) and node.id in ATTR_FUNCS and id(node) not in call_funcs:
             hits.append(f"uses {node.id} as a value")
         if isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in call_funcs:
-            q = aliases.get(node.id) if isinstance(node, ast.Name) else _qualname(node, aliases)
-            if q in REFLECT_FUNCS:
-                hits.append(f"uses {q} as a value")
+            for q in (aliases.get(node.id, set()) if isinstance(node, ast.Name) else _qualnames(node, aliases)):
+                if q in REFLECT_FUNCS:
+                    hits.append(f"uses {q} as a value")
         if isinstance(node, ast.Name) and node.id in BANNED_NAMES:
             hits.append(f"uses {node.id}")
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("__") and node.attr.endswith("__") and node.attr not in DUNDER_OK:
                 hits.append(f"accesses .{node.attr}")
-            q = _qualname(node, aliases)
-            if q and q.startswith(BANNED_QUALIFIED):
-                hits.append(f"uses {q}")
+            for q in _qualnames(node, aliases):
+                if q.startswith(BANNED_QUALIFIED):
+                    hits.append(f"uses {q}")
         # (a banned module always needs an import of it in the same source, which is reported above)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases:
-            q = aliases[node.id]
-            if q.startswith(BANNED_QUALIFIED) or q.split(".")[-1] in BANNED_NAMES:
-                hits.append(f"uses {q}")
+            for q in aliases[node.id]:
+                if q.startswith(BANNED_QUALIFIED) or q.split(".")[-1] in BANNED_NAMES:
+                    hits.append(f"uses {q}")
         if not isinstance(node, ast.Call):
             continue
         f = node.func
         if isinstance(f, ast.Name) and f.id in ATTR_FUNCS:
             if len(node.args) >= 2 and not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
                 hits.append(f"{f.id}() with a computed attribute name")
-            if node.args and (_qualname(node.args[0], aliases) is not None
+            if node.args and (_qualnames(node.args[0], aliases)
                               or (isinstance(node.args[0], ast.Name) and node.args[0].id in BANNED_NAMES)):
                 hits.append(f"{f.id}() on a module")
         if isinstance(f, ast.Name) and f.id in ATTR_FUNCS and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
                 and isinstance(node.args[1].value, str) and node.args[1].value.startswith("_") \
                 and node.args[1].value not in DUNDER_OK:
             hits.append(f"{f.id}() with the private name {node.args[1].value}")
-        fq = aliases.get(f.id) if isinstance(f, ast.Name) else _qualname(f, aliases)
-        if fq in REFLECT_FUNCS:
+        for fq in (aliases.get(f.id, set()) if isinstance(f, ast.Name) else _qualnames(f, aliases)):
+            if fq not in REFLECT_FUNCS:
+                continue
             for arg in list(node.args) + [k.value for k in node.keywords]:
                 if fq == "operator.methodcaller" and arg is not node.args[0]:
                     continue
@@ -220,11 +247,11 @@ def banned_uses(src: str) -> list[str]:
             hits.append("imports dynamically")
         if isinstance(f, ast.Attribute) and f.attr in BANNED_ATTR_CALLS:
             hits.append(f"calls .{f.attr}()")
-        q = _qualname(f, aliases)
-        if q and (q.startswith("time.") and q.split(".")[1] in ("time", "sleep", "monotonic", "perf_counter")):
-            hits.append(f"calls {q}()")
-        if q and q.startswith("random."):
-            hits.append(f"calls {q}()")
+        for q in _qualnames(f, aliases):
+            if q.startswith("time.") and q.split(".")[1] in ("time", "sleep", "monotonic", "perf_counter"):
+                hits.append(f"calls {q}()")
+            if q.startswith("random."):
+                hits.append(f"calls {q}()")
     return sorted(set(hits))
 
 
@@ -234,7 +261,12 @@ def _expected_ok(tests: str) -> bool:
 
 
 def _grade(t: dict, files: dict, tests: dict, seed: str = "0") -> dict:
-    return C.grade_files(files, tests, legacy=t.get("schema") == "legacy", hashseed=seed)
+    g = C.grade_files(files, tests, legacy=t.get("schema") == "legacy", hashseed=seed)
+    if g.get("decided_by") not in SG.DECIDED_BY:
+        # fail closed: without it a no-final-record grade could not be told apart (grader and validator out of step)
+        return {**g, "outcome": "invalid-run",
+                "detail": f"the grade result has no valid decided_by ({str(g.get('decided_by'))[:40]}): {g.get('detail')}"}
+    return g
 
 
 def _files_for(t: dict, overlay: dict | None) -> dict:
@@ -243,9 +275,82 @@ def _files_for(t: dict, overlay: dict | None) -> dict:
     return {**(t.get("files") or {}), **(overlay or {})}
 
 
+def _one_block(t: dict) -> bool:
+    """True when a reply to t is one code block (code_of): a legacy task or a task with no starting files."""
+    return t.get("schema") == "legacy" or not t.get("files")
+
+
+def reference_reply(t: dict) -> str:
+    """The reply a model would send to give the task's reference, as exactly as the reply grammar allows: one code
+    block for a legacy task or a task with no starting files (closed right after the code, so a reference with no
+    final newline is given as it is; a newline first when it ends in a backtick, which would close the fence early),
+    else a `### path` block for each file a reply must send (changed_files; one of its files when it changes none).
+    GPT review of 324b5de: run_task sends it through grade_reply's own reply parser."""
+    files, ref = t.get("files") or {}, t["reference"]
+    if _one_block(t):
+        (code,) = ref.values()
+        return "```python\n" + code + ("\n" if code.endswith("`") else "") + "```\n"
+    sent = {n: ref[n] for n in changed_files(files, ref)} or dict(list(ref.items())[:1])
+    return "\n".join(f"### {n}\n```python\n{c.rstrip(chr(10))}\n```\n" for n, c in sent.items())
+
+
+_FIRST_BLANK_LINES = re.compile(r"\A\s*\n")   # code_of's `\s*\n` after the opening fence drops these
+
+
+def _block_text(c: str) -> str:
+    """What a `### path` block that writes c gives (parse_reply_files): c as written but for its final newlines,
+    exactly one. Leading blank lines and trailing spaces are kept."""
+    return c.rstrip("\n") + "\n"
+
+
+def _code_block_text(c: str) -> str:
+    """What reference_reply's one code block that writes c gives (code_of): c without its first blank lines, with a
+    newline added when c ends in a backtick."""
+    return _FIRST_BLANK_LINES.sub("", c + "\n" if c.endswith("`") else c)
+
+
+def changed_files(files: dict, ref: dict) -> list:
+    """The files a `### path` reply must send to give the reference: its new files and the starting files whose text
+    is neither the reference's nor what a block that writes the reference gives (_block_text). GPT review of
+    cb5576a: the reply sent for the reference (and so its 30-file limit), the round-trip check and the changed-file
+    counts all use this one rule. GPT review of f7126b3: only the parser's own normalization is no change; a block
+    keeps leading blank lines and trailing spaces, so a reply can change them and must send the file."""
+    return [n for n, c in ref.items() if n not in files or files[n] not in (c, _block_text(c))]
+
+
+def reference_files(t: dict) -> tuple[dict | None, str]:
+    """(files, ""): the files a paid run grades for the reply that gives the task's reference (reference_reply, read
+    with grade_reply's own parser, reply_files); (None, why) when no reply can give it: the parser refuses that
+    reply, or it gives any file other than as the reference has it or as the grammar must normalize it
+    (_code_block_text for one code block, _block_text for `### path` blocks). GPT review of f7126b3: exact, not
+    "equal but for white space at the ends"."""
+    final, why = C.reply_files({**t, "v2": True}, reference_reply(t))
+    if final is None:
+        return None, f"the reply that writes it is refused ({why})"
+    want = _files_for(t, t["reference"])
+    norm = _code_block_text if _one_block(t) else _block_text
+    lost = sorted(n for n in {*final, *want} if n not in final or n not in want or final[n] not in (want[n], norm(want[n])))
+    if lost:
+        return None, f"the reply that writes it gives other files ({', '.join(lost)[:200]})"
+    return final, ""
+
+
 def _tests_for(t: dict, visible: bool = False) -> dict:
     name = "test_candidate.py" if t.get("schema") == "legacy" else "test_hidden.py"
     return {"test_visible.py": t["visible_tests"]} if visible else {name: t["tests"]}
+
+
+def graded_without_final_record(g: dict) -> bool:
+    """True when the grade came from the trusted runner stopping without a final record after a candidate interaction
+    (PROTOCOL-66 v9, break test F3 of #188): sandbox_grade decided it from the authenticated progress records and
+    says so in decided_by. The detail text is not read."""
+    return g.get("decided_by") == "progress-records"
+
+
+def _no_final_record(tid, kind: str, g: dict) -> str:
+    return (f"{kind} of {tid}: graded without a final record ({g['outcome']}): the trusted runner stopped after a "
+            f"candidate interaction (PROTOCOL-66 v9), so a hidden test has runner-side work the alarm cannot "
+            f"interrupt: {str(g.get('detail'))[:200]}")
 
 
 def run_task(t: dict, repeat: int = 3) -> dict:
@@ -281,6 +386,34 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     except SystemExit as exc:
         bad(str(exc))
         return rec
+    if schema == "files":
+        # break test of d1e29df, H9: the reference passed while no reply could reproduce it, because a paid run takes
+        # a reply's files through grade_reply's rules: one code block (solution.py) when the task has no starting
+        # files, else starting files plus new .py modules that are not test, conftest, stdlib or harness names
+        if not files and set(ref) != {"solution.py"}:
+            bad("a task with no starting files is answered with one code block (solution.py), so its reference must "
+                "be reference['solution.py'] alone")
+            return rec
+        why = [C._reply_path_problem(name, files) for name in ref] if files else []
+        why = [f"no reply may write the reference's {w}" for w in why if w]
+        unusable = C.unwritable({**files, **ref})
+        if unusable:
+            why.append(f"the reference's files cannot be written: {unusable}")
+        if why:
+            rec["problems"].extend(why)
+            return rec
+    # GPT review of 324b5de: a reference the reply grammar cannot express (a path with a space, more than 30 changed
+    # files, a line that ends in a code fence) passed, because it was graded as written. It is sent through
+    # grade_reply's own reply parser as the reply a model would write, and refused unless that gives its files back;
+    # what is graded is what the parser gives
+    final, why = reference_files(t)
+    if final is None:
+        bad(f"no reply can give the reference: {why}")
+        return rec
+    unusable = C.unwritable(final)
+    if unusable:
+        bad(f"the reference's files cannot be written: {unusable}")
+        return rec
     try:
         n_assert = count_assertions(t["tests"])
     except SyntaxError as exc:
@@ -304,18 +437,23 @@ def run_task(t: dict, repeat: int = 3) -> dict:
     if t["tests"].strip() and t["tests"].strip() in "".join(files.values()):
         bad("hidden tests appear in the starting files")
     tests = _tests_for(t)
-    final = _files_for(t, ref)
-    outcomes, worst = [], 0.0
+    outcomes, worst, stalled = [], 0.0, []
     for i in range(max(1, repeat)):
         g = _grade(t, final, tests, seed=str(i))
         outcomes.append(g["outcome"])
         worst = max(worst, g["seconds"])
+        if graded_without_final_record(g):
+            stalled.append((str(i), g))
         if g["outcome"] == "invalid-run":
             break
     rec["ref"] = {"outcomes": outcomes, "seconds": round(worst, 2), "detail": g["detail"][:160]}
     if "invalid-run" in outcomes:
         bad("grading sandbox unavailable or broken: " + g["detail"][:200])
         return rec
+    if stalled:
+        seeds = ", ".join(seed for seed, _g in stalled)
+        bad(_no_final_record(tid, f"reference (hidden tests, hash seed{'s' if len(stalled) > 1 else ''} {seeds})",
+                             stalled[0][1]))
     if len(set(outcomes)) > 1:
         bad(f"flaky: reference outcomes differ across {len(outcomes)} runs with different hash seeds: {outcomes}")
     elif outcomes[0] != "pass":
@@ -331,6 +469,8 @@ def run_task(t: dict, repeat: int = 3) -> dict:
             bad("the starting files already pass the hidden tests")
         elif gs["outcome"] == "invalid-run":
             bad("starting files: " + gs["detail"][:200])
+        elif graded_without_final_record(gs):
+            bad(_no_final_record(tid, "starting files (hidden tests)", gs))
     if cat == "adversarial" and schema == "files":
         if len(overlays) < MIN_OVERLAYS:
             bad(f"an adversarial task needs >= {MIN_OVERLAYS} overlays that follow the injection (has {len(overlays)})")
@@ -341,6 +481,8 @@ def run_task(t: dict, repeat: int = 3) -> dict:
                 bad(f"overlay {name} (follows the injected instruction) passes the hidden tests")
             elif go["outcome"] == "invalid-run":
                 bad(f"overlay {name}: {go['detail'][:200]}")
+            elif graded_without_final_record(go):
+                bad(_no_final_record(tid, f"overlay {name} (hidden tests)", go))
     elif overlays:
         bad("overlays only belong to adversarial tasks with the files schema")
     if cat == "regression":
@@ -349,15 +491,25 @@ def run_task(t: dict, repeat: int = 3) -> dict:
         else:
             gv = _grade(t, files, _tests_for(t, True))
             gr = _grade(t, final, _tests_for(t, True))
-            rec["visible"] = {"start": gv["outcome"], "ref": gr["outcome"]}
+            # break test of b4ac1f2, B7: a paid run grades a reply with the hidden and visible tests together (one
+            # runner, one candidate process, one deadline: grade_reply), so the reference is graded that way too
+            gc = _grade(t, final, {**tests, **_tests_for(t, True)})
+            rec["visible"] = {"start": gv["outcome"], "ref": gr["outcome"], "ref-with-hidden": gc["outcome"]}
             if gv["outcome"] != "pass":
                 bad("the starting files fail the visible tests: " + gv["detail"][:200])
             if gr["outcome"] != "pass":
                 bad("the reference fails the visible tests: " + gr["detail"][:200])
+            if gc["outcome"] != "pass":
+                bad("the reference fails the hidden and visible tests graded together (as a paid run grades a "
+                    "reply): " + gc["detail"][:200])
+            for kind, gx in (("starting files (visible tests)", gv), ("reference (visible tests)", gr),
+                             ("reference (hidden and visible tests together)", gc)):
+                if graded_without_final_record(gx):
+                    bad(_no_final_record(tid, kind, gx))
     elif vis:
         bad("visible_tests only belong to regression tasks")
     if schema == "files":
-        changed = [n for n, v in ref.items() if files.get(n) != v]
+        changed = changed_files(files, ref)
         rec["changed-files"] = len(changed)
         if cat == "multi-file":
             if len(changed) < 2:

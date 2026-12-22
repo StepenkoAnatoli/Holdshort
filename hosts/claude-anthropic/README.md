@@ -4,7 +4,9 @@ This lets the Grok host's routing and dispatch path (`hosts/grok/brief_route.py`
 task to a Claude model directly at `https://api.anthropic.com`. It follows the owner's routing decision of
 2026-12-06: Claude goes through Anthropic's API, and Grok and every other model stay on OpenRouter.
 
-**Status (honest):** tested offline only, against a loopback mock of the Messages API. No paid call has been made.
+**Status (honest):** tested offline only, against a loopback mock of the Messages API. No paid call has been made:
+real mode for Claude is unproven live. It is ported onto #188's dispatcher (`hosts/grok/dispatch.py` real mode:
+deadline and recheck, outcome classes, settlement, evidence and record bundle), offline tests only.
 
 A real Claude send is refused today, for two reasons:
 
@@ -37,7 +39,10 @@ Every paid run needs the owner's explicit go, each time.
   - `hosts/grok/openrouter.py`, loaded privately and never mutated (it is pinned by PROTOCOL-66):
     - integer microdollars;
     - the prompt upper bound and `PRICE_MARGIN` (1.25);
-    - the hash-chained, `flock`ed ledger;
+    - the hash-chained, `flock`ed ledger's primitives (this module's own `reserve()` and `settle()` use them:
+      `openrouter.py`'s write only to the OpenRouter ledger);
+    - #188's call machinery: one absolute deadline, the bounded pre-send log line and recheck, deadline-tracked
+      connections (never via an environment proxy, redirects refused), the bounded body reader;
     - `STOP_AT_USD` $4.50 and `HARD_CAP_USD` $5.00. These bound the spend recorded in **one ledger**, so they hold
       per account. **The owner's decision (2026-12-06): separate caps, no joint cap.** The Anthropic ledger and the
       OpenRouter ledger each have their own $5.00 hard cap and $4.50 stop-at, so one user can record up to $4.50 on
@@ -61,8 +66,29 @@ Every paid run needs the owner's explicit go, each time.
   - **Settlement.** Anthropic reports no cost, so a call settles at its tokens × the pinned rate. Haiku's
     long-context tier applies when the reported input passes 100,000 tokens.
   - **Unknown usage.** A refusal, a transport or HTTP error, or prompt tokens above the bound settle at no less than
-    the worst case (A1, A5).
-- **`stop_reason: "refusal"`** is not a successful dispatch. Its tokens are still settled (A5).
+    the worst case (A1, A5), and a reply the adapter refuses (another model, cache usage) at no less than what its
+    readable usage proves either (A10; counts above 10^12 prove nothing).
+- **Strict replies.** The body is decoded strictly before the adapter reads it: a member named twice anywhere
+  (`usage` or a field in it, `stop_reason`, `content`, `model`, `id`), NaN, Infinity or a number too large to be
+  finite (`1e400`) refuses the reply. It is not kept, never a success, and settles at the larger of the worst case
+  and what any copy of its usage proves, read member by member as `openrouter.py` reads evidence (A10e, A10f, A10g).
+  `openrouter.py` itself (pinned) still reads `1e400` as an infinity: a follow-up, not changed here.
+- **Named causes.** A reply the adapter refuses says why: "model reported X, requested Y" or "cache usage reported:
+  N cache-read / M cache-write tokens" (A10c, C7h, C7d). It stays unresolved.
+- **Price file.** A missing, unreadable or malformed `tools/prices-2.json`, or one without the model's rates, refuses
+  before anything is reserved, logged or sent (A11); a failure pricing a reply after the send settles at the worst
+  case (A11b).
+- **Qualification lapse.** The billing qualification is re-validated after the recheck and again as the request is
+  opened; a lapse (or any refusal) before the connection opens releases the reservation and raises `RecheckRefused`,
+  nothing sent. Once the connection may have carried bytes, the call settles at the worst case, never 0 (A12, A12b).
+- **Deadline and recheck.** `chat(deadline_at=, recheck=)` refuses with `RecheckRefused`, nothing sent, where
+  `openrouter.py`'s does: a deadline passed before preparing, while the ledger lock is waited for, or before the send,
+  and a recheck that returns a reason, fails or does not finish in time (the reservation is then released). A reply
+  still arriving at the deadline is cut there and settles at the worst case (A9, A9b, A9c).
+- **`stop_reason: "refusal"`** is not a successful dispatch. Its tokens are still settled, its raw `stop_reason` is
+  kept, and `dispatch.py` classifies it `content_filtered` (final), not as a contract violation (A5, E1).
+- **Any other `stop_reason`** (`tool_use`, `pause_turn`, `stop_sequence`, null or missing, unknown) leaves the
+  dispatch unresolved, as an unknown OpenRouter `finish_reason` does (E2).
 - **`stop_reason: "max_tokens"`** (a reply cut at the limit) is **incomplete**, not a success. This is the owner's
   decision of 2026-12-06.
   - Its true cost (tokens × the pinned rate) is settled, and the ledger's settle entry records `incomplete`.
@@ -77,17 +103,25 @@ Every paid run needs the owner's explicit go, each time.
   - `dispatch.py --real` uses only that file for a Claude decision. A given `--spend-ledger` must be that file; the
     other account's ledger or any other path is refused (C7d).
   - The replay ledger (`grok/decisions-used.txt`) is one per user for both providers.
-  - Reservations also carry `"account": "anthropic-api"`. A Claude call (`claude_anthropic.chat()`) refuses a
-    ledger with any other account's entry, and `dispatch.py` refuses to put an OpenRouter call into an Anthropic
-    ledger (A6, C7d). `hosts/grok/openrouter.py`'s `chat()` itself does not check the account (it is pinned by
-    PROTOCOL-66): a direct caller that passes the Anthropic ledger to it, such as the calibration runner given that
-    path, writes OpenRouter entries there, after which Claude calls refuse that ledger until it is repaired (break
-    test of #192, H-5).
+  - Every entry carries `"account": "anthropic-api"`. A Claude call (`claude_anthropic.chat()`) writes only to this
+    user's Anthropic ledger and refuses one with any other account's entry, and `dispatch.py` binds each decision to
+    its own account's ledger (A6, A6b, C7d, C8d). Since #188, `hosts/grok/openrouter.py`'s `reserve()` and
+    `settle()` write only to this user's OpenRouter ledger, so a direct caller that passes it the Anthropic ledger
+    (such as the calibration runner given that path) is refused before anything is written (break test of #192,
+    H-5, now closed by #188).
   - The `smoke` CLI uses the same per-user ledger by default and refuses another path.
 - **Key.** It is read only inside `chat()`: `ANTHROPIC_API_KEY` first, then `Antropic_API`. It is sent only in
   `x-api-key` by the adapter, with `anthropic-version: 2023-06-01`. It is never logged: logs say
   `"x-api-key": "[REDACTED]"`, and the mock records only a sha256 (A1, A1b). The parent's preflight check uses a
   placeholder, never the key.
+  - A reply that echoes it is scrubbed on its decoded values, so a key spelled with JSON escapes is still the key,
+    and case-insensitively. Model output and the request lose only the whole key.
+  - Every diagnostic taken from a reply is scrubbed before it is cut: the reported model, the id, counts, the
+    error, the cause, the rejection's error type and the kept response headers. It loses every piece of the key 8
+    or more characters long, in any case. So no such piece reaches the ledger, the request log, the record or the
+    report, even when the key straddles a cut (A13).
+  - A piece of the key shorter than 8 characters can remain. A fragment of the key in model output, short of the
+    whole key, stays as written.
 - **Pinned prices.** `tools/prices-2.json` is pinned by sha256 (`PRICES_SHA256`), and the billing qualification
   binds the same bytes. The owner's figures match it with no mismatch:
 
@@ -157,8 +191,9 @@ not edited. A Claude smoke calibration would be registered as follows:
 
 ## Files
 
-- `claude_anthropic.py`: the transport. Its interface (`chat`, `snapshot_problem`, `live_price_problem`,
-  `request_problem`, `preflight_problem`, `max_tokens_cap`, `success`, ...) is what `dispatch.py` calls.
+- `claude_anthropic.py`: the transport. Its interface (`chat(..., deadline_at=, recheck=, qualification_path=,
+  beside=)`, `snapshot_problem`, `live_price_problem`, `request_problem`, `preflight_problem`, `max_tokens_cap`,
+  `success`, ...) is what `dispatch.py` calls; `dispatch.py` checks it at load against its own `NEEDS` entry.
 - `claude_anthropic.py plan --model M --max-tokens N` prints the exact one-message smoke request and its worst
   case at the pinned price. It is offline and needs no key. `claude_anthropic.py smoke ...` makes **one paid call**
   with the same request, and needs the owner's go. It refuses in these cases:

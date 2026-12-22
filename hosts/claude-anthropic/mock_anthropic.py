@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """MOCK Anthropic Messages API on 127.0.0.1 for offline tests (stdlib only). Not Anthropic; bills nothing.
 
-POST /v1/messages answers the next scripted reply (a JSON document and status) and records every request: path,
+POST /v1/messages answers the next scripted reply (a JSON document, or "raw" bytes sent as they are, and a status)
+and records every request: path,
 method, the anthropic-version and content-type headers, the request body, and only a sha256 of the x-api-key
 header (never its value).
 
@@ -52,7 +53,7 @@ class MockAnthropic:
                     "authorization-present": self.headers.get("authorization") is not None,
                     "body": json.loads(raw or b"null")})
                 step = outer.script.pop(0) if outer.script else {"status": 500, "body": {"error": "script empty"}}
-                data = json.dumps(step["body"]).encode()
+                data = step["raw"] if "raw" in step else json.dumps(step["body"]).encode()  # raw: exact bytes
                 self.send_response(step.get("status", 200))
                 self.send_header("content-type", "application/json")
                 self.send_header("request-id", f"req_mock_{len(outer.requests)}")

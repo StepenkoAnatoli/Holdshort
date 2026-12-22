@@ -14,21 +14,28 @@ What it reuses, unchanged:
     A real send needs a fresh, host-reviewed billing qualification (tools/billing_qualification.py); the tracked
     tools/live_billing_qualification.json is unqualified, so a real send is refused until the owner supplies one.
   * hosts/grok/openrouter.py, loaded as a private module instance and never mutated: integer microdollars, the
-    prompt upper bound, PRICE_MARGIN, the hash-chained flocked ledger and STOP_AT_USD / HARD_CAP_USD.
+    prompt upper bound, PRICE_MARGIN, the hash-chained flocked ledger's primitives and STOP_AT_USD / HARD_CAP_USD, and
+    #188's call machinery: the absolute deadline, the bounded pre-send log line and recheck, the deadline-tracked
+    connections (this thread's call is registered in that private instance's _CALL, as its own chat() does), the
+    bounded body reader and the outward refusal boundary.
 
 What this module adds:
-  * Its own account. Every reservation is tagged "account": "anthropic-api". The Anthropic account is not the
-    OpenRouter account, so a ledger that holds any other entry is refused (and hosts/grok/dispatch.py refuses to put
-    an OpenRouter call into an Anthropic ledger).
+  * Its own account and ledger. reserve() and settle() write only to this user's Anthropic ledger
+    (<state root>/anthropic/spend.jsonl, beside openrouter.py's grok/), as openrouter.py's write only to its own, and
+    tag every entry "account": "anthropic-api". The Anthropic account is not the OpenRouter account, so a ledger that
+    holds any other entry is refused (and hosts/grok/dispatch.py binds each decision to its own account's ledger).
+  * chat(deadline_at=, recheck=) as openrouter.py's chat() (#188): RecheckRefused, nothing sent, at the same points.
   * Pinned prices: tools/prices-2.json, sha256-pinned below (the billing qualification binds the same bytes). The
     policy price used for routing and for the reservation must not be below the pinned rate; Haiku's long-context
     tier (whole request above 100,000 input tokens) applies when the prompt upper bound passes the threshold.
   * Spend: the worst case (prompt upper bound x input + max_tokens x output, x PRICE_MARGIN, at the policy price) is
     reserved before the call. Thinking (Opus 5.5 thinks adaptively by default) is billed as output tokens inside
     output_tokens, which the adapter keeps at or below max_tokens, so the worst case covers it. Anthropic reports no
-    cost, so a settled call costs its tokens x the pinned rate; any refusal, transport error or unreadable usage
-    settles at the worst case.
-  * stop_reason "refusal" is not a successful dispatch (its tokens are still billed and settled).
+    cost, so a kept call costs its tokens x the pinned rate; any refusal, transport error or unreadable usage
+    settles at the worst case, or at what the reply's readable usage proves when that is more (#188's rule: never
+    below what the reply proves).
+  * stop_reason "refusal" is not a successful dispatch (its tokens are still billed and settled; dispatch.py
+    classifies it content_filtered, final).
   * stop_reason "max_tokens" is incomplete, not a successful dispatch (the owner's decision of 2026-12-06): its true cost
     is settled and the result carries "incomplete".
 
@@ -37,13 +44,18 @@ written or passed anywhere but the adapter. Request logs carry "x-api-key: [REDA
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
+import threading
+import time
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -69,10 +81,12 @@ DA = _load("holdshort_claude_anthropic_adapter", TOOLS / "dispatch_adapter.py")
 
 MICRO, HARD_CAP_USD, STOP_AT_USD, PRICE_MARGIN = OR.MICRO, OR.HARD_CAP_USD, OR.STOP_AT_USD, OR.PRICE_MARGIN
 CHAT_TIMEOUT_S = OR.CHAT_TIMEOUT_S
-BudgetError, LedgerError = OR.BudgetError, OR.LedgerError
+BudgetError, LedgerError, RecheckRefused = OR.BudgetError, OR.LedgerError, OR.RecheckRefused
+REQUEST_LOG_NAME, MAX_REPLY_BYTES, CLEANUP_MARGIN_S = OR.REQUEST_LOG_NAME, OR.MAX_REPLY_BYTES, OR.CLEANUP_MARGIN_S
 now_iso, prompt_tokens_estimate, worst_case_micro = OR.now_iso, OR.prompt_tokens_estimate, OR.worst_case_micro
 max_tokens_within, micro_to_usd, budget_problem = OR.max_tokens_within, OR.micro_to_usd, OR.budget_problem
-read_ledger, spent_micro, spent_usd, settle = OR.read_ledger, OR.spent_micro, OR.spent_usd, OR.settle
+read_ledger, spent_micro, spent_usd = OR.read_ledger, OR.spent_micro, OR.spent_usd
+ledger_files, own_file_problem, fixed_path_problem = OR.ledger_files, OR.own_file_problem, OR.fixed_path_problem
 
 PROVIDER = "anthropic"
 PROVIDER_LABEL = "Anthropic (direct API)"
@@ -116,12 +130,36 @@ def key_problem():
 # ---- prices -------------------------------------------------------------------------------------
 
 def pinned_prices() -> dict:
-    """tools/prices-2.json, refused unless its bytes are the pinned ones."""
-    raw = Path(PRICES_PATH).read_bytes()
+    """tools/prices-2.json, refused (BudgetError, never an OSError or a decoding error) unless it can be read, its bytes
+    are the pinned ones and it is a JSON object with a "profiles" object. chat() reads it once, before anything is
+    reserved, logged or sent."""
+    try:
+        raw = Path(PRICES_PATH).read_bytes()
+    except OSError as exc:
+        raise BudgetError(f"tools/prices-2.json unreadable ({exc.strerror or type(exc).__name__}: {PRICES_PATH}); "
+                          "nothing reserved or sent") from None
     if hashlib.sha256(raw).hexdigest() != PRICES_SHA256:
         raise BudgetError("tools/prices-2.json is not the pinned revision (a price change needs a new pin and a new "
                           "billing qualification)")
-    return json.loads(raw)
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        doc = None
+    if not isinstance(doc, dict) or not isinstance(doc.get("profiles"), dict):
+        raise BudgetError("tools/prices-2.json is not a JSON price document with a profiles object; nothing reserved "
+                          "or sent")
+    return doc
+
+
+def _rate_pair(row, model: str, pid: str) -> dict:
+    try:
+        pair = {"input-per-mtok": row["input_rate_per_mtok"], "output-per-mtok": row["output_rate_per_mtok"]}
+        for k in pair:
+            OR._rate(pair, k)
+    except (KeyError, TypeError, BudgetError):
+        raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-2.json (no usable input and output rates)") \
+            from None
+    return pair
 
 
 def pinned_rates(model: str, input_tokens: int, prices: dict | None = None) -> dict:
@@ -129,13 +167,18 @@ def pinned_rates(model: str, input_tokens: int, prices: dict | None = None) -> d
     pid = MODEL_TO_PROFILE.get(model)
     if pid is None:
         raise BudgetError(f"{model!r} has no approved Anthropic profile mapping (tools/profiles/anthropic.json)")
-    row = (prices or pinned_prices())["profiles"].get(pid)
+    table = (prices or pinned_prices()).get("profiles")
+    row = table.get(pid) if isinstance(table, dict) else None
     if not isinstance(row, dict):
         raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-2.json")
     tier = row.get("long_context")
-    if isinstance(tier, dict) and input_tokens > tier["threshold_input_tokens"]:
-        return {"input-per-mtok": tier["input_rate_per_mtok"], "output-per-mtok": tier["output_rate_per_mtok"]}
-    return {"input-per-mtok": row["input_rate_per_mtok"], "output-per-mtok": row["output_rate_per_mtok"]}
+    if tier is not None:
+        threshold = tier.get("threshold_input_tokens") if isinstance(tier, dict) else None
+        if type(threshold) is not int or threshold < 0:
+            raise BudgetError(f"{model} ({pid}) has an unusable long-context tier in tools/prices-2.json")
+        if input_tokens > threshold:
+            return _rate_pair(tier, model, pid)
+    return _rate_pair(row, model, pid)
 
 
 def _price_below(price: dict, pinned: dict):
@@ -191,11 +234,9 @@ def request_problem(body) -> str | None:
 
 
 def ledger_account_problem(ledger: Path):
-    """An Anthropic ledger holds only Anthropic-account entries (the two accounts are funded separately)."""
-    foreign = [e for e in read_ledger(ledger) if e["entry"] == "reserve" and e.get("account") != ACCOUNT]
-    if foreign:
-        return f"spend ledger {ledger} holds {len(foreign)} reservation(s) from another account; use a separate Anthropic ledger"
-    return None
+    """An Anthropic ledger holds only Anthropic-account entries (the two accounts are funded separately). A preview:
+    reserve() checks it again under the ledger's lock."""
+    return _foreign_problem(read_ledger(ledger), ledger)
 
 
 def max_tokens_cap(model: str, qualification_path=None):
@@ -274,15 +315,73 @@ def ensure_state_dir(beside: Path | None = None) -> Path:
 
 
 def spend_ledger_problem(given=None, beside: Path | None = None):
-    """(path, None) with this user's one Anthropic spend ledger (given must be it, or None), else (None, reason)."""
+    """(path, None) with this user's one Anthropic spend ledger (given must be it, or None), else (None, reason).
+
+    A given path is compared before anything is created, so refusing another path never touches the state (as
+    openrouter.py's spend_ledger_problem())."""
     try:
-        led = ensure_state_dir(beside) / SPEND_LEDGER_NAME
+        led = spend_ledger_path(beside)
+        prob = OR.fixed_path_problem(given, led, "spend ledger")
+        if prob:
+            return None, prob
+        ensure_state_dir(beside)
     except LedgerError as exc:
         return None, str(exc)
-    prob = OR.fixed_path_problem(given, led, "spend ledger")
-    for f in (led, OR._head_path(led), led.with_name(led.name + ".lock")):
+    for f in ledger_files(led):
         prob = prob or OR.own_file_problem(f)
     return (None, prob) if prob else (led, None)
+
+
+def _require_user_ledger(ledger: Path, beside: Path | None = None) -> None:
+    """Every write goes to this user's one Anthropic spend ledger, as openrouter.py's reserve() and settle() write only
+    to this user's one OpenRouter ledger (#188): another path, the other account's ledger or a symlink is refused
+    before anything is created or sent."""
+    _, prob = spend_ledger_problem(ledger, beside)
+    if prob:
+        raise LedgerError(prob)
+
+
+def _foreign_problem(entries: list, ledger: Path):
+    foreign = [e for e in entries if e.get("entry") == "reserve" and e.get("account") != ACCOUNT]
+    if foreign:
+        return (f"spend ledger {ledger} holds {len(foreign)} reservation(s) from another account; use a separate "
+                "Anthropic ledger")
+    return None
+
+
+def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None,
+            beside: Path | None = None) -> str:
+    """openrouter.py's reserve() for this account: atomically check the budget and append a reservation tagged
+    "account": ACCOUNT, in this user's Anthropic ledger only, refusing a ledger that holds another account's entry. The
+    same chain, lock, caps and deadline (RecheckRefused when the lock is not free before deadline_at)."""
+    if not OR._micro(worst_micro, positive=True):
+        raise BudgetError("worst case must be a positive integer of microdollars")
+    _require_user_ledger(ledger, beside)
+    with OR.locked(ledger, deadline_at):
+        entries = OR._verify(ledger)
+        prob = _foreign_problem(entries, ledger)
+        if prob:
+            raise BudgetError(prob)
+        stop, spent = OR._stop_micro(stop_at_usd), OR._spent(entries)
+        if spent + worst_micro > stop:
+            raise BudgetError(f"worst case ${micro_to_usd(worst_micro):.6f} + spent ${micro_to_usd(spent):.6f} > "
+                              f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+        call_id = uuid.uuid4().hex
+        OR._append(ledger, entries, {**meta, "account": ACCOUNT, "entry": "reserve", "call-id": call_id,
+                                     "ts": now_iso(), "worst-case-micro": worst_micro, "spent-before-micro": spent})
+        return call_id
+
+
+def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict, deadline_at: float | None = None,
+           beside: Path | None = None) -> dict:
+    """openrouter.py's settle() for this account, in this user's Anthropic ledger only."""
+    if not OR._micro(cost_micro):
+        raise LedgerError("settlement cost must be a non-negative integer of microdollars (never a bool or float)")
+    _require_user_ledger(ledger, beside)
+    with OR.locked(ledger, deadline_at):
+        entries = OR._verify(ledger)
+        return OR._append(ledger, entries, {**meta, "account": ACCOUNT, "entry": "settle", "call-id": call_id,
+                                            "ts": now_iso(), "cost-micro": cost_micro})
 
 
 # ---- the call -----------------------------------------------------------------------------------
@@ -294,39 +393,485 @@ def content_of(response) -> str:
         return ""
 
 
-class _HeaderRecorder:
-    """Wraps the adapter's opener for one call: records the HTTP status and the response's anthropic-ratelimit-* and
-    request-id headers (never a request header, so never the key). Redirect refusal stays the adapter's."""
+class _Capture:
+    """Wraps the opener for one call: records the HTTP status and the response's anthropic-ratelimit-* and request-id
+    headers (never a request header, so never the key), and reads the body itself, bounded as openrouter.py reads a
+    reply (MAX_REPLY_BYTES, piece by piece, a body cut short or contradictorily framed refused), keeping the bytes that
+    arrived as evidence. Redirect refusal stays the adapter's."""
 
-    def __init__(self, inner):
-        self.inner, self.seen = inner, {}
+    def __init__(self, inner, check=None):
+        self.inner, self.seen, self.body, self.error_body, self.rejection = inner, {}, None, None, None
+        # check: the last re-validation before the connection (the billing qualification); opened: whether the inner
+        # opener was ever called, so bytes may have left (independent review of b5dcb309, F2)
+        self.check, self.opened = check, False
 
     def _keep(self, status, headers):
         self.seen = {"http-status": status, "headers": {k.lower(): v for k, v in (headers or {}).items()
                                                         if k.lower().startswith("anthropic-ratelimit") or k.lower() == "request-id"}}
 
     def open(self, req, *a, **k):
+        if self.check is not None:
+            self.check()  # raises _NotSent: nothing has been opened, so nothing can have been sent
+        self.opened = True
         try:
             resp = self.inner.open(req, *a, **k)
         except DA.urllib.error.HTTPError as exc:
             self._keep(exc.code, dict(exc.headers.items()) if exc.headers else {})
+            # its body, bounded, before the adapter closes it: an explicit rejection is the request's end, and any
+            # usage it carries still proves cost (openrouter.py's _send reads error bodies the same way)
+            try:
+                raw, raw_error = OR._read_body(exc, OR.ERROR_READ_BYTES)
+            except Exception as read_exc:  # noqa: BLE001
+                raw, raw_error = b"", read_exc
+            self.error_body = raw
+            try:
+                self.rejection = (_rejection(exc.code, raw, raw_error) if OR._error_body_problem(exc, raw) is None
+                                  else None)
+            except Exception:  # noqa: BLE001
+                self.rejection = None
             raise
         self._keep(getattr(resp, "status", None), dict(resp.headers.items()) if getattr(resp, "headers", None) else {})
-        return resp
+        return _Body(resp, self)
 
 
-def _log(path: Path, entry: dict) -> None:
-    OR._log(path, entry)
+def _non_finite(doc) -> bool:
+    """Whether a decoded document holds a float that is not finite, anywhere (iterative: no recursion limit)."""
+    stack = [doc]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, float) and not math.isfinite(v):
+            return True
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
 
 
+class _NotSent(Exception):
+    """Raised before the inner opener is called: no connection was opened, so no request was sent."""
+
+
+def _qualification_check(fn, pid):
+    """The billing qualification re-validated as the adapter re-validates it before every real operation
+    (fn.input_token_ceiling: _BillingContext.profile re-reads the record): a qualification that lapsed or changed
+    raises _NotSent."""
+    def check():
+        try:
+            fn.input_token_ceiling(pid)
+        except DA.DispatchRefused as exc:
+            raise _NotSent(f"the billing qualification no longer holds ({exc})") from None
+    return check
+
+
+class _Body:
+    """The response as the adapter reads it (`with ... as resp: resp.read()`), read through openrouter.py's bounded
+    reader."""
+
+    def __init__(self, resp, capture):
+        self.resp, self.capture = resp, capture
+        self.status, self.headers = getattr(resp, "status", None), getattr(resp, "headers", None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        close = getattr(self.resp, "close", None)
+        if close is not None:
+            with contextlib.suppress(Exception):
+                close()
+        return False
+
+    def read(self, *a):
+        data, error = OR._read_body(self.resp, MAX_REPLY_BYTES + 1)
+        self.capture.body = data
+        if isinstance(error, http.client.IncompleteRead):
+            raise ValueError(f"incomplete reply: the body was cut short ({error!r})")
+        if error is not None:
+            raise error
+        if len(data) > MAX_REPLY_BYTES:
+            raise ValueError(f"reply larger than {MAX_REPLY_BYTES} bytes")
+        left = getattr(self.resp, "length", None)
+        if isinstance(left, int) and not isinstance(left, bool) and left > 0:
+            raise ValueError(f"incomplete reply: {left} bytes of the declared Content-Length never arrived")
+        framing = OR._framing_problem(self.headers)
+        if framing:
+            raise ValueError(f"contradictory framing: {framing}")
+        # strictly, before the adapter's plain json.loads sees it (independent review of b5dcb309, F1): a member named
+        # twice anywhere (usage or a field in it, stop_reason, content, model, id, any nested object), NaN or Infinity
+        # refuses the reply, which is then not kept and settles at no less than any copy of its usage proves
+        # (_usage_evidence), as openrouter.py's _send decodes with strict_loads
+        try:
+            doc = OR.strict_loads(data)
+            # strict_loads reads a literal such as 1e400 as an infinity; JSON has none, and a record holding one could
+            # not be written strictly (review R3): such a reply is refused too
+            if _non_finite(doc):
+                raise ValueError("a number too large to be finite (such as 1e400)")
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"reply is not strict JSON ({_exc_full(exc)}); not kept") from None  # scrubbed, then cut
+        return data
+
+
+# Anthropic's explicit refusals of a request (its errors page): invalid request, authentication, billing, permission,
+# not found, request too large, rate limited. 500 (api_error), 529 (overloaded) and any other status are not.
+REJECTION_STATUSES = (400, 401, 402, 403, 404, 413, 429)
+ERROR_TYPE_CHARS = 64
+
+
+def _rejection(status: int, raw: bytes, read_error) -> dict | None:
+    """An explicit rejection, or None: a status in REJECTION_STATUSES whose error body was read whole and decodes as
+    Anthropic's error document ({"type": "error", "error": {"type": ...}}), as openrouter.py's _rejection() reads
+    OpenRouter's. It says the request ended, never that nothing was spent."""
+    if status not in REJECTION_STATUSES or read_error is not None or not raw or len(raw) >= OR.ERROR_READ_BYTES:
+        return None
+    try:
+        doc = OR.strict_loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    err = doc.get("error") if isinstance(doc, dict) and doc.get("type") == "error" else None
+    if not isinstance(err, dict):
+        return None
+    etype = err.get("type")
+    return {"status": status,
+            "error-type": etype if isinstance(etype, str) and 0 < len(etype) <= ERROR_TYPE_CHARS else None}
+
+
+def _decoded(raw):
+    """The reply bytes as a JSON object (strictly), or None."""
+    if not raw:
+        return None
+    try:
+        doc = OR.strict_loads(raw)
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _shown_count(v, key: str | None = None) -> str:
+    key = (_key() or "") if key is None else key
+    return str(v) if type(v) is int else _scrub_text(repr(v), key, 40)  # scrubbed whole, then cut
+
+
+def _refusal_cause(reply, model: str, key: str | None = None):
+    """What a 200 reply the adapter refused reported, in words, or None: another model ("model reported X, requested
+    Y"), else cache usage ("cache usage reported: N cache-read / M cache-write tokens"; a value that is not an int
+    is shown as it came). Checked in the adapter's order: the model first."""
+    if not isinstance(reply, dict):
+        return None
+    key = (_key() or "") if key is None else key  # never cut unscrubbed: without a key given, this process's own
+    reported = reply.get("model")
+    if reported != model:
+        shown = (OR._reported(_scrub_text(reported, key)) if isinstance(reported, str)
+                 else _scrub_text(repr(reported), key, 200))  # scrubbed whole, then cut
+        return f"model reported {shown!r}, requested {model!r}" if isinstance(reported, str) else \
+            f"model reported {shown}, requested {model!r}"
+    usage = reply.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    read = usage.get("cache_read_input_tokens", 0)
+    write = usage.get("cache_creation_input_tokens", 0)
+    parts = usage.get("cache_creation")
+    if write in (0, None) and isinstance(parts, dict) and all(type(v) is int for v in parts.values()):
+        write = sum(parts.values()) if parts else write
+    if (read, write) == (0, 0) and not (isinstance(parts, dict) and any(v != 0 for v in parts.values())):
+        return None
+    return (f"cache usage reported: {_shown_count(read, key)} cache-read / {_shown_count(write, key)} cache-write "
+            "tokens")
+
+
+EVIDENCE_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _usage_evidence(raw):
+    """{"model": <the first model string>, "models": [every model string], "usage": {field: highest valid count}} read
+    from a reply's top-level members, or None. openrouter.py's _usage_evidence() cannot be called unchanged: it keeps
+    only OpenRouter's billing fields (prompt_tokens, completion_tokens, cost, reasoning) through its _schema_usage() and
+    records no model. So its pieces are used as they are: the encoding json.loads would detect, decoded with errors
+    replaced; its _Pairs (every pair kept, duplicates too) and _bounded_int (an integer literal too long to be a
+    measurement is unknown, never an error); NaN and the infinities read as nothing; its _count() (an int in
+    0..MAX_TOKEN_COUNT); and its scan, one top-level member at a time, stopping at the first member that cannot be read,
+    so trailing data or a bad member never throws away a usage copy read before it. Only the field names are this
+    transport's (Anthropic's usage fields); each takes the highest valid value of every copy (R17-4, review R2)."""
+    if not raw:
+        return None
+    try:
+        text = raw.decode(json.detect_encoding(raw), errors="replace")
+    except (LookupError, TypeError):
+        return None
+    dec = json.JSONDecoder(parse_int=OR._bounded_int, parse_constant=lambda _c: None, object_pairs_hook=OR._Pairs)
+    usage, models, i, n = {}, [], 0, len(text)
+
+    def ws(j):
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+        return j
+    try:
+        i = ws(i)
+        if i >= n or text[i] != "{":
+            return None
+        i += 1
+        while True:
+            i = ws(i)
+            if i >= n or text[i] == "}":
+                break
+            key, i = dec.raw_decode(text, i)
+            if not isinstance(key, str):
+                break
+            i = ws(i)
+            if i >= n or text[i] != ":":
+                break
+            value, i = dec.raw_decode(text, ws(i + 1))
+            if key == "model" and isinstance(value, str):
+                models.append(value)
+            if key == "usage" and isinstance(value, OR._Pairs):
+                for field, v in value:
+                    v = OR._count(v)
+                    if field in EVIDENCE_FIELDS and v is not None:
+                        usage[field] = max(usage.get(field, 0), v)
+            i = ws(i)
+            if i < n and text[i] == ",":
+                i += 1
+                continue
+            break
+    except (ValueError, RecursionError):
+        pass
+    if not usage:
+        return None
+    return {"model": models[0] if models else None, "models": models, "usage": usage}
+
+
+def _proven_micro(reply, model: str, prices: dict):
+    """What a reply's readable usage proves was spent, in microdollars, or None: for a reply the adapter refused (another
+    model, cache usage, usage outside the qualified scope) or an error body, so its settlement is never below it.
+    Each count is openrouter.py's _count() (an int in 0..MAX_TOKEN_COUNT; anything else proves nothing). An upper
+    bound of Anthropic's charge: cache reads at the full input rate, cache writes at twice it (the dearest write),
+    output (thinking included) at the output rate, all at the dearer of the requested model's and, when it is an
+    approved one, the reported model's pinned rates, at the tier of the whole input."""
+    usage = reply.get("usage") if isinstance(reply, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    it, ot = OR._count(usage.get("input_tokens")), OR._count(usage.get("output_tokens"))
+    cw, cr = OR._count(usage.get("cache_creation_input_tokens")), OR._count(usage.get("cache_read_input_tokens"))
+    if it is None and ot is None and cw is None and cr is None:
+        return None
+    whole = (it or 0) + (cr or 0) + (cw or 0)
+    models = [model]
+    for other in [reply.get("model"), *(reply.get("models") or [])]:
+        if isinstance(other, str) and other not in models and other in MODEL_TO_PROFILE:
+            models.append(other)
+    rates = []
+    for m in models:
+        with contextlib.suppress(Exception):
+            rates.append(pinned_rates(m, whole, prices))
+    if not rates:
+        return None
+    i_rate = max(OR._rate(r, "input-per-mtok") for r in rates)
+    o_rate = max(OR._rate(r, "output-per-mtok") for r in rates)
+    return OR._ceil(Decimal((it or 0) + (cr or 0) + 2 * (cw or 0)) * i_rate + Decimal(ot or 0) * o_rate)
+
+
+def _opener():
+    """The adapter's opener (redirects refused, as tools/dispatch_core.build_opener()) with openrouter.py's tracked
+    connections: every socket is registered for the call's deadline, the deadline is checked after connecting and
+    before every send, and at the deadline the call's sockets are shut down. Never via a proxy from the environment
+    (as openrouter.py's opener): the key in x-api-key never transits one."""
+    return DA.urllib.request.build_opener(DA.urllib.request.ProxyHandler({}), DA._NoRedirectHandler(),
+                                          OR._HTTPHandler(), OR._HTTPSHandler())
+
+
+OPENER_FACTORY = _opener  # tests replace this; nothing else should
+
+
+KEY_WINDOW = 8  # a piece of the key this long or longer never reaches a file (the final review of the port, F1)
+
+
+def _key_pattern(key: str):
+    return re.compile(re.escape(key), re.IGNORECASE) if key else None
+
+
+def _scrub(obj, key: str):
+    """obj with every occurrence of the key, in any case, removed from its strings (openrouter.py's _redact_key, for
+    this module's key; case-insensitively: a reply that changes the key's case still names it). Applied to decoded
+    values, so a key a reply spells with JSON escapes is the key here. For model output and the request: only the
+    whole key is replaced, so text that merely shares a piece of it stays as written. Diagnostics, which are cut,
+    go through _scrub_text() first."""
+    if not key:
+        return obj
+    pattern = _key_pattern(key)
+
+    def leaf(v):
+        return pattern.sub("[REDACTED]", v) if isinstance(v, str) else v
+    if not isinstance(obj, (dict, list)):
+        return leaf(obj)
+    root = {} if isinstance(obj, dict) else []
+    stack = [(obj, root)]
+    while stack:
+        src, dst = stack.pop()
+        for k, v in (src.items() if isinstance(src, dict) else enumerate(src)):
+            if isinstance(v, (dict, list)):
+                nv = {} if isinstance(v, dict) else []
+                stack.append((v, nv))
+            else:
+                nv = leaf(v)
+            if isinstance(dst, dict):
+                dst[leaf(k)] = nv
+            else:
+                dst.append(nv)
+    return root
+
+
+def _scrub_text(text, key: str, limit: int | None = None):
+    """A provider-derived diagnostic with every piece of the key at least KEY_WINDOW characters long removed, in any
+    case, and only then cut to limit characters (the final review of the port, F1: a cut before the scrub left part of
+    a key that straddled it). Not a string: returned as it is (callers pass text). Only the first limit + len(key)
+    characters are scanned: no window that starts before the cut ends beyond them."""
+    if not isinstance(text, str) or not key:
+        return text if limit is None or not isinstance(text, str) else text[:limit]
+    if limit is not None:
+        text = text[:limit + len(key) + KEY_WINDOW]
+    if len(key) < KEY_WINDOW:
+        out = _key_pattern(key).sub("[REDACTED]", text)
+        return out if limit is None else out[:limit]
+    k = key.lower()
+    windows = {k[i:i + KEY_WINDOW] for i in range(len(k) - KEY_WINDOW + 1)}
+    # one character at a time, so a character whose lower case is longer (U+0130) never shifts the positions
+    low = "".join(c.lower() if len(c.lower()) == 1 else "\0" for c in text)
+    marked = bytearray(len(text))
+    for i in range(len(low) - KEY_WINDOW + 1):
+        if low[i:i + KEY_WINDOW] in windows:
+            marked[i:i + KEY_WINDOW] = b"\1" * KEY_WINDOW
+    if not any(marked):
+        return text if limit is None else text[:limit]
+    out, i = [], 0
+    while i < len(text):
+        if marked[i]:
+            while i < len(text) and marked[i]:
+                i += 1
+            out.append("[REDACTED]")
+        else:
+            j = i
+            while j < len(text) and not marked[j]:
+                j += 1
+            out.append(text[i:j])
+            i = j
+    out = "".join(out)
+    return out if limit is None else out[:limit]
+
+
+def _header_name(name: str, key: str) -> str:
+    """A kept response header's name: the fixed prefix _Capture keeps it by as it is, the rest scrubbed."""
+    prefix = "anthropic-ratelimit"
+    if name.startswith(prefix):
+        return prefix + _scrub_text(name[len(prefix):], key)
+    return name if name == "request-id" else _scrub_text(name, key)
+
+
+def _exc_full(exc) -> str:
+    """type: message, uncut (openrouter.py's _exc_text() cuts it, which must come after the scrub)."""
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except BaseException:  # noqa: BLE001
+        try:
+            return str(type(exc).__name__)
+        except BaseException:  # noqa: BLE001
+            return "an exception that cannot be described"
+
+
+def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int, beside) -> str:
+    """openrouter.py's _release(): nothing was sent, so the reservation is settled at 0, waiting for the ledger at most
+    CLEANUP_MARGIN_S past the call's deadline; otherwise what stays charged, for the refusal to report."""
+    try:
+        settle(ledger, call_id, 0, {"kind": kind, "label": label,
+                                    "cost-source": f"not sent ({OR._diag(_scrub_text(why, _key() or ''))})"},
+               deadline_at=deadline_at + CLEANUP_MARGIN_S, beside=beside)
+        return ""
+    except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
+        return (f"; the reservation {call_id} stays charged at its worst case ${micro_to_usd(worst):.6f} "
+                f"(release failed: {OR._exc_text(exc)}); if the release was partly written, the spend ledger may be "
+                "inconsistent, and real mode refuses until it is repaired")
+
+
+def _prepare_send(sent: dict, log_fd: int, call_id: str, deadline_at: float, recheck, key: str,
+                  qualification_check=None):
+    """openrouter.py's _prepare_send() for this transport: the pre-send log line (a worker joined only until the
+    deadline), the deadline, the recheck (a worker joined only for the time left; only None passes, only a plain
+    non-empty str is a reason), the deadline again, then the call's deadline timer. It never releases the
+    reservation: a refusal raises openrouter.py's _Refusal, and chat()'s one guard releases."""
+    entry = {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": DA.APPROVED_ENDPOINT + "/v1/messages",
+             "headers": {"x-api-key": "[REDACTED]", "anthropic-version": "2023-06-01",
+                         "content-type": "application/json"}, "body": _scrub(sent, key)}
+    wfd = os.dup(log_fd)
+
+    def write():
+        try:
+            OR._write_log(wfd, entry)
+        finally:
+            os.close(wfd)
+    done, failed = OR._bounded(write, deadline_at, not_started=lambda: os.close(wfd))
+    if failed or not done:
+        why = ("request log write failed" if failed else "the request log write did not finish before the call's "
+               "deadline")
+        if failed:
+            raise OR._Refusal(why, BudgetError, f"{why} ({failed}); nothing sent")
+        raise OR._Refusal(why, RecheckRefused, f"{why}; nothing sent")
+    why = None
+    if deadline_at - time.monotonic() <= 0:
+        why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
+    elif recheck is not None:
+        result = {}
+
+        def run():
+            result["why"] = recheck()
+        done, failed = OR._bounded(run, deadline_at)
+        if failed:
+            why = f"recheck before sending failed ({failed})"
+        elif not done:
+            why = "the recheck before sending did not finish before the call's deadline"
+        elif "why" not in result:
+            why = "the recheck before sending ended without a result"
+        elif result["why"] is not None and (type(result["why"]) is not str or not result["why"]):
+            why = "the recheck before sending returned something other than None or a reason"
+        else:
+            why = result["why"]
+    if not why and qualification_check is not None:
+        try:  # the qualification again, after the waits and the recheck (review of b5dcb309, F2)
+            qualification_check()
+        except _NotSent as exc:
+            why = str(exc)
+    remaining = deadline_at - time.monotonic()
+    if not why and remaining <= 0:
+        why = "the call's deadline passed before sending (time spent preparing or waiting for the spend ledger)"
+    if why:
+        raise OR._Refusal(why, RecheckRefused, f"{why}; nothing sent")
+    call = OR._Deadline(remaining, at=deadline_at)
+    timer = threading.Timer(max(0.0, deadline_at - time.monotonic()), call.expire)
+    timer.daemon = True
+    OR._CALL.deadline = call  # this thread's call, in this module's private openrouter.py instance (its own state)
+    timer.start()
+    return call, timer
+
+
+@OR._outward
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
-         stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, qualification_path: Path | None = None) -> dict:
+         stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, deadline_at: float | None = None, recheck=None,
+         qualification_path: Path | None = None, beside: Path | None = None) -> dict:
     """One real POST /v1/messages through tools/dispatch_adapter.py, reserved first and settled after.
 
     Raises BudgetError (or LedgerError) before anything is reserved or sent when the key is missing, the body breaks
     the request contract, the billing qualification refuses, the policy price is below the pinned rate, the ledger
-    is foreign or broken, or the worst case would pass stop_at.
+    is not this user's Anthropic ledger, is foreign or broken, or the worst case would pass stop_at.
+    deadline_at and recheck as openrouter.py's chat() (#188): one absolute deadline (time.monotonic()) for the whole
+    call, the default timeout from now; RecheckRefused (nothing sent) when it has passed before preparing, while the
+    spend ledger is locked, before the send, or when recheck() (called after the reservation and the pre-send log line,
+    just before the send) returns a reason, fails or does not finish in time. A refusal after the reservation releases
+    it (settled at 0). At the deadline the call's sockets are shut down and the call settles at its worst case.
+    beside: the OpenRouter state directory (grok/) as the caller's own openrouter.py instance computes it
+    (hosts/grok/dispatch.py passes it), so the ledger is checked against the same state root; None: this module's.
     """
+    if deadline_at is None:
+        deadline_at = time.monotonic() + timeout
+    if time.monotonic() >= deadline_at:
+        raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
     key = _key()
     if key is None:
         raise BudgetError(f"{KEY_ENV} is not set")
@@ -348,83 +893,206 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise BudgetError(f"Anthropic dispatch adapter refused before sending: {exc}") from None
     if fn.price_sha256 != PRICES_SHA256:
         raise BudgetError("the billing qualification is bound to another price file than the pinned tools/prices-2.json")
-    prob = ledger_account_problem(ledger)
+    worst = worst_case_micro(est, mt, price)
+    if time.monotonic() >= deadline_at:
+        raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
+    _require_user_ledger(ledger, beside)  # before the request log is opened: a refused ledger creates nothing
+    # previews before the log is opened, under the call's deadline (reserve() checks both again under the lock)
+    with OR.locked(ledger, deadline_at):
+        entries = OR._verify(ledger)
+    prob = _foreign_problem(entries, ledger)
     if prob:
         raise BudgetError(prob)
-    worst = worst_case_micro(est, mt, price)
-    call_id = OR.reserve(ledger, worst, stop_at, {"account": ACCOUNT, "kind": kind, "label": label,
-                                                  "model-requested": model, "provider-requested": PROVIDER,
-                                                  "prompt-estimate": est, "max-tokens": mt,
-                                                  "input-token-ceiling": ceiling})
+    stop, spent = OR._stop_micro(stop_at), OR._spent(entries)
+    if spent + worst > stop:
+        raise BudgetError(f"worst case ${micro_to_usd(worst):.6f} + spent ${micro_to_usd(spent):.6f} > "
+                          f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+    protected = ledger_files(ledger)
+    try:
+        prob = OR.same_file_problem(request_log, protected)
+        if prob:
+            raise LedgerError(prob)
+        log_fd = OR._open_log(request_log, protected)
+    except OSError as exc:
+        raise BudgetError(OR._diag(f"request log {request_log} unusable ({OR._exc_text(exc)}); nothing sent")) from exc
+    try:
+        return _chat_logged(body, ledger, log_fd, kind, label, stop_at, est, mt, worst, ceiling, prices, fn, pid,
+                            deadline_at, recheck, key, beside, timeout)
+    finally:
+        try:
+            os.close(log_fd)
+        except OSError:
+            pass
+
+
+def _chat_logged(body, ledger, log_fd, kind, label, stop_at, est, mt, worst, ceiling, prices, fn, pid, deadline_at,
+                 recheck, key, beside, timeout) -> dict:
+    model = body["model"]
+    try:
+        call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": model,
+                                                   "provider-requested": PROVIDER, "prompt-estimate": est,
+                                                   "max-tokens": mt, "input-token-ceiling": ceiling},
+                          deadline_at=deadline_at, beside=beside)
+    except OSError as exc:
+        raise LedgerError(f"the reservation could not be written ({OR._exc_text(exc)}); nothing sent; the spend ledger "
+                          "may be inconsistent") from exc
     sent = {"model": model, "max_tokens": mt, "messages": body["messages"], "service_tier": "standard_only",
             "inference_geo": "global", "stream": False}
-    _log(request_log, {"ts": now_iso(), "call-id": call_id, "method": "POST", "url": DA.APPROVED_ENDPOINT + "/v1/messages",
-                       "headers": {"x-api-key": "[REDACTED]", "anthropic-version": "2023-06-01",
-                                   "content-type": "application/json"}, "body": sent})
-    doc, error = None, None
-    recorder, opener = _HeaderRecorder(DA._HTTP_OPENER), DA._HTTP_OPENER
-    DA._HTTP_OPENER = recorder  # this module's private adapter instance only
+    # one guard over everything between the reservation and the send, as openrouter.py's _chat_logged(): any failure
+    # before the request can go out releases the reservation (or names it as still charged), exactly once
     try:
+        call, timer = _prepare_send(sent, log_fd, call_id, deadline_at, recheck, key, _qualification_check(fn, pid))
+    except BaseException as exc:
+        OR._CALL.deadline = None
+        kind_of = type(exc)
+        refusal = exc if kind_of is OR._Refusal else None
+        left = _release(ledger, call_id, kind, label,
+                        refusal.why if refusal is not None else "preparing the request failed", deadline_at, worst,
+                        beside)
+        if not issubclass(kind_of, Exception):
+            raise
+        if refusal is not None:
+            raise refusal.cls(OR._diag_join(refusal.message, left)) from exc
+        raise RecheckRefused(OR._diag_join(f"preparing the request failed ({OR._exc_text(exc)}); nothing sent",
+                                           left)) from exc
+    return _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, call_id, call, timer, key,
+                 beside, timeout, deadline_at)
+
+
+def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, call_id, call, timer, key, beside,
+          timeout, deadline_at) -> dict:
+    model = body["model"]
+    doc, error, failure = None, None, None
+    capture = None
+    saved = DA._HTTP_OPENER
+    try:
+        capture = _Capture(OPENER_FACTORY(), check=_qualification_check(fn, pid))
+        DA._HTTP_OPENER = capture  # this module's private adapter instance only
         doc = fn.complete(pid, body["messages"][0]["content"])
     except DA.DispatchRefused as exc:  # HTTP, identity, cache or scope refusal: what was billed is unknown
-        error = f"refused: {exc}"
-    except (RuntimeError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
+        error, failure = f"refused: {exc}", exc
+    except Exception as exc:  # noqa: BLE001 - a transport failure of any type settles below (openrouter.py's _send)
         # http.client's IncompleteRead, BadStatusLine and LineTooLong are not OSError (break test of #192, H-1)
-        error = f"{type(exc).__name__}: {exc}"
+        error, failure = _exc_full(exc), exc  # uncut: scrubbed below, then cut
     finally:
-        DA._HTTP_OPENER = opener
-    del key
+        DA._HTTP_OPENER = saved
+        timer.cancel()
+        OR._CALL.deadline = None
+        call_expired = call.expired or time.monotonic() >= call.at
+        call.close()
+    if doc is None and (capture is None or not capture.opened):
+        # the adapter refused (its qualification re-read, its request scope) or failed before the opener was ever
+        # called: no connection was opened, so nothing was sent. Released, as a refusal before the send (review of
+        # b5dcb309, F2); once the opener was called, bytes may have left and the call settles below, never at 0
+        why = str(failure) if isinstance(failure, _NotSent) else f"refused before any connection was opened ({error})"
+        left = _release(ledger, call_id, kind, label, why, deadline_at, worst, beside)
+        raise RecheckRefused(OR._diag_join(_scrub_text(f"{why}; nothing sent", key), left))
+    if call_expired:
+        # the call did not end inside its deadline: nothing about it is known to have ended (openrouter.py's rule)
+        doc = None
+        error = f"overall deadline of {timeout:g} s passed before the reply was complete" + (f" ({error})" if error else "")
+    seen = capture.seen if capture is not None else {}
+    if doc is not None:
+        try:  # serialised as the ledger and the record serialise it, and no deeper than openrouter.py allows
+            json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8")  # no NaN or infinity (review R3)
+            if OR._depth_over(doc, OR.MAX_REPLY_DEPTH):
+                raise ValueError(f"reply nested deeper than {OR.MAX_REPLY_DEPTH} levels")
+        except (ValueError, RecursionError) as exc:
+            doc, error = None, f"reply cannot be kept ({type(exc).__name__}: {exc})"
+    doc = _scrub(doc, key)
+    error = OR._diag(_scrub_text(error, key)) if error is not None else None  # scrubbed whole, then cut
     usage = doc.get("usage") if isinstance(doc, dict) else None
     stop = doc.get("stop_reason") if isinstance(doc, dict) else None
+    status = seen.get("http-status")
+    # the reply as it arrived, when the adapter did not keep it: evidence of cost and of what answered, never a reply
+    raw = None if doc is not None or capture is None else _decoded(capture.body if status == 200 else capture.error_body)
+    rejection = capture.rejection if capture is not None and not call_expired else None
+    if isinstance(rejection, dict) and isinstance(rejection.get("error-type"), str):  # provider-derived text too
+        rejection = dict(rejection, **{"error-type": _scrub_text(rejection["error-type"], key)})
+    seen = {"http-status": seen.get("http-status"),
+            "headers": {_header_name(k, key): _scrub_text(v, key) if isinstance(v, str) else v
+                        for k, v in (seen.get("headers") or {}).items()} if seen.get("headers") is not None else None}
+    cause = _refusal_cause(raw, model, key) if doc is None and status == 200 else None
+    if cause:  # the coordinator's ruling: a refused reply's reason says what it reported, so a person knows what to do
+        error = OR._diag(_scrub_text(f"{error} ({cause})" if error else cause, key))
     violation = None
     if doc is None:
-        cost, source = worst, "reply refused or unreadable (usage unknown): kept at worst case"
+        # #188's settlement rule: unknown usage keeps the worst case, and never below what the reply proves
+        proven = _proven_micro(_usage_evidence(capture.body if status == 200 else capture.error_body)
+                               if capture is not None else None, model, prices)
+        if proven is not None and proven > worst:
+            cost, source = proven, f"HTTP {status}, reply refused or unreadable: its readable usage proves more than the worst case"
+        else:
+            cost, source = worst, "reply refused or unreadable (usage unknown): kept at worst case"
         violation = error
     else:
         pt, ot = usage["input_tokens"], usage["output_tokens"]  # checked by the adapter: non-negative ints in scope
-        actual = pinned_rates(model, pt, prices)
-        cost = OR._ceil(Decimal(pt) * OR._rate(actual, "input-per-mtok") + Decimal(ot) * OR._rate(actual, "output-per-mtok"))
-        source = "tokens x pinned price (Anthropic reports no cost; thinking is inside output_tokens)"
-        if pt > est:
+        try:  # the rates were read and checked before the reservation; a failure here still settles, at the worst case
+            actual = pinned_rates(model, pt, prices)
+            cost = OR._ceil(Decimal(pt) * OR._rate(actual, "input-per-mtok")
+                            + Decimal(ot) * OR._rate(actual, "output-per-mtok"))
+            source = "tokens x pinned price (Anthropic reports no cost; thinking is inside output_tokens)"
+        except Exception as exc:  # noqa: BLE001 - never a bare exception between the send and its settlement
+            cost, source = worst, f"pricing the reply failed ({OR._exc_text(exc)}): kept at worst case"
+            violation = f"the reply could not be priced ({OR._exc_text(exc)})"
+        if violation is None and pt > est:
             violation = f"input tokens {pt} above the prompt upper bound {est} the reservation assumed"
             cost, source = max(cost, worst), "contract violation: no less than the worst case"
-        elif stop == "refusal":
-            violation = "stop_reason refusal: the model declined the task"
+        # stop_reason "refusal" is the model's answer, not a violation: its true cost is booked (dispatch.py
+        # classifies it as content_filtered, final), and it is never a success (success())
     thinking = ((usage or {}).get("output_tokens_details") or {}).get("thinking_tokens") if isinstance(usage, dict) else None
     contract_ok = doc is not None and violation is None
     # owner's decision (2026-12-06): a reply cut at max_tokens is not a success; its true cost is settled all the same
     incomplete = ("stop_reason max_tokens: the reply was cut at the max_tokens limit (incomplete)"
                   if contract_ok and stop == "max_tokens" else None)
-    ok = contract_ok and incomplete is None
-    meta = {"account": ACCOUNT, "kind": kind, "label": label, "model-requested": model, "provider-requested": PROVIDER,
-            "model-reported": doc.get("model") if isinstance(doc, dict) else None, "generation-id":
-            doc.get("id") if isinstance(doc, dict) else None, "stop-reason": stop, "identity-ok": doc is not None,
+    shown = doc if isinstance(doc, dict) else raw if isinstance(raw, dict) else {}
+    meta = {"kind": kind, "label": label, "model-requested": model, "provider-requested": PROVIDER,
+            "model-reported": OR._reported(_scrub_text(shown.get("model"), key)),  # scrubbed whole, then cut
+            "generation-id": OR._reported(_scrub_text(shown.get("id"), key)),
+            "stop-reason": stop, "identity-ok": doc is not None,
             "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete,
             "prompt-tokens": (usage or {}).get("input_tokens"),
             "completion-tokens": (usage or {}).get("output_tokens"), "reasoning-tokens": thinking,
             "cost-source": source, "worst-case-micro": worst, "error": (error or "")[:500] or None,
-            "http-status": recorder.seen.get("http-status"), "response-headers": recorder.seen.get("headers")}
-    settle(ledger, call_id, cost, meta)
-    _log(request_log, {"ts": now_iso(), "call-id": call_id, "ok": ok, "stop-reason": stop, "contract-violation": violation,
-                       "incomplete": incomplete,
-                       "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
+            "http-status": seen.get("http-status"), "response-headers": seen.get("headers")}
+    settled = True
+    try:
+        settle(ledger, call_id, cost, meta, beside=beside)
+    except (LedgerError, OSError, RecursionError) as exc:  # a full disk must not lose a paid reply (as openrouter.py)
+        settled = False
+        error = OR._diag_join(f"{error}; " if error else "", "settlement failed after the call (the reservation stays "
+                              "at its worst case; the ledger may be inconsistent and then fails closed): "
+                              f"{_scrub_text(_exc_full(exc), key, OR.DIAG_KEEP_CHARS // 2)}")
+    # the cost is known only when the adapter kept the reply within the contract and it was settled at its tokens x
+    # the pinned rate; anything else is unknown, and the ledger keeps the conservative settlement
+    cost_known = contract_ok and settled
+    try:  # best effort: a failing log line must not lose the paid reply
+        OR._write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "status": status, "stop-reason": stop,
+                               "contract-violation": violation, "incomplete": incomplete,
+                               "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
+    except Exception:  # noqa: BLE001
+        pass
     # status: the HTTP status observed; provider-reported: Anthropic's API reports none (break test of #192, H-8)
-    return {"status": recorder.seen.get("http-status"), "response": doc, "error": error, "identity-ok": doc is not None,
-            "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete, "ok": ok,
-            "stop-reason": stop, "cost-micro": cost,
+    r = {"status": status, "response": doc, "error": error, "identity-ok": doc is not None,
+            "settled": settled, "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete,
+            "stop-reason": stop, "cost-micro": cost, "cost-known": cost_known, "rejection": rejection,
+            "generation-id": meta["generation-id"],
             "cost-usd": micro_to_usd(cost), "worst-case-micro": worst, "worst-case-usd": micro_to_usd(worst),
             "cost-source": source, "max-tokens": mt, "prompt-estimate": est, "model-reported": meta["model-reported"],
             "provider-reported": None, "transport": "api.anthropic.com", "prompt-tokens": meta["prompt-tokens"],
             "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking,
             "http-status": meta["http-status"], "response-headers": meta["response-headers"],
             "usage": usage}
+    r["ok"] = success(r)
+    return r
 
 
 def success(r: dict) -> bool:
-    """HTTP 200 from the requested model, usage inside the qualified scope, no violation, no refusal, and a complete
-    reply (owner's decision: stop_reason max_tokens is incomplete, not a success)."""
+    """HTTP 200 from the requested model, usage inside the qualified scope, no violation, stop_reason "end_turn" (no
+    refusal; owner's decision: stop_reason max_tokens is incomplete, not a success), and the call settled."""
     return (isinstance(r, dict) and r.get("status") == 200 and r.get("identity-ok") is True
-            and r.get("contract-ok") is True and r.get("incomplete") is None)
+            and r.get("contract-ok") is True and r.get("incomplete") is None and r.get("stop-reason") == "end_turn"
+            and r.get("settled") is True)
 
 
 # ---- operator CLI: plan (no key, no network) and smoke (one paid call, owner's go only) ----------

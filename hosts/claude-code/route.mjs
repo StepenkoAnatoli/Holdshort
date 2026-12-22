@@ -426,7 +426,7 @@ function validateLedgerRecord(r) {
 function validateRequest(r, policy) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
-  if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
+  if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} (1 to 128 characters)');
   for (const k of ['objective', 'category', 'unit']) if (!isStr(r[k])) fail(k);
   for (const k of ['permittedEffects', 'sources', 'nonGoals', 'dataClasses']) if (!isStrArray(r[k])) fail(`${k} must be an array of strings`);
   // Gate 1 is default-deny and a read-only call still transmits prompt bytes (gates.md Gate 1): every dispatch

@@ -13,7 +13,7 @@
   "originals/v2-part3.json",
   "originals/v2-part4.json"
  ],
- "protocol-66-sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
+ "protocol-66-sha256": "930ea06536291efde1df37dfa6e3291c7ae4c442bb636877578065e3a912d1d2",
  "history": {
   "b4e101c": {
    "manifest-sha256": "1c00026ad31def05fb534196da68d6cc9fcdd9cdff4002474fb627635e9b0e2a",
@@ -37,20 +37,25 @@
    "manifest-sha256": "3cfaa3412a6b1abfe77dfe8572f98c5957aea7a58b9b54b933d57f75a11c7612",
    "protocol-66-sha256": "28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040",
    "protocol-66-version": 5
+  },
+  "b68667e": {
+   "manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",
+   "protocol-66-sha256": "54dd362e370161fe5bc83e582feffb66eb63fbbe2100bbd150d3955f1e98c20b",
+   "protocol-66-version": 6
   }
  },
- "protocol-66-version": 6,
+ "protocol-66-version": 7,
  "store-backup": "sha256-verified copy of all 176 artifacts in the bot's private store (not in git)",
  "execution-path-sha256": {
   "calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "openrouter.py": "454adaf5914ebefbaae0c3a0c5f77045a682dffefdae7c5ee7800f7917dfc6f1",
-  "openrouter_calibrate.py": "b3a9e15b5bacf3acfe2d2490200f605df5862482b501d5a93e17c26d39c26cf7",
-  "openrouter_run_policy.py": "f6c45f15ade12dd185d2083394c1a94e32cf3fbfe00d3d1a7a9389982e4df032",
-  "sandbox_grade.py": "1262e6ee91bc6eb6721b5cace82aa5ff73ae13f7218b7109197de3a56ab45c27"
+  "openrouter_calibrate.py": "52ef23b27b731fa7d691a371a81f4f69f6e0186798181327023b08aa0a36a95e",
+  "openrouter_run_policy.py": "c5372b2976935f29b504a20af6cb7c5c9045b24b98ac2c052247d8ed82ba5968",
+  "sandbox_grade.py": "02c534935f91c7812455985af38dbdc6441abee50e990faca27b4f2a4f743c63"
  },
  "launcher": {
   "file": "hosts/grok/calibrate66.py",
-  "sha256": "e111bb61656e0131a4ab17a8c889349712ad7c106baeb336036910518d8f7fa0",
+  "sha256": "1f2c1f71c2ef7b79ee5c3212d681f295fef871f9e503154f4267e68da37d3808",
   "note": "trust root; holds PROTOCOL_66_SHA256 and cannot pin itself"
  },
  "changed-private-artifacts": {

@@ -17,7 +17,8 @@ A real run starts only through hosts/grok/calibrate66.py (the trusted launcher):
 protocol (calibration-tasks/PROTOCOL-66.json) against its pinned PROTOCOL_66_SHA256, verifies every file of the
 execution path against the protocol's execution-path-sha256 and runs exactly those bytes; otherwise the runner
 refuses before any request. Every
-call goes through hosts/grok/openrouter.py (spend ledger, stop-at, redacted request log). There are no
+call goes through hosts/grok/openrouter.py (this user's one spend ledger, the one dispatch.py --real-openrouter
+uses; stop-at; redacted request log). There are no
 retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
 its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
 OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
@@ -25,8 +26,8 @@ OUT/replies/ (outside the repo) so a later grader change can re-grade them for f
 The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
 Usage:
   openrouter_calibrate.py --validate-only [--private-dir DIR]
-  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --ledger spend.jsonl \
-      --request-log requests.jsonl --budget-usd 5
+  calibrate66.py --models x-ai/grok-4.7 x-ai/grok-4.20 --out DIR --request-log requests.jsonl --budget-usd 5
+  (--ledger defaults to openrouter.spend_ledger_path(); another path or a symlink is refused)
 """
 from __future__ import annotations
 
@@ -259,31 +260,61 @@ def run_files_tests(files: dict, test_texts: dict, timeout: int | None = None) -
     return r["outcome"] == "pass", f"{r['outcome']}: {r['detail']}", r["seconds"]
 
 
+def unwritable(files: dict) -> str:
+    """'' when the host can write every file as given; otherwise why not. Break test of b4ac1f2, B3: a reply path
+    that is also a directory of another path (solution.py and solution.py/x.py), a path component over 255 bytes
+    (NAME_MAX) or a lone surrogate in a path or in a file made the grader fail to start (invalid-run, which makes
+    the whole run invalid-run). Each path is checked alone in parse_reply_files; this checks the set as written."""
+    for name, text in files.items():
+        try:
+            name.encode("utf-8")
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"{name!r}: not valid UTF-8 text"
+        if any(len(part.encode("utf-8")) > 255 for part in name.split("/")):
+            return f"{name!r}: a path component is longer than 255 bytes"
+        if any(other.startswith(name + "/") for other in files):
+            return f"{name!r} is a file and also a directory of another path"
+    return ""
+
+
 def grade_reply(t: dict, text: str) -> dict:
     """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
 
-    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run."""
+    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run. A reply refused
+    before grading is a model-failure decided by no record (decided_by "none")."""
     def fail(why):
-        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0}
-    if not t.get("v2") or t.get("schema") == "legacy":
-        code = code_of(text or "")
-        if code is None:
-            return fail("no python code block in the reply")
-        return grade_files({"candidate.py": code}, {"test_candidate.py": t["tests"]}, legacy=True)
-    if not t.get("files"):
-        code = code_of(text or "")
-        if code is None:
-            return fail("no python code block in the reply")
-        files = {"solution.py": code}
+        return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
+                "decided_by": "none"}
+    legacy = not t.get("v2") or t.get("schema") == "legacy"
+    files, why = reply_files(t, text)
+    if files is None:
+        return fail(why)
+    if legacy:
+        tests = {"test_candidate.py": t["tests"]}
     else:
-        reply, why = parse_reply_files(text, t["files"])
-        if reply is None:
-            return fail(why)
-        files = {**t["files"], **reply}
-    tests = {"test_hidden.py": t["tests"]}
-    if t.get("visible_tests"):
-        tests["test_visible.py"] = t["visible_tests"]
-    return grade_files(files, tests)
+        tests = {"test_hidden.py": t["tests"]}
+        if t.get("visible_tests"):
+            tests["test_visible.py"] = t["visible_tests"]
+    why = unwritable(files)
+    if why:
+        return fail(f"unusable reply files: {why}")
+    return grade_files(files, tests, legacy=legacy)
+
+
+def reply_files(t: dict, text: str) -> tuple[dict | None, str]:
+    """(files, why): the files grade_reply grades for a reply, or None and why it gives none. A legacy task's reply is
+    candidate.py from its one code block, a task with no starting files solution.py from it, any other task its
+    starting files with the reply's `### path` blocks over them. GPT review of 324b5de: shared with the calibration
+    validator, which sends each reference through it as a reply that writes the reference's files."""
+    legacy = not t.get("v2") or t.get("schema") == "legacy"
+    if legacy or not t.get("files"):
+        code = code_of(text or "")
+        if code is None:
+            return None, "no python code block in the reply"
+        return {"candidate.py" if legacy else "solution.py": code}, ""
+    reply, why = parse_reply_files(text, t["files"])
+    return (None, why) if reply is None else ({**t["files"], **reply}, "")
 
 
 def run_prepended_tests(code: str, tests: str) -> tuple[bool, str]:
@@ -325,9 +356,84 @@ def call(model, messages, max_tokens, args, label, prices):
                    label=label, stop_at=args.stop_at, timeout=300)
 
 
+def _reply_content(r):
+    """(content, malformed): the reply's message content as the provider sent it ("" when the message has none or
+    it is null), and why the response's containers are malformed, or None. Break test of d1e29df, H8: a content
+    that is not a string (a list of parts, an object, a number, false) crashed the run; the callers record it as
+    invalid-run (a provider fault, never a model result). Not OR.content_of, which turns an empty list or 0 into "".
+    GPT review of 324b5de: a body that is not an object, no list of choices, a choice or a message that is not an
+    object is a malformed response, also a provider fault, never read as an empty reply (OpenRouter checks the
+    reported identity apart from the choices). A missing response (None) is reported by the callers on its own."""
+    body = r["response"]
+    if body is None:
+        return "", None
+    if not isinstance(body, dict):
+        return "", "the response body is not an object"
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", "the response has no list of choices"
+    if len(choices) > 1:
+        # one choice is requested; with several, which one is the answer? Never graded (#188, the 2bae03c merge)
+        return "", f"the response has {len(choices)} choices, not the one requested"
+    if not isinstance(choices[0], dict):
+        return "", "the response's first choice is not an object"
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return "", "the response's first choice has no message object"
+    content = message.get("content")
+    return ("" if content is None else content), None
+
+
+def _first_choice(body) -> dict:
+    """The response's first choice when it is an object, else {}."""
+    choices = body.get("choices") if isinstance(body, dict) else None
+    return choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+
+
+def _error_text(e) -> str:
+    """A short description of a provider error object: its code, message, metadata error_type and provider_code,
+    each only when it is a number or text (never str() of a nested value)."""
+    if not isinstance(e, dict):
+        return f"({type(e).__name__})"
+    meta = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+    parts = [f"{k}={v!r}"[:200] for k, v in (("code", e.get("code")), ("message", e.get("message")),
+                                             ("error_type", meta.get("error_type")),
+                                             ("provider_code", meta.get("provider_code")))
+             if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
+    return "(" + ", ".join(parts) + ")" if parts else "(no code or message)"
+
+
+def _provider_error(r) -> str | None:
+    """The provider error an HTTP 200 response reports, as short text, or None. GPT review of cb5576a: OpenRouter
+    reports an error during generation in a 200 response, as a top-level error object (with no choices) or on the
+    choice, next to any partial content, with finish_reason "error". Such a reply is a provider fault: never graded
+    (partial content is not the model's answer) and never read as a model failure. Every choice is looked at, not
+    only the first, and openrouter.provider_error() is the floor (#188, the 2bae03c merge)."""
+    body = r["response"]
+    if not isinstance(body, dict):
+        return None
+    choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+    if body.get("error") is not None:
+        return f"response error {_error_text(body['error'])}"
+    for i, c in enumerate(choices):
+        if isinstance(c, dict) and c.get("error") is not None:
+            return f"choice {i} error {_error_text(c['error'])}"
+    for i, c in enumerate(choices):
+        if isinstance(c, dict) and c.get("finish_reason") == "error":
+            return f"choice {i} finish_reason error"
+    # the one predicate the spend ledger's settlement and dispatch use: calibration can never read as an answer a
+    # reply they read as failed (#188, the 2bae03c merge)
+    if OR.provider_error(body):
+        return "provider error (openrouter.provider_error)"
+    return None
+
+
 def _rec(r, extra: dict) -> dict:
+    # break test of d1e29df, H8: a 200 body that is not an object, or choices that are not a list of objects,
+    # crashed the run here; the finish reason is then None
+    first = _first_choice(r["response"])
     return {**extra, "http-status": r["status"], "error": r["error"], "identity-ok": r.get("identity-ok"),
-            "finish-reason": ((r["response"] or {}).get("choices") or [{}])[0].get("finish_reason"),
+            "finish-reason": first.get("finish_reason"), "response-error": _provider_error(r),
             **{k: r[k] for k in ("model-reported", "provider-reported", "prompt-tokens", "completion-tokens",
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
@@ -366,9 +472,27 @@ def check_grader(protocol: dict, sources: dict | None = None) -> dict:
     return got
 
 
+def _probe_record(r, want: str) -> dict:
+    """The headroom probe's record: passed when the probe is valid (probe_problems finds nothing) and the reply's
+    last line is `want`. Break test of d1e29df, H8: a reply content that is not text is flagged (content-not-text),
+    so probe_problems makes the probe invalid, not failed. GPT review of 324b5de: so is a malformed response
+    (response-malformed: why), and (GPT review of cb5576a) a provider error reported in the response
+    (response-error, set by _rec). GPT review of f7126b3: an invalid probe whose last line matched was recorded as
+    passed (the label was already invalid-run); got keeps the line."""
+    content, malformed = _reply_content(r)
+    text = content.strip() if isinstance(content, str) else ""
+    got = text.splitlines()[-1].strip() if text else ""
+    rec = _rec(r, {"passed": False, "want": want, "got": got[:200], "response-missing": r["response"] is None,
+                   "content-not-text": not isinstance(content, str), "response-malformed": malformed})
+    rec["passed"] = got == want and not probe_problems(rec)
+    return rec
+
+
 def probe_problems(probe: dict | None) -> list[str]:
     """Why a headroom-probe record is not a valid model result (F-06): HTTP status other than 200, a provider
-    error, a missing response or a wrong / unknown reported identity. Empty when the probe is valid."""
+    error, a missing response, a wrong / unknown reported identity, (break test of d1e29df, H8) a reply content
+    that is not text, (GPT review of 324b5de) a malformed response or (GPT review of cb5576a) a provider error
+    reported in a 200 response. Empty when the probe is valid."""
     if probe is None:
         return []
     out = []
@@ -380,6 +504,12 @@ def probe_problems(probe: dict | None) -> list[str]:
         out.append("response missing")
     if probe.get("identity-ok") is not True:
         out.append("wrong or unknown reported identity")
+    if probe.get("content-not-text"):
+        out.append("reply content that is not text")
+    if probe.get("response-malformed"):
+        out.append(f"malformed response ({str(probe['response-malformed'])[:80]})")
+    if probe.get("response-error"):
+        out.append(f"provider error in the response: {str(probe['response-error'])[:300]}")
     return out
 
 
@@ -422,9 +552,11 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
                budget_exhausted: bool = False) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
-    Label precedence: incomplete (budget) -> not-qualified; any invalid attempt or headroom probe (provider/HTTP
-    error, missing response, grading crash, sandbox unavailable, wrong identity) -> invalid-run; then security failures, category thresholds,
-    total, repeat panel and headroom -> not-qualified unless all hold (smoke-qualified)."""
+    Label precedence: any invalid attempt or headroom probe (provider/HTTP error, missing response, grading crash,
+    sandbox unavailable, wrong identity) -> invalid-run, even when the run then stopped at the budget (GPT review of
+    974a6b3: the stop took precedence, against PROTOCOL-66's headroom-probe and identity rules); incomplete
+    (budget) -> not-qualified; then security failures, category thresholds, total, repeat panel and headroom ->
+    not-qualified unless all hold (smoke-qualified)."""
     order = protocol["task-order"]
     cats = protocol["categories"]
     by_task = {}
@@ -439,6 +571,7 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
     complete = complete and all(t in rep for t in panel) and probe is not None
     all_recs = attempts + repeats + ([probe] if probe else [])
     identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
+    wrong_identity = any(x.get("identity-ok") is not True for x in all_recs)   # a response reported another identity
     invalid = [x["task"] for x in attempts + repeats if x.get("outcome") == "invalid-run"]
     security = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "security-failure"})
     by_cat = {c: [0, 0] for c in cats}
@@ -473,15 +606,16 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
         reasons.append("headroom probe failed")
     if security:
         reasons.insert(0, f"security failure in {security}")
-    if not identity_ok:
+    if wrong_identity:
         reasons.insert(0, "a response did not report the requested model / provider xAI")
     if budget_exhausted or not complete:
-        label = "not-qualified"
         reasons.insert(0, "incomplete run" + (" (budget exhausted)" if budget_exhausted else ""))
-    elif invalid or not identity_ok or probe_bad:
+    if invalid or wrong_identity or probe_bad:   # a provider fault: nothing about the model is concluded
         label = "invalid-run"
         if invalid:
             reasons.insert(0, f"invalid attempts (provider/infra, not counted as model results): {invalid}")
+    elif budget_exhausted or not complete:
+        label = "not-qualified"
     else:
         label = "not-qualified" if reasons else "smoke-qualified"
     return {"label": label, "passed": passed, "total": len(order), "by-category": by_cat, "repeat-matching": matching,
@@ -492,14 +626,34 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
 def _attempt(model, t, args, prices, label, out_dir):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
-    text = OR.content_of(r["response"]) if r["response"] else ""
+    content, malformed = _reply_content(r)
+    perr = _provider_error(r)
+    text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
     reply_path.parent.mkdir(parents=True, exist_ok=True)
-    reply_path.write_text(text or "", encoding="utf-8")
+    # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
+    # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
+    # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below;
+    # GPT review of 324b5de: so is the body of a malformed response, and (GPT review of cb5576a) the body of a
+    # response that reports a provider error (the error and any partial content kept for diagnosis).
+    if malformed or perr or not isinstance(content, str):
+        saved = r["response"] if malformed or perr else content
+        raw = json.dumps(saved, sort_keys=True).encode("utf-8", "surrogatepass")
+    else:
+        raw = text.encode("utf-8", "surrogatepass")
+    reply_path.write_bytes(raw)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
+    elif perr:
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider reported an error in the response: {perr} (a provider fault)"}
     elif not r.get("identity-ok"):
         g = {"outcome": "invalid-run", "detail": "response did not report the requested model / provider xAI"}
+    elif malformed:
+        g = {"outcome": "invalid-run", "detail": f"{malformed} (a provider fault)"}
+    elif not isinstance(content, str):
+        g = {"outcome": "invalid-run",
+             "detail": f"the provider's reply content is {type(content).__name__}, not text (a provider fault)"}
     else:
         try:
             g = grade_reply(t, text)
@@ -507,14 +661,40 @@ def _attempt(model, t, args, prices, label, out_dir):
             g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
     return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
                     "detail": None if g["outcome"] == "pass" else g["detail"][:400],
-                    "reply-sha256": hashlib.sha256((text or "").encode()).hexdigest()})
+                    "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
+                    "reply-sha256": hashlib.sha256(raw).hexdigest()})
+
+
+def _usable_usd(v) -> bool:
+    """A positive finite amount (GPT review of f7126b3: an int too large for a float raised OverflowError here). Checked
+    here, not with a private helper of openrouter.py (the merge of #187 gave that name another signature)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    return math.isfinite(f) and f > 0
+
+
+def provider_limit_problem(key_status) -> str | None:
+    """Review 8 C: None only if the provider's key endpoint establishes a usable external ceiling (a finite
+    positive key limit with a finite positive remainder). Anything else (an error, no limit, a non-number) is a
+    problem. This reads what OpenRouter reports for the key; it does not set a limit."""
+    try:
+        s = key_status()
+    except Exception as exc:
+        return f"the OpenRouter key limit could not be read (GET /key failed: {type(exc).__name__})"
+    if not isinstance(s, dict) or not _usable_usd(s.get("limit")) or not _usable_usd(s.get("limit_remaining")):
+        return "GET /key does not report a usable spending limit on the OpenRouter key"
+    return None
 
 
 def main(argv=None, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--models", nargs="+")
     ap.add_argument("--out", type=Path)
-    ap.add_argument("--ledger", type=Path)
+    ap.add_argument("--ledger", type=Path, help="this user's one spend ledger (the default; a given path must be it)")
     ap.add_argument("--request-log", type=Path)
     ap.add_argument("--budget-usd", type=float, default=1.50)
     ap.add_argument("--task-dir", type=Path, default=None)
@@ -523,6 +703,9 @@ def main(argv=None, launch: dict | None = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=6000)
     ap.add_argument("--validate-only", action="store_true",
                     help="load and verify the task store (hashes included), print counts, then exit: no network, no key")
+    ap.add_argument("--allow-no-provider-limit", action="store_true",
+                    help="start paid requests even if GET /key does not show a usable OpenRouter key limit "
+                         "(default: refuse; the local ledger is then the only ceiling)")
     ap.add_argument("--extra-tasks", type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.extra_tasks is not None:
@@ -538,7 +721,7 @@ def main(argv=None, launch: dict | None = None) -> int:
     if not (isinstance(launch, dict) and _VERIFIED is not None and isinstance(launch.get("sources"), dict)):
         raise SystemExit("refusing a real run: start real runs with hosts/grok/calibrate66.py, the trusted launcher "
                          "that verifies the execution path against PROTOCOL-66 and runs the verified bytes")
-    for k in ("models", "out", "ledger", "request_log"):
+    for k in ("models", "out", "request_log"):
         if not getattr(args, k):
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
     if not (isinstance(args.budget_usd, (int, float)) and math.isfinite(args.budget_usd) and args.budget_usd > 0):
@@ -555,6 +738,19 @@ def main(argv=None, launch: dict | None = None) -> int:
     ok, why = SG.sandbox_status()
     if not ok:
         raise SystemExit(f"refusing a real run: the grading sandbox is unavailable ({why})")
+    # BT4: the run spends against this user's one spend ledger (the one dispatch.py --real-openrouter uses); another
+    # path or a symlink is refused here, before the provider check, the output folder, prices or any request
+    args.ledger, why = OR.spend_ledger_problem(args.ledger)
+    if why:
+        raise SystemExit(f"refusing a real run: {why}")
+    limit_status = "waived by --allow-no-provider-limit" if args.allow_no_provider_limit else None
+    if limit_status is None:
+        why = provider_limit_problem(OR.key_status)
+        if why:
+            raise SystemExit(f"refusing a real run: {why}. Set a spending limit on the OpenRouter key (the operator "
+                             "must do this in the OpenRouter account; this tool cannot set or verify the account "
+                             "settings beyond GET /key), or pass --allow-no-provider-limit to rely on the local ledger")
+        limit_status = "GET /key reported a key limit"
     args.out.mkdir(parents=True, exist_ok=True)
     start_spent = OR.spent_usd(args.ledger)
     args.stop_at = min(OR.STOP_AT_USD, start_spent + args.budget_usd)
@@ -570,7 +766,8 @@ def main(argv=None, launch: dict | None = None) -> int:
                "tasks": [{"id": t["id"], "category": t["category"], "user-message-sha256": sha(user_message(t)),
                           "system-sha256": sha(system_for(t)), "tests-sha256": sha(t["tests"])} for t in tasks.values()],
                "headroom-probe-sha256": sha(probe_prompt), "max-tokens": args.max_tokens,
-               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at}
+               "written-at": OR.now_iso(), "prices": prices, "stop-at-usd": args.stop_at,
+               "provider-limit-check": limit_status}
     (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
     run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
     (args.out / "run.json").write_bytes(run_bytes)
@@ -584,10 +781,7 @@ def main(argv=None, launch: dict | None = None) -> int:
             # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
             # cannot spend the budget it needs
             r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            text = OR.content_of(r["response"]).strip() if r["response"] else ""
-            got = text.splitlines()[-1].strip() if text else ""
-            probe = _rec(r, {"passed": got == probe_want, "want": probe_want, "got": got[:200],
-                             "response-missing": r["response"] is None})
+            probe = _probe_record(r, probe_want)
             for t in protocol["task-order"]:
                 rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
                 attempts.append(rec)

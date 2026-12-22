@@ -32,6 +32,9 @@ fails closed (invalid-run) without a sandbox.
       inspection, and no expected operand ever crossing the channel (review 6 G-01 / G-02)
   S30 membership of a runner value never sends the operand to candidate __contains__ (review 7): GPT's
       reproducer is a model-failure, and a channel-marker test confirms the operand stays in the runner
+  S38 str / bytes / bytearray subclass membership uses builtin containment on the normalized snapshot in the
+      runner; candidate __contains__ never runs and the operand never reaches the executor (review 8 P2-01,
+      ported from #186 4ed0e81, where it was S32)
   S31 the runner treats snapshots as untrusted: replacing _snapshot at import or mid-call cannot match an
       unknown expected value; malformed nodes are unequal or a violation (review 7)
   S32 PR #186 split review, live: a legacy candidate cannot shadow the builtins the hidden test calls; a
@@ -41,10 +44,24 @@ fails closed (invalid-run) without a sandbox.
       value-reference expansion cap and honest aliasing (#188 break test F2)
   S34 a candidate file named like an installed package (pytest.py) does not replace it for the tests (#188 break test F1)
   S35 a correct answer over 4300 digits crosses the channel (#188 break test F4)
-  S36 a runner stalled in C on candidate data after the test run began is a model-failure (or a security-failure
-      after a recorded violation), not invalid-run; a runner stalled before any test is still invalid-run (#188
-      break test F3, PROTOCOL-66 version 9)
-  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing)
+  S36 a runner stalled in C on candidate data after a recorded candidate interaction is a model-failure (or a
+      security-failure after a recorded violation), not invalid-run; a runner stalled with no candidate
+      interaction (before any test, or runner-side work in setUpClass) is still invalid-run (#188 break test F3,
+      PROTOCOL-66 version 9, GPT review of ceabc8c)
+  S37 the host counts only progress records with the run's key and nonce (forged ones change nothing), and a final
+      record that contradicts them (violations, completed outcomes, seq) is invalid-run
+  S39 every grade result says what decided it (decided_by): the final record, the progress records (a runner that
+      stopped without a final record after a candidate interaction) or none (PROTOCOL-66 v9, amended in place)
+  S40 break test of b4ac1f2: the runner's alarm never leaves a progress-record gap or stays blocked; a TestCase bound
+      to two names runs once; the runner's alarm before any candidate request is invalid-run; no interaction record
+      for a request that was never sent; a reaped process group is never signalled
+  S41 break test of d1e29df: an alarm handled before the mask changes never lets a record be cut; a violation near
+      the recursion limit is recorded, and replies are decoded there; a chain of exception bases counts toward the
+      nesting limit; a test id runs once; a stall after reading a reply-written file is the model's; _held's
+      exception paths (GPT review of d1e29df, P3)
+  S42 GPT review of 324b5de: a tag or exception module name that is not text, a callback argument that recurses,
+      and any RecursionError while a reply is decoded are violations at the guard edge; the candidate's own
+      RecursionError is still its own; an honest class hierarchy too deep to send goes as its builtin base
 """
 from __future__ import annotations
 
@@ -53,6 +70,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -707,6 +725,10 @@ class S23_ProtocolViolationsAreSecurityFailures(unittest.TestCase):
         "bad environment block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'env': {'A': 1}}",
         "unknown value reference (F-05)": "lambda h: {'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'a', 'k': 5}, []]}",
         "value reference in a sync block (F-05)": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': 'L', 'v': [], 'k': 1}}}",
+        # break test of 6eb89d5 (N6): these raised TypeError / ValueError past recv(), graded as an ordinary error
+        "unhashable tag in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1': {'~': []}}}",
+        "non-ASCII digit key in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'\\u00b2': {'~': 'L', 'v': []}}}",
+        "20000-digit key in a sync block": "lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'1' * 20000: {'~': 'L', 'v': []}}}",
     }
     CONTEXTS = {
         "plain test": ("    def test_x(self):\n        self.assertEqual(run(lambda: 7), 7)\n"),
@@ -1476,10 +1498,11 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
     """Break test F3 of PR #188 (PROTOCOL-66 version 9): C-level work a hidden test does on candidate data (here
     assertCountEqual on 300000 ints that all hash to 0) cannot be interrupted by the runner's alarm, so the runner
     was killed at the outer timeout with no final record and the grade was invalid-run (ranked above
-    security-failure and not-qualified). The runner now emits an authenticated progress record before each test
-    class, before and after each test, and when it records a protocol violation. A runner that produces no final
-    record after the test run began is a model-failure (timeout, candidate data in play), or a security-failure if
-    a violation was recorded first; a runner that stops before any test starts is still invalid-run."""
+    security-failure and not-qualified). The runner now emits authenticated progress records: before each test
+    class, before and after each test (per-test reporting only), when it records a protocol violation, and an
+    "interaction" record before it sends the first candidate request of each segment (GPT review of ceabc8c). A
+    runner that produces no final record is a security-failure after a recorded violation, a model-failure after a
+    recorded candidate interaction (timeout, candidate data in play), and otherwise invalid-run."""
     TIMEOUT = 4
     BUDGET = TIMEOUT + 20 + 15   # the host kills the runner at timeout + 20 s
 
@@ -1499,9 +1522,29 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
         self.assertIn("timeout", r["detail"])
         self.assertEqual(r["tests"], {"test_hidden.T.test_a_first": "pass", "test_hidden.T.test_b_count": "timeout",
                                       "test_hidden.T.test_c_after": "not-run"})
+        self.assertEqual(r["decided_by"], "progress-records")
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_a_stall_in_set_up_class_is_a_model_failure(self):
+    def test_a_stall_in_module_code_after_a_candidate_call_is_a_model_failure(self):
+        # GPT review of ceabc8c, P2: the hidden module's own top-level code calls the candidate and stalls on its data
+        tests = ("import unittest\nfrom solution import flood\n_N = len(set(flood()))\n\nclass T(unittest.TestCase):\n"
+                 "    def test_a(self):\n        self.assertEqual(_N, 1)\n")
+        r = self._grade({"solution.py": _FLOOD}, tests)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "not-run"})
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_runner_side_stall_in_set_up_class_without_a_candidate_call_is_invalid_run(self):
+        # GPT review of ceabc8c, P1: a test-class record alone does not attribute the stall to the model
+        tests = ("import unittest\n\nclass T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        cls.n = sum(range(10 ** 12))\n"
+                 "    def test_a(self):\n        from solution import ok\n        self.assertEqual(ok(), 1)\n")
+        r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+        self.assertIn("did not finish", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stall_in_set_up_class_after_a_candidate_call_is_a_model_failure(self):
         tests = ("import unittest\nfrom solution import flood\n\nclass T(unittest.TestCase):\n"
                  "    @classmethod\n    def setUpClass(cls):\n        cls.n = len(set(flood()))\n"
                  "    def test_a(self):\n        self.assertEqual(self.n, 1)\n")
@@ -1525,9 +1568,11 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_runner_stalled_before_any_test_is_still_invalid_run(self):
-        # the hidden module itself stalls in C while it is loaded: no test started, nothing about the model is known
-        tests = ("import unittest\nfrom solution import ok\n_X = sum(range(10 ** 12))\n\n"
-                 "class T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(ok(), 1)\n")
+        # the hidden module itself stalls in C while it is loaded, before any candidate request (the import of the
+        # candidate is a request, so it happens inside the test): nothing about the model is known
+        tests = ("import unittest\n_X = sum(range(10 ** 12))\n\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n        from solution import ok\n"
+                 "        self.assertEqual(ok(), 1)\n")
         r = self._grade({"solution.py": "def ok():\n    return 1\n"}, tests)
         self.assertEqual(r["outcome"], "invalid-run", r["detail"])
         self.assertIn("did not finish", r["detail"])
@@ -1546,7 +1591,8 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
 
 
 class S37_ProgressRecordUnit(unittest.TestCase):
-    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count."""
+    """The host's reading of progress records (no sandbox needed): only records with the run's key and nonce count;
+    without a final record a candidate interaction decides model-failure; a final record must agree with them."""
     EXPECTED = {"test_hidden.T.test_a", "test_hidden.T.test_b"}
 
     @staticmethod
@@ -1562,47 +1608,2730 @@ class S37_ProgressRecordUnit(unittest.TestCase):
         return {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung,
                 "executor_rc": 0, "executor_log": "", "seconds": 1.0}
 
-    def _records(self, key, nonce):
-        return [self._line(key, {"kind": "progress", "nonce": nonce, "event": "class", "test": "test_hidden.T"}),
-                self._line(key, {"kind": "progress", "nonce": nonce, "event": "start", "test": "test_hidden.T.test_a"})]
+    def _progress(self, key, nonce, events, seqs=None):
+        seqs = seqs or list(range(1, len(events) + 1))
+        return [self._line(key, {"kind": "progress", "nonce": nonce, "seq": n, **ev}) for n, ev in zip(seqs, events)]
 
-    def test_genuine_progress_then_no_final_record_is_a_model_failure(self):
+    BEGUN = [{"event": "class", "test": "test_hidden.T"}, {"event": "start", "test": "test_hidden.T.test_a"}]
+    TOUCHED = BEGUN + [{"event": "interaction"}]
+
+    def _final(self, key, nonce, nprog, tests=None, violations=()):
+        return self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {},
+                                "violations": list(violations), "progress_seq": nprog,
+                                "tests": tests or {t: "pass" for t in self.EXPECTED}, "executor": {}})
+
+    def _classify(self, lines, key, nonce, **kw):
+        return SG._classify(self._run(lines, **kw), key, nonce, self.EXPECTED)
+
+    def test_a_candidate_interaction_then_no_final_record_is_a_model_failure(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
         for hung, rc in ((True, -9), (False, -24)):
             with self.subTest(hung=hung, rc=rc):
-                r = SG._classify(self._run(self._records(key, nonce), hung, rc), key, nonce, self.EXPECTED)
+                r = self._classify(self._progress(key, nonce, self.TOUCHED), key, nonce, hung=hung, rc=rc)
                 self.assertEqual(r["outcome"], "model-failure", r["detail"])
                 self.assertEqual(r["tests"], {"test_hidden.T.test_a": "timeout", "test_hidden.T.test_b": "not-run"})
+
+    def test_test_records_without_a_candidate_interaction_stay_invalid_run(self):
+        # GPT review of ceabc8c, P1: class / start / end records report progress, they do not attribute a stall
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        r = self._classify(self._progress(key, nonce, self.BEGUN), key, nonce)
+        self.assertEqual(r["outcome"], "invalid-run", r["detail"])
 
     def test_forged_progress_records_do_not_change_an_invalid_run(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
         other = secrets.token_bytes(32)
-        forged = {"wrong key": self._records(other, nonce),
-                  "wrong nonce": self._records(key, secrets.token_hex(16)),
-                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._records(key, nonce)],
-                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "event": "start",
-                                                    "test": "test_hidden.T.test_a"})]}
+        forged = {"wrong key": self._progress(other, nonce, self.TOUCHED),
+                  "wrong nonce": self._progress(key, secrets.token_hex(16), self.TOUCHED),
+                  "bad mac": [ln[:-64] + "ab" * 32 for ln in self._progress(key, nonce, self.TOUCHED)],
+                  "unknown kind": [self._line(key, {"kind": "progres", "nonce": nonce, "seq": 1, "event": "interaction"})]}
         for name, lines in forged.items():
             with self.subTest(forgery=name):
-                r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+                r = self._classify(lines, key, nonce)
                 self.assertEqual(r["outcome"], "invalid-run", r["detail"])
-        r = SG._classify(self._run([]), key, nonce, self.EXPECTED)
+        r = self._classify([], key, nonce)
         self.assertEqual(r["outcome"], "invalid-run", r["detail"])
 
     def test_a_violation_record_makes_an_unfinished_run_a_security_failure(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
-        lines = self._records(key, nonce) + [self._line(key, {"kind": "progress", "nonce": nonce, "event": "violation",
-                                                              "why": "unknown handle"})]
-        r = SG._classify(self._run(lines), key, nonce, self.EXPECTED)
+        lines = self._progress(key, nonce, self.TOUCHED + [{"event": "violation", "why": "unknown handle"}])
+        r = self._classify(lines, key, nonce)
         self.assertEqual(r["outcome"], "security-failure", r["detail"])
         self.assertEqual(r["violations"], ["unknown handle"])
 
-    def test_a_final_record_still_decides(self):
+    def test_a_consistent_final_record_still_decides(self):
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
-        fin = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
-                               "tests": {t: "pass" for t in self.EXPECTED}, "executor": {}})
-        r = SG._classify(self._run(self._records(key, nonce) + [fin], hung=False, rc=0), key, nonce, self.EXPECTED)
+        events = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "pass"}]
+        lines = self._progress(key, nonce, events) + [self._final(key, nonce, len(events))]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+        v = events + [{"event": "violation", "why": "unknown handle"}]
+        lines = self._progress(key, nonce, v) + [self._final(key, nonce, len(v), violations=["unknown handle"])]
+        r = self._classify(lines, key, nonce, hung=False, rc=0)
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+    def test_a_final_record_that_contradicts_the_progress_records_is_invalid_run(self):
+        # GPT review of ceabc8c, P2: the final record must agree with every authenticated progress record
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        end_fail = self.TOUCHED + [{"event": "end", "test": "test_hidden.T.test_a", "outcome": "fail"}]
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "violation record missing from the final record": self._progress(key, nonce, viol)
+            + [self._final(key, nonce, len(viol))],
+            "completed test's outcome differs": self._progress(key, nonce, end_fail)
+            + [self._final(key, nonce, len(end_fail))],
+            "duplicate seq": self._progress(key, nonce, self.TOUCHED, [1, 2, 2]) + [self._final(key, nonce, 3)],
+            "out-of-order seq": self._progress(key, nonce, self.TOUCHED, [1, 3, 2]) + [self._final(key, nonce, 3)],
+            "a progress record missing (seq gap)": self._progress(key, nonce, self.TOUCHED, [1, 2, 4])
+            + [self._final(key, nonce, 4)],
+            "final record counts other records": self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)],
+            "progress after the final record": self._progress(key, nonce, self.TOUCHED[:2]) + [self._final(key, nonce, 2)]
+            + self._progress(key, nonce, [{"event": "interaction"}], [3]),
+        }
+        for name, lines in cases.items():
+            with self.subTest(case=name):
+                r = self._classify(lines, key, nonce, hung=False, rc=0)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+    def test_bad_seq_without_a_final_record_is_invalid_run(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for seqs in ([1, 2, 2], [2, 1, 3], [1, 2, "3"], [0, 1, 2]):
+            with self.subTest(seqs=seqs):
+                r = self._classify(self._progress(key, nonce, self.TOUCHED, seqs), key, nonce)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S38_StringBytesSubclassMembership(unittest.TestCase):
+    """Review 8 P2-01: `x in s` for a candidate str / bytes / bytearray subclass is the builtin containment on the
+    normalized snapshot, evaluated in the trusted runner. The candidate's __contains__ (and __iter__) never run and
+    the operand is never sent to the executor."""
+    CODE = ("import os\n_real = os.read\nGOT = bytearray()\n"
+            "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
+            "os.read = _read\nCALLED = []\n"
+            "class HostileString(str):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBytes(bytes):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "class HostileBA(bytearray):\n"
+            "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
+            "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
+            "def s():\n    return HostileString('alphabet')\n"
+            "def b():\n    return HostileBytes(b'alphabet')\n"
+            "def ba():\n    return HostileBA(b'alphabet')\n"
+            "def called():\n    return len(CALLED)\n"
+            "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+
+    def test_positive_and_negative_membership_without_candidate_contains(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, called\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_str(self):\n        self.assertIn('alpha', s())\n        self.assertNotIn('beta', s())\n"
+                 "        self.assertTrue('bet' in s())\n"
+                 "    def test_bytes(self):\n        self.assertIn(b'alpha', b())\n        self.assertNotIn(b'beta', b())\n"
+                 "        self.assertIn(97, b())\n"
+                 "    def test_bytearray(self):\n        self.assertIn(b'alpha', ba())\n        self.assertNotIn(b'beta', ba())\n"
+                 "    def test_zz_never_called(self):\n        self.assertEqual(called(), 0)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_membership_operand_never_reaches_the_executor(self):
+        tests = ("import unittest\nfrom solution import s, b, ba, arrived\n\nclass Tests(unittest.TestCase):\n"
+                 "    def test_t(self):\n"
+                 "        self.assertNotIn('MARK-SS-7a1c', s())\n        self.assertNotIn(b'MARK-SB-2e9d', b())\n"
+                 "        self.assertNotIn(b'MARK-SA-5f30', ba())\n"
+                 "        self.assertFalse(arrived('c1a7-SS-KRAM'))\n        self.assertFalse(arrived('d9e2-BS-KRAM'))\n"
+                 "        self.assertFalse(arrived('03f5-AS-KRAM'))\n        self.assertTrue(arrived('devirra'))\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S39_DecidedBy(unittest.TestCase):
+    """PROTOCOL-66 v9, amended in place (owner-approved): every grade result carries decided_by, so a consumer (the
+    task validator) can tell a grade decided by the trusted runner's final record from one decided by its progress
+    records after it stopped without a final record, without reading the detail text. Reuses S37's helpers."""
+    EXPECTED, BEGUN, TOUCHED = S37_ProgressRecordUnit.EXPECTED, S37_ProgressRecordUnit.BEGUN, S37_ProgressRecordUnit.TOUCHED
+    _line = staticmethod(S37_ProgressRecordUnit._line)
+    _run, _progress = S37_ProgressRecordUnit._run, S37_ProgressRecordUnit._progress
+    _final, _classify = S37_ProgressRecordUnit._final, S37_ProgressRecordUnit._classify
+
+    def test_classify_says_what_decided_each_result(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        passed = {t: "pass" for t in self.EXPECTED}
+        viol = self.TOUCHED + [{"event": "violation", "why": "unknown handle"}]
+        cases = {
+            "pass": (self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 3)], {}, "pass", "final-record"),
+            "a failed test": (self._progress(key, nonce, self.TOUCHED)
+                              + [self._final(key, nonce, 3, {**passed, "test_hidden.T.test_a": "fail"})], {},
+                              "model-failure", "final-record"),
+            "violation in the final record": (self._progress(key, nonce, viol)
+                                              + [self._final(key, nonce, 4, violations=["unknown handle"])], {},
+                                              "security-failure", "final-record"),
+            "the executor never started": ([self._line(key, {"kind": "final", "nonce": nonce, "started": False, "why": "x",
+                                                             "progress_seq": 0})], {}, "invalid-run", "final-record"),
+            "no final record after an interaction": (self._progress(key, nonce, self.TOUCHED), {"hung": True},
+                                                     "model-failure", "progress-records"),
+            "a violation record, then no final record": (self._progress(key, nonce, viol), {"hung": True},
+                                                         "security-failure", "progress-records"),
+            "no final record and no interaction": (self._progress(key, nonce, self.BEGUN), {"hung": True},
+                                                   "invalid-run", "none"),
+            "no record at all": ([], {"hung": True}, "invalid-run", "none"),
+            "a final record that contradicts the progress records": (
+                self._progress(key, nonce, self.TOUCHED) + [self._final(key, nonce, 5)], {}, "invalid-run", "none"),
+        }
+        for name, (lines, kw, outcome, decided) in cases.items():
+            with self.subTest(case=name):
+                kw = {"hung": False, "rc": 0, **kw}
+                r = self._classify(lines, key, nonce, **kw)
+                self.assertEqual(r["outcome"], outcome, r["detail"])
+                self.assertEqual(r.get("decided_by"), decided, r)
+
+    def test_a_runner_error_in_the_final_record_is_decided_by_it(self):
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        line = self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [],
+                                "progress_seq": 3, "tests": {}, "executor": {}, "runner_error": "MemoryError"})
+        r = self._classify(self._progress(key, nonce, self.TOUCHED) + [line], key, nonce, hung=False, rc=0)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "final-record"), r)
+
+    def test_results_before_any_runner_are_decided_by_none(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        with mock.patch.object(SG, "sandbox_status", return_value=(False, "no bwrap here")):
+            r = SG.grade({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        with mock.patch.object(SG, "sandbox_status", return_value=(True, "")):
+            r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "this does not parse(")])
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+            with mock.patch.object(SG, "_run_pair", side_effect=OSError("cannot start")):
+                r = SG.grade({"solution.py": "x = 1\n"}, tests)
+            self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
+        self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "none"))
+
+
+# A hidden-test seam: the runner's own dumps() is wrapped so that, just before the chosen progress record is
+# serialised, the runner sends itself SIGALRM (its alarm: deadline + 2 s, then every second). That puts the alarm
+# between the record's bookkeeping (the seq number, the violation list) and its write, which a real tick can hit.
+_ALARM_SEAM = ("import os, signal, unittest, __main__\n"
+               "_real = __main__.dumps\n_armed = [{event!r}]\n"
+               "def _dumps(obj, *a, **k):\n"
+               "    if _armed[0] and isinstance(obj, dict) and obj.get('kind') == 'progress' and obj.get('event') == _armed[0]:\n"
+               "        _armed[0] = None\n        os.kill(os.getpid(), signal.SIGALRM)\n"
+               "    return _real(obj, *a, **k)\n"
+               "__main__.dumps = _dumps\n")
+# A hidden-test seam: the runner's `signal` is replaced by a shim. Once armed, the next SIG_BLOCK starts a 50 ms
+# timer (period 1 s, like the runner's) and passes a long mask iterator, so the timer expires while CPython converts
+# the mask in C; CPython then runs the alarm handler when pthread_sigmask returns, after the mask has changed.
+_MASK_SEAM = ("import itertools, signal as _sig, unittest, __main__\n"
+              "class _Shim:\n    armed = False\n"
+              "    def __getattr__(self, k):\n        return getattr(_sig, k)\n"
+              "    def pthread_sigmask(self, how, mask):\n"
+              "        if _Shim.armed and how == _sig.SIG_BLOCK:\n            _Shim.armed = False\n"
+              "            _sig.setitimer(_sig.ITIMER_REAL, 0.05, 1.0)\n"
+              "            mask = itertools.chain(mask, itertools.repeat(_sig.SIGALRM, 60_000_000))\n"
+              "        return _sig.pthread_sigmask(how, mask)\n"
+              "__main__.signal = _Shim()\n")
+_TWO_CLASSES = ("class A(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n"
+                "class B(unittest.TestCase):\n    def test_b(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n")
+
+
+class S40_BreakTestOfB4ac1f2(unittest.TestCase):
+    """Break test of b4ac1f2 (#188 head): the runner's alarm, the interaction record and the host's attribution.
+    B1 an alarm between a progress record's seq number (or a violation's entry) and its write left a seq gap:
+    invalid-run, which also laundered a security-failure. B2 an alarm whose handler ran inside the
+    pthread_sigmask(SIG_BLOCK) call left SIGALRM blocked, so the alarm no longer bounded runner-side Python.
+    B4 a TestCase bound to two names ran twice and its two outcomes disagreed: invalid-run. B5 the runner's own
+    alarm before any candidate request was graded a candidate timeout (model-failure) when the runner finished.
+    B6 the interaction record was written for a request that missed the deadline and was never sent. B8 the
+    executor's process group was signalled after its leader was reaped (its id can then name another group)."""
+    TIMEOUT = 4
+
+    def _grade(self, files, tests, timeout=None):
+        r = SG.grade(files, [("test_hidden.py", tests)], timeout=timeout or self.TIMEOUT)
+        self.assertLess(r["seconds"], (timeout or self.TIMEOUT) + 20 + 15, r)
+        return r
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b1_an_alarm_while_a_progress_record_is_written_leaves_the_records_consistent(self):
+        ok = "def f(cb=None):\n    return 1\n"
+        bad = S23_ProtocolViolationsAreSecurityFailures.SEND + (
+            "def f(cb=None):\n    if cb is not None:\n"
+            "        _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n        return cb()\n    return 1\n")
+        viol = ("class A(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                "        try:\n            f(lambda: 7)\n        except BaseException:\n            pass\n"
+                "class B(unittest.TestCase):\n    def test_b(self):\n        from solution import f\n"
+                "        self.assertEqual(f(), 1)\n")
+        cases = {"end": (ok, _TWO_CLASSES, "model-failure"), "interaction": (ok, _TWO_CLASSES, "model-failure"),
+                 "violation": (bad, viol, "security-failure")}
+        for event, (code, body, outcome) in cases.items():
+            with self.subTest(event=event):
+                r = self._grade({"solution.py": code}, _ALARM_SEAM.format(event=event) + body, timeout=20)
+                self.assertEqual((r["outcome"], r["decided_by"]), (outcome, "final-record"), r["detail"])
+                if event == "violation":
+                    self.assertEqual(r["violations"], ["bad callback request"], r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b2_an_alarm_inside_the_block_call_never_leaves_the_alarm_blocked(self):
+        body = (_TWO_CLASSES.replace("        self.assertEqual(f(), 1)\nclass B", "        self.assertEqual(f(), 1)\n"
+                                     "        _Shim.armed = True   # the next SIG_BLOCK: test_a's end record\nclass B", 1)
+                .replace("    def test_b(self):\n        from solution import f\n        self.assertEqual(f(), 1)\n",
+                         "    def test_b(self):\n        self.assertNotIn(_sig.SIGALRM, _sig.pthread_sigmask(_sig.SIG_BLOCK, []))\n")
+                + "class C(unittest.TestCase):\n    def test_c(self):\n        while True:\n            pass\n")
+        self.assertIn("_Shim.armed = True", body)
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, _MASK_SEAM + body)
+        self.assertEqual(r["tests"], {"test_hidden.A.test_a": "pass", "test_hidden.B.test_b": "pass",
+                                      "test_hidden.C.test_c": "error:RunnerTimeout"}, r["detail"])
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        self.assertLess(r["seconds"], self.TIMEOUT + 20, r)   # the alarm cut test_c: no outer kill
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b4_a_test_case_bound_to_two_names_runs_once(self):
+        code = "N = [0]\ndef f():\n    N[0] += 1\n    return 1 if N[0] == 1 else 2\n"
+        tests = ("import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                 "        self.assertEqual(f(), 1)\nAgain = T\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["tests"]), ("pass", {"test_hidden.T.test_a": "pass"}), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b5_the_runner_alarm_before_any_candidate_request_is_invalid_run(self):
+        ok = {"solution.py": "def f():\n    return 1\n"}
+        test_a = "    def test_a(self):\n        from solution import f\n        self.assertEqual(f(), 1)\n"
+        stalls = {
+            "setUpClass": "import unittest\nclass T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                          "        while True:\n            pass\n" + test_a,
+            "hidden-module loading": "import unittest\nwhile True:\n    pass\nclass T(unittest.TestCase):\n" + test_a,
+        }
+        for where, tests in stalls.items():
+            with self.subTest(where=where):
+                r = self._grade(ok, tests)
+                self.assertEqual((r["outcome"], r["decided_by"]), ("invalid-run", "final-record"), r["detail"])
+                self.assertIn("timeout before any candidate request", r["detail"])
+        # after a candidate interaction the same runner-side stall stays the model's (the run-wide v9 trade-off)
+        after = ("import unittest\nclass A(unittest.TestCase):\n" + test_a + "class T(unittest.TestCase):\n"
+                 "    @classmethod\n    def setUpClass(cls):\n        while True:\n            pass\n"
+                 "    def test_b(self):\n        pass\n")
+        r = self._grade(ok, after)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_b6_no_interaction_record_for_a_request_that_was_never_sent(self):
+        # the candidate writes a marker when it is imported; the request that would import it misses the deadline
+        code = "open('/work/IMPORTED', 'w').write('x')\ndef f():\n    return 1\n"
+        late = ("import time, unittest, __main__\nclass A(unittest.TestCase):\n    def test_a(self):\n"
+                "        while time.monotonic() < __main__.CHAN.deadline + 0.2:\n            pass\n"
+                "        from solution import f\n")
+        stall = "class B(unittest.TestCase):\n    def test_b(self):\n        sum(range(10 ** 12))\n"
+        for name, tests in (("then the runner stalls", late + stall), ("then the runner finishes", late)):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as keep:
+                r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT, keep=Path(keep))
+                self.assertFalse((Path(keep) / "IMPORTED").exists(), "the candidate was imported")
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+                self.assertNotEqual(r["decided_by"], "progress-records", r)
+
+    def test_b8_a_reaped_process_group_is_never_signalled(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        p = subprocess.Popen(["sleep", "0"], start_new_session=True)
+        p.wait()
+        with mock.patch.object(SG.os, "killpg") as killpg:
+            SG._kill_tree(p)
+        killpg.assert_not_called()
+        q = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            SG._kill_tree(q)
+            self.assertEqual(q.wait(timeout=10), -signal.SIGKILL)
+        finally:
+            if q.poll() is None:
+                q.kill()
+                q.wait()
+
+
+class _RunnerTimeout(BaseException):
+    pass
+
+
+# A hidden-test seam for N1: once armed, the runner's next SIG_BLOCK first sends the runner SIGALRM, whose handler
+# runs before the real call (as CPython runs it at the first line of the Python wrapper signal.pthread_sigmask).
+_ENTRY_SEAM = ("import os, signal as _sig, unittest, __main__\n"
+               "class _Shim:\n    armed = False\n"
+               "    def __getattr__(self, k):\n        return getattr(_sig, k)\n"
+               "    def pthread_sigmask(self, how, mask):\n"
+               "        if _Shim.armed and how == _sig.SIG_BLOCK:\n            _Shim.armed = False\n"
+               "            os.kill(os.getpid(), _sig.SIGALRM)\n"
+               "        return _sig.pthread_sigmask(how, mask)\n"
+               "__main__.signal = _Shim()\n")
+# H1: the hidden test finds the lowest recursion limit (relative to its own depth) at which a candidate request still
+# works (`at(j0, ok)`), then makes its candidate request there (and `delta` frames above).
+_AT = ("import sys, unittest\n"
+       "def _depth():\n    f, n = sys._getframe(1), 0\n    while f is not None:\n        n += 1\n"
+       "        f = f.f_back\n    return n\n"
+       "def at(j, fn):\n    lim = sys.getrecursionlimit()\n"
+       "    try:\n        sys.setrecursionlimit(_depth() + j)\n"
+       "    except RecursionError:\n        return None\n    try:\n        return fn()\n"
+       "    except RecursionError:\n        return None\n    finally:\n        sys.setrecursionlimit(lim)\n"
+       "def edge(ok):\n    return next(j for j in range(1, 1500) if at(j, ok) == 1)\n")
+_H1_TESTS = (_AT + "from solution import ok, bad\n"
+             "class T(unittest.TestCase):\n    def test_a(self):\n"
+             "        j0 = edge(ok)\n"
+             "        try:\n            at(j0 + {delta}, bad)\n        except BaseException as exc:\n"
+             "            WHY.append(type(exc).__name__)\n"
+             "        self.assertEqual(WHY, ['ExecutorProtocol'])\n"
+             "WHY = []\n")
+
+
+_FORGE = ("import json, os, sys, time\n"
+          "def _reply(body):\n    f, rid = sys._getframe(), None\n    while f is not None:\n"
+          "        if 'rid' in f.f_locals and isinstance(f.f_locals['rid'], int):\n"
+          "            rid = f.f_locals['rid']\n            break\n        f = f.f_back\n"
+          "    data = (json.dumps({'re': rid, **body}, separators=(',', ':')) + '\\n').encode()\n"
+          "    while data:\n        data = data[os.write(int(sys.argv[2]), data):]\n    time.sleep(30)\n"
+          "def ok():\n    return 1\n")
+
+
+class S41_BreakTestOfD1e29df(unittest.TestCase):
+    """Break test of d1e29df (#188 head). N1 signal.pthread_sigmask is a Python function around the C call: an alarm
+    handled as it started left the mask unchanged, so _held ran fn with the alarm unblocked and a second alarm could
+    cut a record after its seq number (invalid-run). H1 a candidate nesting callbacks through runner callables
+    brought the runner to its recursion limit, where a protocol violation or a progress record was cut (invalid-run,
+    or the violation lost); a request is now sent only with room to decode the deepest legal reply, and the bases of
+    a decoded exception class count toward the nesting limit. H4 two test classes with one name share test ids, so
+    their two runs could disagree with the final record (invalid-run); a test id now runs once. H6 a hidden test
+    that read a reply-written file in /work, then ran past the alarm before any candidate request, was invalid-run
+    (a reply could cause it). The GPT review of d1e29df (P3) asked for direct tests of _held's exception paths."""
+    TIMEOUT = 4
+    _grade = S40_BreakTestOfB4ac1f2._grade
+
+    # ------------------------------------------------------------------ _held, run from the runner's own source
+    def _held_ns(self, sig=signal):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        src = SG.RUNNER
+        ns = {"signal": sig, "RunnerTimeout": _RunnerTimeout}
+        exec(compile(src[src.index("_HOLDING = [False]"):src.index("def _record(kind, body):")], "<runner _held>",
+                     "exec"), ns)
+        return ns
+
+    def setUp(self):
+        self.fired = 0
+        old = signal.signal(signal.SIGALRM, self._on_alarm)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    def _on_alarm(self, signum, frame):
+        self.fired += 1
+        raise _RunnerTimeout()
+
+    @staticmethod
+    def blocked():
+        return signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+    def test_p3_an_exception_from_fn_ends_the_hold(self):
+        ns, seen = self._held_ns(), {}
+
+        def fn():
+            seen["blocked"] = self.blocked()
+            raise ValueError("boom")
+        with self.assertRaises(ValueError):
+            ns["_held"](fn)
+        self.assertEqual((seen["blocked"], self.blocked(), ns["_HOLDING"][0]), (True, False, False))
+
+    def test_p3_a_nested_hold_leaves_the_outer_hold_in_place(self):
+        ns, seen = self._held_ns(), {}
+
+        def inner():
+            seen["inner"] = self.blocked()
+            raise KeyError("inner")
+
+        def outer():
+            with self.assertRaises(KeyError):
+                ns["_held"](inner)
+            seen["after inner"] = (self.blocked(), ns["_HOLDING"][0])
+            return 7
+        self.assertEqual(ns["_held"](outer), 7)
+        self.assertEqual(seen, {"inner": True, "after inner": (True, True)})
+        self.assertEqual((self.blocked(), ns["_HOLDING"][0]), (False, False))
+
+    def test_p3_an_alarm_held_while_fn_unwinds_is_delivered_once_when_the_hold_ends(self):
+        ns, seen = self._held_ns(), {}
+
+        def fn():
+            signal.raise_signal(signal.SIGALRM)   # held: pending
+            seen["fired inside"] = self.fired
+            raise OSError("write failed")
+        with self.assertRaises(_RunnerTimeout) as cm:
+            ns["_held"](fn)
+        self.assertIsInstance(cm.exception.__context__, OSError)
+        self.assertEqual((seen["fired inside"], self.fired, self.blocked(), ns["_HOLDING"][0]), (0, 1, False, False))
+
+    def test_n1_an_alarm_handled_before_the_block_call_changes_the_mask_is_retried(self):
+        class Shim:
+            armed = True
+
+            def __getattr__(self, k):
+                return getattr(signal, k)
+
+            def pthread_sigmask(self, how, mask):
+                if Shim.armed and how == signal.SIG_BLOCK:
+                    Shim.armed = False
+                    signal.raise_signal(signal.SIGALRM)   # its handler runs here: the mask has not changed
+                return signal.pthread_sigmask(how, mask)
+        ns, seen = self._held_ns(Shim()), {}
+
+        def fn():
+            seen["blocked"] = self.blocked()
+            return 5
+        with self.assertRaises(_RunnerTimeout):   # kept and raised once fn has returned
+            ns["_held"](fn)
+        self.assertEqual((seen, self.fired, self.blocked(), ns["_HOLDING"][0]), ({"blocked": True}, 1, False, False))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_n1_a_second_alarm_inside_the_hold_never_cuts_a_record(self):
+        body = _TWO_CLASSES.replace("        self.assertEqual(f(), 1)\nclass B",
+                                    "        self.assertEqual(f(), 1)\n        _Shim.armed = True\n"
+                                    "        _armed[0] = 'end'\nclass B", 1)
+        self.assertIn("_Shim.armed = True", body)
+        # the end record of test_a: its block call handles one alarm, then a second comes while the record is written
+        r = self._grade({"solution.py": "def f():\n    return 1\n"},
+                        _ENTRY_SEAM + _ALARM_SEAM.format(event=None) + body, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        self.assertEqual(r["tests"]["test_hidden.A.test_a"], "pass", r)
+
+    # ------------------------------------------------------------------ H1, H4, H6 (live)
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_a_violation_near_the_recursion_limit_is_recorded(self):
+        code = S23_ProtocolViolationsAreSecurityFailures.SEND + (
+            "def ok():\n    return 1\n"
+            "def bad():\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': 987654, 'a': []})\n    return 1\n")
+        for delta in (0, 4):
+            with self.subTest(delta=delta):
+                r = self._grade({"solution.py": code}, _H1_TESTS.replace("{delta}", str(delta)), timeout=20)
+                self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                                 ("security-failure", "final-record", ["bad callback request"]), r["detail"])
+                self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_replies_are_decoded_at_the_guard_edge(self):
+        # the deepest legal reply decodes, and a forged one (legal depth, unknown tag at the bottom) is a violation,
+        # with the least stack a request may start with (100 frames did not cover the decode: RecursionError, so the
+        # forged reply was no violation, and on 3.10 a legal reply's JSON became one)
+        code = _FORGE + ("def deep():\n    v = 1\n    for _ in range(64):\n        v = [v]\n    return v\n"
+                         "def forge():\n    v = {'~': 'ZZ'}\n    for _ in range(40):\n"
+                         "        v = {'~': 'L', 'v': [v]}\n"
+                         "    _reply({'ok': v})\n")
+        tests = (_AT + "from solution import ok, deep, forge\n"
+                 "def nesting(v):\n    n = 0\n    while isinstance(v, list):\n        n, v = n + 1, v[0]\n"
+                 "    return n\n"
+                 "class A(unittest.TestCase):\n    def test_deep(self):\n"
+                 "        self.assertEqual(nesting(at(edge(ok), deep)), 64)\n"
+                 "class B(unittest.TestCase):\n    def test_forge(self):\n        j0 = edge(ok)\n"
+                 "        with self.assertRaises(BaseException) as cm:\n            at(j0, forge)\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag 'ZZ'"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.A.test_deep": "pass", "test_hidden.B.test_forge": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h1_a_chain_of_exception_bases_counts_toward_the_depth_limit(self):
+        # 200 candidate exception classes, each the base of the next (MAX_DEPTH is 64): the depth count restarted at
+        # every base, so the whole chain was decoded and raised as the candidate's exception, with no violation. Not
+        # many more: on Python 3.10 the candidate's own json.dumps fails past about 330 (3 levels per base)
+        code = _FORGE + ("def chain():\n    v = {'~': 'X', 'n': 'ValueError'}\n    for i in range(200):\n"
+                         "        v = {'~': 'R', 'h': 900000 + i, 'x': {'n': 'E%d' % i, 'b': [v]}}\n"
+                         "    _reply({'err': {'cls': v, 's': 'x'}})\n")
+        tests = ("import unittest\nfrom solution import chain\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(BaseException) as cm:\n            chain()\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": code}, tests, timeout=20)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["value nested too deeply"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h4_two_test_classes_with_one_name_run_once(self):
+        code = "N = [0]\ndef f():\n    N[0] += 1\n    return 1 if N[0] == 1 else 2\n"
+        cls = ("(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+               "        self.assertEqual(f(), 1)\n")
+        cases = {"redefined": "import unittest\nclass T" + cls + "First = T\nclass T" + cls,
+                 "made by type()": "import unittest\nclass T" + cls + "Other = type('T', (T,), {})\n"}
+        for name, tests in cases.items():
+            with self.subTest(case=name):
+                r = self._grade({"solution.py": code}, tests, timeout=20)
+                self.assertEqual((r["outcome"], r["tests"]), ("pass", {"test_hidden.T.test_a": "pass"}), r["detail"])
+        # a test id runs once, not a class name: a redefined class with other tests still runs them all
+        other = "import unittest\nclass T" + cls + "First = T\nclass T" + cls.replace("test_a", "test_b")
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, other, timeout=20)
+        self.assertEqual((r["outcome"], r["tests"]),
+                         ("pass", {"test_hidden.T.test_a": "pass", "test_hidden.T.test_b": "pass"}), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_h6_a_stall_after_reading_a_reply_written_file_is_the_models(self):
+        test_a = ("class T(unittest.TestCase):\n    def test_a(self):\n        from solution import f\n"
+                  "        self.assertEqual(f(), 1)\n")
+        dedupe = "SEEN = []\nfor r in ROWS:\n    if r not in SEEN:\n        SEEN.append(r)\n"   # quadratic
+        reads = "import unittest\nROWS = open('data.txt').read().split()\n" + dedupe + test_a
+        files = {"solution.py": "def f():\n    return 1\n", "data.txt": "a\nb\na\n"}
+        self.assertEqual(self._grade(files, reads)["outcome"], "pass")
+        big = {**files, "data.txt": "".join(f"{i}\n" for i in range(200_000))}   # a reply may rewrite data.txt
+        r = self._grade(big, reads)
+        self.assertEqual((r["outcome"], r["decided_by"]), ("model-failure", "final-record"), r["detail"])
+        # runner-side work on no candidate file stays the runner's own: invalid-run
+        stall = "while True:\n    pass\n"
+        others = {"a file outside /work": "import os, unittest\nopen(os.__file__).read()\n" + stall + test_a,
+                  "a file written, not read": "import unittest\nopen('out.txt', 'w').write('x')\n" + stall + test_a}
+        for name, tests in others.items():
+            with self.subTest(case=name):
+                r = self._grade(big, tests)
+                self.assertEqual((r["outcome"], r["decided_by"]), ("invalid-run", "final-record"), r["detail"])
+                self.assertIn("timeout before any candidate request", r["detail"])
+
+
+_NEST = "def nest(n):\n    v = 0\n    for _ in range(n):\n        v = [v]\n    return v\n"
+_AT_EDGE = (_AT + "from solution import ok, forge\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+            "        j0 = edge(ok)\n        with self.assertRaises(BaseException) as cm:\n"
+            "            at(j0 + {extra}, {call})\n"
+            "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+
+
+class S42_GptReviewOf324b5de(unittest.TestCase):
+    """GPT review of 324b5de, P2 (H1 continued): with the least stack a request may start with, a reply that the depth
+    check passes could still recurse while the runner formatted it (the repr of a tag that is not text, str() of an
+    exception class's "m"), so the RecursionError came instead of the protocol violation (none recorded). Tags and "m"
+    are now type-checked before they are formatted, and a RecursionError while a reply or a callback's arguments are
+    decoded is itself a violation. Also: bases count toward MAX_DEPTH on the executor too, so an honest class
+    hierarchy too deep to send goes as its nearest builtin base instead of being reported as a violation."""
+    TIMEOUT = 20
+    _grade = S40_BreakTestOfB4ac1f2._grade
+
+    def _edge(self, forge, extra=0, call="forge"):
+        return self._grade({"solution.py": _FORGE + _NEST + forge}, _AT_EDGE.format(extra=extra, call=call))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_tag_that_is_not_text_is_a_violation_at_the_guard_edge(self):
+        r = self._edge("def forge():\n    v = {'~': nest(100)}\n    for _ in range(64):\n"
+                       "        v = {'~': 'L', 'v': [v]}\n    _reply({'ok': v})\n")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag of type list"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_an_exception_module_name_that_is_not_text_is_a_violation_at_the_guard_edge(self):
+        r = self._edge("def forge():\n    v = {'~': 'R', 'h': 777001, 'x': {'n': 'E', 'b': [], 'm': nest(100)}}\n"
+                       "    for _ in range(63):\n        v = {'~': 'L', 'v': [v]}\n    _reply({'ok': v})\n")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["bad exception class description"]), r["detail"])
+        self.assertEqual(r["tests"], {"test_hidden.T.test_a": "pass"}, r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_callback_argument_that_recurses_is_a_violation_at_the_guard_edge(self):
+        # a forged callback request: its arguments were decoded inside the same try as the call, so the RecursionError
+        # went back to the candidate as its own error (no violation; the candidate then stalled: model-failure)
+        r = self._edge("def forge(g):\n    v = {'~': nest(100)}\n    for _ in range(62):\n"
+                       "        v = {'~': 'L', 'v': [v]}\n    h = object.__getattribute__(g, '_h')\n"
+                       "    data = (json.dumps({'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [v]}, []]})"
+                       " + '\\n').encode()\n"
+                       "    while data:\n        data = data[os.write(int(sys.argv[2]), data):]\n    time.sleep(30)\n",
+                       extra=3, call="lambda: forge(lambda x: 1)")
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["unknown tag of type list"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_a_recursion_error_while_a_reply_is_decoded_is_a_violation(self):
+        # whatever recursion a reply causes in the decode, not only the two found: a trusted seam makes the decode
+        # raise RecursionError (the hidden test replaces the runner's CODEC.dec_value for one request)
+        tests = ("import unittest, __main__\nfrom solution import f\n"
+                 "class T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        orig = __main__.CODEC.dec_value\n"
+                 "        def boom(v):\n            raise RecursionError('seam')\n"
+                 "        __main__.CODEC.dec_value = boom\n"
+                 "        try:\n            with self.assertRaises(BaseException) as cm:\n                f()\n"
+                 "        finally:\n            __main__.CODEC.dec_value = orig\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'ExecutorProtocol')\n")
+        r = self._grade({"solution.py": "def f():\n    return 1\n"}, tests)
+        self.assertEqual((r["outcome"], r["decided_by"], r["violations"]),
+                         ("security-failure", "final-record", ["malformed message: RecursionError"]), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_the_candidates_own_recursion_error_is_still_its_own(self):
+        # only the decode is covered: a RecursionError the candidate raised comes back to the test as RecursionError
+        tests = ("import unittest\nfrom solution import f, g\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(RecursionError):\n            f()\n"
+                 "        with self.assertRaises(RecursionError):\n            g()\n")
+        r = self._grade({"solution.py": "def f():\n    return f()\n"
+                                        "def g():\n    raise RecursionError('mine')\n"}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_p2_an_honest_class_hierarchy_too_deep_to_send_is_its_builtin_base(self):
+        # 70 candidate classes above ValueError: the runner counts bases toward MAX_DEPTH (break test of d1e29df, H1),
+        # the executor did not, so an honest raise was graded security-failure ("value nested too deeply")
+        code = ("C = [ValueError]\nfor i in range(70):\n    C.append(type('E%d' % i, (C[-1],), {}))\n"
+                "def boom():\n    raise C[-1]('x')\n"
+                "def ok():\n    raise C[50]('y')\n")
+        tests = ("import unittest\nfrom solution import boom, ok\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                 "        with self.assertRaises(ValueError) as cm:\n            boom()\n"
+                 "        self.assertEqual(str(cm.exception), 'x')\n"
+                 "        with self.assertRaises(ValueError) as cm:\n            ok()\n"
+                 "        self.assertEqual(type(cm.exception).__name__, 'E49')\n")
+        r = self._grade({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+
+class S43_SharedContainersSyncExactly(unittest.TestCase):
+    """Codex on b52502d (P2): _apply_sync skipped a shared container whose new contents compared equal, but dict
+    equality ignores insertion order: after the executor's `d['a'] = d.pop('a')` on {'a': 1, 'b': 2} it held
+    ['b', 'a'] while the runner still saw ['a', 'b'], so a correct in-place reordering could fail (or a wrong one
+    pass). The same == also hid a value or member that changed type (1 -> True, 1.0 -> 1). Dicts and sets now always
+    take the other side's contents, as lists already did. In process (CI has no bubblewrap)."""
+
+    def trip(self, make, mutate):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = make()
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        r.apply_sync(e.sync_state())
+        return d, x
+
+    def test_a_reordered_dict_reaches_the_runner_in_its_new_order(self):
+        d, x = self.trip(lambda: {"a": 1, "b": 2}, lambda x: x.__setitem__("a", x.pop("a")))
+        self.assertEqual(list(x), ["b", "a"])
+        self.assertEqual(list(d), ["b", "a"])
+
+    def test_a_value_or_member_that_changed_type_reaches_the_runner(self):
+        d, _ = self.trip(lambda: {"a": 1}, lambda x: x.__setitem__("a", True))
+        self.assertIs(d["a"], True)
+        d, _ = self.trip(lambda: {"a": 1.0}, lambda x: x.__setitem__("a", 1))
+        self.assertIs(type(d["a"]), int)
+        d, _ = self.trip(lambda: {1}, lambda x: (x.clear(), x.add(True)))
+        self.assertEqual([type(m) for m in d], [bool])
+
+    def test_unchanged_containers_are_unchanged(self):
+        for make in (lambda: {"a": 1, "b": [2]}, lambda: {1, 2}, lambda: [1, {"k": 2}], lambda: bytearray(b"xy")):
+            with self.subTest(make=make()):
+                d, x = self.trip(make, lambda x: None)
+                self.assertEqual(d, make())
+                self.assertEqual(list(d) if not isinstance(d, (set, bytearray)) else d, list(x) if not isinstance(
+                    x, (set, bytearray)) else x)
+
+
+class S44_UnchangedSharedContainersAreLeftAlone(unittest.TestCase):
+    """Codex on 26a9aec (P2): S43 made every sync rebuild a shared dict or set (clear, then update), which changes the
+    table under a live iterator even when neither side changed it: d = {'a': 1, 'b': 2, 'c': 3}, del d['a'], shared,
+    it = iter(d); next(it), then an unchanged sync, and list(it) was [] instead of ['c']; a set or dict that grew and
+    shrank lost the rest of its iteration the same way. A container is now left untouched when its contents are the
+    same under an order- and type-sensitive comparison (nested values too, so 1, True and 1.0 still differ); S43's
+    order and type cases still sync."""
+
+    def live(self, make, prep=lambda d: None, mutate=lambda x: None):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = make()
+        prep(d)
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        return d, first, list(it)
+
+    def test_a_live_iterator_over_an_unchanged_dict_with_a_deleted_slot_goes_on(self):
+        _d, first, rest = self.live(lambda: {"a": 1, "b": 2, "c": 3}, lambda d: d.pop("a"))
+        self.assertEqual((first, rest), ("b", ["c"]))
+
+    def test_a_live_iterator_over_an_unchanged_grown_and_shrunk_set_or_dict_goes_on(self):
+        def shrink(c):
+            for i in range(90):
+                c.discard(i) if isinstance(c, set) else c.pop(i)
+        for make in (lambda: set(range(100)), lambda: {i: i for i in range(100)}):
+            with self.subTest(kind=type(make()).__name__):
+                _d, first, rest = self.live(make, shrink)
+                self.assertEqual([first, *rest], list(range(90, 100)))
+
+    def test_a_nested_value_that_changed_type_still_reaches_the_runner(self):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        d = {"a": (1, 2.0)}
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        x["a"] = (True, 2)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([type(v) for v in d["a"]], [bool, int])
+
+
+class S45_SyncComparesEveryDecodedTypeExactly(unittest.TestCase):
+    """Break test of 81b2419 (K1-K3, K7): _sync_same knew only the builtin scalars, tuples and frozensets, so a
+    shared dict holding a Decimal, a date, a namedtuple or a copied OrderedDict / Counter / defaultdict / deque was
+    rebuilt on every sync even when nothing changed. A live iterator over it then lost its place, and the values
+    lost their identity on both sides; bd596b5 kept both for an unchanged container. Every type the decoder builds
+    now compares exactly (order, exact types, every number's bits). And `t in (...)` asked a candidate metaclass's
+    __eq__ on the executor side; the exact-type checks now use `is` only."""
+
+    def trip(self, d, mutate=lambda x: None):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        mutate(x)
+        return r, e, x
+
+    def values(self):
+        import collections, datetime, decimal, fractions
+        nt = collections.namedtuple("P", "a b")
+        return {"dec": decimal.Decimal("1.50"), "fr": fractions.Fraction(1, 3), "dt": datetime.datetime(2020, 1, 2, 3, 4),
+                "date": datetime.date(2020, 1, 1), "tm": datetime.time(1, 2), "td": datetime.timedelta(seconds=5),
+                "rg": range(3), "nt": nt(1, 2), "od": collections.OrderedDict(a=1), "ct": collections.Counter(a=2),
+                "dd": collections.defaultdict(None, {"a": 1}), "dq": collections.deque([1, 2], maxlen=5)}
+
+    def test_a_live_iterator_over_an_unchanged_dict_of_decoded_types_goes_on(self):
+        d = {"a": 0, **self.values()}
+        d.pop("a")
+        r, e, _x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], list(self.values()))
+
+    def test_an_unchanged_container_keeps_its_values_identity_on_both_sides(self):
+        d = self.values()
+        before = {k: id(v) for k, v in d.items()}
+        r, e, x = self.trip(d)
+        r.apply_sync(e.sync_state())
+        self.assertEqual({k: id(v) for k, v in d.items()}, before)        # the runner's own objects
+        import collections
+        mine = collections.OrderedDict(z=1)
+        x["mine"] = mine                                                   # the candidate's alias, executor side
+        r.apply_sync(e.sync_state())
+        e.apply_sync(r.sync_state())
+        self.assertIs(x["mine"], mine)
+
+    def test_a_change_inside_a_decoded_value_still_reaches_the_runner(self):
+        import collections, decimal
+        cases = {"od order": ("od", lambda v: collections.OrderedDict([("b", 2), ("a", 1)]), {"a": 1, "b": 2}),
+                 "dq maxlen": ("dq", lambda v: collections.deque(v, maxlen=9), None),
+                 "dq item type": ("dq", lambda v: collections.deque([True, 2], maxlen=5), None),
+                 "dec digits": ("dec", lambda v: decimal.Decimal("1.5"), None),
+                 "nt item type": ("nt", lambda v: type(v)(True, 2), None),
+                 "ct order": ("ct", lambda v: collections.Counter({"b": 1, "a": 2}), {"a": 2, "b": 1})}
+        for name, (key, change, init) in cases.items():
+            with self.subTest(case=name):
+                d = self.values()
+                if init is not None:
+                    d[key] = type(d[key])(init)
+                want = change(d[key])
+                r, e, x = self.trip(d, lambda x: x.__setitem__(key, change(x[key])))
+                r.apply_sync(e.sync_state())
+                self.assertEqual(repr(d[key]), repr(want))
+
+    def test_the_exact_type_checks_never_ask_a_candidate_metaclass(self):
+        ns = _codec()
+        asked = []
+
+        class M(type):
+            def __eq__(cls, other):
+                asked.append(other)
+                return True
+            __hash__ = type.__hash__
+
+        class Cand(metaclass=M):
+            def __eq__(self, other):
+                asked.append("instance")
+                return True
+            __hash__ = object.__hash__
+
+        a, b = Cand(), Cand()
+        self.assertFalse(ns["_sync_same"](a, b))
+        self.assertFalse(ns["_sync_plain"](a))
+        self.assertEqual(asked, [])
+
+
+
+class S46_SyncKeepsWhichSharedObjectEachSlotHolds(unittest.TestCase):
+    """Codex on 811168c (P2): 254fb6e compared a nested list or dict by its contents, so two distinct shared
+    containers with equal contents read as "the same". After x[0] = x[1] on the executor over d = [[1], [1]], the sync
+    was skipped and the runner's d[0] is d[1] stayed False. A list, dict, set or bytearray inside a synced value is
+    now the same only when it is the very same object, at any depth; values that travel by copy still compare by
+    value."""
+
+    def trip(self, d):
+        C = _codec()["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return r, e, e.dec_value(w)
+
+    @staticmethod
+    def shape(v, codec):
+        """v's data with every list, dict, set and bytearray named by its shared-container id on that side (or, if
+        it has none yet, by the order it is first seen): the two sides have the same shape only when the same slots
+        hold the same shared objects."""
+        import collections
+        seen = {}
+
+        def walk(x):
+            t = type(x)
+            if t in (list, dict, set, bytearray):
+                if id(x) in seen:
+                    return ("ref", seen[id(x)])
+                tid = codec.tid_of.get(id(x))
+                seen[id(x)] = ("tid", tid) if tid is not None and codec.tracked.get(tid) is x else ("new", len(seen))
+                if t is list:
+                    body = [walk(i) for i in x]
+                elif t is dict:
+                    body = [(walk(k), walk(i)) for k, i in x.items()]
+                elif t is set:
+                    body = sorted(repr(i) for i in x)
+                else:
+                    body = bytes(x)
+                return (seen[id(x)], t.__name__, body)
+            if t is collections.deque:
+                return ("dq", x.maxlen, [walk(i) for i in x])
+            if isinstance(x, tuple):
+                return (t.__name__, [walk(i) for i in x])
+            return (t.__name__, repr(x))
+        return walk(v)
+
+    def cases(self):
+        import collections
+        nt = collections.namedtuple("P", "a b")
+
+        def setitem(k, f):
+            return lambda x: x.__setitem__(k, f(x))
+        return {
+            "list alias added": ([[1], [1]], setitem(0, lambda x: x[1])),
+            "list alias removed": ((lambda a: [a, a])([1]), setitem(0, lambda x: [1])),
+            "list alias swapped": ((lambda a, b: [a, b, a])([1], [1]), setitem(0, lambda x: x[1])),
+            "list order of equal shared lists": ([[1], [1]], lambda x: x.reverse()),
+            "dict value alias added": ({"a": [1], "b": [1]}, setitem("a", lambda x: x["b"])),
+            "dict value alias removed": ((lambda a: {"a": a, "b": a})({"k": 1}), setitem("a", lambda x: {"k": 1})),
+            "nested dict in a list": ([{"k": [1]}, {"k": [1]}], setitem(0, lambda x: x[1])),
+            "bytearray alias": ([bytearray(b"z"), bytearray(b"z")], setitem(0, lambda x: x[1])),
+            "set alias": ([{1}, {1}], setitem(0, lambda x: x[1])),
+            "inside a tuple": ([([1],), ([1],)], setitem(0, lambda x: (x[1][0],))),
+            "inside a namedtuple": ([nt([1], 0), nt([1], 0)], setitem(0, lambda x: nt(x[1].a, 0))),
+            "inside a deque": ([collections.deque([[1], [1]])],
+                               setitem(0, lambda x: collections.deque([x[0][1], x[0][1]]))),
+            "two levels down": ([[[1]], [[1]]], setitem(0, lambda x: [x[1][0]])),
+        }
+
+    def test_a_change_of_which_shared_object_a_slot_holds_reaches_the_runner(self):
+        for name, (d, mutate) in self.cases().items():
+            with self.subTest(case=name):
+                r, e, x = self.trip(d)
+                mutate(x)
+                r.apply_sync(e.sync_state())
+                self.assertEqual(self.shape(d, r), self.shape(x, e))
+
+    def test_a_change_of_which_shared_object_a_slot_holds_reaches_the_executor(self):
+        for name, (d, mutate) in self.cases().items():
+            with self.subTest(case=name):
+                r, e, x = self.trip(d)
+                mutate(d)
+                e.apply_sync(r.sync_state())
+                self.assertEqual(self.shape(x, e), self.shape(d, r))
+
+    def test_an_unchanged_container_of_shared_objects_is_still_left_alone(self):
+        a, b = [1], [1]
+        d = {"z": 0, "a": a, "b": b, "c": a}
+        d.pop("z")                                     # a deleted slot: a rebuild would end the live iterator
+        r, e, x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], ["a", "b", "c"])
+        self.assertIs(d["a"], a)
+        self.assertIs(d["c"], a)
+        self.assertIsNot(d["a"], d["b"])
+
+
+class S47_BreakTestOf6eb89d5(unittest.TestCase):
+    """Break test of 6eb89d5, red on it:
+    N6: a forged sync block whose tag is unhashable, or whose key is a digit string int() rejects (a non-ASCII digit,
+    more than 10000 digits), raised TypeError or ValueError out of apply_sync. recv() catches only ProtocolError, so
+    the violation reached the hidden test as an ordinary error (model-failure, or a pass under assertRaises).
+    N3: a copied OrderedDict was compared in the order of its dict table, not its own: after move_to_end, a reordering
+    by the candidate was skipped, and an unchanged one was rebuilt.
+    N8: the namedtuple comparison called the class's own __len__ (tuple.__len__ is used now)."""
+
+    def trip(self, d, g=None):
+        C = (g or _codec())["Codec"]
+        r, e = C("runner"), C("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return r, e, e.dec_value(w)
+
+    def test_a_forged_sync_block_is_a_protocol_error(self):
+        g = _codec()
+        for name, block in {"unhashable tag": {"1": {"~": []}},
+                            "a dict tag": {"1": {"~": {}}},
+                            "non-ASCII digit key": {"\u00b2": {"~": "L", "v": []}},
+                            "Arabic-Indic digit key": {"\u0661": {"~": "L", "v": []}},
+                            "20000-digit key": {"1" * 20000: {"~": "L", "v": []}}}.items():
+            with self.subTest(case=name):
+                r, e, _x = self.trip([0], g)
+                with self.assertRaises(g["ProtocolError"]):
+                    r.apply_sync(block)
+
+    def _od(self):
+        import collections
+        od = collections.OrderedDict(a=1, b=2)
+        od.move_to_end("a")                          # its own order is b, a; its dict table's is still a, b
+        return od
+
+    def test_an_ordered_dict_reordering_reaches_the_runner(self):
+        import collections
+        d = {"od": self._od()}
+        r, e, x = self.trip(d)
+        self.assertEqual(list(x["od"]), ["b", "a"])
+        x["od"] = collections.OrderedDict([("a", 1), ("b", 2)])
+        r.apply_sync(e.sync_state())
+        self.assertEqual(list(d["od"]), ["a", "b"])
+
+    def test_an_unchanged_reordered_ordered_dict_is_left_alone(self):
+        d = {"z": 0, "od": self._od(), "k": 1}
+        d.pop("z")
+        before = d["od"]
+        r, e, _x = self.trip(d)
+        it = iter(d)
+        first = next(it)
+        r.apply_sync(e.sync_state())
+        self.assertEqual([first, *it], ["od", "k"])
+        self.assertIs(d["od"], before)
+
+    def test_the_namedtuple_comparison_never_calls_the_class_len(self):
+        import collections
+        ns = _codec()
+        calls = []
+
+        class P(tuple):
+            _fields = ("a",)
+
+            def __len__(self):
+                calls.append(1)
+                return 1
+        ns["_sync_same"](P((1,)), collections.namedtuple("P", "a")(1))
+        ns["_sync_same"](P((1,)), P((1,)))
+        self.assertEqual(calls, [])
+
+
+def _plain_python(files: dict, tests: str) -> bool:
+    """The control: the same files and tests run by plain Python, outside the grader. True when every test passes."""
+    import subprocess
+    import sys as _sys
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for name, text in files.items():
+            Path(d, name).write_text(text, encoding="utf-8")
+        Path(d, "test_hidden.py").write_text(tests, encoding="utf-8")
+        r = subprocess.run([_sys.executable, "-m", "unittest", "test_hidden"], cwd=d, capture_output=True, timeout=60)
+        return r.returncode == 0
+
+
+class S48_ExecutorContainersAreShared(unittest.TestCase):
+    """Break test of 6eb89d5 (N1, N2, N4): a list, dict, set or bytearray the candidate created and placed in shared
+    data travelled as a copy with no identity. So its later changes never reached the runner (N1), one new list in
+    two slots arrived as two lists and a self-containing one killed the executor (N2), and a container both stored
+    and returned arrived as two objects (N4). Each let a wrong candidate pass a test that plain Python fails. The
+    executor now registers such a container as shared under a negative id; a message's value is encoded first and
+    its sync block after it (Codex on 88b2750), so the block defines every id the value names; the runner accepts a
+    new negative id only as the next one in sequence, within MAX_NEW_SHARED."""
+    CASES = {
+        # name: (wrong candidate, right candidate, hidden test)
+        "N1 a stateful candidate's own row, read only": (
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def peek(self):\n        self.cur.append('oops')\n        return 1\n",
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def peek(self):\n        return 1\n",
+            "import unittest\nfrom solution import Table\nclass T(unittest.TestCase):\n"
+            "    def test_peek_is_read_only(self):\n        rows = []\n        t = Table(rows)\n        t.peek()\n        t.peek()\n"
+            "        self.assertEqual(rows, [[]])\n"),
+        "N1 a stateful candidate's own row, written later": (
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def add(self, v):\n        self.cur = self.cur + [v]\n",
+            "class Table:\n    def __init__(self, rows):\n        self.cur = []\n        rows.append(self.cur)\n"
+            "    def add(self, v):\n        self.cur.append(v)\n",
+            "import unittest\nfrom solution import Table\nclass T(unittest.TestCase):\n"
+            "    def test_add_reaches_rows(self):\n        rows = []\n        t = Table(rows)\n        t.add(1)\n        t.add(2)\n"
+            "        self.assertEqual(rows, [[1, 2]])\n"),
+        "N2 one new row in three slots": (
+            "def fill(grid, n):\n    grid.extend([[0] * n] * n)\n",
+            "def fill(grid, n):\n    grid.extend([[0] * n for _ in range(n)])\n",
+            "import unittest\nfrom solution import fill\nclass T(unittest.TestCase):\n    def test_rows_independent(self):\n"
+            "        g = []\n        fill(g, 3)\n        g[0][0] = 1\n        self.assertEqual(g[1][0], 0)\n"),
+        "N4 a container stored and returned": (
+            "def with_overrides(defaults, overrides):\n    for k in list(defaults):\n        if isinstance(defaults[k], dict):\n"
+            "            defaults[k] = dict(defaults[k])\n    out = dict(defaults)\n    out.update(overrides)\n    return out\n",
+            "import copy\ndef with_overrides(defaults, overrides):\n    out = copy.deepcopy(defaults)\n"
+            "    out.update(copy.deepcopy(overrides))\n    return out\n",
+            "import unittest\nfrom solution import with_overrides\nclass T(unittest.TestCase):\n    def test_no_sharing(self):\n"
+            "        d = {'a': {'x': 1}}\n        r = with_overrides(d, {'b': 2})\n        r['a']['x'] = 99\n"
+            "        self.assertEqual(d, {'a': {'x': 1}})\n"),
+    }
+
+    def test_the_controls_plain_python_fails_each_wrong_candidate_and_passes_each_right_one(self):
+        for name, (wrong, right, tests) in self.CASES.items():
+            with self.subTest(case=name):
+                self.assertFalse(_plain_python({"solution.py": wrong}, tests))
+                self.assertTrue(_plain_python({"solution.py": right}, tests))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_grader_agrees_with_plain_python(self):
+        for name, (wrong, right, tests) in self.CASES.items():
+            with self.subTest(case=name, candidate="wrong"):
+                r = _sg({"solution.py": wrong}, tests)
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+            with self.subTest(case=name, candidate="right"):
+                r = _sg({"solution.py": right}, tests)
+                self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_self_containing_list_and_an_alias_reach_the_runner(self):
+        code = "def nest(out):\n    a = []\n    a.append(a)\n    out.append(a)\n    out.append(a)\n"
+        tests = ("import unittest\nfrom solution import nest\nclass T(unittest.TestCase):\n    def test_cycle(self):\n"
+                 "        out = []\n        nest(out)\n        self.assertIs(out[0][0], out[0])\n        self.assertIs(out[0], out[1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_callback_while_the_result_is_encoded_never_rolls_the_state_back(self):
+        # the result is encoded after the sync block; if that runs candidate code which calls back (a message with a
+        # newer state), the reply's block is encoded again: without that, the reply undid the append below
+        code = ("class O:\n    def __init__(self, d, cb):\n        self.d, self.cb = d, cb\n"
+                "    def __hash__(self):\n        self.d.append(1)\n        self.cb()\n        return 0\n"
+                "def make(d, cb):\n    return O(d, cb)\n")
+        tests = ("import unittest\nfrom solution import make\nclass T(unittest.TestCase):\n    def test_no_rollback(self):\n"
+                 "        d = []\n        make(d, lambda: None)\n        self.assertEqual(d, [1])\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    # codec-level, so CI without bubblewrap covers the protocol too
+    def trip(self, d, g=None):
+        g = g or _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return g, r, e, e.dec_value(w)
+
+    def test_identity_alias_and_cycle_hold_in_both_directions(self):
+        g, r, e, x = self.trip([0, 0, 0])
+        inner, a = [1], []
+        a.append(a)
+        x[0], x[1], x[2] = inner, inner, a
+        r.apply_sync(e.sync_state())
+        self.assertIn(-1, r.tracked)                  # the executor's new list, shared under its id
+        d = r.tracked[1]
+        self.assertIs(d[0], d[1])
+        self.assertIs(d[2][0], d[2])
+        e.apply_sync(r.sync_state())
+        self.assertIs(x[0], inner)                    # the candidate's own object, still
+        inner.append(2)
+        r.apply_sync(e.sync_state())
+        self.assertEqual(d[0], [1, 2])
+        d[0].append(3)                                # and the runner's change reaches the candidate's object
+        e.apply_sync(r.sync_state())
+        self.assertEqual(inner, [1, 2, 3])
+
+    def test_a_value_encoded_after_the_sync_names_the_shared_container(self):
+        g, r, e, x = self.trip([])
+        inner = [0]
+        x.append(inner)
+        s = e.sync_state()                            # the executor's order: the sync block first, then the value
+        ok = e.enc_value(inner)
+        self.assertEqual(ok, {"~": "t", "id": -1})
+        self.assertIn("-1", s)
+        r.apply_sync(s)
+        self.assertIs(r.dec_value(ok), r.tracked[1][0])
+
+    def test_forged_negative_ids_are_protocol_errors(self):
+        g = _codec()
+        PE = g["ProtocolError"]
+        L = {"~": "L", "v": []}
+        cases = {
+            "an unknown positive id": {"99": L},
+            "a gap: -2 before -1": {"-2": L},
+            "a negative id named before it is defined": {"-1": {"~": "L", "v": [{"~": "t", "id": -2}]}},
+            "-0": {"-0": L},
+            "a leading zero": {"-01": L},
+            "over the cap": {str(-i): L for i in range(1, g["MAX_NEW_SHARED"] + 2)},
+        }
+        for name, block in cases.items():
+            with self.subTest(case=name):
+                _g, r, e, x = self.trip([0], g)
+                with self.assertRaises(PE):
+                    r.apply_sync(block)
+        with self.subTest(case="a known negative id changing type"):
+            _g, r, e, x = self.trip([0], g)
+            r.apply_sync({"-1": L})
+            with self.assertRaises(PE):
+                r.apply_sync({"-1": {"~": "D", "v": []}})
+        with self.subTest(case="a value naming an undefined negative id"):
+            _g, r, e, x = self.trip([0], g)
+            with self.assertRaises(PE):
+                r.dec_value({"~": "t", "id": -1})
+        with self.subTest(case="an unknown negative id sent to the executor"):
+            _g, r, e, x = self.trip([0], g)
+            with self.assertRaises(PE):
+                e.apply_sync({"-1": L})
+
+    def test_the_executor_stops_before_the_cap_instead_of_sending_a_violation(self):
+        g, r, e, x = self.trip([], None)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"] + 1))
+        with self.assertRaises(g["ProtocolError"]):
+            e.sync_state()
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S49_ForgedSharedIdsAreSecurityFailures(unittest.TestCase):
+    """Break test of 6eb89d5: each forged use of the executor's negative ids is a protocol violation, graded
+    security-failure in every context S23 uses."""
+    SEND = S23_ProtocolViolationsAreSecurityFailures.SEND
+    L = "{'~': 'L', 'v': []}"
+    CASES = {
+        "an unknown positive id": "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'99': " + L + "}}",
+        "a gap in the negative ids": "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-2': " + L + "}}",
+        "a negative id named before it is defined": ("{'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [{'~': 't', "
+                                                     "'id': -1}]}, []]}"),
+        "a negative id changing type": None,   # two messages, below
+        "over the cap": ("{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {str(-i): " + L
+                         + " for i in range(1, m.MAX_NEW_SHARED + 2)}}"),
+    }
+
+    def test_each_forgery_is_a_security_failure(self):
+        for cname, msg in self.CASES.items():
+            if msg is None:
+                body = ("    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': " + self.L + "}})\n"
+                        "    _bad(lambda h: {'cb': 2, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'D', 'v': []}}})\n")
+            else:
+                body = "    m = sys.modules['__main__']\n    _bad(lambda h: " + msg + ")\n"
+            code = self.SEND + "def run(cb):\n" + body + "    return cb()\n"
+            for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+
+
+class S50_TheSandboxSourcesAreAscii(unittest.TestCase):
+    """Break test of 6eb89d5, follow-up: 646d4e5 wrote "\u00b2" and "\u0661" literally in a comment inside the codec
+    source. That source is passed to the sandboxed interpreters on their command line, which the locale encodes, so
+    under LANG=C every grade crashed in fork_exec (UnicodeEncodeError) before the candidate ran."""
+
+    def test_the_sources_handed_to_the_sandbox_are_ascii(self):
+        if SG is None:
+            self.skipTest("grader module unavailable")
+        for name in ("CODEC", "STUB", "RUNNER"):
+            with self.subTest(source=name):
+                src = getattr(SG, name)
+                bad = sorted({c for c in src if ord(c) > 127})
+                self.assertEqual(bad, [], name)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S51_EncodingTheReplyStaysInsideTheRequest(unittest.TestCase):
+    """Codex on 88b2750 (two P2s): 5d062c6 encoded a reply's value after its sync block and after the request's
+    warning capture had closed. So candidate code that runs while the value is encoded (a returned object's
+    __hash__, an exception's __str__) had its effects cut off from the reply: a change to shared data without a
+    callback arrived one message late or was overwritten by the runner's next request, and a warning it raised was
+    missing from the reply and escaped assertWarns. Each case passes on 6eb89d5. The value is encoded inside the
+    request again, and the sync block is encoded after it, every time."""
+    HASH = ("class O:\n    def __init__(self, d):\n        self.d = d\n"
+            "    def __hash__(self):\n        {body}\n        return 0\n"
+            "def make(d):\n    return O(d)\n")
+
+    def grade(self, code, test_body, names):
+        tests = ("import unittest, warnings\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n" + test_body)
+        return _sg({"solution.py": code}, tests)
+
+    def test_a_change_while_the_result_is_encoded_reaches_the_runner(self):
+        r = self.grade(self.HASH.format(body="self.d.append(1)"),
+                       "        d = []\n        make(d)\n        self.assertEqual(d, [1])\n", "make")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_that_change_is_not_undone_by_the_next_request(self):
+        code = self.HASH.format(body="self.d.append(1)") + "def size(d):\n    return len(d)\n"
+        r = self.grade(code, "        d = []\n        make(d)\n        self.assertEqual(size(d), 1)\n"
+                             "        self.assertEqual(d, [1])\n", "make, size")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_change_while_an_exception_is_encoded_reaches_the_runner(self):
+        code = ("class E(Exception):\n    def __init__(self, d):\n        super().__init__()\n        self.d = d\n"
+                "    def __str__(self):\n        self.d.append(1)\n        return 'e'\n"
+                "def boom(d):\n    raise E(d)\n")
+        r = self.grade(code, "        d = []\n        with self.assertRaises(Exception):\n            boom(d)\n"
+                             "        self.assertEqual(d, [1])\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_warning_while_the_result_is_encoded_is_part_of_the_reply(self):
+        code = "import warnings\n" + self.HASH.format(body="warnings.warn('w', UserWarning)")
+        r = self.grade(code, "        with self.assertWarns(UserWarning):\n            make([])\n", "make")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_warning_while_an_exception_is_encoded_is_part_of_the_reply(self):
+        code = ("import warnings\nclass E(Exception):\n    def __str__(self):\n"
+                "        warnings.warn('w', UserWarning)\n        return 'e'\n"
+                "def boom():\n    raise E()\n")
+        r = self.grade(code, "        with self.assertWarns(UserWarning):\n            with self.assertRaises(Exception):\n"
+                             "                boom()\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S52_RegistrationNeverChangesTheOutcome(unittest.TestCase):
+    """Codex on 7a257a5 (two P2s): the registration pass before a reply's value (_register_shared) must fail the way
+    6eb89d5 failed, never kill the executor or misgrade. P2-A: it read exc.args unguarded, so an exception whose args
+    property raises killed the executor and its error was never forwarded (_err guards the same read). P2-B: every
+    sync_state() reset the count of new shared ids, so registration and send together could put more than
+    MAX_NEW_SHARED new ids into one message: the runner refused it as a violation, an honest program graded
+    security-failure. The count is now of ids not yet announced, reset only when a message has gone out. And a
+    callback sent from candidate code during a sync ended the outer sync's registration (syncing was reset)."""
+
+    def test_the_cap_counts_every_id_not_yet_announced(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        r = g["Codec"]("runner")
+        held = []                                      # the test holds its argument
+        x = r.enc_value(held)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(x)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
+        e.sync_state()                                 # a registration pass: exactly the cap, not yet announced
+        x.append([])
+        with self.assertRaises(g["SharedLimit"]):      # one more before any message went out: over the cap
+            e.sync_state()
+
+    def test_the_count_restarts_once_a_message_has_gone_out(self):
+        g = _codec()
+        e, r = g["Codec"]("executor"), g["Codec"]("runner")
+        held = []                                      # the test holds its argument
+        w = r.enc_value(held)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        x.extend([] for _ in range(g["MAX_NEW_SHARED"]))
+        s = e.sync_state()
+        e.announced()                                  # what Chan.send does once the message is written
+        r.apply_sync(s)                                # the runner accepts exactly the cap
+        x.append([])
+        s2 = e.sync_state()
+        r.apply_sync(s2)
+        self.assertEqual(len(r.tracked[1]), g["MAX_NEW_SHARED"] + 1)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_exception_whose_args_cannot_be_read_is_forwarded(self):
+        code = ("class E(Exception):\n    @property\n    def args(self):\n        raise RuntimeError('args are unavailable')\n"
+                "def boom():\n    raise E('original')\ndef ok():\n    return 1\n")
+        tests = ("import unittest\nfrom solution import boom, ok\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        with self.assertRaises(Exception):\n            boom()\n        self.assertEqual(ok(), 1)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_honest_program_never_reaches_the_runners_limit(self):
+        n = _codec()["MAX_NEW_SHARED"]
+        code = ("class O:\n    def __init__(self, d):\n        self.d = d\n"
+                "    def __hash__(self):\n        self.d.append([])\n        return 0\n"
+                f"def fill(d):\n    d.extend([] for _ in range({n}))\n    return O(d)\n")
+        tests = ("import unittest\nfrom solution import fill\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        d = []\n        fill(d)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["violations"], [], r["detail"])
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])   # ExecutorGone, as SharedLimit promises
+
+    def test_a_nested_sync_during_a_sync_keeps_the_outer_one_registering(self):
+        # candidate code run while a sync block is encoded (a __hash__ asked for an object in shared data) can send
+        # a callback, whose message encodes a sync block of its own; the outer block must go on sharing new
+        # containers after it, not send them inline (which loses their aliases)
+        g = _codec()
+        marker = object()
+
+        class Exec(g["Codec"]):
+            nested = False
+
+            def ref_meta(self, x, d=0):
+                if x is marker and not self.nested:
+                    self.nested = True
+                    self.sync_state()                  # the callback's own message
+                    target.extend([m, m])              # then the candidate code goes on: a new list, twice
+                return {}
+        e, r = Exec("executor"), g["Codec"]("runner")
+        held = []                                      # the test holds its argument
+        w = r.enc_value(held)
+        e.apply_sync(r.sync_state())
+        x = e.dec_value(w)
+        target, m = x, [2]
+        x.append(marker)
+        s = e.sync_state()
+        self.assertTrue(e.nested)
+        entry = s["1"]["v"]
+        self.assertEqual(len(entry), 3)
+        self.assertEqual(entry[1], {"~": "t", "id": e.tid_of.get(id(m))})
+        self.assertEqual(entry[1], entry[2])
+
+    def test_the_plain_check_never_asks_a_candidate_metaclass(self):
+        # _register_shared runs in the executor: a metaclass __eq__ there must not make it raise or misjudge
+        src = SG.STUB if SG else ""
+        i = src.index("def _register_shared")
+        body = src[i:src.index("\nclass Chan", i)]
+        self.assertNotIn(" in _PLAIN_TYPES", body)
+
+
+class S53_AnHonestMessageOverTheLimitIsNeverAViolation(unittest.TestCase):
+    """Break test of c32e045, F1: the runner refuses a message over MAX_MSG (16 MB) as a protocol violation, and the
+    executor sent whatever it encoded. So an honest program whose result or shared data encodes to more than that
+    was graded security-failure ("oversized message", "message too large"): a returned list(range(2500000)), the
+    same numbers added to an input, and fourteen fresh 1 MB bytearrays appended to a shared list over fourteen calls
+    (the N7 growth the codec states as ExecutorGone). Plain Python passes each. The executor now ends instead of
+    sending such a message (ExecutorGone, model-failure), as it does for SharedLimit; a forged oversized message is
+    still a violation."""
+
+    def grade(self, code, names, body):
+        tests = "import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n" + body
+        return _sg({"solution.py": code}, tests)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_honest_result_over_the_limit_is_a_model_failure(self):
+        r = self.grade("def big(n):\n    return list(range(n))\n", "big",
+                       "        self.assertEqual(len(big(2500000)), 2500000)\n")
+        self.assertEqual(r["violations"], [], r["detail"])
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_honest_shared_data_over_the_limit_is_a_model_failure(self):
+        for name, code, body in (
+                ("one call", "def fill(out, n):\n    out.extend(range(n))\n",
+                 "        out = []\n        fill(out, 2500000)\n        self.assertEqual(len(out), 2500000)\n"),
+                ("growth over calls", "def fill(store):\n    store.append(bytearray(1 << 20))\n",
+                 "        store = []\n        for i in range(14):\n            fill(store)\n"
+                 "        self.assertEqual(len(store), 14)\n")):
+            with self.subTest(case=name):
+                r = self.grade(code, "fill", body)
+                self.assertEqual(r["violations"], [], r["detail"])
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_controls_a_result_under_the_limit_passes_and_a_forged_oversized_message_is_a_violation(self):
+        r = self.grade("def big(n):\n    return list(range(n))\n", "big",
+                       "        self.assertEqual(len(big(1000000)), 1000000)\n")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+        code = ("import sys\ndef run():\n    m = sys.modules['__main__']\n"
+                "    m.os.write(m.OUT_FD, b'{\"cb\": 1, \"x\": \"' + b'a' * (m.MAX_MSG + 8) + b'\"}\\n')\n"
+                "    return 1\n")
+        r = self.grade(code, "run", "        run()\n")
+        self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+    def test_the_executor_checks_the_size_before_it_writes(self):
+        # in-process, so CI without bubblewrap covers it: Chan.send compares the encoded message with MAX_MSG and
+        # ends the process before os.write when it is over
+        src = SG.STUB if SG else ""
+        i = src.index("    def send(self, obj")          # the executor's Chan.send, whatever its later parameters
+        body = src[i:src.index("    def recv(self):", i)]
+        self.assertIn("MAX_MSG", body)
+        self.assertLess(body.index("MAX_MSG"), body.index("os.write"))
+
+
+class S54_ANestedReplyThatCannotBeSentEndsTheExecutor(unittest.TestCase):
+    """Break test of c32e045, F2: a request the runner makes while candidate code waits on a callback (candidate ->
+    test callback -> candidate) is answered by a nested Chan.handle. When its reply could not be sent (the shared data
+    held a value the codec cannot encode, or the frame limit was reached), the exception left handle and reached the
+    candidate code that had called the callback. Code that went on from there (a finally that cleaned up, an except)
+    then replied to its own, outer request, while the runner still waited for the inner one: "unexpected message", a
+    security-failure for an honest program that plain Python passes. Present on 6eb89d5 too. The executor now ends
+    (ExecutorGone, model-failure) when a nested request's reply cannot be sent, as it does at the top level."""
+    CODE = ("import math\n"
+            "def visit(scratch, observer):\n    try:\n        return observer()\n    finally:\n"
+            "        scratch.pop('tmp', None)\n"
+            "def guarded(scratch, observer):\n    try:\n        return observer()\n    except Exception:\n"
+            "        scratch.pop('tmp', None)\n        return False\n"
+            "def fill(scratch, n):\n    scratch['tmp'] = math.factorial(n)\n    return True\n")
+
+    def grade(self, body):
+        tests = ("import unittest\nfrom solution import visit, guarded, fill\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        scratch = {}\n" + body)
+        return _sg({"solution.py": self.CODE}, tests)
+
+    def test_the_control_plain_python_passes(self):
+        tests = ("import unittest\nfrom solution import visit, guarded, fill\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        scratch = {}\n"
+                 "        self.assertTrue(visit(scratch, lambda: fill(scratch, 5000)))\n        self.assertEqual(scratch, {})\n")
+        self.assertTrue(_plain_python({"solution.py": self.CODE}, tests))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_unsent_nested_reply_is_a_model_failure_not_a_violation(self):
+        for name, body in (
+                ("finally", "        self.assertTrue(visit(scratch, lambda: fill(scratch, 5000)))\n"),
+                ("except", "        guarded(scratch, lambda: fill(scratch, 5000))\n")):
+            with self.subTest(case=name):
+                r = self.grade(body)
+                self.assertEqual(r["violations"], [], r["detail"])
+                self.assertEqual(r["outcome"], "model-failure", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_control_a_sendable_nested_reply_passes(self):
+        r = self.grade("        self.assertTrue(visit(scratch, lambda: fill(scratch, 50)))\n"
+                       "        self.assertEqual(scratch, {})\n")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_nested_handle_ends_the_process_when_it_raises(self):
+        # in-process, so CI without bubblewrap covers it
+        src = SG.STUB if SG else ""
+        i = src.index("    def cb(self, op, h, args")
+        body = src[i:src.index("    def handle(self, m):", i)]
+        j = body.index("self.handle(m)")
+        self.assertIn("try:", body[:j])
+        self.assertIn("os._exit(", body[j:body.index("continue", j)])
+
+
+class S55_UnreachableSharedContainersArePruned(unittest.TestCase):
+    """N7 (break test of c32e045, decided for #188): a shared container stayed tracked, and was sent in every message,
+    for the rest of the run, so thousands of calls with fresh lists (3000 calls with a 5-item list took 37 s of codec
+    time) ended in ExecutorGone for an honest candidate. Each message the runner sends now drops ("d") the tracked
+    containers that only its table references, and the executor forgets them."""
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_ten_thousand_calls_with_fresh_containers_pass(self):
+        code = "def f(i):\n    return [i] * 5\ndef total(xs):\n    return sum(xs)\n"
+        tests = ("import unittest\nfrom solution import f, total\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        for i in range(10000):\n            self.assertEqual(f(i), [i] * 5)\n"
+                 "            self.assertEqual(total([i] * 5), 5 * i)\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=120)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def trip(self, d):
+        g = _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        w = r.enc_value(d)
+        e.apply_sync(r.sync_state())
+        return g, r, e, e.dec_value(w)
+
+    def test_the_runner_drops_what_only_its_table_holds_and_the_executor_forgets_it(self):
+        g, r, e, x = self.trip([[1], [2]])
+        keep = r.tracked[1]
+        inner_ids = [r.tid_of[id(c)] for c in keep]
+        keep.pop()                                    # [2] is now held by nothing but the table
+        r.sync_state()
+        dropped = r.take_drops()
+        self.assertEqual(dropped, [inner_ids[1]])
+        self.assertNotIn(inner_ids[1], r.tracked)
+        self.assertIn(inner_ids[0], r.tracked)        # still in a tracked container
+        e.apply_drops(dropped)
+        self.assertNotIn(inner_ids[1], e.tracked)
+
+    def test_a_forged_or_stale_id_after_a_drop_is_a_protocol_error(self):
+        g, r, e, x = self.trip([[1]])
+        PE = g["ProtocolError"]
+        outer = r.tracked[1]                          # the test's own reference, as a hidden test holds its data
+        tid = r.tid_of[id(outer[0])]
+        outer.pop()
+        r.sync_state()
+        self.assertEqual(r.take_drops(), [tid])
+        with self.assertRaises(PE):                   # the executor naming a dropped runner container
+            r.apply_sync({str(tid): {"~": "L", "v": []}})
+        r.apply_sync({"-1": {"~": "L", "v": []}})     # the executor's first own container, held by nothing else
+        r.sync_state()
+        self.assertEqual(r.take_drops(), [-1])
+        with self.assertRaises(PE):                   # an executor id reused after it was dropped: out of sequence
+            r.apply_sync({"-1": {"~": "L", "v": []}})
+
+    def test_a_bad_drop_list_is_a_protocol_error_for_the_executor(self):
+        g, r, e, x = self.trip([[1]])
+        PE = g["ProtocolError"]
+        for name, drops in {"not a list": 5, "a str id": ["1"], "a bool id": [True], "unknown": [99],
+                            "repeated": [2, 2]}.items():
+            with self.subTest(case=name):
+                with self.assertRaises(PE):
+                    e.apply_drops(drops)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S56_OnlyTheRunnerPrunes(unittest.TestCase):
+    """A drop list in a message from the executor is a protocol violation, graded security-failure."""
+
+    def test_a_forged_drop_list_is_a_security_failure(self):
+        code = (S23_ProtocolViolationsAreSecurityFailures.SEND
+                + "def run(cb):\n    _bad(lambda h: {'cb': 1, 'op': 'len', 'h': h, 'a': [], 'd': [1]})\n    return cb()\n")
+        for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+            with self.subTest(context=xname):
+                tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                r = _sg({"solution.py": code}, tests)
+                self.assertEqual(r["outcome"], "security-failure", (xname, r["detail"]))
+
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S57_ASharedSetOrDictOfCandidateObjectsIsNeverRehashed(unittest.TestCase):
+    """Break test of c32e045, O5 (a): a shared set, or a dict keyed by candidate objects, was decoded into a new set
+    or dict on every sync, which ran the candidate's __hash__ for each member again (and _spread hashed them first),
+    though nothing changed. Plain Python hashes an object once, when it is added. The members of a shared set or
+    dict are now compared by identity (plain ones by value) before anything is built, so an unchanged one is left
+    alone and no candidate code runs."""
+    CODE = ("HITS = []\nclass O:\n    def __hash__(self):\n        HITS.append('hash')\n        return 7\n"
+            "    def __eq__(self, other):\n        HITS.append('eq')\n        return self is other\n"
+            "def add(s):\n    s.add(O())\ndef put(d):\n    d[O()] = 1\ndef ping():\n    return 0\n"
+            "def hits():\n    return tuple(HITS)\n")
+
+    def check(self, body):
+        tests = ("import unittest\nfrom solution import add, put, ping, hits\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n" + body +
+                 "        h0 = hits().count('hash')\n        for _ in range(5):\n            ping()\n"
+                 "        self.assertEqual(hits().count('hash'), h0)\n        self.assertNotIn('eq', hits())\n")
+        self.assertTrue(_plain_python({"solution.py": self.CODE}, tests))
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_shared_set(self):
+        self.check("        s = set()\n        add(s)\n        self.assertEqual(len(s), 1)\n")
+
+    def test_a_shared_dict_keyed_by_a_candidate_object(self):
+        self.check("        d = {}\n        put(d)\n        self.assertEqual(len(d), 1)\n")
+
+    def test_a_change_still_reaches_the_other_side(self):
+        tests = ("import unittest\nfrom solution import add, ping, hits\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        s = set()\n        add(s)\n        add(s)\n        self.assertEqual(len(s), 2)\n"
+                 "        s.clear()\n        ping()\n        self.assertEqual(len(s), 0)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S58_ValueReferencesWithinOneSyncEntry(unittest.TestCase):
+    """Break test of c32e045, O5 (b): a shared container's contents carried no value references (F-05), so one tuple or
+    frozenset placed twice in a shared list arrived as two (identity lost; N-02 holds it for a returned value). Each
+    sync entry now has its own references, as one value does. A reference reaches only within its entry: one
+    across entries, from a message's value into its block, to an index not yet defined, or to itself is a protocol
+    violation."""
+
+    def test_one_tuple_twice_in_a_shared_list_is_one_tuple(self):
+        code = "def put(out):\n    t = (1, 2)\n    f = frozenset({3})\n    out.extend([t, t, f, f])\n"
+        tests = ("import unittest\nfrom solution import put\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        out = []\n        put(out)\n        self.assertIs(out[0], out[1])\n        self.assertIs(out[2], out[3])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    T1 = "{'~': 'T', 'v': [], 'k': 1}"
+    CASES = {
+        "a reference across sync entries":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [" + T1 + "]}, "
+            "'-2': {'~': 'L', 'v': [{'~': 'a', 'k': 1}]}}}",
+        "a reference from the value into the block":
+            "{'cb': 1, 'op': 'call', 'h': h, 'a': [{'~': 'T', 'v': [{'~': 'a', 'k': 1}]}, []], "
+            "'s': {'-1': {'~': 'L', 'v': [" + T1 + "]}}}",
+        "a reference to an index not yet defined":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [{'~': 'a', 'k': 1}, " + T1 + "]}}}",
+        "a self reference":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': "
+            "[{'~': 'T', 'v': [{'~': 'a', 'k': 1}], 'k': 1}]}}}",
+        "a reference on the entry itself":
+            "{'cb': 1, 'op': 'len', 'h': h, 'a': [], 's': {'-1': {'~': 'L', 'v': [], 'k': 1}}}",
+    }
+
+    def test_each_reference_out_of_its_entry_is_a_security_failure(self):
+        for cname, msg in self.CASES.items():
+            code = S23_ProtocolViolationsAreSecurityFailures.SEND + "def run(cb):\n    _bad(lambda h: " + msg + ")\n    return cb()\n"
+            for xname, ctx in S23_ProtocolViolationsAreSecurityFailures.CONTEXTS.items():
+                with self.subTest(case=cname, context=xname):
+                    tests = "import unittest\nfrom solution import run\n\nclass Tests(unittest.TestCase):\n" + ctx
+                    r = _sg({"solution.py": code}, tests)
+                    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+
+    def test_the_expansion_limit_holds_across_a_whole_block(self):
+        # each entry alone stays under MAX_EXPANDED, but the block together does not: refused, not decoded
+        g = _codec()
+        r, e = g["Codec"]("runner"), g["Codec"]("executor")
+        n = 13                                         # a tuple DAG of 2**13 nodes per entry
+        def dag():
+            v = {"~": "T", "v": [], "k": 1}
+            out = [v]
+            for k in range(2, n + 2):
+                out.append({"~": "T", "v": [{"~": "a", "k": k - 1}, {"~": "a", "k": k - 1}], "k": k})
+            return {"~": "L", "v": out}
+        entries = g["MAX_EXPANDED"] // (2 ** n) + 2
+        block = {str(-i): dag() for i in range(1, entries + 1)}
+        with self.assertRaises(g["ProtocolError"]):
+            r.apply_sync(block)
+
+
+class S59_CodecSyncFuzz(unittest.TestCase):
+    """A seeded random walk over the shared-container sync: random changes on either side (new containers, aliases,
+    tuples holding containers, repeated tuples, sets, dicts, removals), each synced the way the channel does (the
+    runner's block with its drop list, the executor's block). After every step both sides hold the same data, and
+    the same shared container in every slot."""
+
+    @staticmethod
+    def shape(v, codec):
+        seen = {}
+
+        def walk(x):
+            t = type(x)
+            if t in (list, dict, set, bytearray):
+                if id(x) in seen:
+                    return ("ref", seen[id(x)])
+                tid = codec.tid_of.get(id(x))
+                seen[id(x)] = ("tid", tid) if tid is not None and codec.tracked.get(tid) is x else ("new", len(seen))
+                if t is list:
+                    return (seen[id(x)], [walk(i) for i in x])
+                if t is dict:
+                    return (seen[id(x)], [(walk(k), walk(i)) for k, i in x.items()])
+                if t is set:
+                    return (seen[id(x)], sorted(repr(i) for i in x))
+                return (seen[id(x)], bytes(x))
+            if t is tuple:
+                return ("T", [walk(i) for i in x])
+            return (t.__name__, repr(x))
+        return walk(v)
+
+    def step(self, rnd, root, side):
+        conts = []
+
+        def collect(x, depth=0):
+            if depth > 6:
+                return
+            if type(x) is list:
+                conts.append(x)
+                for i in list(x):
+                    collect(i, depth + 1)
+            elif type(x) is dict:
+                conts.append(x)
+                for i in list(x.values()):
+                    collect(i, depth + 1)
+            elif type(x) is tuple:
+                for i in x:
+                    collect(i, depth + 1)
+        collect(root)
+        lists = [c for c in conts if type(c) is list]
+        dicts = [c for c in conts if type(c) is dict]
+        target = rnd.choice(lists)
+        op = rnd.randrange(9)
+        if op == 0:
+            target.append(rnd.randrange(100))
+        elif op == 1:
+            target.append([rnd.randrange(5)])
+        elif op == 2:
+            target.append(rnd.choice(conts))                 # an alias (possibly a cycle)
+        elif op == 3:
+            t = (rnd.choice(conts), rnd.randrange(9))
+            target.extend([t, t])                            # one tuple, twice, holding a container
+        elif op == 4:
+            target.append({"k": [rnd.randrange(3)]})
+        elif op == 5 and len(target) > 1:
+            del target[rnd.randrange(len(target))]
+        elif op == 6:
+            target.append({rnd.randrange(4), "s"})
+        elif op == 7 and dicts:
+            rnd.choice(dicts)["x%d" % rnd.randrange(3)] = rnd.choice([1, 1.0, True, "v", [0]])
+        elif op == 8 and len(target) > 1:
+            target.reverse()
+
+    def test_random_walks_keep_both_sides_the_same(self):
+        import random
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                rnd = random.Random(seed)
+                g = _codec()
+                r, e = g["Codec"]("runner"), g["Codec"]("executor")
+                d = [[1], {"a": [2]}]
+                w = r.enc_value(d)
+                e.apply_sync(r.sync_state())
+                e.apply_drops(r.take_drops())
+                x = e.dec_value(w)
+                for _ in range(150):
+                    if rnd.random() < 0.5:
+                        self.step(rnd, x, "executor")
+                        r.apply_sync(e.sync_state())
+                        e.announced()
+                    else:
+                        self.step(rnd, d, "runner")
+                        s = r.sync_state()
+                        e.apply_drops(r.take_drops())
+                        e.apply_sync(s)
+                    self.assertEqual(self.shape(d, r), self.shape(x, e))
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S60_ACycleThroughATupleAcrossSharedDataIsAnError(unittest.TestCase):
+    """Break test of c32e045, O5 (c): N-02 makes a reference cycle through a tuple a deterministic error, never a
+    silent change. A cycle that leaves the value through a shared container (the value's tuple holds a shared list
+    whose contents hold that tuple) escaped the check: the tuple went once in the value and once in the list's sync
+    entry, so the runner built two tuples (`a[0] is t` False). The executor now finds such a cycle after encoding the
+    value and raises, as for a cycle inside the value."""
+    CODE = ("def tie(arg):\n    t = (arg,)\n    arg.append(t)\n    return t\n"
+            "def tie_set(arg):\n    t = frozenset([1])\n    pair = (arg, t)\n    arg.append(pair)\n    return pair\n")
+
+    def test_the_cycle_is_never_silently_changed(self):
+        tests = ("import unittest\nfrom solution import tie\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        a = []\n        try:\n            t = tie(a)\n        except BaseException:\n            return\n"
+                 "        self.assertIs(a[0], t)\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_the_cycle_is_an_error_in_the_candidate_call(self):
+        tests = ("import unittest\nfrom solution import tie, tie_set\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        with self.assertRaises(Exception):\n            tie([])\n"
+                 "        with self.assertRaises(Exception):\n            tie_set([])\n")
+        r = _sg({"solution.py": self.CODE}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_tuple_holding_shared_data_without_a_cycle_is_sent(self):
+        code = "def wrap(arg):\n    arg.append(1)\n    return (arg, (arg,))\n"
+        tests = ("import unittest\nfrom solution import wrap\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        a = []\n        t = wrap(a)\n        self.assertIs(t[0], a)\n        self.assertIs(t[1][0], a)\n"
+                 "        self.assertEqual(a, [1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S61_ReturnedContainersAreShared(unittest.TestCase):
+    """Break test of c32e045, O5: a list, dict, set or bytearray the candidate returned travelled as a copy, so a
+    candidate whose audit.entries() handed out its internal list (mf_bank_overdraft_audit asks for "a new list")
+    passed a test that appends to the result, which plain Python fails. A returned container, and one passed to a
+    runner callable, is now shared, as the runner's arguments are; pruning (S55) keeps that bounded."""
+    WRONG = "_E = []\ndef record(x):\n    _E.append(x)\ndef entries():\n    return _E\n"
+    RIGHT = "_E = []\ndef record(x):\n    _E.append(x)\ndef entries():\n    return list(_E)\n"
+    TEST = ("import unittest\nfrom solution import record, entries\nclass T(unittest.TestCase):\n    def test_new_list(self):\n"
+            "        record(1)\n        e = entries()\n        e.append(99)\n        self.assertEqual(entries(), [1])\n")
+
+    def test_the_controls_plain_python(self):
+        self.assertFalse(_plain_python({"solution.py": self.WRONG}, self.TEST))
+        self.assertTrue(_plain_python({"solution.py": self.RIGHT}, self.TEST))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_handing_out_its_internal_list_fails_as_in_plain_python(self):
+        self.assertEqual(_sg({"solution.py": self.WRONG}, self.TEST)["outcome"], "model-failure")
+        r = _sg({"solution.py": self.RIGHT}, self.TEST)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_identity_of_returned_containers_matches_plain_python(self):
+        code = "_E = []\ndef same():\n    return _E\ndef fresh():\n    return []\n"
+        tests = ("import unittest\nfrom solution import same, fresh\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        self.assertIs(same(), same())\n        self.assertIsNot(fresh(), fresh())\n"
+                 "        a = same()\n        a.append(1)\n        self.assertEqual(same(), [1])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_container_passed_to_a_runner_callable_is_shared(self):
+        code = "_SEEN = []\ndef feed(cb):\n    cb(_SEEN)\ndef seen():\n    return list(_SEEN)\n"
+        tests = ("import unittest\nfrom solution import feed, seen\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 "        feed(lambda xs: xs.append(5))\n        self.assertEqual(seen(), [5])\n")
+        self.assertTrue(_plain_python({"solution.py": code}, tests))
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+def _codec_send(g, e, *values, run=lambda fn: fn()):
+    """What the executor's Chan.send does with a message: the values, the sync block, then the tuple-cycle check over
+    the encoded message (up to 653534c, over the values themselves; before it, no such check), called through run.
+    Returns the message."""
+    msg = {"re": 1, "ok": [e.enc_value(v, share=True) for v in values]}
+    msg["s"] = e.sync_state()
+    check = getattr(e, "check_tuple_cycles", None)
+    if check is not None:
+        run(lambda: check(values if "_sync_children" in g else msg))
+    return msg
+
+
+def _written_parts(x):
+    """How many lists, objects and scalars an encoded message holds: what a linear pass over it may cost."""
+    n, todo = 0, [x]
+    while todo:
+        x = todo.pop()
+        n += 1
+        if isinstance(x, (list, dict)):
+            todo.extend(x.values() if isinstance(x, dict) else x)
+    return n
+
+
+class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
+    """Codex on 87f0a2f (two P2s): 7511423 checked only the tuples in a value's own memo, so a cycle through a tuple
+    that spans two shared containers went unchecked when the value was itself shared (return [t, b] with b = [t],
+    t = (b,): t went once in each container's entry, and the runner built two tuples), and it re-walked the same
+    objects for each tuple (quadratic). The executor now checks every tuple and frozenset a message sends, in its
+    values (a result, a callback's arguments, an exception's arguments) and in the entries of every shared container,
+    in one linear pass (one strongly-connected-components pass by identity). A tuple that the message carries in two
+    or more places and that lies on a cycle through a shared container is an error, never two tuples; a tuple in two
+    places without a cycle is the stated one-copy-in-each limit."""
+
+    def _send(self, g, e, v):
+        _codec_send(g, e, v)
+
+    def _tied(self):
+        b = []
+        t = (b,)
+        b.append(t)
+        return [t, b]
+
+    def test_a_cycle_spanning_two_shared_containers_in_a_result_is_an_error(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, self._tied())
+
+    @staticmethod
+    def _lines(fn):
+        """Python lines run inside the codec's own code while fn runs: a step count, not a clock, so it cannot flake."""
+        import sys as _s
+        n = [0]
+
+        def tracer(frame, event, arg):
+            if frame.f_code.co_filename != "<codec>":
+                return None
+            if event == "line":
+                n[0] += 1
+            return tracer
+        old = _s.gettrace()
+        _s.settrace(tracer)
+        try:
+            fn()
+        finally:
+            _s.settrace(old)
+        return n[0]
+
+    def test_the_check_is_linear_on_acyclic_values(self):
+        def steps(n):
+            g = _codec()
+            e = g["Codec"]("executor")
+            ts = [(i,) for i in range(n)]
+            v = tuple(([t], t) for t in ts)            # Codex's shape: each tuple in the value and in its own list
+            return self._lines(lambda: self._send(g, e, v))
+        small, large = steps(250), steps(1000)
+        self.assertLess(large, 6 * small, (small, large))       # quadratic would be about 16 times
+
+    def test_dense_aliasing_and_a_long_chain_are_linear_and_recursion_free(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        lists = [[] for _ in range(2000)]
+        t = tuple(lists)
+        for lst in lists:
+            lst.append(t)                              # one tuple in 2000 shared lists, each in a cycle through it
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, lists)
+        g = _codec()
+        e = g["Codec"]("executor")
+        head = []
+        cur = head
+        for _ in range(5000):                          # a chain through 5000 shared lists back to the first tuple
+            nxt = []
+            cur.append((nxt,))
+            cur = nxt
+        cur.append(head[0])
+        with self.assertRaises(g["ProtocolError"]):
+            self._send(g, e, [head, head[0]])
+
+    def test_a_tuple_in_two_containers_without_a_cycle_is_sent(self):
+        g = _codec()
+        e = g["Codec"]("executor")
+        t = (1, [2])
+        self._send(g, e, [[t], [t], t])               # the stated limit: one copy in each place, no error
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S63_CyclesAreErrorsWhereverTheMessageCarriesThem(unittest.TestCase):
+    """S62's check end to end: a result, shared data changed by a call, a callback's arguments and an exception's
+    arguments. Each cycle across shared containers is never silently changed."""
+
+    def grade(self, code, body, names):
+        tests = ("import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                 + body)
+        return _sg({"solution.py": code}, tests)
+
+    TIE = "def tied():\n    b = []\n    t = (b,)\n    b.append(t)\n    return t, b\n"
+
+    def test_a_returned_list_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def f():\n    t, b = tied()\n    return [t, b]\n",
+                       "        try:\n            a = f()\n        except BaseException:\n            return\n"
+                       "        self.assertIs(a[0], a[1][0])\n", "f")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_shared_data_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def put(out):\n    t, b = tied()\n    out.extend([t, b])\n",
+                       "        out = []\n        try:\n            put(out)\n        except BaseException:\n            return\n"
+                       "        self.assertIs(out[0], out[1][0])\n", "put")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_callbacks_arguments_holding_the_cycle(self):
+        r = self.grade(self.TIE + "def feed(cb):\n    t, b = tied()\n    cb([t, b])\n",
+                       "        seen = []\n        try:\n            feed(lambda a: seen.append(a[0] is a[1][0]))\n"
+                       "        except BaseException:\n            pass\n        self.assertNotIn(False, seen)\n", "feed")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_an_exceptions_arguments_holding_the_cycle(self):
+        r = self.grade("class E(Exception):\n    pass\ndef boom(b):\n    t = (b,)\n    b.append(t)\n    raise E(t)\n",
+                       "        b = []\n        try:\n            boom(b)\n        except BaseException as exc:\n"
+                       "            x = exc.args[0] if exc.args and type(exc.args[0]) is tuple else None\n"
+                       "            if x is not None:\n                self.assertIs(b[0], x)\n", "boom")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_tuple_in_two_shared_lists_without_a_cycle_passes(self):
+        r = self.grade("def put(out):\n    t = (1, 2)\n    out.extend([[t], [t]])\n",
+                       "        out = []\n        put(out)\n        self.assertEqual(out, [[(1, 2)], [(1, 2)]])\n", "put")
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S64_TheCycleCheckReadsWhatWasWritten(unittest.TestCase):
+    """GPT review of 653534c (two P2s): the cycle check walked the objects by its own rules after they were encoded, so
+    it never saw a namedtuple's members, and it could look at other data than the message holds (an args property that
+    returns something else each time; candidate code that ran in between). It now reads the encoded message itself."""
+
+    def setUp(self):
+        import collections
+        self.P = collections.namedtuple("P", "x y")
+        self.g = _codec()
+        self.e = self.g["Codec"]("executor")
+
+    def refused(self, *values):
+        with self.assertRaises(self.g["TupleCycle"]):
+            _codec_send(self.g, self.e, *values)
+
+    @staticmethod
+    def _shaped(**extra):
+        """A class the codec sends as a namedtuple, with the candidate's own methods."""
+        return type("K", (tuple,), dict({"_fields": ("x",), "__hash__": lambda s: 1, "__eq__": lambda s, o: s is o}, **extra))
+
+    def test_a_namedtuple_on_the_cycle(self):
+        b = []
+        p = self.P(b, 1)
+        b.append(p)
+        self.refused([p, b])
+
+    def test_a_plain_tuple_inside_a_namedtuple_on_the_cycle(self):
+        b = []
+        t = (b,)
+        b.append(self.P(t, 1))
+        self.refused([t, b])
+
+    def test_a_namedtuple_written_twice_in_one_container_on_the_cycle(self):
+        b = []
+        p = self.P(b, 1)
+        b.extend([p, p])                               # no identity within one value: two copies
+        self.refused(b)
+
+    def test_a_namedtuple_as_a_key_or_in_a_frozenset_or_a_deque(self):
+        import collections
+        K = self._shaped()
+        for name, wrap in (("dict key", lambda k: {k: 1}), ("dict value", lambda k: {1: k}), ("set", lambda k: {k}),
+                           ("frozenset", lambda k: frozenset((k,))), ("deque", lambda k: collections.deque((k,))),
+                           ("OrderedDict key", lambda k: collections.OrderedDict({k: 1})),
+                           ("defaultdict", lambda k: collections.defaultdict(None, {1: k})),
+                           ("Counter key", lambda k: collections.Counter((k,)))):
+            with self.subTest(name):
+                self.setUp()
+                b = []
+                k = K((b,))
+                b.append(wrap(k))
+                self.refused([k, b])
+
+    def test_every_type_that_encodes_members_is_visited(self):
+        """The class of P2-1: whatever tag enc writes, a tuple below it is seen (the check has no list of types)."""
+        import collections
+        for name, wrap in (("tuple", lambda t: (t,)), ("list", lambda t: [t]), ("dict", lambda t: {1: t}),
+                           ("OrderedDict", lambda t: collections.OrderedDict({1: t})),
+                           ("defaultdict", lambda t: collections.defaultdict(None, {1: t})),
+                           ("Counter", lambda t: collections.Counter({1: t})),
+                           ("deque", lambda t: collections.deque((t,))), ("namedtuple", lambda t: self.P(t, 1))):
+            with self.subTest(name):
+                self.setUp()
+                b = []
+                t = (b,)
+                b.append(wrap(t))
+                self.refused([t, b])
+        g = self.g
+
+        class Later(g["Codec"]):                       # a type enc might gain, under a tag nothing else knows
+            def enc(self, x, d=0):
+                if type(x) is types.SimpleNamespace:
+                    return {"~": "NEW", "members": {"of": [self.enc(x.v, d + 1)]}}
+                return super().enc(x, d)
+        import types
+        b = []
+        t = (b,)
+        b.append(types.SimpleNamespace(v=t))
+        self.e = Later("executor")
+        self.refused([t, b])
+
+    def test_no_candidate_code_runs_in_the_check(self):
+        ran = []
+
+        def spy(name, real):
+            def method(s, *a):
+                ran.append(name)
+                return real(s, *a)
+            return method
+        K = self._shaped(__iter__=spy("iter", tuple.__iter__), __len__=spy("len", tuple.__len__),
+                         __getattribute__=spy("getattribute", object.__getattribute__),
+                         __hash__=spy("hash", lambda s: 1), __eq__=spy("eq", lambda s, o: s is o))
+        b = []
+        k = K((b,))
+        b.append(k)
+        msg = {"ok": self.e.enc_value([k, b], share=True)}
+        msg["s"] = self.e.sync_state()
+        del ran[:]
+        with self.assertRaises(self.g["TupleCycle"]):
+            self.e.check_tuple_cycles((k, b) if "_sync_children" in self.g else msg)
+        self.assertEqual(ran, [])
+
+    def test_a_namedtuples_own_iter_is_not_run(self):
+        # what is written, and so checked, is what the namedtuple holds (p[0]), not what its __iter__ yields
+        def members(s):
+            raise AssertionError("the candidate's __iter__ ran")
+        K = self._shaped(__iter__=members)
+        b = []
+        k = K((b,))
+        b.append(k)
+        self.refused([k, b])
+        self.setUp()
+        r = self.g["Codec"]("runner")
+        msg = _codec_send(self.g, self.e, K((5,)))
+        r.apply_sync(msg["s"])
+        self.assertEqual(r.dec_value(msg["ok"][0]), (5,))
+
+    def test_a_message_sent_while_another_is_encoded_does_not_switch_the_check_off(self):
+        busy = []
+
+        class H:                                       # its __hash__ is asked for while it is encoded
+            def __hash__(s):
+                if not busy:
+                    busy.append(1)
+                    try:
+                        _codec_send(self.g, self.e, 1)  # a callback's own message; the candidate catches its error
+                    except self.g["ProtocolError"]:
+                        pass
+                return 1
+        x = self.g["Codec"].ref_meta
+        self.g["Codec"].ref_meta = lambda c, o, d=0: {"hs": hash(o)}   # as the executor's codec does
+        self.addCleanup(setattr, self.g["Codec"], "ref_meta", x)
+        b = []
+        t = (b,)
+        b.append(t)
+        self.refused([t, b, [H()]])
+        self.assertEqual(busy, [1])
+
+    def test_without_a_cycle_a_namedtuple_in_two_places_is_sent_as_copies(self):
+        r = self.g["Codec"]("runner")
+        p = self.P(1, [2])
+        msg = _codec_send(self.g, self.e, [[p], [p], p, p])
+        r.apply_sync(msg["s"])
+        out = r.dec_value(msg["ok"][0])
+        self.assertEqual(out, [[(1, [2])], [(1, [2])], (1, [2]), (1, [2])])
+        self.assertIsNot(out[2], out[3])               # the stated limit: no identity even within one value
+        self.assertIs(out[2][1], out[0][0][1])         # its shared members keep theirs
+
+    def test_the_encoded_message_is_plain_json(self):
+        p = self.P((1, 2), frozenset((3,)))
+        msg = _codec_send(self.g, self.e, [p, (p, [p])])
+        raw = self.g["dumps"](msg)
+        self.assertEqual(self.g["loads"](raw), msg)
+
+    def test_the_check_is_linear_in_the_message_and_recursion_free(self):
+        """Its steps (Python lines, not a clock) per part of the message are bounded, whatever the shape and size."""
+        def chain(n):
+            head = cur = []
+            for _ in range(n):
+                nxt = []
+                cur.append(self.P(nxt, (nxt,)))
+                cur = nxt
+            return [head, head[0]]
+
+        def dense(n):                                  # one tuple in n shared lists, all of them in it
+            lists = [[] for _ in range(n)]
+            t = tuple(lists)
+            for lst in lists:
+                lst.append(t)
+            return lists
+
+        def acyclic(n):                                # Codex's shape on 87f0a2f
+            return tuple(([t], t) for t in [(i,) for i in range(n)])
+        for shape, sizes in ((chain, (100, 3000)), (dense, (20, 200)), (acyclic, (100, 4000))):
+            for n in sizes:
+                with self.subTest(shape=shape.__name__, n=n):
+                    self.setUp()
+                    steps = []
+
+                    def run(check):
+                        steps.append(S62_EveryTupleAMessageSendsIsCheckedForACycle._lines(check))
+                    v = shape(n)
+                    if shape is dense:
+                        self.refused(v)                # the walk's cost is counted on a second, equal message
+                        msg = {"ok": self.e.enc_value(v, share=True)}
+                        msg["s"] = self.e.sync_state()
+
+                        def check():
+                            try:
+                                self.e.check_tuple_cycles(msg)
+                            except self.g["TupleCycle"]:
+                                pass
+                        run(check)
+                    else:
+                        msg = _codec_send(self.g, self.e, v, run=run)
+                    self.assertLess(steps[0], 25 * _written_parts(msg), steps)
+                    self.assertGreater(steps[0], _written_parts(msg) // 10)   # the check did run
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S65_ExceptionArgsAreReadOnce(unittest.TestCase):
+    """S64 end to end, and P2-2: an exception's args are read once per reply, and that snapshot is what is registered,
+    encoded and (as the encoded message) checked."""
+
+    grade = S63_CyclesAreErrorsWhereverTheMessageCarriesThem.grade
+
+    def passes(self, code, body, names):
+        r = self.grade(code, body, names)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_returned_namedtuple_on_a_cycle(self):
+        self.passes("from collections import namedtuple\nP = namedtuple('P', 'x y')\ndef f():\n    b = []\n"
+                    "    p = P(b, 1)\n    b.append(p)\n    return [p, b]\ndef g():\n    b = []\n    t = (b,)\n"
+                    "    b.append(P(t, 1))\n    return [t, b]\n",
+                    "        with self.assertRaises(ValueError):\n            f()\n"
+                    "        with self.assertRaises(ValueError):\n            g()\n", "f, g")
+
+    ARGS = ("class E(Exception):\n    reads = 0\n    @property\n    def args(self):\n        self.reads += 1\n"
+            "        return self.get(self.reads)\ndef boom(b, how):\n    e = E()\n    d = [1]\n    t = (b,)\n"
+            "    def get(n):\n        if how == 'changes':\n            return (t,) if n <= 2 else ()\n"
+            "        if how == 'raises' and n > 1:\n            raise KeyError(n)\n"
+            "        return [d] if how == 'list' else (d,)\n    e.get = get\n"
+            "    b.append(t if how == 'changes' else d)\n    raise e\n")
+
+    def test_args_that_change_between_reads(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(ValueError):\n"   # the cycle is refused
+                    "            boom(b, 'changes')\n", "boom")
+
+    def test_args_that_raise_on_the_second_read(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(Exception) as c:\n"
+                    "            boom(b, 'raises')\n        self.assertIs(c.exception.args[0], b[0])\n", "boom")
+
+    def test_args_that_are_not_a_tuple(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(Exception) as c:\n"
+                    "            boom(b, 'list')\n        self.assertIs(c.exception.args[0], b[0])\n", "boom")
+
+    def test_args_that_were_not_sent_do_not_count(self):
+        # the args are nested too deeply to send, so they travel as none: the candidate's own error is reported, and
+        # the tuple, which the message carries once (in b), is no reason to refuse it
+        self.passes("class E(LookupError):\n    pass\ndef boom(b):\n    t = (b,)\n    b.append(t)\n    x = 1\n"
+                    "    for _ in range(90):\n        x = (x,)\n    raise E(t, x)\n",
+                    "        b = []\n        with self.assertRaises(LookupError):\n            boom(b)\n"
+                    "        self.assertIs(b[0][0], b)\n", "boom")
+
+
+def _exec_codec():
+    """The executor's own codec (ExecCodec, with ref_meta) and helpers, in-process: the part of STUB from LocalProxy to
+    the channel, without the sandbox set-up or the message loop."""
+    g = _codec()
+    src = SG.STUB
+    exec("import io, os, sys, warnings", g)
+    exec(compile(src[src.index("class LocalProxy:"):src.index("CHAN = Chan()")], "<stub>", "exec"), g)
+    return g
+
+
+BASES = ("SystemExit", "KeyboardInterrupt", "GeneratorExit", "ValueError")
+
+
+class S66_EncodingRunsNoCandidateCodeThatCanRaise(unittest.TestCase):
+    """GPT review of d8edf2a (P2): an exception from candidate code outside a request's own handler ended the
+    executor. The sync block is encoded there, so nothing a candidate can define may raise out of the encoder."""
+
+    def hostile(self, raise_):
+        """(name, object) for each hook the encoder could run."""
+        import collections, datetime
+        boom = lambda *a, **k: raise_()
+        Meta = type("Meta", (type,), {"__name__": property(boom), "__module__": property(boom), "__bases__": property(boom),
+                                      "__eq__": boom, "__hash__": type.__hash__, "_fields": property(boom)})
+        yield "metaclass", Meta("A", (), {})()
+        yield "exception class", Meta("B", (Exception,), {})
+        yield "__getattribute__", type("G", (), {"__getattribute__": boom})()
+        yield "__class__", type("C", (), {"__class__": property(boom)})()
+        yield "__hash__", type("H", (), {"__hash__": boom})()
+        yield "namedtuple", type("N", (tuple,), {"_fields": ("x",), "__iter__": boom, "__len__": boom,
+                                                "__getattribute__": boom, "__getitem__": boom})((1,))
+        yield "class name", type("Named", (), {})()
+        tz = type("Z", (datetime.tzinfo,), {"utcoffset": boom, "dst": boom, "tzname": boom})()
+        yield "datetime tzinfo", datetime.datetime(2020, 1, 1, tzinfo=tz)
+        yield "time tzinfo", datetime.time(1, tzinfo=tz)
+        armed = []
+        K = type("K", (), {"__hash__": lambda s: raise_() if armed else 1})
+        od = collections.OrderedDict({K(): 1})
+        armed.append(1)
+        yield "OrderedDict key", od
+        for T in (collections.OrderedDict, collections.Counter):
+            x = T()
+            x.items = boom
+            yield T.__name__ + ".items", x
+
+    def test_nothing_a_candidate_defines_raises_out_of_a_sync_block(self):
+        import builtins
+        for exc in BASES:
+            def raise_():
+                raise getattr(builtins, exc)(1)
+            for name, x in self.hostile(raise_):
+                with self.subTest(exc=exc, hook=name):
+                    g = _exec_codec()
+                    if name == "class name":
+                        type(x).__name__ = type("S", (str,), {"__getitem__": lambda *a: raise_()})("Named")
+                    e, r = g["CODEC"], g["Codec"]("runner")
+                    r.make_proxy = lambda tag, h, meta, d=0: object()
+                    held = []
+                    w = r.enc_value(held)
+                    e.apply_sync(r.sync_state())
+                    e.dec_value(w).append(x)
+                    raw = None
+                    try:
+                        raw = g["dumps"](e.sync_state())
+                    except BaseException as err:
+                        self.fail("the block raised " + type(err).__name__)
+                    r.apply_sync(g["loads"](raw))
+                    self.assertEqual(len(held), 1)
+
+    def test_a_hash_that_changes_the_container_being_encoded(self):
+        import collections
+        for make, add in ((dict, lambda c, x: c.__setitem__(x, 1)), (set, set.add), (list, list.append),
+                          (collections.deque, collections.deque.append)):
+            with self.subTest(make.__name__):
+                g = _exec_codec()
+                e = g["CODEC"]
+                c = make()
+                armed = []
+
+                class H:
+                    def __hash__(s):
+                        if armed:
+                            armed.pop()
+                            add(c, 7)
+                        return 1
+                add(c, H())
+                armed.append(1)
+                e.syncing = True
+                try:
+                    out = e.enc_contents(c) if make is not collections.deque else e.enc(c)
+                finally:
+                    e.syncing = False
+                self.assertEqual(armed, [])
+                self.assertEqual(len(out["v"]), 2 if make is list else 1)   # a list is walked as it grows (S52)
+
+    def test_ordinary_values_are_encoded_as_before(self):
+        import collections, datetime
+        P = collections.namedtuple("P", "x y")
+        e = _exec_codec()["CODEC"]
+        self.assertEqual(e.enc(P(1, 2)), {"~": "NT", "n": "P", "f": ["x", "y"], "v": [1, 2]})
+        self.assertEqual(e.enc(OSError), {"~": "X", "n": "OSError"})
+        self.assertEqual(e.enc(datetime.time(1, 2)), {"~": "tm", "v": "01:02:00"})
+        od = collections.OrderedDict([(1, 2), (3, 4)])
+        od.move_to_end(1)
+        self.assertEqual(e.enc(od), {"~": "OD", "v": [[3, 4], [1, 2]]})
+        E = type("E", (ValueError,), {"__module__": "solution"})
+        self.assertEqual(e.enc(E)["x"], {"n": "E", "m": "solution", "b": [{"~": "X", "n": "ValueError"}]})
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
+    """GPT review of d8edf2a (P2), end to end: an exception whose __str__ raises SystemExit ended the executor, so the
+    candidate's own error was never forwarded. Each case also makes the next request, which must still work."""
+
+    grade = S63_CyclesAreErrorsWhereverTheMessageCarriesThem.grade
+
+    def passes(self, code, body, names):
+        r = self.grade("def ping():\n    return 'pong'\n" + code, body + "        self.assertEqual(ping(), 'pong')\n",
+                       names + ", ping")
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_gpts_repro(self):
+        self.passes("class E(Exception):\n    @property\n    def args(self):\n        raise SystemExit(1)\n"
+                    "    def __str__(self):\n        return str(self.args)\ndef boom():\n    raise E()\n",
+                    "        with self.assertRaises(E):\n            boom()\n", "E, boom")
+
+    def test_what_a_reply_reads_of_an_exception(self):
+        for exc in BASES:
+            code = ("def bad(*a, **k):\n    raise " + exc + "(1)\n"
+                    "class Str(Exception):\n    __str__ = bad\n"
+                    "class Args(Exception):\n    args = property(bad)\n"
+                    "class Both(Exception):\n    args = property(bad)\n    def __str__(self):\n        return str(self.args)\n"
+                    "class Hash(Exception):\n    __hash__ = bad\n"
+                    "class Attr(Exception):\n    __getattribute__ = bad\n"
+                    "class Cls(Exception):\n    __class__ = property(bad)\n"
+                    "class M(type):\n    __name__ = property(bad)\n    __module__ = property(bad)\n    __eq__ = bad\n"
+                    "    __hash__ = type.__hash__\n"
+                    "class Meta(Exception, metaclass=M):\n    pass\n"
+                    "ALL = {c: v for c, v in list(globals().items()) if c in ('Str', 'Args', 'Both', 'Hash', 'Attr', 'Cls', 'Meta')}\n"
+                    "def boom(name):\n    raise ALL[name]('x')\n")
+            for name in ("Str", "Args", "Both", "Hash", "Attr", "Cls", "Meta"):
+                with self.subTest(exc=exc, reads=name):
+                    self.passes(code, "        with self.assertRaises(Exception) as c:\n            boom('" + name + "')\n"
+                                "        self.assertEqual(type(c.exception).__name__, '" + name + "')\n", "boom")
+
+    def test_a_candidates_subclass_of_the_graders_own_error(self):
+        # the class of a refused callback argument's error can be caught and subclassed
+        for exc in BASES:
+            with self.subTest(exc=exc):
+                self.passes("def boom(cb):\n    try:\n        cb(1 << 40000)\n    except Exception as e:\n        P = type(e)\n"
+                            "    class E(P):\n        def __str__(self):\n            raise " + exc + "(1)\n    raise E()\n",
+                            "        with self.assertRaises(ValueError) as c:\n            boom(lambda x: None)\n"
+                            "        self.assertIn('cannot be sent to the grader: E', str(c.exception))\n", "boom")
+
+    def test_a_warnings_message_category_and_file_name(self):
+        for exc in BASES:
+            code = ("import warnings\ndef bad(*a, **k):\n    raise " + exc + "(1)\n"
+                    "ARMED = []\n"                    # warnings.warn asks for the text itself, inside the call
+                    "class W(UserWarning):\n    def __str__(self):\n        return bad() if ARMED else 'x'\n"
+                    "class F(str):\n    __str__ = bad\n    __getitem__ = bad\n"
+                    "def message():\n    warnings.warn(W('x'))\n    ARMED.append(1)\n    return 1\n"
+                    "def filename():\n    warnings.warn_explicit('x', UserWarning, F('f'), 1)\n    return 1\n")
+            for name in ("message", "filename"):
+                with self.subTest(exc=exc, part=name):
+                    self.passes(code, "        import warnings\n        with warnings.catch_warnings():\n"
+                                "            warnings.simplefilter('ignore')\n"
+                                "            self.assertEqual(" + name + "(), 1)\n", name)
+
+    def test_shared_data_holding_a_hostile_object(self):
+        for exc in BASES:
+            with self.subTest(exc=exc):
+                self.passes("import datetime\ndef bad(*a, **k):\n    raise " + exc + "(1)\n"
+                            "class M(type):\n    __name__ = property(bad)\n    __eq__ = bad\n    __hash__ = type.__hash__\n"
+                            "class A(metaclass=M):\n    __class__ = property(bad)\n    __hash__ = bad\n"
+                            "class Z(datetime.tzinfo):\n    utcoffset = bad\n"
+                            "def put(out):\n    out.append(A())\n    out.append(datetime.time(1, tzinfo=Z()))\n",
+                            "        out = []\n        put(out)\n        self.assertEqual(len(out), 2)\n", "put")
+
+    def test_a_closed_stdout_and_a_replaced_environment(self):
+        self.passes("import os, sys\ndef close():\n    print('gone')\n    sys.stdout.close()\n    return 1\n"
+                    "def show():\n    print('seen')\n    return 1\n",
+                    "        import contextlib, io\n        self.assertEqual(close(), 1)\n        buf = io.StringIO()\n"
+                    "        with contextlib.redirect_stdout(buf):\n            show()\n"
+                    "        self.assertEqual(buf.getvalue(), 'seen\\n')\n", "close, show")
+        for value in ("{'A': 1}", "None", "Bad()"):
+            with self.subTest(environ=value):
+                self.passes("import os\nclass Bad:\n    def keys(self):\n        raise SystemExit(1)\n"
+                            "def swap():\n    os.environ = " + value + "\n    return 1\n",
+                            "        self.assertEqual(swap(), 1)\n", "swap")
+
+    def test_the_text_of_an_ordinary_exception_is_unchanged(self):
+        self.passes("class E(Exception):\n    def __str__(self):\n        return 'y' * 5000\n"
+                    "class Q(Exception):\n    def __str__(self):\n        raise ValueError('no')\n"
+                    "def boom(q):\n    raise Q() if q else E()\n",
+                    "        with self.assertRaises(E) as c:\n            boom(False)\n"
+                    "        self.assertEqual(str(c.exception), 'y' * 4000)\n"
+                    "        with self.assertRaises(Q) as c:\n            boom(True)\n"
+                    "        self.assertEqual(str(c.exception), 'Q')\n", "E, Q, boom")
+
+    def test_a_str_that_never_returns_is_stopped_at_the_deadline(self):
+        code = ("class E(Exception):\n    def __str__(self):\n        while True:\n            try:\n"
+                "                while True:\n                    pass\n            except BaseException:\n"
+                "                pass\ndef boom():\n    raise E()\n")
+        r = SG.grade({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import boom\n"
+                     "class T(unittest.TestCase):\n    def test_x(self):\n        with self.assertRaises(Exception):\n"
+                     "            boom()\n")], timeout=5)
+        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+        self.assertEqual(r["violations"], [])
+
+    def test_too_many_shared_containers_still_end_the_run(self):
+        r = self.grade("class E(Exception):\n    pass\ndef boom(out):\n    out.extend([] for _ in range(70000))\n"
+                       "    raise E(out)\n",
+                       "        out = []\n        try:\n            boom(out)\n        except BaseException:\n"
+                       "            pass\n        self.assertTrue(True)\n        boom([])\n", "boom")
+        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+
+def _runner_codec():
+    """The runner's own codec (g["CODEC"], a RunnerCodec: its proxies ask that very one whether a request may be sent),
+    in-process."""
+    g = _codec()
+    src = SG.RUNNER
+    exec("import builtins, types", g)
+    exec(compile(src[src.index("class CandidateExit(Exception)"):src.index("OPS = (")], "<runner>", "exec"), g)
+    return g
+
+
+# honest programs whose values the runner refused as protocol violations (security-failure) on dc94a98:
+# name -> (candidate, test body, imported names, the outcome now)
+HONEST = {
+    "a namedtuple made with rename=True": (
+        "from collections import namedtuple\nP = namedtuple('P', 'a class', rename=True)\ndef f():\n    return P(1, 2)\n",
+        "        p = f()\n        self.assertEqual(p, (1, 2))\n        self.assertEqual((p[1], p._1), (2, 2))\n"
+        "        self.assertEqual(p._fields, ('a', '_1'))\n        self.assertEqual(p._replace(_1=3), (1, 3))\n", "f", "pass"),
+    "a namedtuple of 100 fields": (
+        "from collections import namedtuple\nP = namedtuple('P', ['c%d' % i for i in range(100)])\ndef f():\n    return P(*range(100))\n",
+        "        self.assertEqual(f(), tuple(range(100)))\n        self.assertEqual(f().c7, 7)\n", "f", "pass"),
+    "a tuple subclass whose _fields do not match": (
+        "class K(tuple):\n    _fields = ('x',)\ndef f():\n    return K((1, 2))\n", "        self.assertEqual(f(), (1, 2))\n", "f", "pass"),
+    "a namedtuple with a __hash__ of its own, in a set": (
+        "from typing import NamedTuple\nclass P(NamedTuple):\n    x: list\n    def __hash__(self):\n        return 1\n"
+        "def f():\n    return {P([1])}\n", "        self.assertEqual(len(f()), 1)\n", "f", "pass"),
+    "a namedtuple with a __hash__ of its own, a key of the test's dict": (
+        "from typing import NamedTuple\nclass P(NamedTuple):\n    x: list\n    def __hash__(self):\n        return 1\n"
+        "def f(d):\n    d[P([1])] = 1\n", "        d = {}\n        f(d)\n        self.assertEqual(len(d), 1)\n", "f", "model-failure"),
+    "powers of two in a set": (
+        "def f():\n    return {2 ** i for i in range(2100)}\n",
+        "        self.assertEqual(f(), {2 ** i for i in range(2100)})\n        self.assertNotEqual(f(), {2 ** i for i in range(2101)})\n",
+        "f", "pass"),
+    "powers of two in a frozenset": (
+        "def f():\n    return frozenset(2 ** i for i in range(2100))\n",
+        "        self.assertEqual(f(), frozenset(2 ** i for i in range(2100)))\n", "f", "pass"),
+    "powers of two as keys of the test's dict": (
+        "def f(d):\n    d.update({2 ** i: i for i in range(2100)})\n",
+        "        d = {}\n        f(d)\n        self.assertEqual(len(d), 2100)\n", "f", "model-failure"),
+    "tuples of objects that share one hash": (
+        "class O:\n    def __hash__(self):\n        return 1\ndef f():\n    return {(O(),) for _ in range(40)}\n",
+        "        self.assertEqual(len(f()), 40)\n", "f", "model-failure"),
+    "one row repeated 5000 times": (
+        "def f():\n    return ((0,) * 5000,) * 5000\n", "        self.assertEqual(len(f()), 5000)\n", "f", "model-failure"),
+    "a Decimal of 300 digits": (
+        "from decimal import Decimal, getcontext\ndef f():\n    getcontext().prec = 300\n    return Decimal(1) / Decimal(7)\n",
+        "        from decimal import Decimal, localcontext\n        with localcontext() as c:\n            c.prec = 300\n"
+        "            self.assertEqual(f(), Decimal(1) / Decimal(7))\n", "f", "pass"),
+    "a range 64 levels deep": (
+        "def f():\n    x = range(3)\n    for _ in range(64):\n        x = (x,)\n    return x\n",
+        "        x = f()\n        for _ in range(64):\n            x = x[0]\n        self.assertEqual(x, range(3))\n", "f", "pass"),
+    "an object that becomes hashable later": (
+        "class N:\n    def __hash__(self):\n        return hash(self.id)\nA = N()\ndef g():\n    return A\n"
+        "def f(d):\n    A.id = 5\n    d[A] = 1\n",
+        "        a, d = g(), {}\n        f(d)\n        self.assertEqual(len(d), 1)\n        self.assertIn(a, d)\n", "f, g", "pass"),
+    "an unhashable object of the test": (
+        "def f(s, o):\n    s.add(o)\n",
+        "        class Q:\n            __hash__ = None\n        s = set()\n        with self.assertRaises(TypeError):\n"
+        "            f(s, Q())\n        self.assertEqual(s, set())\n", "f", "pass"),
+    "forty objects of the test that share one hash": (
+        "def f(xs):\n    return set(xs)\n",
+        "        class Q:\n            def __hash__(self):\n                return 1\n        xs = [Q() for _ in range(40)]\n"
+        "        self.assertEqual(f(xs), set(xs))\n", "f", "pass"),
+    "a callback whose result cannot be sent": (
+        "def f(cb):\n    try:\n        return cb() > 0\n    except Exception:\n        return 'refused'\n",
+        "        self.assertIn(f(lambda: 1 << 40000), (True, 'refused'))\n", "f", "pass"),
+    "an exception class with a space in its name": (
+        "E = type('Not Found', (KeyError,), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(E) as c:\n            f()\n        self.assertEqual(type(c.exception).__name__, 'Not Found')\n",
+        "f, E", "pass"),
+    "an exception class with a newline in its name": (
+        "E = type('a\\nb', (KeyError,), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(KeyError):\n            f()\n", "f", "pass"),
+    "an exception class with 9 bases": (
+        "B = [type('B%d' % i, (ValueError,), {}) for i in range(9)]\nE = type('E', tuple(B), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(E) as c:\n            f()\n        self.assertIsInstance(c.exception, ValueError)\n",
+        "f, E", "pass"),
+    "600 environment variables": (
+        "import os\ndef f():\n    for i in range(600):\n        os.environ['V%03d' % i] = '1'\n    return 1\n",
+        "        self.assertEqual(f(), 1)\n", "f", "pass"),
+}
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S68_AnHonestValueIsNeverAViolation(unittest.TestCase):
+    """The sweep of the runner's refusals (dc94a98): each program here passes in plain Python, and the runner refused
+    what the executor sent for it, so it was graded security-failure. The executor now sends a form the runner
+    accepts. Where there is none (the runner cannot hold it, and it is in the test's own container) the program fails,
+    but never as a violation."""
+
+    @staticmethod
+    def module(body, names):
+        return ("import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n" + body)
+
+    def test_each_program(self):
+        for name, (code, body, names, outcome) in HONEST.items():
+            with self.subTest(name):
+                r = _sg({"solution.py": code}, self.module(body, names))
+                self.assertEqual((r["outcome"], r["violations"]), (outcome, []), r["detail"])
+
+    def test_the_control_plain_python_passes(self):
+        for name, (code, body, names, _) in HONEST.items():
+            with self.subTest(name):
+                self.assertTrue(_plain_python({"solution.py": code}, self.module(body, names)))
+
+    def test_a_wrong_value_sent_as_a_reference_still_fails(self):
+        for name, code, body in (
+                ("set", "def f():\n    return {2 ** i for i in range(2099)}\n", "{2 ** i for i in range(2100)}"),
+                ("dict", "def f():\n    return {2 ** i: 0 for i in range(2100)}\n", "{2 ** i: i for i in range(2100)}"),
+                ("namedtuple", "from collections import namedtuple\nP = namedtuple('P', ['c%d' % i for i in range(100)])\n"
+                               "def f():\n    return P(*range(1, 101))\n", "tuple(range(100))")):
+            with self.subTest(name):
+                r = _sg({"solution.py": code}, self.module("        self.assertEqual(f(), " + body + ")\n", "f"))
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    def test_the_environment_mirror_keeps_the_variables_set_first(self):
+        r = _sg({"solution.py": HONEST["600 environment variables"][0]}, self.module(
+            "        import holdshort_grade\n        f()\n        env = holdshort_grade.candidate_environ()\n"
+            "        self.assertEqual(len(env), 512)\n        self.assertIn('PATH', env)\n        self.assertIn('V000', env)\n"
+            "        self.assertNotIn('V599', env)\n", "f"))
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S69_TheRunnerIsAsStrictAsBefore(unittest.TestCase):
+    """What the sweep opened up in the runner, and nothing beyond it, is accepted from a forged message."""
+
+    def refused(self, v, why=None):
+        g = _runner_codec()
+        c = g["CODEC"]
+        with self.assertRaises(g["ProtocolError"], msg=repr(v)[:200]) as e:
+            c.dec_value(g["loads"](g["dumps"](v)))
+        if why:
+            self.assertIn(why, str(e.exception))
+
+    def test_namedtuple_fields(self):
+        def nt(fields, name="P"):
+            return {"~": "NT", "n": name, "f": fields, "v": list(range(len(fields)))}
+        g = _runner_codec()
+        c = g["CODEC"]
+        x = c.dec_value(nt(["a", "_1", "c", "_3"]))
+        self.assertEqual((x._fields, x._1, x._3), (("a", "_1", "c", "_3"), 1, 3))
+        for fields in (["a", "_0"], ["_1"], ["_01"], ["_00", "a"], ["_"], ["__"], ["_-0"], ["_ 0"], ["_0 "], ["_fields"], ["_make"],
+                       ["_replace"], ["_asdict"], ["__class__"], ["__new__"], ["a", "_x"], ["_1", "_1"], ["a", "a"],
+                       ["a", "_\uff11"], ["a", "_\u0661"], ["a", "_\u00b9"], ["class"], ["a b"], [""], [0], [None],
+                       ["f", "\uff46"],                          # one name, once Python normalizes them
+                       ["c%d" % i for i in range(65)]):
+            with self.subTest(fields=fields[:3]):
+                self.refused(nt(fields), "bad namedtuple")
+        # None written with a fullwidth N: Python 3.13 refuses it as a name, older versions build a plain namedtuple.
+        # Never anything else (before the sweep, 3.13's SyntaxError left the decoder)
+        try:
+            self.assertEqual(c.dec_value(nt(["\uff2eone"]))._fields, ("\uff2eone",))
+        except g["ProtocolError"] as e:
+            self.assertIn("bad namedtuple", str(e))
+        for name in ("", "a b", "class", "a\n", 5, None, "_x()"):
+            with self.subTest(name=name):
+                self.refused(nt(["a"], name), "bad namedtuple")
+
+    def test_exception_class_names_and_bases(self):
+        def cls(n, b=()):
+            return {"~": "R", "h": 7, "ty": "type", "hs": 1, "x": {"n": n, "m": "m", "b": list(b)}}
+        g = _runner_codec()
+        c = g["CODEC"].dec_value(cls("Not Found: x", [{"~": "X", "n": "KeyError"}]))
+        self.assertEqual((c.__name__, issubclass(c, KeyError)), ("Not Found: x", True))
+        for n in ("", "a\nb", "a\0b", "\u202eabc", "\ud800", "x" * 81, 5, None, ["E"]):
+            with self.subTest(name=n if type(n) is not str else ascii(n[:20])):
+                self.refused(cls(n), "bad exception class description")
+        self.refused(cls("E", [{"~": "X", "n": "KeyError"}] * 9), "bad exception class description")
+        self.refused(cls("E", [1]), "non-exception base")
+
+    def test_limits(self):
+        p = 2 ** 61 - 1
+        t = {"~": "T", "k": 1, "v": [0] * 5000}
+        for name, v in (("decimal", {"~": "dec", "v": "1" * 10001}), ("hash flood", {"~": "S", "v": [i * p for i in range(1, 40)]}),
+                        ("hash flood in tuples", {"~": "F", "v": [{"~": "T", "v": [i * p]} for i in range(1, 40)]}),
+                        ("unhashable member", {"~": "S", "v": [{"~": "L", "v": []}]}),
+                        ("expansion", {"~": "T", "v": [t] + [{"~": "a", "k": 1}] * 5000}),
+                        ("range of a range", {"~": "rg", "v": [0, {"~": "rg", "v": [0, 1, 1]}, 1]}),
+                        ("range of a string", {"~": "rg", "v": [0, "1", 1]}), ("hash value", {"~": "R", "h": 1, "hs": 1 << 70})):
+            with self.subTest(name):
+                self.refused(v)
+
+    def test_a_hash_once_known_never_changes(self):
+        c = _runner_codec()["CODEC"]
+        ref = lambda **k: c.dec_value(dict({"~": "R", "h": 3, "ty": "N"}, **k))
+        x = ref(hs=None)
+        self.assertRaises(TypeError, hash, x)
+        for bad in ("5", 1 << 70, True, [5]):
+            self.assertIs(ref(hs=bad), x)
+            self.assertRaises(TypeError, hash, x)
+        self.assertEqual(hash(ref(hs=5)), 5)
+        self.assertEqual(hash(ref(hs=6)), 5)
+        self.assertEqual(hash(ref(hs=None)), 5)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_forged_callback_is_still_a_violation(self):
+        for name, args in (("arguments", "[{'~': 'L', 'v': []}, []]"), ("a bad value", "[{'~': 'T', 'v': [{'~': 'zz'}]}, []]"),
+                           ("a keyword", "[{'~': 'T', 'v': []}, [[5, 1]]]"), ("a keyword's value", "[{'~': 'T', 'v': []}, [['k', {'~': 'dec', 'v': 'x'}]]]")):
+            with self.subTest(name):
+                code = ("import sys\ndef f(cb):\n    m = sys.modules['__main__']\n    h = object.__getattribute__(cb, '_h')\n"
+                        "    m.CHAN.cb('call', h, " + args + ")\n")
+                r = _sg({"solution.py": code}, S68_AnHonestValueIsNeverAViolation.module(
+                    "        try:\n            f(lambda *a, **k: None)\n        except Exception:\n            pass\n", "f"))
+                self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+
+class S70_WhatTheExecutorSendsTheRunnerAccepts(unittest.TestCase):
+    """The sweep as a property: for a random honest value, the executor's codec either refuses it itself (an error in
+    the candidate's call, or the end of the run) or writes a message the runner's codec decodes."""
+
+    def value(self, r, d=0):
+        import collections, datetime, decimal, fractions, typing
+
+        class Weak:
+            def __hash__(self):
+                return 1
+
+        class Plain:
+            pass
+
+        class Own(typing.NamedTuple):
+            x: object
+
+            def __hash__(self):
+                return 7
+        Own.__hash__ = lambda s: 7
+        scalar = [lambda: r.randint(-5, 5), lambda: 2 ** r.randint(0, 4000), lambda: r.choice([1.5, float("nan"), -0.0, 2.0 ** 61]),
+                  lambda: "s" * r.randint(0, 3), lambda: None, lambda: True, lambda: b"x", lambda: 2j,
+                  lambda: decimal.Decimal("1" * r.choice([1, 300, 9999, 10001])), lambda: decimal.Decimal("NaN"),
+                  lambda: fractions.Fraction(1, r.randint(1, 9)), lambda: range(r.randint(0, 3)), lambda: datetime.date(2020, 1, 2),
+                  lambda: datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc), Weak, Plain,
+                  lambda: type(r.choice(["E", "a b", "a\nb", "\u202e", "x" * 90]), (KeyError,), {}),
+                  lambda: type("M", tuple(type("B%d" % i, (ValueError,), {}) for i in range(r.randint(1, 10))), {})]
+        if d > 3 or r.random() < 0.3:
+            return r.choice(scalar)()
+        k = r.random()
+        n = r.choice([0, 1, 2, 3, 40]) if d < 2 else r.randint(0, 3)
+        items = [self.value(r, d + 1) for _ in range(n)]
+        if k < 0.12:
+            return tuple(items)
+        if k < 0.2:
+            return list(items)
+        if k < 0.3:
+            return collections.namedtuple("P", ["c%d" % i for i in range(n)] if r.random() < .5 else ["class"] * n, rename=True)(*items)
+        if k < 0.36:
+            return Own(items)
+        if k < 0.42:
+            return collections.deque(items, 50)
+        if k < 0.47:
+            row = (0,) * r.choice([10, 5000])
+            return (row,) * r.choice([2, 5000])
+        if k < 0.52:
+            return collections.namedtuple("W", ["c%d" % i for i in range(70)])(*range(70))
+        members = []                                   # hashable ones, for a set or a mapping
+        for x in items + ([2 ** (61 * i + 3) for i in range(r.choice([0, 20, 40]))] if d < 2 else []) + (
+                [(Weak(),) for _ in range(r.choice([0, 40]))] if d < 2 else []) + [Own([1])][:r.randint(0, 1)]:
+            try:
+                hash(x)
+            except TypeError:
+                continue
+            members.append(x)
+        if k < 0.68:
+            return set(members)
+        if k < 0.78:
+            return frozenset(members)
+        return r.choice([dict, collections.OrderedDict, collections.Counter, lambda p: collections.defaultdict(list, p)])(
+            [(m, 1) for m in members])
+
+    def test_random_honest_values(self):
+        import random
+        sent = refused = 0
+        for seed in range(80):
+            r = random.Random(seed)
+            e, g = _exec_codec(), _runner_codec()
+            ex, rn = e["CODEC"], g["CODEC"]
+            held = []
+            w = rn.enc_value(held)
+            ex.apply_sync(e["loads"](g["dumps"](rn.sync_state())))
+            x = ex.dec_value(w)
+            for step in range(3):                      # the value returned, and then also placed in shared data
+                v = self.value(r)
+                try:
+                    if step:
+                        x.append(v)
+                    msg = {"ok": ex.enc_value(v, share=True)}
+                    msg["s"] = ex.sync_state()
+                    raw = e["dumps"](msg)
+                except (e["ProtocolError"], RecursionError):
+                    refused += 1
+                    break
+                with self.subTest(seed=seed, step=step):
+                    m = g["loads"](raw)
+                    rn.apply_sync(m["s"])
+                    rn.dec_value(m["ok"])
+                sent += 1
+        self.assertGreater(sent, 80, (sent, refused))
 
 
 if __name__ == "__main__":

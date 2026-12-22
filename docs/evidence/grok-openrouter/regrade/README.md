@@ -11,12 +11,12 @@
 
 | run | model | then | calls | raw replies saved | re-grade |
 |---|---|---|---|---|---|
-| openrouter-run | x-ai/grok-4.20 | smoke-qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
-| openrouter-run | x-ai/grok-4.7 | smoke-qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+| openrouter-run | x-ai/grok-4.20 | qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
+| openrouter-run | x-ai/grok-4.7 | qualified (legacy 'qualified: true') coding 6/6 extra None | 6 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
 | openrouter-run-2 | x-ai/grok-4.20 | smoke-qualified coding 6/6 extra 20/20 | 26 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
 | openrouter-run-2 | x-ai/grok-4.7 | smoke-qualified coding 6/6 extra 20/20 | 26 | 0 | not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text |
 
-The old runner never stored calibration reply text, so those 64 calibration answers cannot be re-graded. Their old pass marks were produced by the unsandboxed grader and must not be read as smoke-qualified under PROTOCOL-66. The runner now saves every raw reply under OUT/replies/.
+Run 1's results file (`../run-1/calibration-results.json`) has no status field, only `"qualified": true`, so run 1 is shown as "qualified"; `regrade.json` keeps the label it was written with ("smoke-qualified (legacy 'qualified: true')"). Run 2's file does say `"status": "smoke-qualified"`. The old runner never stored calibration reply text, so those 64 calibration answers cannot be re-graded. Their old pass marks were produced by the unsandboxed grader and must not be read as smoke-qualified under PROTOCOL-66. The runner now saves every raw reply under OUT/replies/.
 
 ## Re-grade with the two-process grader (b7dfe04)
 

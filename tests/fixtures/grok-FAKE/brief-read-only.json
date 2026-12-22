@@ -17,7 +17,7 @@
   "acceptanceChecks": [
     {
       "command": "python3 scripts/summarize_csv.py fixtures/transactions.csv",
-      "expect": "summarize prints 12 rows"
+      "expect": "exit 0"
     }
   ],
   "needsVision": false,
