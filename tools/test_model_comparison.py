@@ -3151,6 +3151,39 @@ class ResponseBodies(Temp):
         self.assertEqual(on_a_big_stack(outcome),
                          ("malformed-response", ["unparsed_body", "unparsed_body_bytes"], len(body)))
 
+    def test_an_answer_from_another_model_nested_past_the_bound_still_stops_the_profile(self):
+        # Break test of fd17a8b (H2): the depth refusal came before the top-level "model" was read, so an answer
+        # from another model nested past MAX_JSON_DEPTH carried no identity check and a direct OpenAI or Arena
+        # profile went on sending, where one with malformed usage stops at its first cell. The top level is read
+        # without recursion, so it is checked whatever the depth; a JSON array (no object) still carries none.
+        other = "another-model-2026-01-01"
+        settings = {"max_output_tokens": 10}
+        for name, build in (("openai", ct.openai_transport), ("arena", ct.arena_transport)):
+            for doc, expected in (({**openai_doc(model=other), "extra": nested(ct.MAX_JSON_DEPTH)},
+                                   ("mismatch", other)),
+                                  ({**openai_doc(model="gpt-6-luna"), "extra": nested(ct.MAX_JSON_DEPTH)},
+                                   ("exact", "gpt-6-luna")),
+                                  (nested(ct.MAX_JSON_DEPTH + 1), (None, None))):
+                with self.subTest(name=name, expected=expected):
+                    call = build("gpt-6-luna", settings, key="k", timeout_s=1, opener=FakeHTTP(lambda b, doc=doc: doc))
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        call("the prompt")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure)), ("malformed-response", ct.TOO_DEEP))
+                    self.assertEqual((failure.identity, failure.observed_model), expected)
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[0]])
+        fx.http["openai"].respond = lambda b: {**openai_doc(model=other), "extra": nested(ct.MAX_JSON_DEPTH)}
+        fx.runner().run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first, rest = cells[0], cells[1:]
+        self.assertEqual((first["status"], first["reason_code"], first["identity_check"], first["observed_model"]),
+                         ("failed", "malformed-response", "mismatch", other))
+        self.assertEqual(first["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertTrue(rest and all(c["status"] == "refused" and c["reason_code"] == "profile-stopped"
+                                     and "identity-mismatch" in c["reason"] and not c["sent"] for c in rest))
+        self.assertEqual(len(fx.http["openai"].requests), 1)
+
     def test_a_json_document_that_is_not_an_object_is_kept(self):
         fx = arena_fx(self)
         fx.http["arena"].respond = lambda b: [CANARY, 1]

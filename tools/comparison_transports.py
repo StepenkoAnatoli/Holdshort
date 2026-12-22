@@ -423,7 +423,9 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
                                    "kept, and usage is unknown", reason="response-too-large", sent=True)
         doc = json.loads(body.decode("utf-8"))
         if nested_deeper_than(doc):  # paid for, so kept as its bytes, as a body json.loads refuses is
-            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True, raw=unparsed_body(body))
+            failure = TransportFailure(TOO_DEEP, reason="malformed-response", sent=True, raw=unparsed_body(body))
+            failure.document = doc  # for the caller's identity check of its top level (_identify_too_deep); not kept
+            raise failure
         return doc
     except urllib.error.HTTPError as error:
         code = error.code
@@ -536,6 +538,29 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
     return payload
 
 
+def _openai_identity(doc: dict, requested, expected_observed, identity_fn) -> tuple:
+    """(observed, identity, why) for a Responses document, as parse_openai checks it: the top-level model, and what
+    the identity check reads (which walks nothing recursively), so a document refused for its depth is checked too."""
+    observed = doc.get("model") if type(doc.get("model")) is str else None
+    mismatch_why = None
+    if identity_fn is not None:
+        identity, mismatch_why = identity_fn(doc, observed)
+    elif expected_observed is not None:
+        identity = router_identity_check(expected_observed, observed)
+    else:
+        identity = None if requested is None else identity_check(requested, observed)
+    return observed, identity, mismatch_why
+
+
+def _identify_too_deep(failure: TransportFailure, requested, *, expected_observed=None, identity_fn=None) -> None:
+    """A Responses document _post_json refused for its depth still gets its top level's identity check, as one with
+    malformed usage does, so an answer from another model json.loads parsed stops its profile however deeply it nests
+    (break test of fd17a8b)."""
+    doc = failure.__dict__.pop("document", None)
+    if isinstance(doc, dict):
+        failure.observed_model, failure.identity, _ = _openai_identity(doc, requested, expected_observed, identity_fn)
+
+
 def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None, *,
                  expected_observed: Optional[str] = None, trace_id=None,
                  identity_fn: Optional[Callable] = None) -> CallResult:
@@ -546,14 +571,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
                                raw={"unexpected_document": doc})
-    observed = doc.get("model") if type(doc.get("model")) is str else None
-    mismatch_why = None
-    if identity_fn is not None:
-        identity, mismatch_why = identity_fn(doc, observed)
-    elif expected_observed is not None:
-        identity = router_identity_check(expected_observed, observed)
-    else:
-        identity = None if requested is None else identity_check(requested, observed)
+    observed, identity, mismatch_why = _openai_identity(doc, requested, expected_observed, identity_fn)
     echo = reasoning_echo(doc, requested_effort)
     seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra(),
             "fingerprint": response_fingerprint(doc, trace_id)}
@@ -631,8 +649,12 @@ def _responses_transport(provider: str, endpoint: str, model: str, settings: dic
     def call(prompt: str) -> CallResult:
         payload = openai_payload(model, prompt, settings, provider=provider)
         received: dict = {}
-        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
-                         received=received)
+        try:
+            doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
+                             received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, expected_observed=expected_observed)
+            raise
         # a router's cost (its only price basis) is checked by the runner for every sent cell, whatever its status
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
@@ -929,8 +951,13 @@ def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, t
     def call(prompt: str) -> CallResult:
         payload = build(prompt)
         received: dict = {}
-        doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
-                         timeout_s=timeout_s, opener=http, received=received)
+        try:
+            doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
+                             timeout_s=timeout_s, opener=http, received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, identity_fn=openrouter_identity(
+                route, cache_status=received.get("x-openrouter-cache-status")))
+            raise
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             identity_fn=openrouter_identity(route,
                                                             cache_status=received.get("x-openrouter-cache-status")))

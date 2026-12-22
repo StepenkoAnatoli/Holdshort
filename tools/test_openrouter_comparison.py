@@ -297,6 +297,18 @@ class OpenRouterRequest(Temp):
                                             private_task_set=private)
         return transport, http
 
+    def test_an_answer_from_another_model_nested_past_the_bound_is_a_mismatch(self):
+        # Break test of fd17a8b (H2): a document refused for its depth still carries its top level's identity check
+        other = {**or_doc(model="openai/gpt-6-sol"), "extra": base.nested(ct.MAX_JSON_DEPTH)}
+        same = {**or_doc(model="openai/gpt-6-luna"), "extra": base.nested(ct.MAX_JSON_DEPTH)}
+        for doc, identity in ((other, "mismatch"), (same, "exact")):
+            with self.subTest(identity=identity):
+                transport, _ = self.call(respond=lambda body, doc=doc: doc)
+                with self.assertRaises(ct.TransportFailure) as caught:
+                    transport("p")
+                self.assertEqual((caught.exception.reason, str(caught.exception), caught.exception.identity),
+                                 ("malformed-response", ct.TOO_DEEP, identity))
+
     def test_the_request_is_pinned(self):
         transport, http = self.call()
         result = transport("prompt text")

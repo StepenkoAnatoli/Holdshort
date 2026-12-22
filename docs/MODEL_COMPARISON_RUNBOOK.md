@@ -920,7 +920,11 @@ evidence, report or intervals.
   body that is not a JSON object (invalid JSON, another JSON type, nesting
   deeper than 256 objects and arrays, `MAX_JSON_DEPTH`) is a `failed` cell
   (`malformed-response`) whose body is kept in `raw/<cell-id>.json`, like a
-  completed cell's, and never exported. The nesting bound is fixed, not
+  completed cell's, and never exported. A document refused for its nesting
+  still has its top-level `model` checked (OpenAI, Arena, OpenRouter), so an
+  answer from another model stops its profile however deeply it nests, as one
+  with malformed usage does; a body `json.loads` refuses (too deep for its
+  stack included) names no model. The nesting bound is fixed, not
   Python's own json limit, which differs between versions and from 3.14
   follows the C stack: a body the runner parsed could then fail to be written
   back to its raw file, ending the run after the paid call.
