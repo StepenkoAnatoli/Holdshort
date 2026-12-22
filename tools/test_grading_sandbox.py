@@ -4753,5 +4753,102 @@ class S74_ForgedCollectionsAreRefused(unittest.TestCase):
         self.assertEqual(ran, [])
 
 
+class S75_WhatIsCheckedIsWhatIsSent(unittest.TestCase):
+    """ChatGPT's review of b0e2722 (P2): _fits hashed a datetime itself, but the runner holds what its text decodes to. A
+    tzinfo of the candidate's own can answer differently each time, so 33 members with different hashes were decoded as
+    one instant and refused (security-failure). The text is now made once per value or entry, and the check decodes that
+    very text. Members that decode to equal values are not sent as a set either: fewer of them were merged silently."""
+    TZ = ("import datetime\nclass Z(datetime.tzinfo):\n    def __init__(self, k, first=0):\n        self.k, self.n, self.first = k, 0, first\n"
+          "    def utcoffset(self, d):\n        self.n += 1\n        return datetime.timedelta(minutes=self.first if self.n == 1 else self.k)\n"
+          "    def dst(self, d):\n        return None\n"
+          "def make(n):\n    return [datetime.datetime(2020, 1, 1, 0, i, tzinfo=Z(i)) for i in range(n)]\n")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_datetimes_whose_offset_changes(self):
+        for n in (33, 5):
+            for name, code, body in (
+                    ("set", "def f():\n    return set(make(%d))\n", "len(f())"), ("frozenset", "def f():\n    return frozenset(make(%d))\n", "len(f())"),
+                    ("dict", "def f():\n    return dict.fromkeys(make(%d))\n", "len(f())"),
+                    ("in tuples", "def f():\n    return {(d,) for d in make(%d)}\n", "len(f())"),
+                    ("times", "def f():\n    return {d.timetz() for d in make(%d)}\n", "len(f())")):
+                for want in (n, 1):
+                    with self.subTest(name, n=n, want=want):
+                        files = {"solution.py": self.TZ + code % n}
+                        tests = ("import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                 "        self.assertEqual(" + body + ", %d)\n" % want)
+                        r = _sg(files, tests)
+                        self.assertEqual(r["violations"], [], r["detail"])
+                        # never one member for several. A shared set or dict is checked twice in a message; when its
+                        # second answers decode to one instant, the run ends
+                        self.assertIn(r["outcome"], ("pass", "model-failure") if want == n else ("model-failure",), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_honest_zones(self):
+        zone = "import datetime, zoneinfo\nclass UTC(datetime.tzinfo):\n    def utcoffset(self, d):\n        return datetime.timedelta(0)\n    dst = utcoffset\n"
+        for name, code, body in (
+                ("a zone of the candidate's own", "def f():\n    return {datetime.datetime(2020, 1, 1, h, tzinfo=UTC()) for h in range(24)}\n",
+                 "import datetime\n        self.assertEqual(f(), {datetime.datetime(2020, 1, 1, h, tzinfo=datetime.timezone.utc) for h in range(24)})"),
+                ("a clock change", "def f():\n    z = zoneinfo.ZoneInfo('Europe/Paris')\n"
+                 "    return {datetime.datetime(2020, 3, 29, h, 30, tzinfo=z) for h in (2, 3)}\n", "self.assertEqual(len(f()), 2)")):
+            with self.subTest(name):
+                files, tests = {"solution.py": zone + code}, ("import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n"
+                                                              "    def test_x(self):\n        " + body + "\n")
+                self.assertTrue(_plain_python(files, tests))
+                r = _sg(files, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_in_the_tests_own_container_it_is_never_a_violation_or_a_merge(self):
+        r = _sg({"solution.py": self.TZ + "def f(s):\n    s.update(make(33))\n"},
+                "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                "        s = set()\n        f(s)\n        self.assertEqual(len(s), 1)\n")
+        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    def test_ordinary_datetimes_are_sent_as_before(self):
+        import datetime, zoneinfo
+        e, rn = _exec_codec(), _runner_codec()
+        utc, paris = datetime.timezone.utc, zoneinfo.ZoneInfo("Europe/Paris")
+        members = {datetime.datetime(2020, 1, 1, 0, i, tzinfo=z) for i in range(40) for z in (None, utc, paris)}
+        members |= {datetime.time(1, i) for i in range(40)} | {datetime.date(2020, 1, i) for i in range(1, 29)}
+        msg = {"ok": e["CODEC"].enc_value(members, share=True)}
+        msg["s"] = e["CODEC"].sync_state()
+        m = rn["loads"](e["dumps"](msg))
+        rn["CODEC"].apply_sync(m["s"])
+        out = rn["CODEC"].dec_value(m["ok"])
+        self.assertIs(type(out), set)
+        self.assertEqual(out, members)
+
+    def test_each_text_is_made_once_per_entry(self):
+        import datetime
+        calls = []
+
+        class Z(datetime.tzinfo):
+            def utcoffset(self, d):
+                calls.append(1)
+                return datetime.timedelta(0)
+        e = _exec_codec()["CODEC"]
+        d = datetime.datetime(2020, 1, 1, tzinfo=Z())
+        s = {d}
+        e.enc_value(s, share=True)
+        del calls[:]
+        e.sync_state()
+        self.assertEqual(len(calls), 1)
+
+    def test_a_list_that_grows_while_it_is_encoded_is_counted_in_full(self):
+        g = _exec_codec()
+        e = g["CODEC"]
+        out = []
+
+        class H:
+            def __hash__(self):
+                if len(out) < 50:
+                    out.extend([0] * 49)
+                return 1
+        out.append(H())
+        e.memo, e.ecount = {}, 0
+        e.enc_contents(out)
+        self.assertEqual(e.ecount, len(out))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

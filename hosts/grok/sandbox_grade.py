@@ -111,7 +111,7 @@ LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 2
           "runner_cpu_s": 60}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, datetime as _dt, decimal as _dec, fractions as _fr
-import json as _json, keyword as _kw, sys as _sys
+import json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 
 MAX_MSG = 16 << 20
@@ -323,12 +323,19 @@ def _sync_nt_shape(t):
     return (name, fields) if type(name) is str else None
 
 
+def _own_zone(x):
+    """Whether a datetime or time (exact type) has a tzinfo that is not the standard library's: its methods run Python
+    code, which can answer differently each time."""
+    z = type(x.tzinfo)
+    return not (x.tzinfo is None or z is _dt.timezone or z is _zi.ZoneInfo)
+
+
 def _sync_plain(v):
     """A value whose equality and hash are the builtin's own: no candidate code can run while it is compared or
     hashed."""
     t = type(v)
     if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
-        return True
+        return not ((t is _dt.datetime or t is _dt.time) and _own_zone(v))
     return (_sync_is_one_of(t, (tuple, frozenset)) or _sync_is_namedtuple(t)) and all(_sync_plain(i) for i in v)
 
 
@@ -360,6 +367,8 @@ def _sync_same(a, b):
     if t is complex:
         return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
     if _sync_is_one_of(t, _SYNC_REPR):
+        if (t is _dt.datetime or t is _dt.time) and (_own_zone(a) or _own_zone(b)):
+            return False
         return repr(a) == repr(b)
     if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
         # tuple's own length and iterator: a namedtuple-shaped class may define __len__ or __iter__ (break test of
@@ -473,6 +482,7 @@ class Codec:
         self.next_k = 1
         self.ecount = 0        # encoding: nodes the runner will charge for this value or block (see _charge, _grew)
         self.esize = {}        # encoding: k -> expanded size of the referenced value
+        self.texts = {}        # encoding: id -> (datetime or time, its text), for this value or entry (see _text_of)
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
     def enc_value(self, x, share=False):
@@ -482,6 +492,7 @@ class Codec:
         keep value references."""
         saved, self.memo = self.memo, {}
         saved_size, self.ecount, self.esize = (self.ecount, self.esize), 1, {}
+        saved_texts, self.texts = self.texts, {}
         saved_syncing = self.syncing
         self.syncing = saved_syncing or (share and self.side == "executor")
         try:
@@ -489,6 +500,7 @@ class Codec:
         finally:
             self.memo = saved
             self.ecount, self.esize = saved_size
+            self.texts = saved_texts
             self.syncing = saved_syncing
 
     def check_tuple_cycles(self, msg):
@@ -651,13 +663,26 @@ class Codec:
     # (_type_name and the like), isinstance is not asked (it reads __class__), and members are read through the
     # builtin type's own methods. A caught __hash__ can still change the container being encoded: a dict, set or
     # deque is read into a list first, since walking it would raise; a list is walked as it is, additions included.
-    def _iso(self, tag, x, d):
-        """A datetime or time as text. Its tzinfo can be the candidate's own class; one that raises leaves the value
-        without a text, so it travels as a reference to the candidate's object."""
+    # What is checked must be what is sent (ChatGPT's review of b0e2722): a value candidate code can answer for is read
+    # once, and a check looks at what that reading decodes to on the other side.
+    def _text_of(self, x):
+        """A datetime's or time's text, or None when it has none the other side can read (a tzinfo of the candidate's
+        own can raise). Made once per value or entry, so _fits judges the very text that enc sends."""
+        if self.memo is not None and id(x) in self.texts:
+            return self.texts[id(x)][1]
         try:
-            return {"~": tag, "v": x.isoformat()}
+            text = x.isoformat()
+            type(x).fromisoformat(text)
         except BaseException:
-            return self._ref(x, d)
+            text = None
+        if self.memo is not None:
+            self.texts[id(x)] = (x, text)   # x too: its id stays its own
+        return text
+
+    def _iso(self, tag, x, d):
+        """A datetime or time as text; one without a text travels as a reference to the candidate's object."""
+        text = self._text_of(x)
+        return self._ref(x, d) if text is None else {"~": tag, "v": text}
 
     def _grew(self, n):
         """The value being encoded expands by n more nodes on the runner's side, which charges them (_charge). Counted
@@ -789,7 +814,10 @@ class Codec:
                 raise ProtocolError("decimal too long")
             return {"~": "dec", "v": text}
         if t is _fr.Fraction:
-            return {"~": "fr", "v": [self.enc(x.numerator), self.enc(x.denominator)]}
+            n, m = x.numerator, x.denominator
+            if type(n) is not int or type(m) is not int or m <= 0:
+                return self._ref(x, d)   # its slots can be assigned to
+            return {"~": "fr", "v": [self.enc(n), self.enc(m)]}
         if t is _dt.datetime:
             return self._iso("dt", x, d)
         if t is _dt.date:
@@ -830,8 +858,11 @@ class Codec:
     def enc_contents(self, x, d=0):
         t = type(x)
         if t is list:
-            self._grew(len(x))
-            return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
+            n = len(x)
+            self._grew(n)
+            out = [self.enc(i, d + 1) for i in x]
+            self._grew(len(out) - n)   # a __hash__ asked for meanwhile can make it longer
+            return {"~": "L", "v": out}
         if t is _co.deque:
             members = list(x)
             self._grew(len(members))
@@ -883,6 +914,7 @@ class Codec:
     def sync_state(self):
         saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
         saved_size, self.ecount, self.esize = (self.ecount, self.esize), 0, {}   # one count for the whole block
+        saved_texts = self.texts
         # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
         # must not end this one's sharing of new containers (Codex on 7a257a5)
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
@@ -893,6 +925,7 @@ class Codec:
         finally:
             self.memo = saved
             self.ecount, self.esize = saved_size
+            self.texts = saved_texts
             self.syncing = saved_syncing
 
     def announced(self):
@@ -909,7 +942,7 @@ class Codec:
             for tid in pending:
                 # each entry has its own value references, as one value has: a tuple or frozenset repeated in one
                 # container's contents stays one object (break test of c32e045, O5 (b)); none reach across entries
-                self.memo, self.esize = {}, {}
+                self.memo, self.esize, self.texts = {}, {}, {}
                 try:
                     out[str(tid)] = self.enc_contents(self.tracked[tid])
                 finally:
@@ -1395,10 +1428,14 @@ class ExecCodec(Codec):
             return memo[id(m)]
         if _sync_is_one_of(t, _SYNC_SHARED):
             return None
-        if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
+        if t is _dt.datetime or t is _dt.time:
+            text = self._text_of(m)
+            if text is not None:
+                return hash(t.fromisoformat(text))
+        elif _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
             try:
                 return hash(m)
-            except BaseException:   # a signalling NaN; a datetime whose tzinfo raises
+            except BaseException:   # a signalling NaN
                 return None
         if t is LocalProxy:
             return hash(("P", object.__getattribute__(m, "_h")))
@@ -1415,6 +1452,22 @@ class ExecCodec(Codec):
         hv = self.hs_cache.get(h) if h is not None and self.own.get(h) is m else None
         return id(m) if hv is None else hv
 
+    @staticmethod
+    def _zoned(members):
+        """Whether a datetime or time whose zone is more than a fixed offset is among members or in their tuples."""
+        seen, todo = set(), list(members)
+        while todo:
+            m = todo.pop()
+            t = type(m)
+            if t is _dt.datetime or t is _dt.time:
+                if m.tzinfo is not None and type(m.tzinfo) is not _dt.timezone:
+                    return True
+            elif t is not str and t is not int and (t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
+                if id(m) not in seen:
+                    seen.add(id(m))
+                    todo.extend(m if t is frozenset else tuple.__iter__(m))
+        return False
+
     def _fits(self, members, ask=True):
         """Whether the runner accepts a set or mapping of these members, by the rules of _spread and hash(): it holds
         a namedtuple as a plain one, without a __hash__ of its own, and refuses many members that share one hash
@@ -1422,6 +1475,12 @@ class ExecCodec(Codec):
         violation. ask: whether an object's __hash__ may be called; without it an unknown one counts as distinct."""
         many = len(members) > MAX_HASH_BUCKET
         seen, memo, once = {}, {}, set()
+        if self._zoned(members):
+            # datetimes that differ here can decode to one instant: different zones, a zone of the candidate's own, or
+            # the hour a clock change skips. The runner would hold fewer members, so equal hashes are refused
+            hashes = [self._wire_hash(m, ask, memo) for m in members if type(m) is not str and type(m) is not int]
+            if len(set(hashes)) < len(hashes):
+                return False
         for m in members:
             t = type(m)
             if t is str or t is bytes or m is None or t is bool or (t is int and -_HASH_P < m < _HASH_P):
@@ -1532,7 +1591,10 @@ class ExecCodec(Codec):
     @staticmethod
     def _stored(obj, k):
         """Whether obj holds the key k under the hash k has now."""
-        return _Probe(hash(k), k) in obj
+        try:
+            return _Probe(hash(k), k) in obj
+        except BaseException:   # a datetime whose tzinfo raises
+            return False
 
     def _ordered(self, x):
         if type(x) is not _co.OrderedDict:
