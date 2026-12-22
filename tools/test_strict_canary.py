@@ -4143,7 +4143,6 @@ class WorkflowOverlay(unittest.TestCase):
         self.assertEqual(code, 0, canary.failure)
         self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [self.X])
         self.assertEqual(self.overlay(api), [])
-        self.assertEqual(api.calls_matching("GET", "/git/trees/"), [], "trees were read for nothing")
 
     def test_a_tip_without_workflow_files_removes_the_bases(self):
         api = self.api(changed_outside=(BASE,), tip_workflows=False)
@@ -4286,6 +4285,58 @@ class UnreadClosedListing(unittest.TestCase):
         docs = " ".join(sc.__doc__.split())
         self.assertNotIn("a closed listing that never answers", docs)
         self.assertIn("a closed listing that cannot be read (no answer, an error status such as 403, 404 or 502", docs)
+
+
+class MarkerFileOfTheBase(unittest.TestCase):
+    """Break test of bbd2b78, H2: after a canary pull request was merged and reverted, the merged one could be picked as
+    the base. The marker commit writes the file main then removed, so the head conflicts, GitHub says `dirty`, and the
+    run blamed strict mode."""
+
+    X, B1 = "c" * 40, "d" * 40
+
+    def api(self, marked, workflows=None):
+        """`marked` maps a commit to its marker blob; every commit's tree and README differ from the others'."""
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {sha: f"{i + 1:x}" * 40 for i, sha in enumerate(api.history)}
+        api.tree_listing = {}
+        for i, sha in enumerate(api.history):
+            root = [("README.md", "blob", f"{i + 1:x}e" * 20)]
+            if sha in marked:
+                folder = f"{i + 1:x}c" * 20
+                root.append(("canary", "tree", folder))
+                api.tree_listing[folder] = [("strict-probe.md", "blob", marked[sha])]
+            api.tree_listing[api.commit_trees[sha]] = root
+        api.workflow_listing = workflows or {}
+        return api
+
+    def assert_base(self, api, expected):
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [expected])
+
+    def test_a_base_that_holds_a_marker_main_has_removed_is_skipped(self):
+        self.assert_base(self.api({BASE: "77" * 20}), self.B1)
+
+    def test_a_base_without_the_marker_main_holds_is_skipped(self):
+        # The regression not yet reverted: both sides would add the file, with different content.
+        self.assert_base(self.api({TIP: "77" * 20, self.X: "77" * 20}), self.X)
+
+    def test_control_a_base_with_the_tips_marker_is_used(self):
+        self.assert_base(self.api({sha: "77" * 20 for sha in (TIP, self.X, BASE)}), BASE)
+
+    def test_the_overlay_skips_it_too(self):
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        self.assert_base(self.api({BASE: "77" * 20}, others), self.B1)
+
+    def test_when_no_other_commit_is_left_the_run_cannot_probe_and_says_why(self):
+        for workflows in ({}, {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}):
+            with self.subTest(overlay=bool(workflows)):
+                api = self.api({sha: "77" * 20 for sha in (self.X, BASE, self.B1)}, workflows)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("the marker would conflict with main there", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
 
 if __name__ == "__main__":

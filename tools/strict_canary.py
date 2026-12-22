@@ -656,6 +656,7 @@ class StrictCanary:
         self.head: str | None = None
         # Tree entries that put the tip's workflow files on the marker commit; empty when the base has them.
         self.workflow_overlay: list[dict] = []
+        self.tree_cache: dict[str, dict] = {}
         self.closed_lookup = "the closed listing not read"  # how _closed_pr_found's read went, for the report
         self.branch_created = False  # this run created the ref, once
         # The head this run expects its branch to point at: the marker commit
@@ -855,6 +856,7 @@ class StrictCanary:
         # .github/workflows differ from main's is refused to a job's token, STALE_BASE_SCAN) and its tree is not
         # the tip's: a merge whose branch already held main changes no file, and a head cut from that branch is
         # behind main by a commit but by no content, which GitHub does not report as `behind` (run 50849202747).
+        # Its marker file must be the tip's as well (_marker).
         # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip. When
         # none has the tip's workflow files, _overlay_base looks for one the marker commit can carry them over.
         tip_tree, sha = self._tree_and_first_parent(tip)
@@ -862,6 +864,7 @@ class StrictCanary:
         tip_workflows = self._workflows(tip)
         nearer = None
         others = []  # (sha, depth, tree) of the commits whose workflow files are not the tip's
+        marker_differs = False  # a commit was passed over for its marker file
         depth = 0
         while sha is not None and depth < STALE_BASE_SCAN:
             depth += 1
@@ -870,6 +873,8 @@ class StrictCanary:
             if tree != tip_tree:
                 if self._workflows(sha) != tip_workflows:
                     others.append((sha, depth, tree))
+                elif self._marker(tree) != self._marker(tip_tree):
+                    marker_differs = True
                 elif depth >= STALE_BASE_DEPTH:
                     return self._picked(tip, sha, depth)
                 else:
@@ -877,13 +882,16 @@ class StrictCanary:
             sha = parent
         if nearer is None and others:
             nearer = self._overlay_base(tip_tree, others)
+            marker_differs = marker_differs or any(self._marker(o[2]) != self._marker(tip_tree) for o in others)
         if nearer is not None:
             return self._picked(tip, *nearer)
         raise EnvironmentBlocked(
             f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} "
-            f"differs from it in a file other than {WORKFLOWS_PATH}. A head cut from one of them would hold all of "
-            "main's content, which GitHub does not report as behind it. Run again once main has a later commit "
+            f"differs from it in a file other than {WORKFLOWS_PATH} and can be used. A head cut from one of them would hold all of "
+            "main's content, which GitHub does not report as `behind`. Run again once main has a later commit "
             "that changes such a file"
+            + (f". A commit whose {MARKER_PATH} is not the tip's was passed over: the marker would conflict with "
+               "main there" if marker_differs else "")
         )
 
     def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
@@ -898,7 +906,7 @@ class StrictCanary:
         tip_rest, tip_workflows = self._split_tree(tip_tree)
         nearer = None
         for sha, depth, tree in others:
-            if self._split_tree(tree)[0] != tip_rest:
+            if self._split_tree(tree)[0] != tip_rest and self._marker(tree) == self._marker(tip_tree):
                 nearer = (sha, depth)
                 if depth >= STALE_BASE_DEPTH:
                     break
@@ -919,7 +927,18 @@ class StrictCanary:
         rest.update({f".github/{name}": entry for name, entry in inner.items()})
         return rest, workflows[1] if workflows else None
 
+    def _marker(self, tree: str) -> tuple | None:
+        """The marker file's (mode, blob id) in a root tree, None when it has none. A base must have the tip's: the
+        marker commit writes that file, so where main changed it after the base (a canary pull request merged by a
+        regression, then its revert) the head conflicts with main and is never `behind`."""
+        folder, name = MARKER_PATH.split("/")
+        entry = self._tree_entries(tree).get(folder)
+        return self._tree_entries(entry[1]).get(name) if entry and entry[0] == "040000" else None
+
     def _tree_entries(self, tree: str) -> dict:
+        """A tree's entries as name -> (mode, id), read once: a tree id names one content."""
+        if tree in self.tree_cache:
+            return dict(self.tree_cache[tree])
         status, payload = self._get(f"/repos/{self.repo}/git/trees/{tree}", f"git/trees/{tree[:7]}")
         self._require(status == 200, f"GET git/trees/{tree[:7]} -> HTTP {status}")
         entries = _field(payload, "tree")
@@ -931,7 +950,8 @@ class StrictCanary:
             name, sha = _field(entry, "path"), _field(entry, "sha")
             self._require(isinstance(name, str) and is_commit_id(sha), f"git/trees/{tree[:7]} carried a malformed entry")
             found[name] = (_field(entry, "mode"), sha)
-        return found
+        self.tree_cache[tree] = found
+        return dict(found)
 
     def _tree_and_first_parent(self, sha: str) -> tuple[str, str | None]:
         status, commit = self._get(f"/repos/{self.repo}/git/commits/{sha}", f"git/commits/{sha[:7]}")
