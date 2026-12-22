@@ -95,13 +95,16 @@ import json
 import os
 import resource
 import secrets
+import selectors
 import shutil
 import signal
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
@@ -3416,18 +3419,31 @@ class SandboxUnavailable(RuntimeError):
     pass
 
 
-def _bwrap_argv(work: Path, hashseed: str, tmp: Path | None = None, chdir: str = "/work") -> list[str]:
+def _interpreter_paths(exe: Path) -> list[str]:
+    """What this interpreter needs besides /usr: itself, its standard library and the shared libraries beside it. Not
+    its whole prefix: for ~/.local/bin/python3 that is ~/.local, with this user's keys, tokens and spend ledger in it
+    (break test of 77f302e, item 8)."""
+    libs = {os.path.realpath(sysconfig.get_path(n)) for n in ("stdlib", "platstdlib")}
+    paths = {str(exe), *(p for p in libs if os.path.isdir(p))}
+    for prefix in {os.path.realpath(sys.base_prefix), str(exe.parent.parent)}:
+        for d in ("lib", "lib64"):
+            paths |= {str(f) for f in Path(prefix, d).glob("*.so*") if f.is_file()}
+    return sorted(p for p in paths if not p.startswith("/usr/"))
+
+
+def _bwrap_argv(work: Path, hashseed: str, tmp: Path | None = None, chdir: str = "/work",
+                read_only: Iterable[str] = ()) -> list[str]:
     exe = Path(sys.executable).resolve()
     argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin"]
-    prefixes = {os.path.realpath(sys.base_prefix), os.path.realpath(sys.prefix), str(exe.parent.parent)}
-    for p in sorted(prefixes):
-        if p and not p.startswith("/usr") and os.path.isdir(p):
-            argv += ["--ro-bind", p, p]
     # no --proc: neither sandbox gets a procfs (no /proc/self/mem, maps, environ or other pids)
     argv += ["--dev", "/dev", "--bind", str(work), "/work"]
+    for path in read_only:
+        argv += ["--ro-bind", str(work / path), "/work/" + path]
     argv += ["--bind", str(tmp), "/tmp"] if tmp is not None else ["--tmpfs", "/tmp"]
+    for p in _interpreter_paths(exe):   # after /tmp, which would hide an interpreter that lives there
+        argv += ["--ro-bind", p, p]
     argv += ["--remount-ro", "/", "--chdir", chdir, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
              "--setenv", "HOME", "/work", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
              "--setenv", "PYTHONHASHSEED", hashseed, "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--"]
@@ -3474,29 +3490,86 @@ def _kill_tree(p: subprocess.Popen) -> None:
         pass
 
 
+MAX_CHECK_OUTPUT = 8 << 20    # bytes of a check's stdout, and of its stderr: over it the check is stopped
+MAX_RUNNER_OUTPUT = 64 << 20  # bytes of the trusted runner's records; its stderr (what the candidate printed) keeps a tail
+
+
+def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, tail: int = 0) -> tuple[bytes, bytes, str, bool]:
+    """(stdout, stderr, over, timed out). Popen.communicate without a bound took all the host's memory for a program that
+    prints without end (break test of 77f302e, item 1). A stream over cap bytes ends the process tree: over names it.
+    With tail, stderr never does: its last bytes are kept and the rest is dropped."""
+    names = {p.stdout: "stdout", p.stderr: "stderr"}
+    got, over, timed_out, left = {"stdout": bytearray(), "stderr": bytearray()}, "", False, memoryview(stdin)
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as sel:
+        for f in names:
+            sel.register(f, selectors.EVENT_READ)
+        if left:
+            os.set_blocking(p.stdin.fileno(), False)
+            sel.register(p.stdin, selectors.EVENT_WRITE)
+        else:
+            p.stdin.close()
+        while sel.get_map():
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                timed_out = True
+                break
+            for key, _ in sel.select(wait):
+                if key.fileobj is p.stdin:
+                    try:
+                        left = left[os.write(key.fd, left[:65536]):]
+                    except BlockingIOError:
+                        continue
+                    except OSError:   # it ended, or closed its stdin
+                        left = left[:0]
+                    if not left:
+                        sel.unregister(p.stdin)
+                        p.stdin.close()
+                    continue
+                name = names[key.fileobj]
+                data = os.read(key.fd, 1 << 16)
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                got[name] += data
+                if name == "stderr" and tail:
+                    if len(got[name]) > 2 * tail:
+                        del got[name][:-tail]
+                elif len(got[name]) > cap:
+                    over = name
+            if over:
+                break
+    if not over and not timed_out:
+        try:
+            p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    if over or timed_out:
+        _kill_tree(p)
+    p.wait()
+    for f in (p.stdin, p.stdout, p.stderr):
+        f.close()
+    return bytes(got["stdout"][:cap]), bytes(got["stderr"][:cap]), over, timed_out
+
+
 def run_sandboxed(argv: list[str], work: Path, *, stdin: bytes = b"", timeout: float = 20.0,
-                  hashseed: str = "0") -> dict:
+                  hashseed: str = "0", read_only: Iterable[str] = ()) -> dict:
     """Run argv (after the interpreter path when argv[0] == 'PYTHON') in one sandbox (no /proc, no network).
 
-    Used for acceptance checks of model-written projects (no hidden material involved). Returns
-    {rc, stdout, stderr, timed_out, seconds}. Raises SandboxUnavailable if bwrap is missing."""
+    Used for acceptance checks of model-written projects (no hidden material involved). read_only: paths in work that it
+    may not change. Returns {rc, stdout, stderr, timed_out, over_limit, seconds}; over_limit names a stream that went
+    over MAX_CHECK_OUTPUT, for which the check was stopped. Raises SandboxUnavailable if bwrap is missing."""
     if not shutil.which("bwrap"):
         raise SandboxUnavailable("bwrap is not installed")
-    base = _bwrap_argv(work, hashseed)
+    base = _bwrap_argv(work, hashseed, read_only=read_only)
     cmd = base + list(argv[1:]) if argv and argv[0] == "PYTHON" else base[:-1] + list(argv)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          start_new_session=True, preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]),
                          close_fds=True)
-    timed_out = False
-    try:
-        out, err = p.communicate(stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(p)
-        out, err = p.communicate()
+    out, err, over, timed_out = _communicate(p, stdin, timeout, MAX_CHECK_OUTPUT)
     return {"rc": p.returncode, "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"),
-            "timed_out": timed_out, "seconds": time.monotonic() - t0}
+            "timed_out": timed_out, "over_limit": over, "seconds": time.monotonic() - t0}
 
 
 def _command_source(body: str) -> str:
@@ -3557,13 +3630,8 @@ def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashsee
         pipes = []
         msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
                           "tops": module_names(files), "deadline": timeout}).encode()
-        hung = False
-        try:
-            out, err = rn.communicate(msg, timeout=timeout + 20)
-        except subprocess.TimeoutExpired:
-            hung = True
-            _kill_tree(rn)
-            out, err = rn.communicate()
+        out, err, over, hung = _communicate(rn, msg, timeout + 20, MAX_RUNNER_OUTPUT, tail=64 << 10)
+        hung = hung or bool(over)
         try:
             # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
             # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
@@ -3574,7 +3642,9 @@ def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashsee
         _kill_tree(ex)
         ex.wait()
         seconds = time.monotonic() - t0
-        ex_log = (td / "executor.log").read_bytes()[-2000:].decode("utf-8", "replace")
+        with open(td / "executor.log", "rb") as fh:   # up to LIMITS["fsize_bytes"]
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2000))
+            ex_log = fh.read().decode("utf-8", "replace")
         return {"stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"), "runner_rc": rn.returncode,
                 "runner_hung": hung, "executor_rc": ex.returncode, "executor_log": ex_log, "seconds": seconds}
     finally:

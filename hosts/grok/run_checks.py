@@ -9,6 +9,10 @@ The checks run model-written code, so each runs inside the grader's bubblewrap s
 folder, the environment is cleared (no API keys or proxies), and rlimits apply. Without a
 working sandbox no check runs (each is reported NOT RUN and the exit is 1); there is no
 unsandboxed fallback (review of PR #186, finding 2).
+A check that writes more than 8 MB to stdout or stderr is stopped, and failed with that reason. Every .git in the
+workspace is mounted read-only, and a check after which one is new or replaced is failed with that reason: git runs what
+a repository's config and hooks name, so the next `git status` on the host would run the check's code outside the
+sandbox (break test of 77f302e).
 Only commands starting with python3 are run; anything else is reported as not run, as is unittest in any spelling
 but `python3 -m unittest ...` (it would skip the host runner).
 
@@ -89,6 +93,7 @@ HERE = Path(__file__).resolve().parent
 BIND_SOURCE = Path("/proc/self/cwd")
 VERIFIED_CLEANUP = ("none-left", "verified")  # host_execution: NONE_LEFT, VERIFIED (kernel-confirmed, nothing left)
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
+MAX_REPOS = 200            # git repositories in a workspace, each mounted read-only for a check
 NO_SANDBOX = 97            # the child's exit when the sandbox cannot start: reported as NOT RUN, never as a result
 # What a pass is worth (the owner's decision on GPT's F1 for 0bccd46: "Advisory for part C, make it honest"). The check
 # runs workspace code in the same interpreter as whatever counts and reports its result, and the tests themselves are
@@ -266,6 +271,21 @@ def _unittest_elsewise(argv: list[str]) -> bool:
     return module is not None and (module == "unittest" or module.startswith("unittest.")) and not _is_unittest(argv)
 
 
+def _git_entries(root: str = ".") -> dict[str, tuple]:
+    """Every .git below root (a repository, a linked worktree's or a submodule's file, a symlink), and root itself when it
+    is laid out as a bare repository: path -> what it is. git runs commands that a repository's config and hooks name, so
+    one a check could write would run on the host at the next `git status` (break test of 77f302e, item 7)."""
+    found = {}
+    for where, dirs, files in os.walk(root):
+        if ".git" in dirs or ".git" in files:
+            st = os.lstat(os.path.join(where, ".git"))
+            found[os.path.relpath(os.path.join(where, ".git"), root)] = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+        dirs[:] = [d for d in dirs if d != ".git"]
+    if all(os.path.lexists(os.path.join(root, n)) for n in ("HEAD", "objects", "refs")):
+        found["."] = ("bare",)
+    return found
+
+
 def child(argv) -> int:
     # argv: log, timeout, run id, the locked directory's "st_dev:st_ino", "--", command (cmd[0] is the interpreter)
     log, timeout, run_id, identity, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[3], argv[5:]
@@ -278,9 +298,16 @@ def child(argv) -> int:
     unit = _is_unittest(cmd)
     nonce = secrets.token_hex(16)
     run_argv = ["PYTHON", "-c", GUARD + RUNNER, identity, *cmd[3:]] if unit else ["PYTHON", "-c", PLAIN, identity, *cmd[1:]]
+    repos = _git_entries()
+    odd = sorted(p for p, what in repos.items() if stat.S_IFLNK in what)
+    if odd or len(repos) > MAX_REPOS:   # a symlink cannot be kept from being replaced; the others are mounted read-only
+        why = f"the git repository {odd[0]!r} is a symlink" if odd else f"more than {MAX_REPOS} git repositories in the workspace"
+        _write_new(log, f"$ {shlex.join(cmd)}  (not started)\nrun: {run_id}\nexit 1\ntimed-out: no\nrefused: {why}\n"
+                        f"unittest: none\nevidence: {EVIDENCE}\n--- stdout\n\n--- stderr\n")
+        return 0
     try:
         r = SG.run_sandboxed(run_argv, BIND_SOURCE, stdin=(nonce + "\n").encode() if unit else b"",
-                             timeout=timeout)
+                             timeout=timeout, read_only=sorted(p for p in repos if p != "."))
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
         return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
@@ -291,6 +318,12 @@ def child(argv) -> int:
         print(f"run_checks child: {why}; no evidence ({r['stderr'][:200]!r})", file=sys.stderr)
         return 1
     rc = 124 if r["timed_out"] else r["rc"]
+    refused, now = "", _git_entries()
+    if now != repos:
+        path = sorted(p for p in {*now, *repos} if now.get(p) != repos.get(p))[0]
+        refused = f"the check made or replaced a git repository ({path!r}): do not run git here before it is removed"
+    elif r.get("over_limit"):
+        refused = f"the check wrote more than {SG.MAX_CHECK_OUTPUT >> 20} MB to {r['over_limit']} and was stopped"
     result = "not-applicable"
     if unit:  # the verdict comes from the runner's framed line, never from text the tested code printed
         tag = f"HOLDSHORT-UNITTEST {nonce} "
@@ -298,7 +331,8 @@ def child(argv) -> int:
         result = "none" if not found else "ambiguous" if len(found) > 1 else found[0]
     # the header is written by the host from what it observed; the run's own output comes after "--- stdout"
     _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nrun: {run_id}\nexit {rc}\n"
-                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\nevidence: {EVIDENCE}\n"
+                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\n{'refused: ' + refused + chr(10) if refused else ''}"
+                    f"unittest: {result}\nevidence: {EVIDENCE}\n"
                     f"--- stdout\n{r['stdout']}\n--- stderr\n{r['stderr']}")
     # recorded: the verdict (failed, timed-out, ...) is in the log; a non-zero exit here would make host_watchdog count
     # a failed attempt and spend a repair on a verification result (GPT on 966b74c)
@@ -317,12 +351,14 @@ def judge(argv: list[str], run_id: str, log: Path) -> dict:
     run = r"\nrun: " + re.escape(run_id)
     if re.fullmatch(r"\$ [^\n]*" + run + r"\nNOT RUN: no sandbox[^\n]*\n?", header):
         return {"exit-code": None, "tests-ran": None, "status": "not-run", "output-sha256": sha}
-    m = re.fullmatch(r"\$ [^\n]*" + run + r"\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
+    m = re.fullmatch(r"\$ [^\n]*" + run + r"\nexit (-?\d+)\ntimed-out: (yes|no)\n(?:refused: ([^\n]*)\n)?unittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
                      header)
     if not m:
         return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": sha}
-    code, timed_out, unit = int(m.group(1)), m.group(2) == "yes", m.group(3)
+    code, timed_out, refused, unit = int(m.group(1)), m.group(2) == "yes", m.group(3), m.group(4)
     ev = {"exit-code": code, "tests-ran": None, "output-sha256": sha}
+    if refused:  # too much output, or a git repository the host would run commands from: a failure with its reason
+        return {**ev, "status": "failed", "reason": refused}
     if timed_out:
         return {**ev, "status": "timed-out"}  # no observed violation: indeterminate, not failed
     if not _is_unittest(argv):
@@ -726,7 +762,7 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
                 "timed-out": "TIMED OUT", "tampered": "TAMPERED", "incomplete": "INCOMPLETE (suite stopped)",
                 "watchdog-failed": "WATCHDOG DID NOT SUCCEED",
                 "cleanup-unverified": "CLEANUP NOT CONFIRMED"}[ev["status"]]
-        ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
+        ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else f": {ev['reason']}" if "reason" in ev else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
         checks.append({"command": c["command"], "output-ref": str(log), **ev})
     outcome, verification = outcome_of([c["status"] for c in checks])

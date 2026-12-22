@@ -544,6 +544,21 @@ opt-in OpenRouter real mode described below.
       - The tests are discovered in the workspace (`discover -s tests` in
         `/work`), which is model-writable: the model can also simply change
         the tests.
+      - A check that writes more than 8 MB to stdout or stderr is stopped, and
+        `failed` with that reason: the host keeps no more of it.
+      - Every `.git` in the workspace (at most 200) is mounted read-only, and
+        a check after which one is new or replaced is `failed` with that
+        reason, as is one that lays the workspace out as a bare repository.
+        git runs commands that a repository's config and hooks name, so the
+        next `git status` on the host would run the check's code outside the
+        sandbox. Reading works (`git status`, `git log`); a check that commits
+        or stages in the workspace itself fails, one that uses a repository
+        in a temporary folder does not. Limit: a file outside `.git` that a
+        repository's own config already names (a hook path, a filter script)
+        can be changed by a check, as any workspace file can.
+      - The sandbox sees of the interpreter's prefix only the interpreter, its
+        standard library and the shared libraries beside it, so a Python in
+        `~/.local/bin` does not show the check `~/.local`.
       - So no run of `run_checks.py` is ever `accepted` or `verified`. When
         every check passes, each check is `advisory-pass`, the record is
         `partial` with `verification: advisory`, and the exit code is 0.

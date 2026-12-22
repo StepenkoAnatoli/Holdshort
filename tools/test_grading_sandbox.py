@@ -5574,5 +5574,44 @@ print(json.dumps(out))
             self.assertEqual([[id(i) for i in c] for c in before], [[id(i) for i in it] for it in its])
 
 
+class S79_NoProcessCanFillTheHostsMemory(unittest.TestCase):
+    """Break test of 77f302e, item 1: communicate() keeps whatever a process prints. A check, or the trusted runner that
+    passes on what a candidate prints, could take all the host's memory."""
+
+    def run_it(self, code, stdin=b"", timeout=20, cap=1 << 20, **k):
+        p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        start = time.monotonic()
+        out = SG._communicate(p, stdin, timeout, cap, **k)
+        return (*out, p.returncode, time.monotonic() - start)
+
+    def test_a_stream_over_the_cap_ends_the_process(self):
+        for name in ("stdout", "stderr"):
+            with self.subTest(name):
+                out, err, over, timed_out, rc, took = self.run_it(f"import sys\nwhile True: sys.{name}.write('x' * 9999)")
+                self.assertEqual((over, timed_out, rc, len(out) + len(err)), (name, False, -signal.SIGKILL, 1 << 20))
+                self.assertLess(took, 10)
+
+    def test_with_a_tail_stderr_never_ends_it(self):
+        out, err, over, timed_out, rc, _ = self.run_it("import sys\nfor i in range(300000): sys.stderr.write('line %d\\n' % i)\nprint('done')", tail=5000)
+        self.assertEqual((out, over, timed_out, rc), (b"done\n", "", False, 0))
+        self.assertTrue(err.endswith(b"line 299999\n") and 5000 <= len(err) <= 10000 + 65536, len(err))
+
+    def test_it_is_communicate_otherwise(self):
+        data = os.urandom(3 << 20)
+        out, err, over, timed_out, rc, _ = self.run_it("import sys\nd = sys.stdin.buffer.read()\nsys.stdout.buffer.write(d)\nsys.stderr.write('e')\nsys.exit(3)", data, cap=4 << 20)
+        self.assertEqual((out == data, err, over, timed_out, rc), (True, b"e", "", False, 3))
+        self.assertEqual(self.run_it("print(1)", data)[:5], (b"1\n", b"", "", False, 0))      # it does not read its stdin
+        out, err, over, timed_out, rc, took = self.run_it("import time\nprint('a', flush=True)\ntime.sleep(60)", timeout=1)
+        self.assertEqual((out, over, timed_out, rc), (b"a\n", "", True, -signal.SIGKILL))
+        out, err, over, timed_out, rc, took = self.run_it("import os, time\nos.close(1); os.close(2)\ntime.sleep(60)", timeout=1)
+        self.assertEqual((timed_out, rc), (True, -signal.SIGKILL))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_that_prints_a_lot_is_graded_as_before(self):
+        tests = "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(sum(f() for _ in range(400)), 400)\n"
+        r = _sg({"solution.py": "def f():\n    print('z' * 65000)\n    return 1\n"}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

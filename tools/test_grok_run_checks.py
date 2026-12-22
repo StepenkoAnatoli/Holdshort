@@ -39,6 +39,11 @@ from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
 RUN_CHECKS = ROOT / "hosts" / "grok" / "run_checks.py"
 
 
@@ -1155,7 +1160,7 @@ class BindByIdentity(Base):
                 pass
 
             @staticmethod
-            def run_sandboxed(argv, work, stdin=b"", timeout=20):
+            def run_sandboxed(argv, work, stdin=b"", timeout=20, read_only=()):
                 if swap:  # the workspace path is replaced after the child chose what to bind, before the bind
                     os.rename(self.ws, self.dir / "ws-locked")
                     (self.ws / "tests").mkdir(parents=True)
@@ -1266,6 +1271,91 @@ class AdvisoryLimit(Base):
                 self.assertEqual((rec["outcome"], rec["verification"]), ("partial", "advisory"), rec)
                 self.assertNotIn("verified", json.dumps(rec).replace("unverified", ""))
                 self.assertIn("same interpreter", rec["evidence"]["notes"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class BreakTest77f302e(Base):
+    """What a check can do to the host: fill its memory, plant a repository git runs commands from, read its files."""
+
+    def check(self, script: str, command: str = "python3 c.py"):
+        (self.ws / "c.py").write_text(script)
+        p, rec = self.run_checks(self.brief(command))
+        return p, rec, rec["evidence"]["checks"][0]
+
+    def test_o1_a_check_that_prints_without_end_is_stopped_and_failed_with_the_reason(self):
+        import resource
+        import time
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream):
+                start = time.monotonic()
+                p, rec, c = self.check(f"import sys\nwhile True:\n    print('x' * 1000, file=sys.{stream})\n")
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn(f"more than 8 MB to {stream}", c["reason"])
+                self.assertIn("more than 8 MB", p.stdout)
+                self.assertLess(time.monotonic() - start, 20)
+                self.assertLess(os.path.getsize(c["output-ref"]), 20 << 20)
+        self.assertLess(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, 1 << 20)   # kB: no child came near 1 GB
+
+    def test_o2_output_below_the_limit_is_kept_whole(self):
+        p, rec, c = self.check("print('y' * (7 << 20)); print('end')")
+        self.assertEqual(c["status"], "advisory-pass", c)
+        self.assertIn("yyy\nend\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.ws, text=True, capture_output=True)
+
+    def test_g1_a_check_cannot_change_the_workspaces_repository(self):
+        self.git("init", "-q")
+        before = (self.ws / ".git" / "config").read_bytes()
+        p, rec, c = self.check("import subprocess\ntry:\n    open('/work/.git/config', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n"
+                               "except OSError as e:\n    print('refused', e.errno)\n"
+                               "print(subprocess.run(['git', 'status', '--short'], capture_output=True, text=True).returncode)\n")
+        self.assertEqual((self.ws / ".git" / "config").read_bytes(), before)
+        self.assertEqual(c["status"], "advisory-pass", c)   # reading it, git status included, still works
+        self.assertIn("refused 30\n0\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
+
+    def test_g2_a_check_that_makes_or_replaces_a_repository_is_failed_with_the_reason(self):
+        mk = "import os\nos.makedirs('%s/objects'); os.makedirs('%s/refs'); open('%s/HEAD', 'w').write('ref: refs/heads/x'); open('%s/config', 'w').write('[core]')\n"
+        for name, script in (("new", mk.replace("%s", ".git")), ("nested", mk.replace("%s", "a/.git")), ("bare", mk.replace("%s", ".")),
+                             ("a file", "open('.git', 'w').write('gitdir: /work/x')\n"), ("a symlink", "import os\nos.symlink('/x', '.git')\n")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                p, rec, c = self.check(script)
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn("git repository", c["reason"])
+
+    def test_g3_a_symlinked_repository_is_refused_before_the_check_runs(self):
+        os.symlink("/nowhere", self.ws / ".git")
+        p, rec, c = self.check("open('ran', 'w')\n")
+        self.assertEqual((c["status"], p.returncode), ("failed", 1), c)
+        self.assertIn("symlink", c["reason"])
+        self.assertFalse((self.ws / "ran").exists())
+
+    def test_p1_a_prefix_shared_with_the_users_own_files_is_not_shown(self):
+        # an interpreter at ~/.local/bin, and one below /tmp
+        import sysconfig
+        from pathlib import Path as P
+        sg = RC._sandbox()
+        home = self.dir / "home" / ".local"
+        exe = P(sys.executable).resolve()
+        (home / "bin").mkdir(parents=True)
+        (home / "share").mkdir()
+        (home / "share" / "token").write_text("secret")
+        (home / "lib").mkdir()
+        shutil.copy(exe, home / "bin" / exe.name)
+        for so in P(sys.base_prefix, "lib").glob("libpython*.so*"):
+            shutil.copy(so, home / "lib" / so.name)
+        std = "python%d.%d" % sys.version_info[:2]
+        shutil.copytree(sysconfig.get_path("stdlib"), home / "lib" / std, ignore=shutil.ignore_patterns("test", "site-packages", "dist-packages", "__pycache__", "idlelib"))
+        code = ("import importlib.util, json, sys\nspec = importlib.util.spec_from_file_location('sg', %r)\nsg = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(sg)\nfrom pathlib import Path\n"
+                "r = sg.run_sandboxed(['PYTHON', '-c', 'import os, json, sys; print(sys.prefix, os.path.exists(%%r))' %% %r], Path(%r))\nprint(json.dumps(r))\n"
+                % (str(sg.__file__), str(home / "share" / "token"), str(self.ws)))
+        p = subprocess.run([str(home / "bin" / exe.name), "-c", code], text=True, capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        r = json.loads(p.stdout)
+        self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
 
 
 class NothingClaimsVerification(unittest.TestCase):
