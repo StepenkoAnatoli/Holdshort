@@ -129,12 +129,12 @@ class FixtureKeyHygiene(unittest.TestCase):
             ["tools/test_secrets_env_guard.py"],
         ]
         for cmd in scripts:
-            proc = subprocess.run(
-                [sys.executable] + cmd, capture_output=True, text=True, cwd=REPO
-            )
+            # bytes: a script's own git writes to this stderr, its trace (GIT_TRACE=1) included, in bytes text=True may
+            # not decode; a fake key is ASCII, so it is found in the bytes as it is
+            proc = subprocess.run([sys.executable] + cmd, capture_output=True, cwd=REPO)
             blob = proc.stdout + proc.stderr
             for fake in ALL_FAKES:
-                self.assertNotIn(fake, blob, f"{cmd[0]} echoes a full fake key")
+                self.assertNotIn(fake.encode("ascii"), blob, f"{cmd[0]} echoes a full fake key")
 
 
 if __name__ == "__main__":
