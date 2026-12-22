@@ -114,6 +114,14 @@ Exit status
    `GITHUB_TOKEN` from opening pull requests even with `pull-requests: write`).
    That is a configuration gap to close, not a protection verdict, and it is
    reported as such rather than as a pass or as a regression.
+   Also exit 3, with nothing written: no commit within STALE_BASE_SCAN on main's
+   first-parent line has the tip's .github/workflows and a tree other than the
+   tip's. That can follow a merge that changed the workflow files, or commits
+   that change no file (every tree is then the tip's). A later commit on main
+   that changes files but not the workflow files ends it. A commit that changes
+   no file leaves it in place, and so does another workflow change, unless that
+   one brings back the workflow files of an earlier commit in the scan (a
+   revert) whose tree is not the new tip's (see _pick_base).
    Also exit 3: GitHub itself did not answer a read. Every GET the probe makes
    is retried on a 5xx or a transport failure (no HTTP response at all), up to
    READ_ATTEMPTS tries with READ_RETRY_DELAYS seconds between them; when the last
@@ -166,9 +174,16 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
 
-#: How far behind `main` the throwaway head is cut from. Any ancestor works;
-#: going a couple of commits back makes the staleness unambiguous in the log.
+#: How far behind `main` the throwaway head is cut from, where that commit
+#: qualifies (see _pick_base): a couple of commits back makes the staleness
+#: unambiguous in the log. Where it does not, another commit is looked for.
 STALE_BASE_DEPTH = 2
+#: How far back main's first-parent line the base may go to find a commit whose
+#: .github/workflows are main's tip's and whose content is not: a job's GITHUB_TOKEN cannot create a branch whose workflow files differ
+#: from main's (that needs the `workflows` permission, which such a token never
+#: has), so a workflow change within STALE_BASE_DEPTH would otherwise block every
+#: run (#293 on main, 2026-12-21).
+STALE_BASE_SCAN = 20
 
 #: Must equal the branch-protection required context, which is also the CI job's
 #: check-run name. Nothing here pins that name again — if it drifts, step 3's
@@ -828,19 +843,66 @@ class StrictCanary:
         tip = _field(tip_payload, "sha")
         self._require(is_commit_id(tip), "commits/main returned no commit id")
 
-        status, listing = self._get(
-            f"/repos/{self.repo}/commits?sha=main&per_page={STALE_BASE_DEPTH + 1}", "commits?sha=main"
+        # Main's own earlier states are its first-parent line: GitHub's commit listing is by date, so a merged
+        # branch's commits sit among them. A base qualifies when its workflow files are the tip's (a branch whose
+        # .github/workflows differ from main's is refused to a job's token, STALE_BASE_SCAN) and its tree is not
+        # the tip's: a merge whose branch already held main changes no file, and a head cut from that branch is
+        # behind main by a commit but by no content, which GitHub does not report as `behind` (run 50849202747).
+        # The first such base at least STALE_BASE_DEPTH back is taken, else the deepest one nearer the tip.
+        tip_tree, sha = self._tree_and_first_parent(tip)
+        self._require(sha is not None, f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)")
+        tip_workflows = self._workflows(tip)
+        nearer = None
+        depth = 0
+        while sha is not None and depth < STALE_BASE_SCAN:
+            depth += 1
+            self._require(sha != tip, "picked base equals main's tip, so the head could not be stale")
+            tree, parent = self._tree_and_first_parent(sha)
+            if tree != tip_tree and self._workflows(sha) == tip_workflows:
+                if depth >= STALE_BASE_DEPTH:
+                    return self._picked(tip, sha, depth)
+                nearer = (sha, depth)
+            sha = parent
+        if nearer is not None:
+            return self._picked(tip, *nearer)
+        raise EnvironmentBlocked(
+            f"cannot probe: none of the {depth} commits on main's first-parent line behind its tip {tip[:7]} has "
+            "the tip's .github/workflows and different content. The probe takes only such a base, whatever the "
+            "token: a head with main's own content is not behind it, and a branch whose workflow files differ from "
+            "main's needs the `workflows` permission, which a job's GITHUB_TOKEN never has. This can follow a merge "
+            "that changed .github/workflows, or commits that change no file; run again once main has a later commit "
+            "that changes files but not .github/workflows"
         )
-        self._require(status == 200, f"GET commits?sha=main -> HTTP {status}")
-        self._require(
-            isinstance(listing, list) and len(listing) > STALE_BASE_DEPTH,
-            f"main history is too short to cut a stale base ({STALE_BASE_DEPTH} back)",
-        )
-        base = _field(listing[STALE_BASE_DEPTH], "sha")
-        self._require(is_commit_id(base), "history entry carried no commit id")
-        self._require(base != tip, "picked base equals main's tip, so the head could not be stale")
-        self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]}")
+
+    def _picked(self, tip: str, base: str, depth: int) -> tuple[str, str]:
+        self._step("base-picked", f"main {tip[:7]}, stale base {base[:7]} ({depth} back on main's first-parent "
+                                  "line, the tip's workflow files)")
         return tip, base
+
+    def _tree_and_first_parent(self, sha: str) -> tuple[str, str | None]:
+        status, commit = self._get(f"/repos/{self.repo}/git/commits/{sha}", f"git/commits/{sha[:7]}")
+        self._require(status == 200, f"GET git/commits/{sha[:7]} -> HTTP {status}")
+        tree = _field(_field(commit, "tree", {}) or {}, "sha")
+        self._require(is_commit_id(tree), f"git/commits/{sha[:7]} carried no tree id")
+        # Checked on the raw value: GitHub sends "parents": [] for a root commit, so an answer without the key
+        # is malformed, not the end of main's history (which would end the walk and exit 3 as "none qualifies").
+        parents = _field(commit, "parents")
+        self._require(isinstance(parents, list), f"git/commits/{sha[:7]} carried no parent list")
+        if not parents:
+            return tree, None
+        parent = _field(parents[0], "sha")
+        self._require(is_commit_id(parent), "history entry carried no commit id")
+        return tree, parent
+
+    def _workflows(self, sha: str) -> tuple:
+        """A commit's .github/workflows as (name, blob sha) pairs, () when it has none."""
+        status, listing = self._get(f"/repos/{self.repo}/contents/.github/workflows?ref={sha}",
+                                    f"contents/.github/workflows@{sha[:7]}")
+        if status == 404:
+            return ()
+        self._require(status == 200 and isinstance(listing, list),
+                      f"GET contents/.github/workflows@{sha[:7]} -> HTTP {status}")
+        return tuple(sorted((str(_field(e, "name")), str(_field(e, "sha"))) for e in listing))
 
     def _check_branch_free(self) -> None:
         """The name must not be taken before anything is written: a branch
@@ -873,8 +935,9 @@ class StrictCanary:
             self.branch_create_unknown = self.head
         if status in (401, 403):
             raise EnvironmentBlocked(
-                f"cannot create the throwaway branch (HTTP {status}): the token needs "
-                "`contents: write`"
+                f"cannot create the throwaway branch (HTTP {status}: {_field(payload, 'message')!r}): the "
+                "token needs `contents: write`, and the `workflows` permission if the branch's workflow files "
+                "differ from main's"
             )
         self._require(200 <= status < 300, f"POST git/refs -> HTTP {status}: {payload}")
         self.branch_created = True
