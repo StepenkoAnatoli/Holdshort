@@ -19,6 +19,7 @@ Run as part of the regression gate (tools/run_regression.py).
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 import sys
 import tempfile
@@ -184,6 +185,21 @@ class Redact(unittest.TestCase):
                 self.assertNotIn(key, red)
                 self.assertEqual(red, before + "[REDACTED-generic-sk-key]" + after)
                 self.assertEqual(hits, [("generic-sk-key", 1)])
+        # a key whose run ends in "-" before a non-ASCII letter: Unicode \b matches after the "-" (main's result);
+        # an ASCII-only \b would not, losing the 23-character key and the 24-character key's final "-"
+        acute = "\N{LATIN SMALL LETTER E WITH ACUTE}"
+        for key in ("sk-" + "Q" * 23 + "-", "sk-" + "Q" * 24 + "-"):
+            with self.subTest(key=key[-3:], length=len(key)):
+                red, hits = rt.redact(key + acute)
+                self.assertEqual(red, "[REDACTED-generic-sk-key]" + acute)
+                self.assertEqual(hits, [("generic-sk-key", 1)])
+        # ASCII-only text: exactly main's matches
+        main_pattern = re.compile(r"\bsk-[A-Za-z0-9_\-]{24,}\b")
+        for text in ("x sk-" + "Q" * 24 + " y", "ask-" + "Q" * 30, "sk-" + "Q" * 24 + "-", "sk-" + "Q" * 23 + "--x",
+                     "(sk-" + "Q" * 26 + "_)", "sk-" + "Q" * 30 + "x sk-" + "Z" * 24, "mask-" + "Z" * 24):
+            with self.subTest(ascii=text[:12]):
+                pat = dict(cads.PATTERNS)["generic-sk-key"]
+                self.assertEqual([m.span() for m in pat.finditer(text)], [m.span() for m in main_pattern.finditer(text)])
 
     # R8 -------------------------------------------------------------------
     def test_r8_redacted_output_scans_clean(self):

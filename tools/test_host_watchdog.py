@@ -840,6 +840,24 @@ class AsciiLocale(unittest.TestCase):
                     tail = tail["log_tail"] if "log_tail" in tail else tail["history"][0]["log_tail"]
                     self.assertIn("cl\N{LATIN SMALL LETTER E WITH ACUTE}[REDACTED-generic-sk-key]", tail)
 
+
+class OtherEncodings(unittest.TestCase):
+    """host_execution's promise beside L1: every encoding but ASCII decodes the kept output as before (T1)."""
+
+    def test_l9_a_non_ascii_text_encoding_is_used_as_before(self):
+        sys.path.insert(0, str(REPO / "tools"))
+        try:
+            import host_execution as he
+        finally:
+            sys.path.pop(0)
+        data = bytes(range(0x20, 0x7f)) + bytes(range(0x80, 0x100)) + "caf\N{LATIN SMALL LETTER E WITH ACUTE}".encode("utf-8")
+        for encoding in ("cp1252", "latin-1", "shift_jis", "utf-8"):
+            with self.subTest(encoding=encoding), patch.object(he, "_text_encoding", return_value=encoding):
+                self.assertEqual(he._output_encoding(), encoding)
+                self.assertEqual(he._decode(data), data.decode(encoding, "replace").replace("\r\n", "\n").replace("\r", "\n"))
+        with patch.object(he, "_text_encoding", return_value="ANSI_X3.4-1968"):
+            self.assertEqual(he._output_encoding(), "utf-8")
+
 class ConsoleStreams(unittest.TestCase):
     """safe_print on streams that are not a console's: no bytes underneath, no encoding, or no stream at all."""
 
