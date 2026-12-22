@@ -3427,6 +3427,29 @@ class S61_ReturnedContainersAreShared(unittest.TestCase):
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
+def _codec_send(g, e, *values, run=lambda fn: fn()):
+    """What the executor's Chan.send does with a message: the values, the sync block, then the tuple-cycle check over
+    the encoded message (up to 653534c, over the values themselves; before it, no such check), called through run.
+    Returns the message."""
+    msg = {"re": 1, "ok": [e.enc_value(v, share=True) for v in values]}
+    msg["s"] = e.sync_state()
+    check = getattr(e, "check_tuple_cycles", None)
+    if check is not None:
+        run(lambda: check(values if "_sync_children" in g else msg))
+    return msg
+
+
+def _written_parts(x):
+    """How many lists, objects and scalars an encoded message holds: what a linear pass over it may cost."""
+    n, todo = 0, [x]
+    while todo:
+        x = todo.pop()
+        n += 1
+        if isinstance(x, (list, dict)):
+            todo.extend(x.values() if isinstance(x, dict) else x)
+    return n
+
+
 class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
     """Codex on 87f0a2f (two P2s): 7511423 checked only the tuples in a value's own memo, so a cycle through a tuple
     that spans two shared containers went unchecked when the value was itself shared (return [t, b] with b = [t],
@@ -3437,24 +3460,8 @@ class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
     or more places and that lies on a cycle through a shared container is an error, never two tuples; a tuple in two
     places without a cycle is the stated one-copy-in-each limit."""
 
-    @staticmethod
-    def _counting(g):
-        calls = [0]
-        real = g["_sync_children"]
-
-        def counted(v):
-            calls[0] += 1
-            return real(v)
-        g["_sync_children"] = counted
-        return calls
-
     def _send(self, g, e, v):
-        # what a reply does: the value, then the sync block, then (since this fix) the check over both
-        e.enc_value(v, share=True)
-        e.sync_state()
-        check = getattr(e, "check_tuple_cycles", None)
-        if check is not None:
-            check((v,))
+        _codec_send(g, e, v)
 
     def _tied(self):
         b = []
@@ -3500,7 +3507,6 @@ class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
 
     def test_dense_aliasing_and_a_long_chain_are_linear_and_recursion_free(self):
         g = _codec()
-        calls = self._counting(g)
         e = g["Codec"]("executor")
         lists = [[] for _ in range(2000)]
         t = tuple(lists)
@@ -3508,7 +3514,6 @@ class S62_EveryTupleAMessageSendsIsCheckedForACycle(unittest.TestCase):
             lst.append(t)                              # one tuple in 2000 shared lists, each in a cycle through it
         with self.assertRaises(g["ProtocolError"]):
             self._send(g, e, lists)
-        self.assertLess(calls[0], 50 * 2000, calls[0])
         g = _codec()
         e = g["Codec"]("executor")
         head = []
@@ -3569,6 +3574,242 @@ class S63_CyclesAreErrorsWhereverTheMessageCarriesThem(unittest.TestCase):
         r = self.grade("def put(out):\n    t = (1, 2)\n    out.extend([[t], [t]])\n",
                        "        out = []\n        put(out)\n        self.assertEqual(out, [[(1, 2)], [(1, 2)]])\n", "put")
         self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S64_TheCycleCheckReadsWhatWasWritten(unittest.TestCase):
+    """GPT review of 653534c (two P2s): the cycle check walked the objects by its own rules after they were encoded, so
+    it never saw a namedtuple's members, and it could look at other data than the message holds (an args property that
+    returns something else each time; candidate code that ran in between). It now reads the encoded message itself."""
+
+    def setUp(self):
+        import collections
+        self.P = collections.namedtuple("P", "x y")
+        self.g = _codec()
+        self.e = self.g["Codec"]("executor")
+
+    def refused(self, *values):
+        with self.assertRaises(self.g["TupleCycle"]):
+            _codec_send(self.g, self.e, *values)
+
+    @staticmethod
+    def _shaped(**extra):
+        """A class the codec sends as a namedtuple, with the candidate's own methods."""
+        return type("K", (tuple,), dict({"_fields": ("x",), "__hash__": lambda s: 1, "__eq__": lambda s, o: s is o}, **extra))
+
+    def test_a_namedtuple_on_the_cycle(self):
+        b = []
+        p = self.P(b, 1)
+        b.append(p)
+        self.refused([p, b])
+
+    def test_a_plain_tuple_inside_a_namedtuple_on_the_cycle(self):
+        b = []
+        t = (b,)
+        b.append(self.P(t, 1))
+        self.refused([t, b])
+
+    def test_a_namedtuple_written_twice_in_one_container_on_the_cycle(self):
+        b = []
+        p = self.P(b, 1)
+        b.extend([p, p])                               # no identity within one value: two copies
+        self.refused(b)
+
+    def test_a_namedtuple_as_a_key_or_in_a_frozenset_or_a_deque(self):
+        import collections
+        K = self._shaped()
+        for name, wrap in (("dict key", lambda k: {k: 1}), ("dict value", lambda k: {1: k}), ("set", lambda k: {k}),
+                           ("frozenset", lambda k: frozenset((k,))), ("deque", lambda k: collections.deque((k,))),
+                           ("OrderedDict key", lambda k: collections.OrderedDict({k: 1})),
+                           ("defaultdict", lambda k: collections.defaultdict(None, {1: k})),
+                           ("Counter key", lambda k: collections.Counter((k,)))):
+            with self.subTest(name):
+                self.setUp()
+                b = []
+                k = K((b,))
+                b.append(wrap(k))
+                self.refused([k, b])
+
+    def test_every_type_that_encodes_members_is_visited(self):
+        """The class of P2-1: whatever tag enc writes, a tuple below it is seen (the check has no list of types)."""
+        import collections
+        for name, wrap in (("tuple", lambda t: (t,)), ("list", lambda t: [t]), ("dict", lambda t: {1: t}),
+                           ("OrderedDict", lambda t: collections.OrderedDict({1: t})),
+                           ("defaultdict", lambda t: collections.defaultdict(None, {1: t})),
+                           ("Counter", lambda t: collections.Counter({1: t})),
+                           ("deque", lambda t: collections.deque((t,))), ("namedtuple", lambda t: self.P(t, 1))):
+            with self.subTest(name):
+                self.setUp()
+                b = []
+                t = (b,)
+                b.append(wrap(t))
+                self.refused([t, b])
+        g = self.g
+
+        class Later(g["Codec"]):                       # a type enc might gain, under a tag nothing else knows
+            def enc(self, x, d=0):
+                if type(x) is types.SimpleNamespace:
+                    return {"~": "NEW", "members": {"of": [self.enc(x.v, d + 1)]}}
+                return super().enc(x, d)
+        import types
+        b = []
+        t = (b,)
+        b.append(types.SimpleNamespace(v=t))
+        self.e = Later("executor")
+        self.refused([t, b])
+
+    def test_no_candidate_code_runs_in_the_check(self):
+        ran = []
+
+        def spy(name, real):
+            def method(s, *a):
+                ran.append(name)
+                return real(s, *a)
+            return method
+        K = self._shaped(__iter__=spy("iter", tuple.__iter__), __len__=spy("len", tuple.__len__),
+                         __getattribute__=spy("getattribute", object.__getattribute__),
+                         __hash__=spy("hash", lambda s: 1), __eq__=spy("eq", lambda s, o: s is o))
+        b = []
+        k = K((b,))
+        b.append(k)
+        msg = {"ok": self.e.enc_value([k, b], share=True)}
+        msg["s"] = self.e.sync_state()
+        del ran[:]
+        with self.assertRaises(self.g["TupleCycle"]):
+            self.e.check_tuple_cycles((k, b) if "_sync_children" in self.g else msg)
+        self.assertEqual(ran, [])
+
+    def test_a_namedtuple_whose_iter_changes_is_checked_as_written(self):
+        b, reads = [], []
+
+        def members(s):
+            reads.append(1)
+            return iter((b,) if len(reads) <= 2 else (0,))
+        k = self._shaped(__iter__=members)((0,))
+        b.append(k)                                    # its stored member is 0; what is written, twice, is b
+        self.refused([k, b])
+
+    def test_a_message_sent_while_another_is_encoded_does_not_switch_the_check_off(self):
+        b = []
+        t = (b,)
+        b.append(t)
+        busy = []
+
+        def members(s):
+            if not busy:
+                busy.append(1)
+                try:
+                    _codec_send(self.g, self.e, 1)     # a callback's own message; the candidate catches its error
+                except self.g["ProtocolError"]:
+                    pass
+            return iter((0,))
+        self.refused([t, b, [self._shaped(__iter__=members)((0,))]])
+
+    def test_without_a_cycle_a_namedtuple_in_two_places_is_sent_as_copies(self):
+        r = self.g["Codec"]("runner")
+        p = self.P(1, [2])
+        msg = _codec_send(self.g, self.e, [[p], [p], p, p])
+        r.apply_sync(msg["s"])
+        out = r.dec_value(msg["ok"][0])
+        self.assertEqual(out, [[(1, [2])], [(1, [2])], (1, [2]), (1, [2])])
+        self.assertIsNot(out[2], out[3])               # the stated limit: no identity even within one value
+        self.assertIs(out[2][1], out[0][0][1])         # its shared members keep theirs
+
+    def test_the_encoded_message_is_plain_json(self):
+        p = self.P((1, 2), frozenset((3,)))
+        msg = _codec_send(self.g, self.e, [p, (p, [p])])
+        raw = self.g["dumps"](msg)
+        self.assertEqual(self.g["loads"](raw), msg)
+
+    def test_the_check_is_linear_in_the_message_and_recursion_free(self):
+        """Its steps (Python lines, not a clock) per part of the message are bounded, whatever the shape and size."""
+        def chain(n):
+            head = cur = []
+            for _ in range(n):
+                nxt = []
+                cur.append(self.P(nxt, (nxt,)))
+                cur = nxt
+            return [head, head[0]]
+
+        def dense(n):                                  # one tuple in n shared lists, all of them in it
+            lists = [[] for _ in range(n)]
+            t = tuple(lists)
+            for lst in lists:
+                lst.append(t)
+            return lists
+
+        def acyclic(n):                                # Codex's shape on 87f0a2f
+            return tuple(([t], t) for t in [(i,) for i in range(n)])
+        for shape, sizes in ((chain, (100, 3000)), (dense, (20, 200)), (acyclic, (100, 4000))):
+            for n in sizes:
+                with self.subTest(shape=shape.__name__, n=n):
+                    self.setUp()
+                    steps = []
+
+                    def run(check):
+                        steps.append(S62_EveryTupleAMessageSendsIsCheckedForACycle._lines(check))
+                    v = shape(n)
+                    if shape is dense:
+                        self.refused(v)                # the walk's cost is counted on a second, equal message
+                        msg = {"ok": self.e.enc_value(v, share=True)}
+                        msg["s"] = self.e.sync_state()
+
+                        def check():
+                            try:
+                                self.e.check_tuple_cycles(msg)
+                            except self.g["TupleCycle"]:
+                                pass
+                        run(check)
+                    else:
+                        msg = _codec_send(self.g, self.e, v, run=run)
+                    self.assertLess(steps[0], 25 * _written_parts(msg), steps)
+                    self.assertGreater(steps[0], _written_parts(msg) // 10)   # the check did run
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S65_ExceptionArgsAreReadOnce(unittest.TestCase):
+    """S64 end to end, and P2-2: an exception's args are read once per reply, and that snapshot is what is registered,
+    encoded and (as the encoded message) checked."""
+
+    grade = S63_CyclesAreErrorsWhereverTheMessageCarriesThem.grade
+
+    def passes(self, code, body, names):
+        r = self.grade(code, body, names)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    def test_a_returned_namedtuple_on_a_cycle(self):
+        self.passes("from collections import namedtuple\nP = namedtuple('P', 'x y')\ndef f():\n    b = []\n"
+                    "    p = P(b, 1)\n    b.append(p)\n    return [p, b]\ndef g():\n    b = []\n    t = (b,)\n"
+                    "    b.append(P(t, 1))\n    return [t, b]\n",
+                    "        with self.assertRaises(ValueError):\n            f()\n"
+                    "        with self.assertRaises(ValueError):\n            g()\n", "f, g")
+
+    ARGS = ("class E(Exception):\n    reads = 0\n    @property\n    def args(self):\n        self.reads += 1\n"
+            "        return self.get(self.reads)\ndef boom(b, how):\n    e = E()\n    d = [1]\n    t = (b,)\n"
+            "    def get(n):\n        if how == 'changes':\n            return (t,) if n <= 2 else ()\n"
+            "        if how == 'raises' and n > 1:\n            raise KeyError(n)\n"
+            "        return [d] if how == 'list' else (d,)\n    e.get = get\n"
+            "    b.append(t if how == 'changes' else d)\n    raise e\n")
+
+    def test_args_that_change_between_reads(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(ValueError):\n"   # the cycle is refused
+                    "            boom(b, 'changes')\n", "boom")
+
+    def test_args_that_raise_on_the_second_read(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(Exception) as c:\n"
+                    "            boom(b, 'raises')\n        self.assertIs(c.exception.args[0], b[0])\n", "boom")
+
+    def test_args_that_are_not_a_tuple(self):
+        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(Exception) as c:\n"
+                    "            boom(b, 'list')\n        self.assertIs(c.exception.args[0], b[0])\n", "boom")
+
+    def test_args_that_were_not_sent_do_not_count(self):
+        # the args are nested too deeply to send, so they travel as none: the candidate's own error is reported, and
+        # the tuple, which the message carries once (in b), is no reason to refuse it
+        self.passes("class E(LookupError):\n    pass\ndef boom(b):\n    t = (b,)\n    b.append(t)\n    x = 1\n"
+                    "    for _ in range(90):\n        x = (x,)\n    raise E(t, x)\n",
+                    "        b = []\n        with self.assertRaises(LookupError):\n            boom(b)\n"
+                    "        self.assertIs(b[0][0], b)\n", "boom")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -137,13 +137,20 @@ class ProtocolError(Exception):
 
 
 class TupleCycle(ProtocolError):
-    """A message would carry a tuple or frozenset in two or more places on a cycle through a shared container: the
-    runner would build one copy per place, so the cycle is refused (N-02), never silently changed."""
+    """A message would write out a tuple, frozenset or namedtuple two or more times on a cycle through a shared
+    container: the runner would build one copy per time, so the cycle is refused (N-02), never silently changed."""
 
 
 class SharedLimit(ProtocolError):
     """The executor would define more than MAX_NEW_SHARED shared containers in one message: it ends instead (the
     candidate may catch an exception, and a message over the limit is a violation)."""
+
+
+class _Copy(dict):
+    """The encoding of one tuple, frozenset or namedtuple the executor writes, with the object it was made from: JSON
+    has no place for that, and check_tuple_cycles needs to know which copies are of one object. Holding the object
+    keeps its id() from being reused before the message has gone out."""
+    __slots__ = ("src",)
 
 
 def _reject_constant(name):
@@ -346,24 +353,6 @@ def _sync_same_raw(obj, raw):
     return len(other) == len(plain_b) and all(_sync_same(m, other.get(m, miss)) for m in plain_a)
 
 
-def _sync_children(v):
-    """The members of an exact builtin container, through its own iterator (no candidate code), else none."""
-    t = type(v)
-    if t is tuple:
-        return list(tuple.__iter__(v))
-    if t is frozenset:
-        return list(frozenset.__iter__(v))
-    if t is list:
-        return list(list.__iter__(v))
-    if t is set:
-        return list(set.__iter__(v))
-    if t is dict or _sync_is_one_of(t, _SYNC_MAPS):
-        return [i for kv in dict.items(v) for i in kv]
-    if t is _co.deque:
-        return list(_co.deque.__iter__(v))
-    return []
-
-
 def _sync_same_contents(obj, new):
     """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
     iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
@@ -398,7 +387,9 @@ class Codec:
     value references, and none reach across entries (O5 (b)). Limits: a container in a reference cycle is never
     dropped; more than 65,536 (MAX_NEW_SHARED) new shared containers in one message end the run (ExecutorGone,
     model-failure; never a violation); a tuple or frozenset that appears both in a value and in a shared container,
-    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)).
+    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple,
+    deque, OrderedDict, Counter or defaultdict keeps no identity even within one value: it arrives as one copy each
+    time it appears (for a namedtuple on a cycle through a shared container, two copies are an error as well).
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -414,7 +405,8 @@ class Codec:
         # so the count is reset only by announced(), never by a pass (Codex on 7a257a5, P2-B)
         self.new_shared = 0
         self.drops = []        # runner: ids dropped since its last message, sent as "d" (O5/N7)
-        self.tuple_ref = False  # executor: a tuple or frozenset around a shared container was encoded (see check)
+        self.wrap = 0          # > 0 while the members of a tuple, frozenset or namedtuple are encoded
+        self.wrapped = False   # a tuple, frozenset or namedtuple around a container was encoded (check_tuple_cycles)
         self.own = {}
         self.own_id = {}
         self.next_h = 1
@@ -446,56 +438,64 @@ class Codec:
             self.memo = saved
             self.syncing = saved_syncing
 
-    def check_tuple_cycles(self, values):
-        """Executor, once a message's values and its sync block are encoded: refuse a tuple or frozenset the message
-        carries in two or more places (a value, or the entry of a shared container: each has its own references)
-        that lies on a cycle through a shared container. The runner would build one copy per place, so N-02 makes
-        that an error, never a silent change (Codex on 87f0a2f: 7511423 checked only a value's own tuples, and
-        re-walked them). One pass: each place is walked once, stopping at shared containers, then one iterative
-        strongly-connected-components pass by identity over the tuples and shared containers. Run only when the
-        encoding put a tuple around a shared container. Exact builtin types only: no candidate code runs."""
-        if not self.tuple_ref:
+    def check_tuple_cycles(self, msg):
+        """Executor, once a message is encoded (its values and its sync block): refuse a tuple, frozenset or namedtuple
+        that it writes out two or more times and that lies on a cycle through a shared container. The runner would
+        build one copy per time, so N-02 makes that an error, never a silent change (Codex on 87f0a2f).
+        It reads the encoded message itself, never the objects: a walk over the objects had its own rules for which
+        types have members and when they are read, so it missed a namedtuple's members and could read other exception
+        args than were sent (GPT review of 653534c). Every nested part of the message is visited, whatever its tag.
+        It holds only JSON data, so no candidate code runs. One iterative walk, then one iterative
+        strongly-connected-components pass: linear in the message. Run only once a tuple around a shared container
+        has been encoded; that stays set, since another message (a callback's) can go out while this one is built."""
+        if not self.wrapped:
             return
-        self.tuple_ref = False
-        shared = {id(c) for c in self.tracked.values()}
-        index, kinds, edges, places = {}, [], [], {}
+        edges, copies, shared = [], [], []
+        by_tid, by_src, by_k, refs = {}, {}, {}, []
 
-        def node(x, kind):
-            n = index.get(id(x))
+        def node(table, key, is_shared=False):
+            n = None if table is None else table.get(key)
             if n is None:
-                n = index[id(x)] = len(kinds)
-                kinds.append(kind)
+                n = len(edges)
                 edges.append([])
+                copies.append(0)
+                shared.append(is_shared)
+                if table is not None:
+                    table[key] = n
             return n
-        roots = [(None, v) for v in values] + [(node(c, "c"), c) for c in self.tracked.values()]
-        for owner, root in roots:
-            seen = set()
-            if owner is None:
-                owner = len(kinds)
-                kinds.append("v")
-                edges.append([])
-                todo = [(owner, root)]
-            else:
-                todo = [(owner, x) for x in _sync_children(root)]
-            while todo:
-                parent, x = todo.pop()
-                if id(x) in shared:
-                    edges[parent].append(node(x, "c"))
-                    continue
-                t = type(x)
-                if t is tuple or t is frozenset:
-                    n = node(x, "t")
-                    edges[parent].append(n)
-                    if id(x) not in seen:
-                        seen.add(id(x))
-                        places[n] = places.get(n, 0) + 1
-                        todo.extend((n, i) for i in _sync_children(x))
-                elif id(x) not in seen:
-                    seen.add(id(x))
-                    todo.extend((parent, i) for i in _sync_children(x))   # a copy (deque, ...) is part of its place
+        top = node(None, None)
+        todo = [(top, part) for key, part in msg.items() if key != "s"]
+        todo.extend((node(by_tid, int(tid), True), entry) for tid, entry in msg["s"].items())
+        while todo:
+            at, x = todo.pop()
+            t = type(x)
+            if t is list:
+                todo.extend((at, i) for i in x if type(i) is dict or type(i) is _Copy or type(i) is list)
+                continue
+            if t is not dict and t is not _Copy:
+                continue
+            tag = x.get("~")
+            if tag == "t":
+                edges[at].append(node(by_tid, x["id"], True))
+                continue
+            if tag == "a":
+                refs.append((at, x["k"]))
+                continue
+            if t is _Copy or "k" in x:   # a copy, or a container inside the value that a reference can name
+                n = node(by_src, id(x.src)) if t is _Copy else node(None, None)
+                copies[n] += 1
+                edges[at].append(n)
+                at = n
+                if "k" in x:
+                    by_k[x["k"]] = n
+            todo.extend((at, i) for key, i in x.items() if key != "f"   # "f": a namedtuple's field names
+                        and (type(i) is list or type(i) is dict or type(i) is _Copy))
+        for at, k in refs:
+            if k in by_k:
+                edges[at].append(by_k[k])
         # iterative Tarjan
         low, num, onstack, stack, counter = {}, {}, set(), [], [0]
-        for start in range(len(kinds)):
+        for start in range(len(edges)):
             if start in num:
                 continue
             work = [(start, 0)]
@@ -526,8 +526,7 @@ class Codec:
                         comp.append(w)
                         if w == v:
                             break
-                    if (len(comp) > 1 and any(kinds[w] == "c" for w in comp)
-                            and any(kinds[w] == "t" and places.get(w, 0) > 1 for w in comp)):
+                    if any(shared[w] for w in comp) and any(copies[w] > 1 for w in comp):
                         raise TupleCycle("a reference cycle through a tuple or frozenset is not supported")
                 if work:
                     u = work[-1][0]
@@ -609,8 +608,8 @@ class Codec:
         if t is float:
             return {"~": "f", "v": x.hex()}
         if t in (list, dict, set, bytearray):
-            if self.building:
-                self.tuple_ref = True   # a tuple around a container: check the message for a cycle (check_tuple_cycles)
+            if self.wrap:
+                self.wrapped = True   # a tuple around a container: check for a cycle (check_tuple_cycles)
             tid = self.tid_of.get(id(x))
             if tid is not None and self.tracked.get(tid) is x:
                 return {"~": "t", "id": tid}
@@ -646,7 +645,12 @@ class Codec:
         if t is tuple or t is frozenset:
             tag = "T" if t is tuple else "F"
             if self.memo is None or self.side == "runner":
-                return {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+                self.wrap += 1
+                try:
+                    out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+                finally:
+                    self.wrap -= 1
+                return self._written(out, x)
             seen = self.memo.get(id(x))
             if seen is not None:
                 if id(x) in self.building:
@@ -656,10 +660,13 @@ class Codec:
             self.next_k += 1
             self.memo[id(x)] = (k, x)
             self.building.add(id(x))
+            self.wrap += 1
             try:
                 out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
             finally:
+                self.wrap -= 1
                 self.building.discard(id(x))
+            out = self._written(out, x)
             out["k"] = k
             return out
         if t is bytes:
@@ -689,7 +696,12 @@ class Codec:
         if t is _co.deque:
             return {"~": "DQ", "v": [self.enc(i, d + 1) for i in x], "m": x.maxlen}
         if isinstance(x, tuple) and t.__bases__ == (tuple,) and isinstance(getattr(t, "_fields", None), tuple):
-            return {"~": "NT", "n": t.__name__, "f": list(t._fields), "v": [self.enc(i, d + 1) for i in x]}
+            self.wrap += 1
+            try:
+                out = {"~": "NT", "n": t.__name__, "f": list(t._fields), "v": [self.enc(i, d + 1) for i in x]}
+            finally:
+                self.wrap -= 1
+            return self._written(out, x)
         if t is type and issubclass(x, BaseException) and x.__module__ == "builtins" and getattr(_bi, x.__name__, None) is x:
             return {"~": "X", "n": x.__name__}
         back = self.proxy_handle(x)
@@ -698,6 +710,14 @@ class Codec:
         tag = "R" if self.side == "executor" else "P"
         out = {"~": tag, "h": self.export(x)}
         out.update(self.ref_meta(x, d))
+        return out
+
+    def _written(self, out, x):
+        """out, the encoding of the tuple, frozenset or namedtuple x, marked as a copy of x (executor)."""
+        if self.side == "runner":
+            return out
+        out = _Copy(out)
+        out.src = x
         return out
 
     def enc_contents(self, x, d=0):
@@ -931,7 +951,7 @@ class Codec:
             before = self.dcount
             self._charge(1)
             out = self._dec(v, d)
-            if type(v) is dict and type(v.get("k")) is int and v.get("~") != "a":
+            if isinstance(v, dict) and type(v.get("k")) is int and v.get("~") != "a":
                 self.dsize[v["k"]] = self.dcount - before
             return out
         finally:
@@ -954,7 +974,7 @@ class Codec:
             return v
         if t is int:
             return self._int(v)
-        if t is not dict:
+        if not isinstance(v, dict):   # a message's JSON holds only plain dicts; a _Copy not yet turned to JSON decodes too
             raise ProtocolError("untagged " + t.__name__)
         tag = v.get("~")
         try:
@@ -1094,8 +1114,7 @@ class LocalProxy:
     def __call__(self, *a, **k):
         # the arguments are shared, as the runner's are (O5): one also in shared data is the same object (N4)
         return CHAN.cb("call", self._h, [CODEC.enc_value(a, share=True),
-                                         [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]],
-                       (a, *k.values()))
+                                         [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]])
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -1233,10 +1252,11 @@ def _is_candidate_object(v):
     return h is not None and CODEC.own.get(h) is v
 
 
-def _err(exc):
+def _err(exc, args):
+    """An error reply. args: what _read_args returned for exc."""
     t = type(exc)
     try:
-        args = CODEC.enc_value(tuple(exc.args))
+        args = None if args is None else CODEC.enc_value(args)
     except Exception:
         args = None
     try:
@@ -1272,24 +1292,14 @@ def _warns(wlist):
 _PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
 
 
-def _readable_args(exc):
-    """An exception's args as _err reads them, or () when they cannot be read (Codex on 7a257a5)."""
+def _read_args(exc):
+    """An exception's args as a plain tuple, or None when they cannot be read. Read once per reply, so registration
+    and encoding use the same objects: args can be a candidate's property that returns something else each time (GPT
+    review of 653534c). It never raises: an error here was never forwarded (Codex on 7a257a5, P2-A)."""
     try:
-        args = exc.args
+        return tuple(exc.args)
     except BaseException:
-        return ()
-    return args if type(args) is tuple else ()
-
-
-def _register_shared_args(exc):
-    """_register_shared for an exception's args, read as _err reads them: an args that cannot be read is skipped,
-    never raised (Codex on 7a257a5, P2-A: it killed the executor, and the error was never forwarded)."""
-    try:
-        args = exc.args
-    except BaseException:
-        return
-    if type(args) is tuple:
-        _register_shared(*args)
+        return None
 
 
 def _register_shared(*values):
@@ -1320,16 +1330,16 @@ class Chan:
         self.out = io.StringIO()
         self.env_sent = dict(os.environ)
 
-    def send(self, obj, values=(), check=True):
+    def send(self, obj, check=True):
         """Write one message. Its sync block is encoded last, after its value, so it holds every change made
         before the message leaves, including changes candidate code made while the value was encoded. The value
         names only tracked containers (see _register_shared), a tracked one stays tracked, and the block holds
-        every tracked one, so a value never names an id that no block has defined. `values`: the message's values,
-        for the tuple-cycle check (TupleCycle is raised to the caller; nothing is sent)."""
+        every tracked one, so a value never names an id that no block has defined. With check, a message that
+        would carry a cycle through a tuple as two tuples raises TupleCycle to the caller, and nothing is sent."""
         try:
             obj["s"] = CODEC.sync_state()
             if check:
-                CODEC.check_tuple_cycles(values)
+                CODEC.check_tuple_cycles(obj)
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
         env = dict(os.environ)
@@ -1372,10 +1382,10 @@ class Chan:
                 os.environ.pop(str(k), None)
         return m
 
-    def cb(self, op, h, args, values=()):
+    def cb(self, op, h, args):
         self.seq += 1
         cid = self.seq
-        self.send({"cb": cid, "op": op, "h": h, "a": args}, values)   # a TupleCycle reaches the candidate's call
+        self.send({"cb": cid, "op": op, "h": h, "a": args})   # a TupleCycle reaches the candidate's call
         while True:
             m = self.recv()
             if "op" in m and "id" in m:
@@ -1412,7 +1422,6 @@ class Chan:
             wlist = wctx.__enter__()
             warnings.simplefilter("always")
         reply = None
-        values = ()
         try:
             try:
                 obj = None if m.get("h") is None else CODEC.own[m["h"]]
@@ -1465,15 +1474,15 @@ class Chan:
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
                 reply = {"re": rid, "ok": CODEC.enc_value(res, share=True)}   # a returned container is shared (O5)
-                values = (res,)
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
                 if isinstance(exc, ProtocolError):
                     exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-                _register_shared_args(exc)
-                reply = {"re": rid, "err": _err(exc)}
-                values = _readable_args(exc)
+                args = _read_args(exc)
+                if args is not None:
+                    _register_shared(*args)
+                reply = {"re": rid, "err": _err(exc, args)}
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
@@ -1485,11 +1494,12 @@ class Chan:
                     reply["w"] = _warns(wlist)
             self.depth -= 1
         try:
-            self.send(reply, values)
+            self.send(reply)
         except TupleCycle as exc:
             # the reply would carry a cycle through a tuple as two tuples: an error in the candidate's call instead,
             # as for one inside a value (N-02); sent without the check, since shared data alone may hold the cycle
-            err = {"re": rid, "err": _err(ValueError("the result cannot be sent to the grader: " + str(exc)))}
+            text = "the result cannot be sent to the grader: " + str(exc)
+            err = {"re": rid, "err": _err(ValueError(text), (text,))}
             if "w" in reply:
                 err["w"] = reply["w"]
             self.send(err, check=False)
