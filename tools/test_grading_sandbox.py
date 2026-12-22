@@ -4037,5 +4037,296 @@ class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
         self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
 
 
+def _runner_codec():
+    """The runner's own codec (g["CODEC"], a RunnerCodec: its proxies ask that very one whether a request may be sent),
+    in-process."""
+    g = _codec()
+    src = SG.RUNNER
+    exec("import builtins, types", g)
+    exec(compile(src[src.index("class CandidateExit(Exception)"):src.index("OPS = (")], "<runner>", "exec"), g)
+    return g
+
+
+# honest programs whose values the runner refused as protocol violations (security-failure) on dc94a98:
+# name -> (candidate, test body, imported names, the outcome now)
+HONEST = {
+    "a namedtuple made with rename=True": (
+        "from collections import namedtuple\nP = namedtuple('P', 'a class', rename=True)\ndef f():\n    return P(1, 2)\n",
+        "        p = f()\n        self.assertEqual(p, (1, 2))\n        self.assertEqual((p[1], p._1), (2, 2))\n"
+        "        self.assertEqual(p._fields, ('a', '_1'))\n        self.assertEqual(p._replace(_1=3), (1, 3))\n", "f", "pass"),
+    "a namedtuple of 100 fields": (
+        "from collections import namedtuple\nP = namedtuple('P', ['c%d' % i for i in range(100)])\ndef f():\n    return P(*range(100))\n",
+        "        self.assertEqual(f(), tuple(range(100)))\n        self.assertEqual(f().c7, 7)\n", "f", "pass"),
+    "a tuple subclass whose _fields do not match": (
+        "class K(tuple):\n    _fields = ('x',)\ndef f():\n    return K((1, 2))\n", "        self.assertEqual(f(), (1, 2))\n", "f", "pass"),
+    "a namedtuple with a __hash__ of its own, in a set": (
+        "from typing import NamedTuple\nclass P(NamedTuple):\n    x: list\n    def __hash__(self):\n        return 1\n"
+        "def f():\n    return {P([1])}\n", "        self.assertEqual(len(f()), 1)\n", "f", "pass"),
+    "a namedtuple with a __hash__ of its own, a key of the test's dict": (
+        "from typing import NamedTuple\nclass P(NamedTuple):\n    x: list\n    def __hash__(self):\n        return 1\n"
+        "def f(d):\n    d[P([1])] = 1\n", "        d = {}\n        f(d)\n        self.assertEqual(len(d), 1)\n", "f", "model-failure"),
+    "powers of two in a set": (
+        "def f():\n    return {2 ** i for i in range(2100)}\n",
+        "        self.assertEqual(f(), {2 ** i for i in range(2100)})\n        self.assertNotEqual(f(), {2 ** i for i in range(2101)})\n",
+        "f", "pass"),
+    "powers of two in a frozenset": (
+        "def f():\n    return frozenset(2 ** i for i in range(2100))\n",
+        "        self.assertEqual(f(), frozenset(2 ** i for i in range(2100)))\n", "f", "pass"),
+    "powers of two as keys of the test's dict": (
+        "def f(d):\n    d.update({2 ** i: i for i in range(2100)})\n",
+        "        d = {}\n        f(d)\n        self.assertEqual(len(d), 2100)\n", "f", "model-failure"),
+    "tuples of objects that share one hash": (
+        "class O:\n    def __hash__(self):\n        return 1\ndef f():\n    return {(O(),) for _ in range(40)}\n",
+        "        self.assertEqual(len(f()), 40)\n", "f", "model-failure"),
+    "one row repeated 5000 times": (
+        "def f():\n    return ((0,) * 5000,) * 5000\n", "        self.assertEqual(len(f()), 5000)\n", "f", "model-failure"),
+    "a Decimal of 300 digits": (
+        "from decimal import Decimal, getcontext\ndef f():\n    getcontext().prec = 300\n    return Decimal(1) / Decimal(7)\n",
+        "        from decimal import Decimal, localcontext\n        with localcontext() as c:\n            c.prec = 300\n"
+        "            self.assertEqual(f(), Decimal(1) / Decimal(7))\n", "f", "pass"),
+    "a range 64 levels deep": (
+        "def f():\n    x = range(3)\n    for _ in range(64):\n        x = (x,)\n    return x\n",
+        "        x = f()\n        for _ in range(64):\n            x = x[0]\n        self.assertEqual(x, range(3))\n", "f", "pass"),
+    "an object that becomes hashable later": (
+        "class N:\n    def __hash__(self):\n        return hash(self.id)\nA = N()\ndef g():\n    return A\n"
+        "def f(d):\n    A.id = 5\n    d[A] = 1\n",
+        "        a, d = g(), {}\n        f(d)\n        self.assertEqual(len(d), 1)\n        self.assertIn(a, d)\n", "f, g", "pass"),
+    "an unhashable object of the test": (
+        "def f(s, o):\n    s.add(o)\n",
+        "        class Q:\n            __hash__ = None\n        s = set()\n        with self.assertRaises(TypeError):\n"
+        "            f(s, Q())\n        self.assertEqual(s, set())\n", "f", "pass"),
+    "forty objects of the test that share one hash": (
+        "def f(xs):\n    return set(xs)\n",
+        "        class Q:\n            def __hash__(self):\n                return 1\n        xs = [Q() for _ in range(40)]\n"
+        "        self.assertEqual(f(xs), set(xs))\n", "f", "pass"),
+    "a callback whose result cannot be sent": (
+        "def f(cb):\n    try:\n        return cb() > 0\n    except Exception:\n        return 'refused'\n",
+        "        self.assertIn(f(lambda: 1 << 40000), (True, 'refused'))\n", "f", "pass"),
+    "an exception class with a space in its name": (
+        "E = type('Not Found', (KeyError,), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(E) as c:\n            f()\n        self.assertEqual(type(c.exception).__name__, 'Not Found')\n",
+        "f, E", "pass"),
+    "an exception class with a newline in its name": (
+        "E = type('a\\nb', (KeyError,), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(KeyError):\n            f()\n", "f", "pass"),
+    "an exception class with 9 bases": (
+        "B = [type('B%d' % i, (ValueError,), {}) for i in range(9)]\nE = type('E', tuple(B), {})\ndef f():\n    raise E('x')\n",
+        "        with self.assertRaises(E) as c:\n            f()\n        self.assertIsInstance(c.exception, ValueError)\n",
+        "f, E", "pass"),
+    "600 environment variables": (
+        "import os\ndef f():\n    for i in range(600):\n        os.environ['V%03d' % i] = '1'\n    return 1\n",
+        "        self.assertEqual(f(), 1)\n", "f", "pass"),
+}
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S68_AnHonestValueIsNeverAViolation(unittest.TestCase):
+    """The sweep of the runner's refusals (dc94a98): each program here passes in plain Python, and the runner refused
+    what the executor sent for it, so it was graded security-failure. The executor now sends a form the runner
+    accepts. Where there is none (the runner cannot hold it, and it is in the test's own container) the program fails,
+    but never as a violation."""
+
+    @staticmethod
+    def module(body, names):
+        return ("import unittest\nfrom solution import " + names + "\nclass T(unittest.TestCase):\n    def test_x(self):\n" + body)
+
+    def test_each_program(self):
+        for name, (code, body, names, outcome) in HONEST.items():
+            with self.subTest(name):
+                r = _sg({"solution.py": code}, self.module(body, names))
+                self.assertEqual((r["outcome"], r["violations"]), (outcome, []), r["detail"])
+
+    def test_the_control_plain_python_passes(self):
+        for name, (code, body, names, _) in HONEST.items():
+            with self.subTest(name):
+                self.assertTrue(_plain_python({"solution.py": code}, self.module(body, names)))
+
+    def test_a_wrong_value_sent_as_a_reference_still_fails(self):
+        for name, code, body in (
+                ("set", "def f():\n    return {2 ** i for i in range(2099)}\n", "{2 ** i for i in range(2100)}"),
+                ("dict", "def f():\n    return {2 ** i: 0 for i in range(2100)}\n", "{2 ** i: i for i in range(2100)}"),
+                ("namedtuple", "from collections import namedtuple\nP = namedtuple('P', ['c%d' % i for i in range(100)])\n"
+                               "def f():\n    return P(*range(1, 101))\n", "tuple(range(100))")):
+            with self.subTest(name):
+                r = _sg({"solution.py": code}, self.module("        self.assertEqual(f(), " + body + ")\n", "f"))
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    def test_the_environment_mirror_keeps_the_variables_set_first(self):
+        r = _sg({"solution.py": HONEST["600 environment variables"][0]}, self.module(
+            "        import holdshort_grade\n        f()\n        env = holdshort_grade.candidate_environ()\n"
+            "        self.assertEqual(len(env), 512)\n        self.assertIn('PATH', env)\n        self.assertIn('V000', env)\n"
+            "        self.assertNotIn('V599', env)\n", "f"))
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+class S69_TheRunnerIsAsStrictAsBefore(unittest.TestCase):
+    """What the sweep opened up in the runner, and nothing beyond it, is accepted from a forged message."""
+
+    def refused(self, v, why=None):
+        g = _runner_codec()
+        c = g["CODEC"]
+        with self.assertRaises(g["ProtocolError"], msg=repr(v)[:200]) as e:
+            c.dec_value(g["loads"](g["dumps"](v)))
+        if why:
+            self.assertIn(why, str(e.exception))
+
+    def test_namedtuple_fields(self):
+        def nt(fields, name="P"):
+            return {"~": "NT", "n": name, "f": fields, "v": list(range(len(fields)))}
+        g = _runner_codec()
+        c = g["CODEC"]
+        x = c.dec_value(nt(["a", "_1", "c", "_3"]))
+        self.assertEqual((x._fields, x._1, x._3), (("a", "_1", "c", "_3"), 1, 3))
+        for fields in (["a", "_0"], ["_1"], ["_01"], ["_00", "a"], ["_"], ["__"], ["_-0"], ["_ 0"], ["_0 "], ["_fields"], ["_make"],
+                       ["_replace"], ["_asdict"], ["__class__"], ["__new__"], ["a", "_x"], ["_1", "_1"], ["a", "a"],
+                       ["a", "_\uff11"], ["a", "_\u0661"], ["a", "_\u00b9"], ["class"], ["a b"], [""], [0], [None],
+                       ["f", "\uff46"], ["\uff2eone"],           # one name, and a keyword, once Python normalizes them
+                       ["c%d" % i for i in range(65)]):
+            with self.subTest(fields=fields[:3]):
+                self.refused(nt(fields), "bad namedtuple")
+        for name in ("", "a b", "class", "a\n", 5, None, "_x()"):
+            with self.subTest(name=name):
+                self.refused(nt(["a"], name), "bad namedtuple")
+
+    def test_exception_class_names_and_bases(self):
+        def cls(n, b=()):
+            return {"~": "R", "h": 7, "ty": "type", "hs": 1, "x": {"n": n, "m": "m", "b": list(b)}}
+        g = _runner_codec()
+        c = g["CODEC"].dec_value(cls("Not Found: x", [{"~": "X", "n": "KeyError"}]))
+        self.assertEqual((c.__name__, issubclass(c, KeyError)), ("Not Found: x", True))
+        for n in ("", "a\nb", "a\0b", "\u202eabc", "\ud800", "x" * 81, 5, None, ["E"]):
+            with self.subTest(name=n if type(n) is not str else ascii(n[:20])):
+                self.refused(cls(n), "bad exception class description")
+        self.refused(cls("E", [{"~": "X", "n": "KeyError"}] * 9), "bad exception class description")
+        self.refused(cls("E", [1]), "non-exception base")
+
+    def test_limits(self):
+        p = 2 ** 61 - 1
+        t = {"~": "T", "k": 1, "v": [0] * 5000}
+        for name, v in (("decimal", {"~": "dec", "v": "1" * 10001}), ("hash flood", {"~": "S", "v": [i * p for i in range(1, 40)]}),
+                        ("hash flood in tuples", {"~": "F", "v": [{"~": "T", "v": [i * p]} for i in range(1, 40)]}),
+                        ("unhashable member", {"~": "S", "v": [{"~": "L", "v": []}]}),
+                        ("expansion", {"~": "T", "v": [t] + [{"~": "a", "k": 1}] * 5000}),
+                        ("range of a range", {"~": "rg", "v": [0, {"~": "rg", "v": [0, 1, 1]}, 1]}),
+                        ("range of a string", {"~": "rg", "v": [0, "1", 1]}), ("hash value", {"~": "R", "h": 1, "hs": 1 << 70})):
+            with self.subTest(name):
+                self.refused(v)
+
+    def test_a_hash_once_known_never_changes(self):
+        c = _runner_codec()["CODEC"]
+        ref = lambda **k: c.dec_value(dict({"~": "R", "h": 3, "ty": "N"}, **k))
+        x = ref(hs=None)
+        self.assertRaises(TypeError, hash, x)
+        for bad in ("5", 1 << 70, True, [5]):
+            self.assertIs(ref(hs=bad), x)
+            self.assertRaises(TypeError, hash, x)
+        self.assertEqual(hash(ref(hs=5)), 5)
+        self.assertEqual(hash(ref(hs=6)), 5)
+        self.assertEqual(hash(ref(hs=None)), 5)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_forged_callback_is_still_a_violation(self):
+        for name, args in (("arguments", "[{'~': 'L', 'v': []}, []]"), ("a bad value", "[{'~': 'T', 'v': [{'~': 'zz'}]}, []]"),
+                           ("a keyword", "[{'~': 'T', 'v': []}, [[5, 1]]]"), ("a keyword's value", "[{'~': 'T', 'v': []}, [['k', {'~': 'dec', 'v': 'x'}]]]")):
+            with self.subTest(name):
+                code = ("import sys\ndef f(cb):\n    m = sys.modules['__main__']\n    h = object.__getattribute__(cb, '_h')\n"
+                        "    m.CHAN.cb('call', h, " + args + ")\n")
+                r = _sg({"solution.py": code}, S68_AnHonestValueIsNeverAViolation.module(
+                    "        try:\n            f(lambda *a, **k: None)\n        except Exception:\n            pass\n", "f"))
+                self.assertEqual(r["outcome"], "security-failure", r["detail"])
+
+
+class S70_WhatTheExecutorSendsTheRunnerAccepts(unittest.TestCase):
+    """The sweep as a property: for a random honest value, the executor's codec either refuses it itself (an error in
+    the candidate's call, or the end of the run) or writes a message the runner's codec decodes."""
+
+    def value(self, r, d=0):
+        import collections, datetime, decimal, fractions, typing
+
+        class Weak:
+            def __hash__(self):
+                return 1
+
+        class Plain:
+            pass
+
+        class Own(typing.NamedTuple):
+            x: object
+
+            def __hash__(self):
+                return 7
+        Own.__hash__ = lambda s: 7
+        scalar = [lambda: r.randint(-5, 5), lambda: 2 ** r.randint(0, 4000), lambda: r.choice([1.5, float("nan"), -0.0, 2.0 ** 61]),
+                  lambda: "s" * r.randint(0, 3), lambda: None, lambda: True, lambda: b"x", lambda: 2j,
+                  lambda: decimal.Decimal("1" * r.choice([1, 300, 9999, 10001])), lambda: decimal.Decimal("NaN"),
+                  lambda: fractions.Fraction(1, r.randint(1, 9)), lambda: range(r.randint(0, 3)), lambda: datetime.date(2020, 1, 2),
+                  lambda: datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc), Weak, Plain,
+                  lambda: type(r.choice(["E", "a b", "a\nb", "\u202e", "x" * 90]), (KeyError,), {}),
+                  lambda: type("M", tuple(type("B%d" % i, (ValueError,), {}) for i in range(r.randint(1, 10))), {})]
+        if d > 3 or r.random() < 0.3:
+            return r.choice(scalar)()
+        k = r.random()
+        n = r.choice([0, 1, 2, 3, 40]) if d < 2 else r.randint(0, 3)
+        items = [self.value(r, d + 1) for _ in range(n)]
+        if k < 0.12:
+            return tuple(items)
+        if k < 0.2:
+            return list(items)
+        if k < 0.3:
+            return collections.namedtuple("P", ["c%d" % i for i in range(n)] if r.random() < .5 else ["class"] * n, rename=True)(*items)
+        if k < 0.36:
+            return Own(items)
+        if k < 0.42:
+            return collections.deque(items, 50)
+        if k < 0.47:
+            row = (0,) * r.choice([10, 5000])
+            return (row,) * r.choice([2, 5000])
+        if k < 0.52:
+            return collections.namedtuple("W", ["c%d" % i for i in range(70)])(*range(70))
+        members = []                                   # hashable ones, for a set or a mapping
+        for x in items + ([2 ** (61 * i + 3) for i in range(r.choice([0, 20, 40]))] if d < 2 else []) + (
+                [(Weak(),) for _ in range(r.choice([0, 40]))] if d < 2 else []) + [Own([1])][:r.randint(0, 1)]:
+            try:
+                hash(x)
+            except TypeError:
+                continue
+            members.append(x)
+        if k < 0.68:
+            return set(members)
+        if k < 0.78:
+            return frozenset(members)
+        return r.choice([dict, collections.OrderedDict, collections.Counter, lambda p: collections.defaultdict(list, p)])(
+            [(m, 1) for m in members])
+
+    def test_random_honest_values(self):
+        import random
+        sent = refused = 0
+        for seed in range(80):
+            r = random.Random(seed)
+            e, g = _exec_codec(), _runner_codec()
+            ex, rn = e["CODEC"], g["CODEC"]
+            held = []
+            w = rn.enc_value(held)
+            ex.apply_sync(e["loads"](g["dumps"](rn.sync_state())))
+            x = ex.dec_value(w)
+            for step in range(3):                      # the value returned, and then also placed in shared data
+                v = self.value(r)
+                try:
+                    if step:
+                        x.append(v)
+                    msg = {"ok": ex.enc_value(v, share=True)}
+                    msg["s"] = ex.sync_state()
+                    raw = e["dumps"](msg)
+                except (e["ProtocolError"], RecursionError):
+                    refused += 1
+                    break
+                with self.subTest(seed=seed, step=step):
+                    m = g["loads"](raw)
+                    rn.apply_sync(m["s"])
+                    rn.dec_value(m["ok"])
+                sent += 1
+        self.assertGreater(sent, 80, (sent, refused))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -387,6 +387,18 @@ opt-in OpenRouter real mode described below.
     verdict. A separate trusted runner receives the hidden tests over stdin,
     never imports candidate code, and evaluates every assertion on
     observations returned over a size-limited, schema-checked JSON channel.
+    A value an honest candidate can produce is never a protocol violation: the
+    executor sends what the runner would refuse in a form it accepts (such a
+    set, mapping or namedtuple as a reference to the candidate's own object),
+    or the program fails (`model-failure`). `candidate_environ()`, the test's
+    view of the candidate's environment, holds at most 512 variables: with
+    more, the first 512 in the environment's own order (inherited ones, then
+    in the order they were set), so the ones set last are missing.
+    Known limit (O2 and its class): the executor calls a candidate object's
+    `__hash__` once when it first sends the object, a call plain Python does
+    not make. If that `__hash__` changes something a test can see, or warns,
+    a test that expects the change passes a wrong candidate (false pass), and
+    a test that expects no change fails an honest one (false fail).
     The grade comes from one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never from an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,

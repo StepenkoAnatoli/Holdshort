@@ -125,6 +125,9 @@ if hasattr(_sys, "set_int_max_str_digits"):
     _sys.set_int_max_str_digits(max(_sys.get_int_max_str_digits(), 10000))
 MAX_STR = 4 << 20
 MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
+MAX_DECIMAL = 10000   # characters of one Decimal's text: read in linear time (200 refused an honest 300-digit result)
+MAX_CLASS_NAME, MAX_CLASS_BASES = 80, 8   # of an exception class described to the runner
+MAX_ENV = 512   # environment variables one message may carry
 MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
 # new shared containers one message may define (the executor's, under negative ids; break test of 6eb89d5, N1/N2/N4)
 MAX_NEW_SHARED = 1 << 16
@@ -200,13 +203,23 @@ _NT_CACHE = {}
 
 
 def _namedtuple(name, fields):
+    """The namedtuple class of this name and these fields, or ProtocolError. A field may start with "_" only when it is
+    exactly "_" and its own index in ASCII digits, what namedtuple(rename=True) makes of a name it cannot use: no
+    such name is an attribute of tuple or of a namedtuple class."""
     if not (isinstance(name, str) and name.isidentifier() and not _kw.iskeyword(name) and isinstance(fields, list)
-            and len(fields) <= 64 and all(isinstance(f, str) and f.isidentifier() and not _kw.iskeyword(f)
-                                          and not f.startswith("_") for f in fields) and len(set(fields)) == len(fields)):
+            and len(fields) <= 64 and all(isinstance(f, str) and (f == "_%d" % i or (
+                f.isidentifier() and not _kw.iskeyword(f) and not f.startswith("_"))) for i, f in enumerate(fields))
+            and len(set(fields)) == len(fields)):
         raise ProtocolError("bad namedtuple")
     key = (name, tuple(fields))
     if key not in _NT_CACHE:
-        _NT_CACHE[key] = _co.namedtuple(name, fields)
+        try:
+            cls = _co.namedtuple(name, fields, rename=True)   # rename: it refuses "_1" otherwise; it changes no other
+        except (SyntaxError, ValueError):   # two names, or a keyword, only once Python normalizes them (NFKC)
+            raise ProtocolError("bad namedtuple")
+        if cls._fields != key[1]:
+            raise ProtocolError("bad namedtuple")
+        _NT_CACHE[key] = cls
     return _NT_CACHE[key]
 
 
@@ -421,6 +434,9 @@ class Codec:
     or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple,
     deque, OrderedDict, Counter or defaultdict keeps no identity even within one value: it arrives as one copy each
     time it appears (for a namedtuple on a cycle through a shared container, two copies are an error as well).
+    A set, mapping or namedtuple the runner would refuse (_fits, _nt_shape) travels as a reference to the candidate's
+    own object; one already shared that becomes such ends the run (model-failure), since a shared container cannot
+    change its form. An honest value is never a violation.
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -453,6 +469,8 @@ class Codec:
         self.dsize = None      # k -> expanded size of the referenced value
         self.dcount = 0
         self.next_k = 1
+        self.ecount = 0        # encoding: nodes the runner will charge for this value or block (see _charge, _grew)
+        self.esize = {}        # encoding: k -> expanded size of the referenced value
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
     def enc_value(self, x, share=False):
@@ -461,12 +479,14 @@ class Codec:
         (break test of c32e045, O5: a copy let audit.entries() hand out its internal list); tuples and frozensets
         keep value references."""
         saved, self.memo = self.memo, {}
+        saved_size, self.ecount, self.esize = (self.ecount, self.esize), 1, {}
         saved_syncing = self.syncing
         self.syncing = saved_syncing or (share and self.side == "executor")
         try:
             return self.enc(x)
         finally:
             self.memo = saved
+            self.ecount, self.esize = saved_size
             self.syncing = saved_syncing
 
     def check_tuple_cycles(self, msg):
@@ -637,6 +657,31 @@ class Codec:
         except BaseException:
             return self._ref(x, d)
 
+    def _grew(self, n):
+        """The value being encoded expands by n more nodes on the runner's side, which charges them (_charge). Counted
+        only on the executor, and only inside a value or a sync entry: each starts a count of its own."""
+        if self.side == "runner" or self.memo is None:
+            return
+        self.ecount += n
+        if self.ecount > MAX_EXPANDED:
+            raise ProtocolError("value expands to too many nodes through repeated references")
+
+    def _fits(self, members, ask=True):
+        """Whether the runner can build a set or mapping of these members (the executor overrides it)."""
+        return True
+
+    def _nt_shape(self, x, t):
+        """_sync_nt_shape of x's class when the runner accepts it and builds it from x's members, else None: then x
+        travels as a reference, as any other tuple subclass does."""
+        shape = _sync_nt_shape(t)
+        if shape is None or tuple.__len__(x) != len(shape[1]):
+            return None
+        try:
+            _namedtuple(_cut(shape[0], None), list(shape[1]))
+        except ProtocolError:
+            return None
+        return shape
+
     def _ref(self, x, d):
         out = {"~": "R" if self.side == "executor" else "P", "h": self.export(x)}
         out.update(self.ref_meta(x, d))
@@ -670,6 +715,8 @@ class Codec:
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
+            if (t is dict or t is set) and not self._fits(list(x), ask=False):
+                return self._ref(x, d)   # the runner would refuse its members: the test uses the candidate's own
             if self.syncing:
                 # in shared data: shared from now on, under the executor's next negative id (break test of 6eb89d5,
                 # N1/N2/N4); a sync block never needs more than MAX_NEW_SHARED, so the executor stops (ExecutorGone)
@@ -686,13 +733,18 @@ class Codec:
                 return self.enc_contents(x, d)
             seen = self.memo.get(id(x))
             if seen is not None:
+                self._grew(self.esize.get(seen[0], 1) - 1)
                 return {"~": "a", "k": seen[0]}
             k = self.next_k
             self.next_k += 1
             self.memo[id(x)] = (k, x)      # registered before the contents: cycles become references
+            before = self.ecount
             out = self.enc_contents(x, d)
+            self.esize[k] = 1 + self.ecount - before
             out["k"] = k
             return out
+        if t is frozenset and (self.memo is None or id(x) not in self.memo) and not self._fits(list(x)):
+            return self._ref(x, d)
         if t is tuple or t is frozenset:
             tag = "T" if t is tuple else "F"
             if self.memo is None or self.side == "runner":
@@ -706,17 +758,21 @@ class Codec:
             if seen is not None:
                 if id(x) in self.building:
                     raise ProtocolError("a reference cycle through a tuple or frozenset is not supported")
+                self._grew(self.esize.get(seen[0], 1) - 1)
                 return {"~": "a", "k": seen[0]}
             k = self.next_k
             self.next_k += 1
             self.memo[id(x)] = (k, x)
             self.building.add(id(x))
             self.wrap += 1
+            before = self.ecount
             try:
+                self._grew(len(x))
                 out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
             finally:
                 self.wrap -= 1
                 self.building.discard(id(x))
+            self.esize[k] = 1 + self.ecount - before
             out = self._written(out, x)
             out["k"] = k
             return out
@@ -725,7 +781,10 @@ class Codec:
         if t is complex:
             return {"~": "c", "v": [x.real.hex(), x.imag.hex()]}
         if t is _dec.Decimal:
-            return {"~": "dec", "v": str(x)}
+            text = str(x)
+            if len(text) > MAX_DECIMAL:
+                raise ProtocolError("decimal too long")
+            return {"~": "dec", "v": text}
         if t is _fr.Fraction:
             return {"~": "fr", "v": [self.enc(x.numerator), self.enc(x.denominator)]}
         if t is _dt.datetime:
@@ -737,17 +796,21 @@ class Codec:
         if t is _dt.timedelta:
             return {"~": "td", "v": [x.days, x.seconds, x.microseconds]}
         if t is range:
+            self._grew(3)
             return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
-        if t is _co.OrderedDict:
-            return {"~": "OD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in _od_items(x)]}
-        if t is _co.Counter:
-            return {"~": "CT", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
-        if t is _co.defaultdict:
-            return {"~": "DD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
+        if _sync_is_one_of(t, _SYNC_MAPS):
+            pairs = _od_items(x) if t is _co.OrderedDict else list(dict.items(x))
+            if not self._fits([k for k, _ in pairs]):
+                return self._ref(x, d)
+            self._grew(2 * len(pairs))
+            return {"~": "OD" if t is _co.OrderedDict else "CT" if t is _co.Counter else "DD",
+                    "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
         if t is _co.deque:
+            self._grew(len(x))
             return {"~": "DQ", "v": [self.enc(i, d + 1) for i in list(x)], "m": x.maxlen}
-        shape = _sync_nt_shape(t)
+        shape = self._nt_shape(x, t)
         if shape is not None:
+            self._grew(len(shape[1]))
             # the members it holds (what p[0] and p.x give), not what an __iter__ of its own yields
             self.wrap += 1
             try:
@@ -774,15 +837,25 @@ class Codec:
     def enc_contents(self, x, d=0):
         t = type(x)
         if t is list:
+            self._grew(len(x))
             return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
         if t is dict:
-            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in list(dict.items(x))]}
+            pairs = list(dict.items(x))   # read before any __hash__ is asked for, here or in ref_meta
+            if not self._fits([k for k, _ in pairs]):
+                raise ProtocolError("a mapping whose keys the grader cannot hold")
+            self._grew(2 * len(pairs))
+            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
         if t is set:
-            return {"~": "S", "v": [self.enc(i, d + 1) for i in list(x)]}
+            members = list(x)
+            if not self._fits(members):
+                raise ProtocolError("a set whose members the grader cannot hold")
+            self._grew(len(members))
+            return {"~": "S", "v": [self.enc(i, d + 1) for i in members]}
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
 
     def sync_state(self):
         saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
+        saved_size, self.ecount, self.esize = (self.ecount, self.esize), 0, {}   # one count for the whole block
         # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
         # must not end this one's sharing of new containers (Codex on 7a257a5)
         saved_syncing, self.syncing = self.syncing, self.side == "executor"
@@ -792,6 +865,7 @@ class Codec:
             return self._sync_state()
         finally:
             self.memo = saved
+            self.ecount, self.esize = saved_size
             self.syncing = saved_syncing
 
     def announced(self):
@@ -808,7 +882,7 @@ class Codec:
             for tid in pending:
                 # each entry has its own value references, as one value has: a tuple or frozenset repeated in one
                 # container's contents stays one object (break test of c32e045, O5 (b)); none reach across entries
-                self.memo = {}
+                self.memo, self.esize = {}, {}
                 try:
                     out[str(tid)] = self.enc_contents(self.tracked[tid])
                 finally:
@@ -1068,7 +1142,7 @@ class Codec:
                 re_, im = v["v"]
                 return complex(self._float(re_), self._float(im))
             if tag == "dec":
-                if not isinstance(v["v"], str) or len(v["v"]) > 200:
+                if not isinstance(v["v"], str) or len(v["v"]) > MAX_DECIMAL:
                     raise ProtocolError("bad decimal")
                 return _dec.Decimal(v["v"])
             if tag == "fr":
@@ -1083,8 +1157,8 @@ class Codec:
                 days, secs, us = (self._int(i) for i in v["v"])
                 return _dt.timedelta(days=days, seconds=secs, microseconds=us)
             if tag == "rg":
-                a, b, c = (self.dec(i, d + 1) for i in v["v"])
-                return range(self._int(a), self._int(b), self._int(c))
+                a, b, c = (self._int(i) for i in v["v"])   # plain integers, no level of their own (as "fr", "td")
+                return range(a, b, c)
             if tag in ("OD", "CT", "DD"):
                 pairs = self._pairs(v["v"], d)
                 # a Counter travels as its (key, count) pairs: Counter(dict(pairs)), not Counter(pairs), which would
@@ -1157,10 +1231,11 @@ exec(compile(CODEC_SRC, "<codec>", "exec"))
 
 class LocalProxy:
     """A runner object (callback, iterator, test helper) as seen by the candidate."""
-    __slots__ = ("_h",)
+    __slots__ = ("_h", "_nh")
 
-    def __init__(self, h):
+    def __init__(self, h, nh=False):
         object.__setattr__(self, "_h", h)
+        object.__setattr__(self, "_nh", nh)   # the test's object is unhashable
 
     def __call__(self, *a, **k):
         # the arguments are shared, as the runner's are (O5): one also in shared data is the same object (N4)
@@ -1188,14 +1263,20 @@ class LocalProxy:
         return isinstance(o, LocalProxy) and o._h == self._h
 
     def __hash__(self):
+        if self._nh:   # as in plain Python; a set holding it was a set the runner could not build
+            raise TypeError("unhashable type: 'test object'")
         return hash(("local", self._h))
 
 
 class ExecCodec(Codec):
+    def __init__(self, side):
+        super().__init__(side)
+        self.hs_cache = {}   # handle -> the object's hash, None while it has none
+
     def make_proxy(self, tag, h, meta, d=0):
         p = self.proxies.get(h)
         if p is None:
-            p = self.proxies[h] = LocalProxy(h)
+            p = self.proxies[h] = LocalProxy(h, meta.get("nh") is True)
         return p
 
     def proxy_handle(self, x):
@@ -1203,35 +1284,85 @@ class ExecCodec(Codec):
             return ("P", object.__getattribute__(x, "_h"))
         return None
 
-    def ref_meta(self, x, d=0):
-        meta = {"ty": _cut(_type_name(type(x)), 80)}
-        # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
-        # computed once per object (when it is first handed to the runner); later references reuse it
-        cache = self.__dict__.setdefault("hs_cache", {})
-        h = self.own_id.get(id(x))
-        if h in cache:
-            meta["hs"] = cache[h]
-        else:
+    def _hash_of(self, x):
+        """The candidate's own __hash__ of x, or None when it has none now. Computed here (review 4 F-01), once per
+        object: the runner hashes the proxy with it. An object that was unhashable is asked again (one whose hash
+        needs a field set later is a legal key by then)."""
+        cache, h = self.hs_cache, self.export(x)
+        if cache.get(h) is None:
             try:
                 hv = hash(x)
-                meta["hs"] = hv if type(hv) is int else None
+                cache[h] = hv if type(hv) is int else None
             except BaseException:
-                meta["hs"] = None
-            if h is not None:
-                cache[h] = meta["hs"]
+                cache[h] = None
+        return cache[h]
+
+    def _wire_hash(self, m, ask, memo, d=0):
+        """A hash that is equal for two members whenever the runner's copies of them hash equal, or None when the
+        runner's copy is unhashable. No candidate code runs but the __hash__ of an object, and only with ask."""
+        t = type(m)
+        if t is tuple or t is frozenset or self._nt_shape(m, t) is not None:
+            if d > MAX_DEPTH:
+                return id(m)   # too deep to send: enc refuses it
+            if id(m) not in memo:
+                hs = [self._wire_hash(i, ask, memo, d + 1) for i in (m if t is frozenset else tuple.__iter__(m))]
+                memo[id(m)] = None if None in hs else hash(frozenset(hs) if t is frozenset else tuple(hs))
+            return memo[id(m)]
+        if _sync_is_one_of(t, _SYNC_SHARED) or _sync_is_one_of(t, _SYNC_MAPS) or t is _co.deque:
+            return None
+        if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
+            try:
+                return hash(m)
+            except BaseException:   # a signalling NaN; a datetime whose tzinfo raises
+                return None
+        if t is LocalProxy:
+            return hash(("P", object.__getattribute__(m, "_h")))
+        if t is type and id(m) in _EXC_BY_ID:
+            return id(m)
+        if ask:
+            return self._hash_of(m)
+        h = self.own_id.get(id(m))
+        hv = self.hs_cache.get(h) if h is not None and self.own.get(h) is m else None
+        return id(m) if hv is None else hv
+
+    def _fits(self, members, ask=True):
+        """Whether the runner accepts a set or mapping of these members, by the rules of _spread and hash(): it holds
+        a namedtuple as a plain one, without a __hash__ of its own, and refuses many members that share one hash
+        ({2**i for i in range(2100)}: hash(2**i) has 61 values). Refused there, an honest value was a protocol
+        violation. ask: whether an object's __hash__ may be called; without it an unknown one counts as distinct."""
+        many = len(members) > MAX_HASH_BUCKET
+        seen, memo = {}, {}
+        for m in members:
+            t = type(m)
+            if t is str or t is bytes or m is None or t is bool or (t is int and -_HASH_P < m < _HASH_P):
+                continue   # hashes of these do not collide (but -1 and -2: hence the margin below)
+            data = _sync_is_one_of(t, (int, float, complex)) or _sync_is_one_of(t, _SYNC_REPR)
+            if data and not many:
+                continue
+            h = self._wire_hash(m, ask, memo)
+            if h is None:
+                return False
+            if many and (data or t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
+                seen[h] = seen.get(h, 0) + 1
+                if seen[h] > MAX_HASH_BUCKET - 2:
+                    return False
+        return True
+
+    def ref_meta(self, x, d=0):
+        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
         if issubclass(type(x), type) and issubclass(x, BaseException):
-            bases = []
-            for b in _TYPE_BASES(x):
-                if b is object:
-                    continue
-                if issubclass(b, BaseException):
-                    # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
-                    # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
-                    bases.append(self.enc(b, d + 1))
-            meta["x"] = {"n": _cut(_type_name(x), 80), "m": _cut(_type_module(x), 80), "b": bases}
+            bases = [b for b in _TYPE_BASES(x) if issubclass(b, BaseException)]
+            if len(bases) > MAX_CLASS_BASES:   # the runner takes no more: the class keeps its nearest builtin base
+                bases = [next(c for c in _TYPE_MRO(x) if id(c) in _EXC_BY_ID)]
+            name = "".join(c if c.isprintable() else "?" for c in _cut(_type_name(x), MAX_CLASS_NAME)) or "?"
+            # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
+            # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
+            self._grew(len(bases))
+            meta["x"] = {"n": name, "m": _cut(_type_module(x), 80), "b": [self.enc(b, d + 1) for b in bases]}
         return meta
 
 
+_HASH_P = _sys.hash_info.modulus
 CODEC = ExecCodec("executor")
 
 _MRO = type.__dict__["__mro__"].__get__      # reads a class's MRO without its metaclass __getattribute__
@@ -1375,11 +1506,13 @@ def _register_shared(*values):
 
 def _environ():
     """The environment as exact strings the runner accepts, or None when it cannot be read: a candidate can put any
-    object in place of os.environ."""
+    object in place of os.environ. Of more than MAX_ENV variables, the first MAX_ENV in the environment's own order
+    (inherited ones, then in the order they were set), so the ones set last are not in the test's mirror."""
     try:
         pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(os.environ).items()
                  if issubclass(type(k), str) and issubclass(type(v), str)]
-        return {k: v for k, v in pairs if k and "=" not in k and "\0" not in k + v}
+        pairs = [(k, v) for k, v in pairs if k and "=" not in k and "\0" not in k + v]
+        return dict(pairs[:MAX_ENV])
     except BaseException:
         return None
 
@@ -1979,7 +2112,10 @@ class RunnerCodec(Codec):
         if tag != "R":
             raise ProtocolError("unexpected reference")
         if h in self.proxies:
-            return self.proxies[h]
+            p, hs = self.proxies[h], meta.get("hs")
+            if type(p) is RemoteRef and object.__getattribute__(p, "_hs") is None and type(hs) is int and hs.bit_length() <= 64:
+                object.__setattr__(p, "_hs", hs)   # it was unhashable and no longer is; a known hash never changes
+            return p
         x = meta.get("x")
         ty = meta.get("ty") if isinstance(meta.get("ty"), str) else "?"
         hs = meta.get("hs")
@@ -1989,10 +2125,12 @@ class RunnerCodec(Codec):
         if x is None:
             self.proxies[h] = ref
             return ref
+        # the name builds no code, path or key: it is the class's __name__, and part of a test's "error:<name>" outcome
         # GPT review of 324b5de: "m" is text too (an honest executor sends str(__module__)[:80]); str() of a nested
         # list recursed (RecursionError instead of the violation)
-        if not (isinstance(x, dict) and isinstance(x.get("n"), str) and x["n"].isidentifier() and isinstance(x.get("b"), list)
-                and len(x["b"]) <= 8 and isinstance(x.get("m", ""), str)):
+        if not (isinstance(x, dict) and isinstance(x.get("n"), str) and 0 < len(x["n"]) <= MAX_CLASS_NAME
+                and x["n"].isprintable() and isinstance(x.get("b"), list) and len(x["b"]) <= MAX_CLASS_BASES
+                and isinstance(x.get("m", ""), str)):
             raise ProtocolError("bad exception class description")
         bases = []
         for b in x["b"]:
@@ -2010,6 +2148,14 @@ class RunnerCodec(Codec):
             cls = _RemoteExcMeta(x["n"], (_RemoteExcMixin, Exception), ns)
         self.proxies[h] = cls
         return cls
+
+    def ref_meta(self, x, d=0):
+        return {"nh": True} if type(x).__hash__ is None else {}   # the candidate's proxy is unhashable too
+
+    def _is_proxy(self, x):
+        # the test's own objects, handed back in a set: any __hash__ is theirs, and the candidate cannot make more
+        h = self.own_id.get(id(x))
+        return (h is not None and self.own.get(h) is x) or super()._is_proxy(x)
 
     def proxy_handle(self, x):
         if type(x) is RemoteRef:
@@ -2147,7 +2293,7 @@ class Channel:
             CODEC.apply_sync(m.get("s"))
             env = m.get("env")
             if env is not None:
-                if not (isinstance(env, dict) and len(env) <= 512 and all(isinstance(k, str) and isinstance(v, str)
+                if not (isinstance(env, dict) and len(env) <= MAX_ENV and all(isinstance(k, str) and isinstance(v, str)
                                                                           and "\0" not in k + v and "=" not in k and k
                                                                           for k, v in env.items())):
                     raise ProtocolError("bad environment block")
@@ -2250,6 +2396,7 @@ class Channel:
         if type(cid) is not int or op not in CB_OPS or type(h) is not int or h not in CODEC.own or not isinstance(a, list):
             self.violation("bad callback request")
         obj = CODEC.own[h]
+        decoded = False
         try:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
@@ -2262,6 +2409,10 @@ class Channel:
                     if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                         raise ProtocolError("bad keyword argument")
                     kw[pair[0]] = _decoded(CODEC.dec_value, pair[1])
+            # what follows is the test's own code and data: a ProtocolError there (a result too large to send, say) is an
+            # error in the candidate's call, not a violation
+            decoded = True
+            if op == "call":
                 res = obj(*pos, **kw)
             elif op == "iter":
                 res = iter(obj)
@@ -2279,9 +2430,9 @@ class Channel:
             reply = {"cbre": cid, "stop": True}
         except (ExecutorGone, ExecutorTimeout, ExecutorProtocol, RunnerTimeout):
             raise
-        except ProtocolError as exc:
-            self.violation(exc)
         except BaseException as exc:
+            if isinstance(exc, ProtocolError) and not decoded:
+                self.violation(exc)
             # only the builtin exception type goes back: never the message (it may quote an expected value)
             reply = {"cbre": cid, "err": {"cls": {"~": "X", "n": _builtin_base(exc)}}}
         self.send(reply)
