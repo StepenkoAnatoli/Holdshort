@@ -48,6 +48,7 @@ which the scripted fake could not reveal because it hands back parsed payloads.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import unittest
@@ -64,6 +65,8 @@ REPO = "o/r"
 TIP = "a" * 40
 BASE = "b" * 40
 HEAD1 = "1" * 40
+SAME_WORKFLOWS = [("regression-gate.yml", "9" * 40)]  # every commit's, unless a test sets its own
+OTHER_WORKFLOWS = [("regression-gate.yml", "8" * 40)]
 HEAD2 = "2" * 40
 
 
@@ -202,6 +205,9 @@ class FakeApi:
 
     # --- helpers -----------------------------------------------------------
 
+    def _history(self) -> list[str]:
+        return getattr(self, "history", [TIP, "f" * 40, BASE])
+
     def _branch_hidden(self) -> bool:
         if self.branch_lag is None:
             return True
@@ -220,7 +226,16 @@ class FakeApi:
             return 200, {"sha": TIP}
 
         if method == "GET" and path.startswith(f"{repo_prefix}/commits?sha=main"):
-            return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": BASE}]
+            # GitHub's listing is by date, so a merged branch's own commits sit among main's.
+            listing = getattr(self, "date_listing", None) or self._history()
+            return 200, [{"sha": sha} for sha in listing]
+
+        if method == "GET" and path.startswith(f"{repo_prefix}/contents/.github/workflows?ref="):
+            ref = path.split("?ref=", 1)[1]
+            listing = getattr(self, "workflow_listing", {}).get(ref, SAME_WORKFLOWS)
+            if listing is None:
+                return 404, {"message": "Not Found"}
+            return 200, [{"name": name, "sha": sha, "type": "file"} for name, sha in listing]
 
         if method == "POST" and path == f"{repo_prefix}/git/refs":
             lost = self.lose_response.get("refs")
@@ -250,6 +265,15 @@ class FakeApi:
 
         if method == "GET" and path.startswith(f"{repo_prefix}/git/commits/"):
             sha = path.rsplit("/", 1)[1]
+            history = self._history()
+            if sha in history:  # main's first-parent line, newest first; each commit its own tree
+                i = history.index(sha)
+                tree = getattr(self, "commit_trees", {}).get(sha, hashlib.sha1(sha.encode()).hexdigest())
+                parents = [history[i + 1]] if i + 1 < len(history) else []
+                merged = getattr(self, "second_parents", {}).get(sha)  # a merge's second parent: main's are merges
+                if merged:
+                    parents.append(merged)
+                return 200, {"sha": sha, "tree": {"sha": tree}, "parents": [{"sha": parent} for parent in parents]}
             parents = {HEAD2: self.refresh_parents, HEAD1: [BASE]}.get(sha, [])
             raw = [{"sha": parent} for parent in parents]
             if sha == HEAD2 and self.refresh_parents_raw is not None:
@@ -1987,17 +2011,24 @@ class FlakyReads(FakeApi):
     free), and a test of the reads after the create must not hit that one."""
 
     def __init__(self, needle: str, failures: int | None, failure="transport", *,
-                 after_create: bool = False, **kwargs):
+                 after_create: bool = False, skip: int = 0, **kwargs):
         super().__init__(**kwargs)
         self.needle = needle
         self.failures = failures
         self.failure = failure
         self.after_create = after_create
+        # The first `skip` matching GETs pass untouched and are not counted: the base commit is read once by the
+        # first-parent walk and once more before the marker tree, and a test of the second must not hit the first.
+        self.skip = skip
+        self.skipped = 0
         self.flaky_gets = 0
 
     def call(self, method, path, body=None):
         created = any(c[0] == "POST" and c[1].endswith("/git/refs") for c in self.calls)
         if method == "GET" and self.needle in path and (created or not self.after_create):
+            if self.skipped < self.skip:
+                self.skipped += 1
+                return super().call(method, path, body)
             self.flaky_gets += 1
             if self.failures is None or self.flaky_gets <= self.failures:
                 self.calls.append((method, path, body))
@@ -2015,21 +2046,28 @@ class ReadRetry(unittest.TestCase):
     and a read that never succeeds exits 3 (cannot probe). Writes, and the
     merge attempt above all, are never retried."""
 
+    # (label, needle, matching reads to let through first). Break test of 9dbd557, F2: with the walk in front of
+    # it, "/git/commits/" had come to match the walk's read of the tip, so the base commit's own read went untested.
     READS = (
-        ("commits/main", "/commits/main"),
-        ("history", "/commits?sha=main"),
-        ("branch ref", "/git/ref/heads/"),
-        ("base commit", "/git/commits/"),  # since #202: read before the marker tree
-        ("compare", "/compare/"),
-        ("check-runs read-back", f"/commits/{HEAD1}/check-runs"),
-        ("pull request state", "/pulls/99"),
+        ("commits/main", "/commits/main", 0),
+        ("first-parent walk", f"/git/commits/{TIP}", 0),  # main's first-parent line, read for the stale base
+        ("first-parent walk past the tip", f"/git/commits/{'f' * 40}", 0),
+        ("workflow files", "/contents/.github/workflows?ref=", 0),  # the tip's: the first listing read
+        # Break test of 9dde98c, F1: the needle above is used up by the tip's listing, so a candidate's own listing
+        # read (in the walk's loop) was never failed.
+        ("workflow files past the tip", f"/contents/.github/workflows?ref={'f' * 40}", 0),
+        ("branch ref", "/git/ref/heads/", 0),
+        ("base commit", f"/git/commits/{BASE}", 1),  # since #202: read before the marker tree, after the walk's
+        ("compare", "/compare/", 0),
+        ("check-runs read-back", f"/commits/{HEAD1}/check-runs", 0),
+        ("pull request state", "/pulls/99", 0),
     )
 
     def test_each_read_survives_transient_failures(self):
-        for label, needle in self.READS:
+        for label, needle, skip in self.READS:
             for failure in ("transport", 500, 502, 503):
                 with self.subTest(read=label, failure=failure):
-                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure)
+                    api = FlakyReads(needle, sc.READ_ATTEMPTS - 1, failure, skip=skip)
                     # Retry delays are time spent waiting: a timeout above their
                     # sum leaves the poll room to go on after the read succeeds.
                     canary, code, clock = run_probe_clocked(
@@ -2042,10 +2080,10 @@ class ReadRetry(unittest.TestCase):
                     )
 
     def test_each_read_that_never_succeeds_exits_three(self):
-        for label, needle in self.READS:
+        for label, needle, skip in self.READS:
             for failure in ("transport", 500):
                 with self.subTest(read=label, failure=failure):
-                    api = FlakyReads(needle, None, failure)
+                    api = FlakyReads(needle, None, failure, skip=skip)
                     canary, code = run_probe(api)
                     self.assertEqual(code, 3, canary.failure)
                     self.assertTrue(canary.blocked)
@@ -2576,9 +2614,9 @@ class BreakTestDa022c2(unittest.TestCase):
 
         class BaseShaNotText(FakeApi):
             def call(self, method, path, body=None):
-                if method == "GET" and path.startswith(f"/repos/{REPO}/commits?sha=main"):
+                if method == "GET" and path == f"/repos/{REPO}/git/commits/{TIP}":
                     self.calls.append((method, path, body))
-                    return 200, [{"sha": TIP}, {"sha": "f" * 40}, {"sha": ["b"]}]
+                    return 200, {"sha": TIP, "tree": {"sha": "1" * 40}, "parents": [{"sha": ["b"]}]}
                 return super().call(method, path, body)
 
         for api, text in ((TipNotText(), "commits/main returned no commit id"),
@@ -3813,6 +3851,169 @@ class HttpClient(unittest.TestCase):
         self.assertEqual(
             json.loads(request.data.decode("utf-8")), {"ref": "refs/heads/x", "sha": "1" * 40}
         )
+
+
+
+class WorkflowFilesOfTheStaleBase(unittest.TestCase):
+    """A job's GITHUB_TOKEN cannot create a branch whose .github/workflows differ from main's: that needs the
+    `workflows` permission, which such a token never has. The canary cut its stale base at a fixed depth, so once a
+    workflow change landed within that depth (#293 on main, 2026-12-21) every run ended CANNOT PROBE with "needs
+    `contents: write`". The base is now the newest commit behind the tip whose workflow files are the tip's."""
+
+    X, B1, B2 = "c" * 40, "d" * 40, "e" * 40
+
+    def parent_of_marker(self, api):
+        posts = api.calls_matching("POST", "/git/commits")
+        return posts[0][2]["parents"] if posts else None
+
+    def test_a_base_whose_workflow_files_differ_from_mains_tip_is_skipped(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS}  # the commit at the stale depth: before a workflow change
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+
+    def test_the_newest_commit_behind_the_tip_is_used_when_none_further_back_has_its_workflow_files(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.X])
+
+    def test_no_commit_behind_the_tip_with_its_workflow_files_cannot_probe(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS, self.B1: None}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("workflows", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits"), [], "a marker commit was built anyway")
+        self.assertEqual(api.calls_matching("POST", "/git/refs"), [], "a branch was attempted anyway")
+
+    def test_a_base_with_the_tips_own_tree_is_not_stale_and_is_skipped(self):
+        # Run 50849202747 (2026-12-21): main's tip 31e8775 merged #293, whose head c07733d already held the
+        # previous main, so the merge's tree is c07733d's. A head cut from c07733d lacks the merge commit but no
+        # file, and GitHub reported it `unstable` for the whole wait, never `behind`.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, self.X: "1" * 40}
+        api.workflow_listing = {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("workflows", canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/refs"), [], "a branch was attempted anyway")
+
+    def test_the_base_is_cut_from_mains_first_parent_line(self):
+        # GitHub's commit listing is by date: a merged branch's commits sit among main's. One of them is not a
+        # state main was ever in; the base comes from following each commit's first parent.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.date_listing = [TIP, self.X, self.B2, BASE, self.B1]
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [BASE])
+
+    def test_a_commit_answer_with_no_parent_list_fails_rather_than_ending_the_walk(self):
+        # Break test of 9dbd557, F1: GitHub sends "parents": [] for a root commit. An answer without the key was
+        # read as one, so the walk ended there: exit 3, "none of the 1 commits ... has the tip's .github/workflows",
+        # for a malformed answer (and "main history is too short" when it was the tip's).
+        for missing in (TIP, self.X):
+            with self.subTest(missing=missing[:7]):
+                class NoParentList(FakeApi):
+                    def call(self, method, path, body=None):
+                        status, payload = super().call(method, path, body)
+                        if method == "GET" and path.endswith(f"/git/commits/{missing}"):
+                            payload = {k: v for k, v in payload.items() if k != "parents"}
+                        return status, payload
+
+                api = NoParentList()
+                api.history = [TIP, self.X, BASE, self.B1]
+                api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn(f"git/commits/{missing[:7]} carried no parent list", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_merge_commit_is_followed_by_its_first_parent_only(self):
+        # Break test of 9dbd557, F3: every commit on main is a merge whose second parent is the merged branch's head
+        # (c07733d for #293's). The fake's history had single-parent commits, so walking parents[-1] passed the test
+        # above. Here each merge's second parent B2 qualifies and is nearer than BASE.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.second_parents = {TIP: self.B2, self.X: self.B2, BASE: self.B2}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [BASE])
+        self.assertEqual(api.calls_matching("GET", f"/git/commits/{self.B2}"), [], "a merged branch's head was walked")
+
+    def test_a_base_with_the_tips_tree_at_the_stale_depth_is_skipped_too(self):
+        # Break test of 9dbd557, F3: the test above puts the tip's tree only at depth 1, the nearer fallback. A commit
+        # STALE_BASE_DEPTH back can have it as well (a change and its revert after it); the next qualifying one is used.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+
+    def test_the_walk_stops_at_stale_base_scan(self):
+        # O1 from the break test of 9dbd557: a commit just past STALE_BASE_SCAN that would qualify is never read,
+        # and one at the bound still is.
+        chain = [TIP] + [f"{n:040x}" for n in range(1, sc.STALE_BASE_SCAN + 2)]
+        for qualifying, expected in ((sc.STALE_BASE_SCAN + 1, 3), (sc.STALE_BASE_SCAN, 0)):
+            with self.subTest(qualifying_depth=qualifying):
+                api = FakeApi()
+                api.history = chain
+                api.workflow_listing = {sha: OTHER_WORKFLOWS for d, sha in enumerate(chain) if d not in (0, qualifying)}
+                canary, code = run_probe(api)
+                self.assertEqual(code, expected, canary.failure)
+                past = chain[sc.STALE_BASE_SCAN + 1]
+                self.assertEqual(api.calls_matching("GET", f"/git/commits/{past}"), [], "read past the bound")
+                self.assertEqual(api.calls_matching("GET", f"?ref={past}"), [], "workflow files read past the bound")
+                if expected == 3:
+                    self.assertIn(f"none of the {sc.STALE_BASE_SCAN} commits", canary.failure)
+                    self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+                else:
+                    self.assertEqual(self.parent_of_marker(api), [chain[qualifying]])
+
+    def test_the_cannot_probe_message_does_not_offer_a_token_that_would_not_help(self):
+        # O2 from the break test of 9dbd557: the base is refused for every token, so CANARY_TOKEN changes nothing here.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertNotIn("CANARY_TOKEN", canary.failure)
+        self.assertIn("whatever the token", canary.failure)
+
+    def test_the_cannot_probe_message_names_the_commit_that_ends_it(self):
+        # Break test of 9dde98c, F2: the message said "run again once main has a commit after it". A commit after the
+        # workflow change that changes them again (main's 3d80d91, #290, then 31e8775, #293), or one that changes no
+        # file, leaves no base all the same. X changed the workflow files here, and TIP comes after it. (A TIP that
+        # changes files but not the workflow files ends it: the test that picks X above.)
+        third = [("regression-gate.yml", "7" * 40)]
+        for label, trees, listing in (
+            ("the workflow files changed again", {}, {self.X: OTHER_WORKFLOWS, BASE: third, self.B1: third}),
+            ("no file changed", {TIP: "1" * 40, self.X: "1" * 40}, {BASE: OTHER_WORKFLOWS, self.B1: OTHER_WORKFLOWS}),
+        ):
+            with self.subTest(after_the_change=label):
+                api = FakeApi()
+                api.history = [TIP, self.X, BASE, self.B1]
+                api.commit_trees = trees
+                api.workflow_listing = listing
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("a later commit that changes files but not .github/workflows", canary.failure)
+                self.assertNotIn("once main has a commit after it", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_refused_branch_creation_reports_githubs_own_reason(self):
+        api = FakeApi(create_ref_status=403)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("Resource not accessible by integration", canary.failure)
 
 
 if __name__ == "__main__":
