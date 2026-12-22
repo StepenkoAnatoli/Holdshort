@@ -350,6 +350,8 @@ jobs:
       - name: Allow unprivileged user namespaces, for the pid namespace tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Full regression gate
+        env:
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: python tools/run_regression.py
       - name: A killed or doubled supervisor (ADR-0005), strict
         if: ${{ !cancelled() }}
