@@ -201,6 +201,8 @@ CHECK_NAME = "regression-gate"
 #: failing" — it reports `blocked`, not `unstable`, when a *required* check is the
 #: obstacle, so it cannot be read as strict mode still refusing.
 STATE_BEHIND = "behind"
+#: The head conflicts with its base. It hides whether the head would be `behind`.
+STATE_DIRTY = "dirty"
 STATE_CLEAN = "clean"
 STATE_UNSTABLE = "unstable"
 STATE_MERGEABLE = (STATE_CLEAN, STATE_UNSTABLE)
@@ -804,6 +806,14 @@ class StrictCanary:
         self._synthetic_green_check(self.head, "pre-merge")
         self._open_pr(base)
         state, _ = self._wait_state({STATE_BEHIND}, "stale head")
+        if state == STATE_DIRTY:
+            raise ProbeError(
+                f"the throwaway head conflicts with main (last state {state!r}), so strict mode was not tested"
+                + (f": the marker commit carries main's {WORKFLOWS_PATH} over {base[:7]}, which conflicts when a "
+                   "workflow file was moved elsewhere since then, or when main changes those files again during the run"
+                   if self.workflow_overlay else "")
+                + self._main_moved_note(tip)
+            )
         self._require(
             state == STATE_BEHIND,
             f"head never reported {STATE_BEHIND!r} (last state {state!r}): either strict mode is "

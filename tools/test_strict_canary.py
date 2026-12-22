@@ -4520,5 +4520,31 @@ class RefusalReason(unittest.TestCase):
                 self.assertEqual(code, 0, canary.failure)
 
 
+class ConflictWithMain(unittest.TestCase):
+    """Break test of 7f2bcd2, F3: an overlaid head conflicts with main when a workflow file was moved out of
+    .github/workflows since the base, or when main changes the workflow files again. GitHub then says `dirty`, and the
+    run blamed strict mode."""
+
+    def test_a_conflict_is_a_failure_that_names_the_conflict(self):
+        for overlay in (True, False):
+            with self.subTest(overlay=overlay):
+                api = WorkflowOverlay().api(changed_outside=(BASE,), states=("unknown", "dirty")) if overlay else \
+                    FakeApi(states=("unknown", "dirty"))
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("conflicts with main", canary.failure)
+                self.assertNotIn("strict mode is off", canary.failure)
+                self.assertEqual("the marker commit carries main's .github/workflows" in canary.failure, overlay)
+                self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_conflict_with_a_main_that_moved_says_so(self):
+        moves = MainMovesBackDuringTheRun()
+        api, canary, code = moves.probe(moves.BACK, state="dirty", overlay=True)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("conflicts with main", canary.failure)
+        self.assertIn("Main moved from aaaaaaa to 1212121", canary.failure)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
