@@ -1558,6 +1558,42 @@ class OpenRouterRun(Temp):
         fx.runner(live=False).run()
         self.assertEqual([c["status"] for c in fx.cells()].count("interrupted"), 1)
 
+    def test_resume_export_and_rescore_check_the_run_start_alike(self):
+        """Resume, export and re-score check the journal's identity through one function: the run-start's run_id,
+        manifest_id and manifest digest must be this runner's, and resume and export also need its mode and smoke
+        setting; re-score takes those from the journal (it sends nothing). Each refusal is in words, before anything
+        is written (#317 review: a journal of another manifest exported with this one's metadata)."""
+        cases = {"manifest_sha256": ("0" * 64, "different manifest digest"),
+                 "manifest_id": ("another-manifest", "different manifest digest"),
+                 "run_id": ("mc-another-run", "different manifest digest"),
+                 "mode": ("live", "started as a live run"), "smoke": (True, "started as --smoke")}
+        follows = {"mode", "smoke"}  # re-score follows the journal's mode and smoke
+        for field, (value, why) in cases.items():
+            for action in ("run", "export", "rescore"):
+                with self.subTest(field=field, action=action):
+                    def change(rows, field=field, value=value):
+                        rows[0][field] = value
+                        return 0
+                    fx, _ = self.journal_with(change)
+                    before = self.snapshot(fx)
+                    if action == "rescore" and field in follows:
+                        fx.runner(live=False).rescore()  # writes its own re-score files beside the evidence
+                        continue
+                    with self.assertRaisesRegex(rn.RunRefused, why):
+                        getattr(fx.runner(live=False), action)()
+                    self.assertEqual(self.snapshot(fx), before)
+        # a run-start without run_id or manifest_id was never written by the runner: refused like a mismatch
+        for field in ("run_id", "manifest_id"):
+            with self.subTest(missing=field):
+                fx, _ = self.journal_with(lambda rows, field=field: rows[0].pop(field) and 0)
+                with self.assertRaisesRegex(rn.RunRefused, "different manifest digest"):
+                    fx.runner(live=False).export()
+        # a legacy run-start without smoke (before --smoke) is a full run: it resumes, exports and re-scores
+        fx, _ = self.journal_with(lambda rows: rows[0].pop("smoke") and 0)
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
         calls and usd present (an explicit null usd is valid, a missing one is not), a nonce is a string when

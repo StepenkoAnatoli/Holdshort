@@ -1612,13 +1612,8 @@ class Runner:
                       "manifest_id": self.manifest["manifest_id"], "manifest_sha256": self.manifest["manifest_sha256"],
                       "smoke": self.smoke, "started_at": self.wall_fn().isoformat()}
             self.journal.append(header)
-        elif (header["manifest_sha256"] != self.manifest["manifest_sha256"]
-              or header["mode"] != ("live" if self.live else "dry-run")):
-            raise RunRefused("this run id was started with a different manifest digest or mode; start a new run")
-        elif bool(header.get("smoke", False)) != self.smoke:
-            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
-                             "smoke run and a full run never share a run id: start a new run id")
         else:
+            self._check_run_start(header, "resume")
             self.validate_journal()  # before anything is sent, appended or written
         with self.journal.reading(header, "resumed"):
             run_start = _instant_of(header["started_at"])
@@ -1917,11 +1912,7 @@ class Runner:
                              "re-score")
         with self.journal.locked():  # never while a run on this id is writing
             header = self.journal.first("run-start")
-            if header is None:
-                raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to "
-                                 "re-score")
-            if header["manifest_sha256"] != self.manifest["manifest_sha256"]:
-                raise RunRefused("this run id was recorded under a different manifest digest")
+            self._check_run_start(header, "re-score", follow_mode=True)
             self.validate_journal()  # the journaled rows as exported, before any is re-scored
             if not self._evidence_explicit:
                 self.evidence_dir = Path(self._default_evidence(header["mode"] == "live"))
@@ -1998,9 +1989,7 @@ class Runner:
         Every file is built, the report included, in a staging directory beside the evidence; the evidence directory
         is written only once the whole build succeeded, so a row no validator caught leaves no partial evidence (GPT
         round 14 of #195, F2)."""
-        if self.journal.first("run-start") is None:
-            raise RunRefused(f"no journal with a run-start for run {self.run_id!r} in this private directory; "
-                             "nothing to export")
+        self._check_run_start(self.journal.first("run-start"), "export")
         self._check_rows("exported")  # the rows resume and re-score refuse, refused here too (#317 review)
         exported_at = self.wall_fn().isoformat()
         self.evidence_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -2049,6 +2038,27 @@ class Runner:
                 shutil.rmtree(scratch, ignore_errors=True)
         finally:
             self.journal.sources.clear()
+
+    def _check_run_start(self, header, use: str, follow_mode: bool = False) -> None:
+        """The journal's identity, checked by resume, export and re-score through this one function (#317 review):
+        a run-start whose run_id, manifest_id and manifest_sha256 are this runner's (every run-start the runner
+        wrote carries all three), and, unless `follow_mode` (re-score, which sends nothing and takes the run's mode
+        and smoke from the journal), the same mode and smoke setting (a run-start without smoke predates --smoke and
+        is a full run)."""
+        if header is None:
+            raise RunRefused(f"no journal for run {self.run_id!r} in this private directory; nothing to {use}")
+        if (header.get("run_id"), header.get("manifest_id"), header["manifest_sha256"]) != (
+                self.run_id, self.manifest["manifest_id"], self.manifest["manifest_sha256"]):
+            raise RunRefused(f"this run id was started with a different manifest digest, manifest id or run id; "
+                             f"nothing to {use}: start a new run")
+        if follow_mode:
+            return
+        if header["mode"] != ("live" if self.live else "dry-run"):
+            raise RunRefused(f"this run id was started as a {header['mode']} run; a live run and a dry run never "
+                             f"share a run id: nothing to {use}")
+        if bool(header.get("smoke", False)) != self.smoke:
+            raise RunRefused(f"this run id was started {'as' if header.get('smoke') else 'without'} --smoke; a "
+                             "smoke run and a full run never share a run id: start a new run id")
 
     def _check_rows(self, use: str = "resumed") -> None:
         """One run-start, first; each start and end on a cell of this run's schedule, exactly, and once among the rows
