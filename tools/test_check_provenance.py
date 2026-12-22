@@ -26,6 +26,7 @@
   P21. a special revision name (HEAD), a name git reads from a file in its own directory, and a name that names
        nothing fail CLOSED as --base and as --merge-commit
   P22. an annotated release tag at the base proves (the tag is peeled to its commit)
+  P23. P8 holds with git's trace (GIT_TRACE=1) on stderr
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -75,10 +76,14 @@ def _env(tmp: Path) -> dict:
 
 
 def _git(cwd: Path, *args: str, env: dict):
-    proc = subprocess.run(["git", *args], cwd=cwd, env=env,
-                          capture_output=True, text=True)
+    # Read as bytes: with GIT_TRACE=1 in the environment git writes its arguments to stderr as raw bytes, a path
+    # or ref name that is not UTF-8 (or not ASCII, in an ASCII locale) included, and text=True failed to decode them.
+    # stdout is read as Python reads a path; stderr is left as bytes, and escaped only in a failure's message.
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    proc.stdout = proc.stdout.decode(sys.getfilesystemencoding(), "surrogateescape")
     if proc.returncode != 0:
-        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
+        why = proc.stderr.decode("utf-8", "backslashreplace")
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stdout}{why}")
     return proc
 
 
@@ -496,6 +501,14 @@ class Provenance(unittest.TestCase):
         self._commit("src/keep.py", "base\nchange\n")
         report = cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], base="v1")
         self.assertEqual(report["files"], ["src/keep.py"])
+
+    # P23 ---------------------------------------------------------------------
+    # With GIT_TRACE=1 exported, git writes each command to stderr, its arguments as raw bytes. The tests read that
+    # stderr as text with strict errors, so P8 raised UnicodeDecodeError and the commit hook refused every commit.
+    def test_p23_names_that_are_not_utf8_are_proved_under_git_trace(self):
+        self.env = dict(self.env, GIT_TRACE="1")
+        self.test_p8_names_that_are_not_utf8_are_proved_and_matched_exactly()
+        self.assertIn(b"trace: ", _git(self.repo, "rev-parse", "HEAD", env=self.env).stderr, "git's trace was on")
 
 
 if __name__ == "__main__":

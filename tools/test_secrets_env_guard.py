@@ -45,8 +45,9 @@ spec.loader.exec_module(cs)
 
 
 def git(*args: str) -> str:
-    r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True)
-    return r.stdout.strip()
+    # bytes: under GIT_TRACE=1 git's stderr may hold bytes text=True cannot decode; only stdout is read, as paths are
+    r = subprocess.run(["git", *args], cwd=REPO, capture_output=True)
+    return r.stdout.decode(sys.getfilesystemencoding(), "surrogateescape").strip()
 
 
 class EnvGuard(unittest.TestCase):
