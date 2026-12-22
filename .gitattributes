@@ -23,3 +23,7 @@
 # The Claude Code host's policies, trace and README are hashed as raw bytes or matched line by line by
 # hosts/claude-code/route.mjs and route.test.mjs (a core.autocrlf=true checkout otherwise fails 16 of its tests).
 /hosts/claude-code/** text eol=lf
+# The Grok host's execution path, protocol, manifest and task store are hashed as raw bytes (PROTOCOL-66.json
+# execution-path-sha256, calibrate66.PROTOCOL_66_SHA256, MANIFEST.json): a core.autocrlf=true checkout otherwise
+# fails 18 of test_calibration_tasks' pin checks and the launcher refuses every run (break test of b4ac1f2).
+/hosts/grok/** text eol=lf

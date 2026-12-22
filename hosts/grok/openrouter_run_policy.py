@@ -20,7 +20,9 @@ The policy carries what the Grok host's gates require (hosts/grok/README.md):
     parameters, the absence of tools and dispatch.py's OUTPUT_CONTRACT, which is what it sends.
   * verifiers (Gate 3): for every verification name of the granted category, the complete permitted
     invocations (whole-suite unittest runs; no filter or extra argument), matching
-    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0).
+    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0). A completed pass
+    is advisory, not independently verified: the tests run in the same interpreter as the workspace
+    code, which can forge the result, so a human approves the work (run_checks.py, README).
   * economics (Gate 5): the lead-direct profile that every delegation is compared against. The
     operator chooses it: --lead-model, --lead-input-per-mtok, --lead-output-per-mtok and
     --direct-max-tokens are required, with no defaults. A missing or invalid value, or a lead
@@ -56,14 +58,15 @@ EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py"
 HARNESS = "holdshort-grok-dispatch (hosts/grok/dispatch.py --real-openrouter, OpenRouter chat completions)"
 # Gate 3 contracts: the complete permitted invocations (any extra argument, such as a -k filter, fails Gate 3),
 # as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0. Each runs the
-# whole discovered suite.
+# whole discovered suite. A completed pass is advisory, not independently verified (see run_checks.py).
 VERIFIERS = {"unittest": {"argv": [["python3", "-m", "unittest"],
                                    ["python3", "-m", "unittest", "discover"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]],
                           "expect": "exit 0",
                           "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes; "
-                                  "only these whole-suite invocations satisfy unittest"}}
+                                  "only these whole-suite invocations satisfy unittest; a completed pass is advisory, "
+                                  "not independently verified: a human approves the work"}}
 
 
 def sha(path: Path) -> str:
@@ -145,6 +148,24 @@ def build(args) -> dict:
         raise SystemExit("refusing: results.json and protocol.json execution-path-sha256 differ")
     verify_execution_path(res_pins)
     rule = protocol["pass-rule"]
+    # the request settings the calibration used: PROTOCOL-66 keeps them under "request" (temperature with them); an
+    # older protocol kept reasoning in its pass-rule and sent temperature 0 (Codex on ba7a119, P2)
+    # a request block is taken only whole and well formed: a reasoning object, a finite number as temperature, and no
+    # pass-rule.reasoning that contradicts it (break test of 81b2419, K5)
+    request = protocol.get("request")
+    if request is not None:
+        if not isinstance(request, dict) or not isinstance(request.get("reasoning"), dict):
+            raise SystemExit("refusing: protocol.json's request block has no reasoning object")
+        temp = request.get("temperature")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp):
+            raise SystemExit("refusing: protocol.json's request temperature is not a finite number")
+        if "reasoning" in rule and rule["reasoning"] != request["reasoning"]:
+            raise SystemExit("refusing: protocol.json's request.reasoning and pass-rule.reasoning differ")
+        req_params = {"reasoning": request["reasoning"], "temperature": temp}
+    elif isinstance(rule.get("reasoning"), dict):
+        req_params = {"reasoning": rule["reasoning"], "temperature": 0}
+    else:
+        raise SystemExit("refusing: protocol.json names no reasoning setting (request.reasoning or pass-rule.reasoning)")
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
     if args.lead_model in models:
@@ -160,7 +181,7 @@ def build(args) -> dict:
             and r.get("reported-models") == [mid] and r.get("identity-ok") is True
         level = "smoke-qualified" if smoke else "not-qualified"
         pid = "openrouter-" + mid.replace("/", "-")
-        params = {"reasoning": rule["reasoning"], "temperature": 0}
+        params = dict(req_params)
         profiles.append({
             "id": pid,
             "provider": "xai",

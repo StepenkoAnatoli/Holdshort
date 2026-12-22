@@ -67,16 +67,25 @@ running no candidate code), not the reason a forgery fails. The grader decides f
 an exit code. No record, or an executor that never started, is `invalid-run`; a candidate that crashes,
 exits, times out or is killed for a forbidden system call fails its remaining tests (`model-failure`).
 PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner also writes authenticated progress
-records (same key and nonce, seq 1, 2, 3, ...): "interaction" immediately before it sends the first candidate request
-of each segment (hidden-module loading, each test class, each test; never for the hello handshake), "violation" when
-it records a protocol violation, and "class" / "start" / "end" for per-test reporting only. A hidden test doing C
-work on candidate data (assertCountEqual on ints crafted to share one hash value) can stall the runner past its
-alarm. A runner that then produces no final record is a `security-failure` after a violation record, a
-`model-failure` after an interaction record (the running test `timeout`, finished tests keep their outcome, the
-rest `not-run`), and otherwise `invalid-run`. A final record decides only if it agrees with the progress records
-(seq in order and all counted, the same violations, the same outcome for every finished test); any disagreement is
-`invalid-run`. Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
-did not touch candidate data) counts against the model; the reference-solution validator limits that.
+records (same key and nonce, seq 1, 2, 3, ...): "interaction" once the first bytes of the first candidate request of
+each segment (hidden-module loading, each test class, each test; never for the hello handshake) are on the
+candidate's pipe, before any reply is read (a request that missed the deadline was never sent and writes none), and
+once runner-side code first opens a file under /work for reading in a segment (op "open": the reply wrote those
+files, so their content is candidate data; break test of d1e29df, H6), "violation" when it records a protocol
+violation, and "class" / "start" / "end" for per-test reporting only. Each record's seq number (or violation entry)
+and its write happen under one hold of the runner's alarm. A hidden test doing C work on candidate data
+(assertCountEqual on ints crafted to share one hash value) can stall the runner past its alarm. A runner that then
+produces no final record is a `security-failure` after a violation record, a `model-failure` after an interaction
+record (the running test `timeout`, finished tests keep their outcome, the rest `not-run`), and otherwise
+`invalid-run`. A final record decides only if it agrees with the progress records (seq in order and all counted, the
+same violations, the same outcome for every finished test); any disagreement is `invalid-run`. A final record that
+reports a timeout with no interaction record before it is `invalid-run` too: the timeout is the runner's own (break
+test of b4ac1f2). Trade-off: once the candidate has been called, a genuine runner fault (even runner-side work that
+did not touch candidate data) counts against the model; the reference-solution validator limits that. Every result
+says what decided it in `decided_by` (v9, amended in place): "final-record", "progress-records" (the runner stopped
+without a final record) or "none" (no record decided: the sandbox, the hidden tests or the runner failed first, or
+the records are inconsistent); tools/validate_calibration_tasks.py rejects task material graded by
+"progress-records".
 If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); there is no fallback.
 """
 from __future__ import annotations
@@ -99,6 +108,7 @@ from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
+DECIDED_BY = ("final-record", "progress-records", "none")   # what decided a grade (PROTOCOL-66 v9, amended in place)
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60}
 CODEC = r'''
@@ -115,13 +125,35 @@ if hasattr(_sys, "set_int_max_str_digits"):
     _sys.set_int_max_str_digits(max(_sys.get_int_max_str_digits(), 10000))
 MAX_STR = 4 << 20
 MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
+MAX_DECIMAL = 10000   # characters of one Decimal's text: read in linear time (200 refused an honest 300-digit result)
+MAX_CLASS_NAME, MAX_CLASS_BASES = 80, 8   # of an exception class described to the runner
+MAX_ENV = 512   # environment variables one message may carry
 MAX_HASH_BUCKET = 32   # members of one set / mapping that may share one hash value (hash flooding, see _spread)
+# new shared containers one message may define (the executor's, under negative ids; break test of 6eb89d5, N1/N2/N4)
+MAX_NEW_SHARED = 1 << 16
 EXC_NAMES = frozenset(n for n in dir(_bi) if isinstance(getattr(_bi, n), type) and issubclass(getattr(_bi, n), BaseException))
 BASE_ONLY = frozenset(("BaseException", "SystemExit", "KeyboardInterrupt", "GeneratorExit", "BaseExceptionGroup"))
 
 
 class ProtocolError(Exception):
     """A message that does not follow the protocol (malformed, oversized, unknown tag or handle)."""
+
+
+class TupleCycle(ProtocolError):
+    """A message would write out a tuple, frozenset or namedtuple two or more times on a cycle through a shared
+    container: the runner would build one copy per time, so the cycle is refused (N-02), never silently changed."""
+
+
+class SharedLimit(ProtocolError):
+    """The executor would define more than MAX_NEW_SHARED shared containers in one message: it ends instead (the
+    candidate may catch an exception, and a message over the limit is a violation)."""
+
+
+class _Copy(dict):
+    """The encoding of one tuple, frozenset or namedtuple the executor writes, with the object it was made from: JSON
+    has no place for that, and check_tuple_cycles needs to know which copies are of one object. Holding the object
+    keeps its id() from being reused before the message has gone out."""
+    __slots__ = ("src",)
 
 
 def _reject_constant(name):
@@ -171,20 +203,240 @@ _NT_CACHE = {}
 
 
 def _namedtuple(name, fields):
+    """The namedtuple class of this name and these fields, or ProtocolError. A field may start with "_" only when it is
+    exactly "_" and its own index in ASCII digits, what namedtuple(rename=True) makes of a name it cannot use: no
+    such name is an attribute of tuple or of a namedtuple class."""
     if not (isinstance(name, str) and name.isidentifier() and not _kw.iskeyword(name) and isinstance(fields, list)
-            and len(fields) <= 64 and all(isinstance(f, str) and f.isidentifier() and not _kw.iskeyword(f)
-                                          and not f.startswith("_") for f in fields) and len(set(fields)) == len(fields)):
+            and len(fields) <= 64 and all(isinstance(f, str) and (f == "_%d" % i or (
+                f.isidentifier() and not _kw.iskeyword(f) and not f.startswith("_"))) for i, f in enumerate(fields))
+            and len(set(fields)) == len(fields)):
         raise ProtocolError("bad namedtuple")
     key = (name, tuple(fields))
     if key not in _NT_CACHE:
-        _NT_CACHE[key] = _co.namedtuple(name, fields)
+        try:
+            cls = _co.namedtuple(name, fields, rename=True)   # rename: it refuses "_1" otherwise; it changes no other
+        except (SyntaxError, ValueError):   # two names, or a keyword, only once Python normalizes them (NFKC)
+            raise ProtocolError("bad namedtuple")
+        if cls._fields != key[1]:
+            raise ProtocolError("bad namedtuple")
+        _NT_CACHE[key] = cls
     return _NT_CACHE[key]
+
+
+def _tag_text(tag):
+    # GPT review of 324b5de: a tag is quoted only when it is a short string. The repr of any other decoded value
+    # recurses through it (nested lists), and a RecursionError there came instead of the protocol violation.
+    return repr(tag) if type(tag) is str and len(tag) <= 40 else "of type " + type(tag).__name__
+
+
+_SYNC_EXACT = (type(None), bool, int, str, bytes)                     # compared with == (builtin, exact type)
+_SYNC_REPR = (_dec.Decimal, _fr.Fraction, _dt.datetime, _dt.date, _dt.time, _dt.timedelta, range)  # exact by repr
+_SYNC_MAPS = (_co.OrderedDict, _co.Counter, _co.defaultdict)          # copied by value: ordered pairs, no factory
+_SYNC_SHARED = (list, dict, set, bytearray)   # travel as shared containers: the same only when the very same object
+
+
+def _sync_is_one_of(t, types):
+    # identity only: `t in types` would ask a candidate metaclass's __eq__ (break test of 81b2419, K7)
+    for u in types:
+        if t is u:
+            return True
+    return False
+
+
+def _sync_is_namedtuple(t):
+    for c in _NT_CACHE.values():   # only the decoder's own namedtuple classes, never a candidate's
+        if t is c:
+            return True
+    return False
+
+
+_TYPE_MRO = type.__dict__["__mro__"].__get__
+_TYPE_DICT = type.__dict__["__dict__"].__get__
+_TYPE_NAME = type.__dict__["__name__"].__get__
+_TYPE_BASES = type.__dict__["__bases__"].__get__
+_TYPE_MODULE = type.__dict__["__module__"].__get__
+_EXC_BY_ID = {id(getattr(_bi, n)): n for n in EXC_NAMES if getattr(_bi, n).__name__ == n}   # not the aliases (IOError)
+
+
+def _cut(s, n):
+    """The first n characters of a str as an exact str: a str subclass may define its own __getitem__."""
+    return str.__getitem__(s, slice(n))
+
+
+def _type_name(t):
+    """A class's name, read without its metaclass (which can define __name__ or __getattribute__)."""
+    return _cut(_TYPE_NAME(t), None)
+
+
+def _type_module(t):
+    """A class's __module__ as an exact str, or "", read without its metaclass."""
+    try:
+        m = _TYPE_MODULE(t)
+    except AttributeError:
+        return ""
+    return _cut(m, None) if issubclass(type(m), str) else ""
+
+
+def _od_items(x):
+    """An OrderedDict's items in its own order. Walking one hashes its keys, which can run the candidate's __hash__
+    and fail; then the order its table has, which hashes nothing."""
+    try:
+        return list(_co.OrderedDict.items(x))
+    except BaseException:
+        return list(dict.items(x))
+
+
+def _sync_nt_shape(t):
+    """(name, fields) of a plain namedtuple class, read through type's own descriptors (no metaclass code runs), or
+    None: a class made by collections.namedtuple is tuple's direct subclass with its _fields in its own dict."""
+    mro = _TYPE_MRO(t)
+    if len(mro) != 3 or mro[1] is not tuple or mro[2] is not object:
+        return None
+    fields = _TYPE_DICT(t).get("_fields")
+    if type(fields) is not tuple or not all(type(f) is str for f in fields):
+        return None
+    name = _TYPE_NAME(t)
+    return (name, fields) if type(name) is str else None
+
+
+def _sync_plain(v):
+    """A value whose equality and hash are the builtin's own: no candidate code can run while it is compared or
+    hashed."""
+    t = type(v)
+    if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
+        return True
+    return (_sync_is_one_of(t, (tuple, frozenset)) or _sync_is_namedtuple(t)) and all(_sync_plain(i) for i in v)
+
+
+def _sync_same(a, b):
+    """True only when a and b are the same data: the same object, or values of the same exact type that the decoder
+    builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
+    A value the codec carries with a loss is not the same as its copy, so a container holding one is rebuilt by
+    every sync, as before 26a9aec: a datetime or time with a tzinfo other than a fixed offset, a tzinfo's name or
+    fold=1 (isoformat keeps none of these), or a defaultdict with a factory (it travels without one, break test of
+    6eb89d5, N5).
+    Anything else is not the same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are
+    left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__).
+    A list, dict, set or bytearray is the same only when it is the very same object, at any depth: it travels as a
+    shared container, so which one a slot holds is part of the data (Codex on 811168c: x[0] = x[1] over [[1], [1]]
+    was skipped, and the runner's d[0] is d[1] stayed False)."""
+    if a is b:
+        return True
+    t = type(a)
+    if _sync_is_one_of(t, _SYNC_SHARED) or _sync_is_one_of(type(b), _SYNC_SHARED):
+        return False
+    if t is not type(b):
+        # a namedtuple of the hidden test's own class and the decoder's copy of it: the same name, fields and items
+        sa, sb = _sync_nt_shape(t), _sync_nt_shape(type(b))
+        return sa is not None and sa == sb and tuple.__len__(a) == tuple.__len__(b) and all(
+            _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+    if _sync_is_one_of(t, _SYNC_EXACT):
+        return a == b
+    if t is float:
+        return a.hex() == b.hex()
+    if t is complex:
+        return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
+    if _sync_is_one_of(t, _SYNC_REPR):
+        return repr(a) == repr(b)
+    if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
+        # tuple's own length and iterator: a namedtuple-shaped class may define __len__ or __iter__ (break test of
+        # 6eb89d5, N8)
+        return tuple.__len__(a) == tuple.__len__(b) and all(
+            _sync_same(x, y) for x, y in zip(tuple.__iter__(a), tuple.__iter__(b)))
+    if t is frozenset:
+        return _sync_same_members(a, b)
+    if t is _co.deque:
+        return a.maxlen == b.maxlen and len(a) == len(b) and all(
+            _sync_same(x, y) for x, y in zip(_co.deque.__iter__(a), _co.deque.__iter__(b)))
+    if _sync_is_one_of(t, _SYNC_MAPS):
+        if t is _co.defaultdict and not (a.default_factory is None and b.default_factory is None):
+            return False
+        # an OrderedDict in its own order: move_to_end changes its order, not its dict table's (break test of
+        # 6eb89d5, N3: a reordering was skipped, an unchanged one rebuilt); Counter and defaultdict have no other
+        items = _co.OrderedDict.items if t is _co.OrderedDict else dict.items
+        return len(a) == len(b) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
+                                        for (k1, v1), (k2, v2) in zip(items(a), items(b)))
+    return False
+
+
+def _sync_same_members(a, b):
+    # members of plain sets: each one found in the other (builtin hashing only) and the very same data; a set with a
+    # member that is not plain (a proxy, a candidate object) or a NaN is not the same, so it is rebuilt
+    if len(a) != len(b) or not all(_sync_plain(m) for m in a) or not all(_sync_plain(m) for m in b):
+        return False
+    other = {m: m for m in b}
+    miss = object()
+    return all(_sync_same(m, other.get(m, miss)) for m in a)
+
+
+def _sync_same_raw(obj, raw):
+    """Whether a shared set's or dict's decoded entry (members, or key/value pairs in order, before any set or dict is
+    built) is exactly what it holds. Plain members are matched by value, through builtin hashing only; any other
+    member or key (a candidate object, a proxy) must be the very same object, matched by id(): building the set or
+    dict to compare it ran the candidate's __hash__ (and __eq__) for every member on every sync (break test of
+    c32e045, O5 (a))."""
+    if len(obj) != len(raw):
+        return False
+    if type(obj) is dict:
+        return all(_sync_same(k1, k2) and _sync_same(v1, v2) for (k1, v1), (k2, v2) in zip(dict.items(obj), raw))
+    plain_a, plain_b, ids_a, ids_b = [], [], set(), set()
+    for m in set.__iter__(obj):
+        if _sync_plain(m):
+            plain_a.append(m)
+        else:
+            ids_a.add(id(m))
+    for m in raw:
+        if _sync_plain(m):
+            plain_b.append(m)
+        else:
+            ids_b.add(id(m))
+    if len(plain_a) != len(plain_b) or len(ids_a) != len(ids_b) or ids_a != ids_b or len(ids_b) + len(plain_b) != len(raw):
+        return False
+    other = {m: m for m in plain_b}
+    miss = object()
+    return len(other) == len(plain_b) and all(_sync_same(m, other.get(m, miss)) for m in plain_a)
+
+
+def _sync_same_contents(obj, new):
+    """Whether a shared container's new contents are exactly what it holds: then it is left untouched, so a live
+    iterator over it is not disturbed by an unchanged sync (Codex on 26a9aec). Its items are compared with
+    _sync_same, so a nested shared container must be the very same object (Codex on 811168c)."""
+    t = type(obj)
+    if t is not type(new):
+        return False
+    if t is set:
+        return _sync_same_members(obj, new)
+    if t is bytearray:
+        return obj == new   # bytes compare exactly
+    if t is list:
+        return len(obj) == len(new) and all(_sync_same(x, y) for x, y in zip(obj, new))
+    if t is dict:
+        return len(obj) == len(new) and all(_sync_same(k1, k2) and _sync_same(v1, v2)
+                                            for (k1, v1), (k2, v2) in zip(dict.items(obj), dict.items(new)))
+    return False
 
 
 class Codec:
     """Tagged JSON values. JSON null/true/false/int/str stand for themselves; everything else is an object
     {"~": tag, ...}. Floats are exact (hex). Containers created by the runner are shared by identity: they
     travel as {"~": "t", "id": n} and their contents are re-synchronised in both directions on every message.
+    A list, dict, set or bytearray the executor places in shared data, returns, or passes to a runner callable is
+    shared the same way, under a negative id the executor assigns in sequence (-1, -2, ...); the runner accepts a
+    new negative id only as the next in that sequence, at most MAX_NEW_SHARED (65,536) per message. A message's
+    value is encoded first and its sync block after it, so the block defines every id the value names (break test
+    of 6eb89d5, N1/N2/N4, and O5: such a container travelled as a copy, which lost its identity, its aliases and
+    its cycles, and let a candidate hand out its internal list).
+    Each message the runner sends drops ("d") the tracked containers that only its table references, and the
+    executor forgets them (N7: each was sent in every message for the rest of the run). Each sync entry has its own
+    value references, and none reach across entries (O5 (b)). Limits: a container in a reference cycle is never
+    dropped; more than 65,536 (MAX_NEW_SHARED) new shared containers in one message end the run (ExecutorGone,
+    model-failure; never a violation); a tuple or frozenset that appears both in a value and in a shared container,
+    or in two shared containers, arrives as one copy in each (a cycle through it is an error, O5 (c)); a namedtuple,
+    deque, OrderedDict, Counter or defaultdict keeps no identity even within one value: it arrives as one copy each
+    time it appears (for a namedtuple on a cycle through a shared container, two copies are an error as well).
+    A set, mapping or namedtuple the runner would refuse (_fits, _nt_shape) travels as a reference to the candidate's
+    own object; one already shared that becomes such ends the run (model-failure), since a shared container cannot
+    change its form. An honest value is never a violation.
     Objects that are not data travel as references to the side that owns them ("R": executor object,
     "P": runner object). Decoding builds only builtin data types and proxies; it never unpickles or evaluates."""
 
@@ -193,6 +445,15 @@ class Codec:
         self.tracked = {}
         self.tid_of = {}
         self.next_tid = 1
+        self.next_neg = -1     # the executor's shared containers: -1, -2, ... in the order the executor defines them
+        self.syncing = False   # executor: encoding a sync block, where a new container becomes shared
+        # executor: negative ids defined since the last message went out. The runner limits the new ids of ONE
+        # message, and every pass (registration, the block itself, a nested callback's) adds to the same message,
+        # so the count is reset only by announced(), never by a pass (Codex on 7a257a5, P2-B)
+        self.new_shared = 0
+        self.drops = []        # runner: ids dropped since its last message, sent as "d" (O5/N7)
+        self.wrap = 0          # > 0 while the members of a tuple, frozenset or namedtuple are encoded
+        self.wrapped = False   # a tuple, frozenset or namedtuple around a container was encoded (check_tuple_cycles)
         self.own = {}
         self.own_id = {}
         self.next_h = 1
@@ -208,14 +469,147 @@ class Codec:
         self.dsize = None      # k -> expanded size of the referenced value
         self.dcount = 0
         self.next_k = 1
+        self.ecount = 0        # encoding: nodes the runner will charge for this value or block (see _charge, _grew)
+        self.esize = {}        # encoding: k -> expanded size of the referenced value
         self.building = set()  # ids of tuples / frozensets whose contents are being encoded (review 5 N-02)
 
-    def enc_value(self, x):
+    def enc_value(self, x, share=False):
+        """One value. With share (the executor's result or a call's arguments): a list, dict, set or bytearray in it
+        is shared, as the runner's arguments are, so the runner sees the very object the candidate handed over
+        (break test of c32e045, O5: a copy let audit.entries() hand out its internal list); tuples and frozensets
+        keep value references."""
         saved, self.memo = self.memo, {}
+        saved_size, self.ecount, self.esize = (self.ecount, self.esize), 1, {}
+        saved_syncing = self.syncing
+        self.syncing = saved_syncing or (share and self.side == "executor")
         try:
             return self.enc(x)
         finally:
             self.memo = saved
+            self.ecount, self.esize = saved_size
+            self.syncing = saved_syncing
+
+    def check_tuple_cycles(self, msg):
+        """Executor, once a message is encoded (its values and its sync block): refuse a tuple, frozenset or namedtuple
+        that it writes out two or more times and that lies on a cycle through a shared container. The runner would
+        build one copy per time, so N-02 makes that an error, never a silent change (Codex on 87f0a2f).
+        It reads the encoded message itself, never the objects: a walk over the objects had its own rules for which
+        types have members and when they are read, so it missed a namedtuple's members and could read other exception
+        args than were sent (GPT review of 653534c). Every nested part of the message is visited, whatever its tag.
+        It holds only JSON data, so no candidate code runs. One iterative walk, then one iterative
+        strongly-connected-components pass: linear in the message. Run only once a tuple around a shared container
+        has been encoded; that stays set, since another message (a callback's) can go out while this one is built."""
+        if not self.wrapped:
+            return
+        edges, copies, shared = [], [], []
+        by_tid, by_src, by_k, refs = {}, {}, {}, []
+
+        def node(table, key, is_shared=False):
+            n = None if table is None else table.get(key)
+            if n is None:
+                n = len(edges)
+                edges.append([])
+                copies.append(0)
+                shared.append(is_shared)
+                if table is not None:
+                    table[key] = n
+            return n
+        top = node(None, None)
+        todo = [(top, part) for key, part in msg.items() if key != "s"]
+        todo.extend((node(by_tid, int(tid), True), entry) for tid, entry in msg["s"].items())
+        while todo:
+            at, x = todo.pop()
+            t = type(x)
+            if t is list:
+                todo.extend((at, i) for i in x if type(i) is dict or type(i) is _Copy or type(i) is list)
+                continue
+            if t is not dict and t is not _Copy:
+                continue
+            tag = x.get("~")
+            if tag == "t":
+                edges[at].append(node(by_tid, x["id"], True))
+                continue
+            if tag == "a":
+                refs.append((at, x["k"]))
+                continue
+            if t is _Copy or "k" in x:   # a copy, or a container inside the value that a reference can name
+                n = node(by_src, id(x.src)) if t is _Copy else node(None, None)
+                copies[n] += 1
+                edges[at].append(n)
+                at = n
+                if "k" in x:
+                    by_k[x["k"]] = n
+            todo.extend((at, i) for key, i in x.items() if key != "f"   # "f": a namedtuple's field names
+                        and (type(i) is list or type(i) is dict or type(i) is _Copy))
+        for at, k in refs:
+            if k in by_k:
+                edges[at].append(by_k[k])
+        # iterative Tarjan
+        low, num, onstack, stack, counter = {}, {}, set(), [], [0]
+        for start in range(len(edges)):
+            if start in num:
+                continue
+            work = [(start, 0)]
+            while work:
+                v, i = work.pop()
+                if i == 0:
+                    num[v] = low[v] = counter[0]
+                    counter[0] += 1
+                    stack.append(v)
+                    onstack.add(v)
+                recurse = False
+                for j in range(i, len(edges[v])):
+                    w = edges[v][j]
+                    if w not in num:
+                        work.append((v, j + 1))
+                        work.append((w, 0))
+                        recurse = True
+                        break
+                    if w in onstack:
+                        low[v] = min(low[v], num[w])
+                if recurse:
+                    continue
+                if low[v] == num[v]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        onstack.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if any(shared[w] for w in comp) and any(copies[w] > 1 for w in comp):
+                        raise TupleCycle("a reference cycle through a tuple or frozenset is not supported")
+                if work:
+                    u = work[-1][0]
+                    low[u] = min(low[u], low[v])
+
+    def prune(self):
+        """Runner: drop every tracked container that only this table references: the test can no longer reach
+        it, so no sync of it can be observed (N7: each one was sent in every message for the rest of the run).
+        Repeated, since dropping one can free the ones it held. A container in a reference cycle is kept."""
+        while True:
+            dead = [tid for tid in list(self.tracked) if _sys.getrefcount(self.tracked[tid]) <= 2]
+            if not dead:
+                return
+            for tid in dead:
+                del self.tid_of[id(self.tracked[tid])]
+                del self.tracked[tid]
+            self.drops.extend(dead)
+
+    def take_drops(self):
+        out, self.drops = self.drops, []
+        return out
+
+    def apply_drops(self, drops):
+        """Executor: forget the containers the runner dropped; the same object handed over again gets a new id."""
+        if drops is None:
+            return
+        if not (type(drops) is list and all(type(t) is int and t in self.tracked for t in drops)
+                and len(set(drops)) == len(drops)):
+            raise ProtocolError("bad drop list")
+        for tid in drops:
+            del self.tid_of[id(self.tracked[tid])]
+            del self.tracked[tid]
 
     def dec_value(self, v):
         saved = self.dmemo, self.dsize, self.dcount
@@ -226,7 +620,7 @@ class Codec:
             self.dmemo, self.dsize, self.dcount = saved
 
     # ------------------------------------------------------------------ helpers implemented per side
-    def make_proxy(self, tag, h, meta):  # pragma: no cover - overridden
+    def make_proxy(self, tag, h, meta, d=0):  # pragma: no cover - overridden
         raise ProtocolError("no proxies on this side")
 
     def proxy_handle(self, x):  # (tag, handle) when x is a proxy for the other side's object, else None
@@ -244,10 +638,55 @@ class Codec:
             self.own_id[id(x)] = h
         return h
 
-    def ref_meta(self, x):
+    def ref_meta(self, x, d=0):
         return {}
 
     # ------------------------------------------------------------------ encoding
+    # The executor also encodes outside a request's own handler (the sync block, an error reply), where an exception
+    # from candidate code ended it (GPT review of d8edf2a). So enc and enc_contents run none, except where what it
+    # raises is caught: an object's __hash__ (ref_meta), a tzinfo (_iso) and an OrderedDict's key hashes (_od_items).
+    # Types are compared with `is` (== and `in` ask a metaclass), a class's facts are read through type's own slots
+    # (_type_name and the like), isinstance is not asked (it reads __class__), and members are read through the
+    # builtin type's own methods. A caught __hash__ can still change the container being encoded: a dict, set or
+    # deque is read into a list first, since walking it would raise; a list is walked as it is, additions included.
+    def _iso(self, tag, x, d):
+        """A datetime or time as text. Its tzinfo can be the candidate's own class; one that raises leaves the value
+        without a text, so it travels as a reference to the candidate's object."""
+        try:
+            return {"~": tag, "v": x.isoformat()}
+        except BaseException:
+            return self._ref(x, d)
+
+    def _grew(self, n):
+        """The value being encoded expands by n more nodes on the runner's side, which charges them (_charge). Counted
+        only on the executor, and only inside a value or a sync entry: each starts a count of its own."""
+        if self.side == "runner" or self.memo is None:
+            return
+        self.ecount += n
+        if self.ecount > MAX_EXPANDED:
+            raise ProtocolError("value expands to too many nodes through repeated references")
+
+    def _fits(self, members, ask=True):
+        """Whether the runner can build a set or mapping of these members (the executor overrides it)."""
+        return True
+
+    def _nt_shape(self, x, t):
+        """_sync_nt_shape of x's class when the runner accepts it and builds it from x's members, else None: then x
+        travels as a reference, as any other tuple subclass does."""
+        shape = _sync_nt_shape(t)
+        if shape is None or tuple.__len__(x) != len(shape[1]):
+            return None
+        try:
+            _namedtuple(_cut(shape[0], None), list(shape[1]))
+        except ProtocolError:
+            return None
+        return shape
+
+    def _ref(self, x, d):
+        out = {"~": "R" if self.side == "executor" else "P", "h": self.export(x)}
+        out.update(self.ref_meta(x, d))
+        return out
+
     def enc(self, x, d=0):
         if d > MAX_DEPTH:
             raise ProtocolError("value nested too deeply")
@@ -264,7 +703,9 @@ class Codec:
             return x
         if t is float:
             return {"~": "f", "v": x.hex()}
-        if t in (list, dict, set, bytearray):
+        if t is list or t is dict or t is set or t is bytearray:
+            if self.wrap:
+                self.wrapped = True   # a tuple around a container: check for a cycle (check_tuple_cycles)
             tid = self.tid_of.get(id(x))
             if tid is not None and self.tracked.get(tid) is x:
                 return {"~": "t", "id": tid}
@@ -274,34 +715,65 @@ class Codec:
                 self.tracked[tid] = x
                 self.tid_of[id(x)] = tid
                 return {"~": "t", "id": tid}
+            if (t is dict or t is set) and not self._fits(list(x), ask=False):
+                return self._ref(x, d)   # the runner would refuse its members: the test uses the candidate's own
+            if self.syncing:
+                # in shared data: shared from now on, under the executor's next negative id (break test of 6eb89d5,
+                # N1/N2/N4); a sync block never needs more than MAX_NEW_SHARED, so the executor stops (ExecutorGone)
+                # rather than send what the runner refuses as a violation
+                self.new_shared += 1
+                if self.new_shared > MAX_NEW_SHARED:
+                    raise SharedLimit("more than %d new shared containers in one message" % MAX_NEW_SHARED)
+                tid = self.next_neg
+                self.next_neg -= 1
+                self.tracked[tid] = x
+                self.tid_of[id(x)] = tid
+                return {"~": "t", "id": tid}
             if self.memo is None:
                 return self.enc_contents(x, d)
             seen = self.memo.get(id(x))
             if seen is not None:
+                self._grew(self.esize.get(seen[0], 1) - 1)
                 return {"~": "a", "k": seen[0]}
             k = self.next_k
             self.next_k += 1
             self.memo[id(x)] = (k, x)      # registered before the contents: cycles become references
+            before = self.ecount
             out = self.enc_contents(x, d)
+            self.esize[k] = 1 + self.ecount - before
             out["k"] = k
             return out
+        if t is frozenset and (self.memo is None or id(x) not in self.memo) and not self._fits(list(x)):
+            return self._ref(x, d)
         if t is tuple or t is frozenset:
             tag = "T" if t is tuple else "F"
             if self.memo is None or self.side == "runner":
-                return {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+                self.wrap += 1
+                try:
+                    out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
+                finally:
+                    self.wrap -= 1
+                return self._written(out, x)
             seen = self.memo.get(id(x))
             if seen is not None:
                 if id(x) in self.building:
                     raise ProtocolError("a reference cycle through a tuple or frozenset is not supported")
+                self._grew(self.esize.get(seen[0], 1) - 1)
                 return {"~": "a", "k": seen[0]}
             k = self.next_k
             self.next_k += 1
             self.memo[id(x)] = (k, x)
             self.building.add(id(x))
+            self.wrap += 1
+            before = self.ecount
             try:
+                self._grew(len(x))
                 out = {"~": tag, "v": [self.enc(i, d + 1) for i in x]}
             finally:
+                self.wrap -= 1
                 self.building.discard(id(x))
+            self.esize[k] = 1 + self.ecount - before
+            out = self._written(out, x)
             out["k"] = k
             return out
         if t is bytes:
@@ -309,55 +781,96 @@ class Codec:
         if t is complex:
             return {"~": "c", "v": [x.real.hex(), x.imag.hex()]}
         if t is _dec.Decimal:
-            return {"~": "dec", "v": str(x)}
+            text = str(x)
+            if len(text) > MAX_DECIMAL:
+                raise ProtocolError("decimal too long")
+            return {"~": "dec", "v": text}
         if t is _fr.Fraction:
             return {"~": "fr", "v": [self.enc(x.numerator), self.enc(x.denominator)]}
         if t is _dt.datetime:
-            return {"~": "dt", "v": x.isoformat()}
+            return self._iso("dt", x, d)
         if t is _dt.date:
             return {"~": "date", "v": x.isoformat()}
         if t is _dt.time:
-            return {"~": "tm", "v": x.isoformat()}
+            return self._iso("tm", x, d)
         if t is _dt.timedelta:
             return {"~": "td", "v": [x.days, x.seconds, x.microseconds]}
         if t is range:
+            self._grew(3)
             return {"~": "rg", "v": [self.enc(x.start), self.enc(x.stop), self.enc(x.step)]}
-        if t is _co.OrderedDict:
-            return {"~": "OD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
-        if t is _co.Counter:
-            return {"~": "CT", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
-        if t is _co.defaultdict:
-            return {"~": "DD", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+        if _sync_is_one_of(t, _SYNC_MAPS):
+            pairs = _od_items(x) if t is _co.OrderedDict else list(dict.items(x))
+            if not self._fits([k for k, _ in pairs]):
+                return self._ref(x, d)
+            self._grew(2 * len(pairs))
+            return {"~": "OD" if t is _co.OrderedDict else "CT" if t is _co.Counter else "DD",
+                    "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
         if t is _co.deque:
-            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in x], "m": x.maxlen}
-        if isinstance(x, tuple) and t.__bases__ == (tuple,) and isinstance(getattr(t, "_fields", None), tuple):
-            return {"~": "NT", "n": t.__name__, "f": list(t._fields), "v": [self.enc(i, d + 1) for i in x]}
-        if t is type and issubclass(x, BaseException) and x.__module__ == "builtins" and getattr(_bi, x.__name__, None) is x:
-            return {"~": "X", "n": x.__name__}
+            self._grew(len(x))
+            return {"~": "DQ", "v": [self.enc(i, d + 1) for i in list(x)], "m": x.maxlen}
+        shape = self._nt_shape(x, t)
+        if shape is not None:
+            self._grew(len(shape[1]))
+            # the members it holds (what p[0] and p.x give), not what an __iter__ of its own yields
+            self.wrap += 1
+            try:
+                out = {"~": "NT", "n": _cut(shape[0], None), "f": list(shape[1]),
+                       "v": [self.enc(i, d + 1) for i in tuple.__iter__(x)]}
+            finally:
+                self.wrap -= 1
+            return self._written(out, x)
+        if t is type and id(x) in _EXC_BY_ID:
+            return {"~": "X", "n": _EXC_BY_ID[id(x)]}
         back = self.proxy_handle(x)
         if back is not None:
             return {"~": back[0], "h": back[1]}
-        tag = "R" if self.side == "executor" else "P"
-        out = {"~": tag, "h": self.export(x)}
-        out.update(self.ref_meta(x))
+        return self._ref(x, d)
+
+    def _written(self, out, x):
+        """out, the encoding of the tuple, frozenset or namedtuple x, marked as a copy of x (executor)."""
+        if self.side == "runner":
+            return out
+        out = _Copy(out)
+        out.src = x
         return out
 
     def enc_contents(self, x, d=0):
         t = type(x)
         if t is list:
+            self._grew(len(x))
             return {"~": "L", "v": [self.enc(i, d + 1) for i in x]}
         if t is dict:
-            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in x.items()]}
+            pairs = list(dict.items(x))   # read before any __hash__ is asked for, here or in ref_meta
+            if not self._fits([k for k, _ in pairs]):
+                raise ProtocolError("a mapping whose keys the grader cannot hold")
+            self._grew(2 * len(pairs))
+            return {"~": "D", "v": [[self.enc(k, d + 1), self.enc(v, d + 1)] for k, v in pairs]}
         if t is set:
-            return {"~": "S", "v": [self.enc(i, d + 1) for i in x]}
+            members = list(x)
+            if not self._fits(members):
+                raise ProtocolError("a set whose members the grader cannot hold")
+            self._grew(len(members))
+            return {"~": "S", "v": [self.enc(i, d + 1) for i in members]}
         return {"~": "BA", "v": _b64.b64encode(bytes(x)).decode()}
 
     def sync_state(self):
-        saved, self.memo = self.memo, None   # shared-container contents never use value-local references
+        saved, self.memo = self.memo, None   # no value references across entries; each entry sets its own
+        saved_size, self.ecount, self.esize = (self.ecount, self.esize), 0, {}   # one count for the whole block
+        # restored, not cleared: candidate code run while a block is encoded can send a callback, whose own block
+        # must not end this one's sharing of new containers (Codex on 7a257a5)
+        saved_syncing, self.syncing = self.syncing, self.side == "executor"
+        if self.side == "runner":
+            self.prune()
         try:
             return self._sync_state()
         finally:
             self.memo = saved
+            self.ecount, self.esize = saved_size
+            self.syncing = saved_syncing
+
+    def announced(self):
+        """A message carrying every tracked container has gone out: its new ids are known to the runner."""
+        self.new_shared = 0
 
     def _sync_state(self):
         # encoding a container can register nested ones (runner side): repeat until every tracked one is in
@@ -367,7 +880,13 @@ class Codec:
             if not pending:
                 return out
             for tid in pending:
-                out[str(tid)] = self.enc_contents(self.tracked[tid])
+                # each entry has its own value references, as one value has: a tuple or frozenset repeated in one
+                # container's contents stays one object (break test of c32e045, O5 (b)); none reach across entries
+                self.memo, self.esize = {}, {}
+                try:
+                    out[str(tid)] = self.enc_contents(self.tracked[tid])
+                finally:
+                    self.memo = None
 
     # ------------------------------------------------------------------ decoding
     def apply_sync(self, state):
@@ -384,29 +903,71 @@ class Codec:
             raise ProtocolError("bad sync block")
         kinds = {"L": list, "D": dict, "S": set, "BA": bytearray}
         for k, v in state.items():
-            if not (isinstance(k, str) and k.isdigit() and isinstance(v, dict) and v.get("~") in kinds):
+            # the tag a str before it is looked up (a list is unhashable), and the key a short ASCII decimal in its
+            # canonical form before int() reads it: "\u00b2" (superscript two) and 20000 digits raised ValueError and a
+            # list tag TypeError, past recv(), so a forged block was graded as an ordinary error, and "\u0661" (an
+            # Arabic-Indic one) or "01" named container 1. (This source runs in the sandbox from its command line,
+            # which the locale encodes: keep it ASCII, S50.)
+            # (break test of 6eb89d5, N6)
+            # a negative id is the executor's (break test of 6eb89d5): "-" and the same canonical digits; never "-0"
+            digits = k[1:] if type(k) is str and k[:1] == "-" else k
+            if not (type(digits) is str and 0 < len(digits) <= 18 and digits.isascii() and digits.isdigit()
+                    and str(int(k)) == k and k != "0" and type(v) is dict and type(v.get("~")) is str
+                    and v["~"] in kinds):
                 raise ProtocolError("bad sync entry")
+        new = []
+        for k, v in state.items():
             tid = int(k)
             if tid not in self.tracked:
-                if self.side == "runner":
+                # the runner defines the positive ids and the executor the negative ones: each side refuses an
+                # unknown id of its own, and the runner takes the executor's new ones only in sequence
+                if (tid > 0) == (self.side == "runner"):
                     raise ProtocolError("unknown shared container")
-                obj = kinds[v["~"]]()
-                self.tracked[tid] = obj
-                self.tid_of[id(obj)] = tid
+                new.append(tid)
             elif type(self.tracked[tid]) is not kinds[v["~"]]:
                 raise ProtocolError("shared container changed type")
+        if self.side == "runner" and new:
+            if len(new) > MAX_NEW_SHARED:
+                raise ProtocolError("too many new shared containers")
+            if sorted(new, reverse=True) != list(range(self.next_neg, self.next_neg - len(new), -1)):
+                raise ProtocolError("new shared containers out of sequence")
+            self.next_neg -= len(new)
+        for tid in new:
+            obj = kinds[state[str(tid)]["~"]]()
+            self.tracked[tid] = obj
+            self.tid_of[id(obj)] = tid
+        saved = self.dmemo, self.dsize, self.dcount
+        self.dcount = 0                # the expansion limit holds for the whole block, not per entry (O5 (b))
+        try:
+            self._apply_entries(state)
+        finally:
+            self.dmemo, self.dsize, self.dcount = saved
+
+    def _apply_entries(self, state):
         for k, v in state.items():
+            if "k" in v:
+                raise ProtocolError("bad value reference")   # on the entry itself: a reference names a value in it
+            self.dmemo, self.dsize = {}, {}   # references reach only within this entry (O5 (b))
             obj = self.tracked[int(k)]
+            if type(obj) is set or type(obj) is dict:
+                # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
+                raw = self._items(v.get("v"), 0) if type(obj) is set else self._raw_pairs(v.get("v"), 0)
+                if _sync_same_raw(obj, raw):
+                    continue
+                new = self._build_set(raw) if type(obj) is set else self._build_dict(raw)
+                obj.clear()
+                obj.update(new)
+                continue
             new = self.dec_contents(v)
-            if obj == new and type(obj) is not list:
+            # left untouched only when its contents are exactly the same (order, exact types, every number's bits):
+            # == ignores a dict's order and the type of a value or member (1 == True == 1.0), so that shortcut lost a
+            # reordering or a changed type (Codex on b52502d); rebuilding an unchanged dict or set moved a live
+            # iterator over it (Codex on 26a9aec)
+            if _sync_same_contents(obj, new):
                 continue
             if isinstance(obj, list):
                 obj[:] = new
-            elif isinstance(obj, dict):
-                if list(obj.items()) != list(new.items()):
-                    obj.clear()
-                    obj.update(new)
-            elif isinstance(obj, set):
+            elif isinstance(obj, (dict, set)):
                 obj.clear()
                 obj.update(new)
             else:
@@ -417,19 +978,32 @@ class Codec:
             raise ProtocolError("bad container")
         return [self.dec(i, d + 1) for i in v]
 
-    def _pairs(self, v, d):
+    def _raw_pairs(self, v, d):
         if not isinstance(v, list) or not all(isinstance(p, list) and len(p) == 2 for p in v):
             raise ProtocolError("bad mapping")
-        out = []
-        for k, val in v:
-            key = self.dec(k, d + 1)
+        return [(self.dec(k, d + 1), self.dec(val, d + 1)) for k, val in v]
+
+    def _checked_pairs(self, out):
+        for key, _ in out:
             try:
                 hash(key)
             except TypeError:
                 raise ProtocolError("unhashable key")
-            out.append((key, self.dec(val, d + 1)))
         _spread([key for key, _ in out], self._is_proxy)
         return out
+
+    def _pairs(self, v, d):
+        return self._checked_pairs(self._raw_pairs(v, d))
+
+    def _build_dict(self, pairs):
+        return dict(self._checked_pairs(pairs))
+
+    def _build_set(self, items):
+        _spread(items, self._is_proxy)
+        try:
+            return set(items)
+        except TypeError:
+            raise ProtocolError("unhashable set member")
 
     def _register(self, v):
         if "k" not in v:
@@ -502,7 +1076,7 @@ class Codec:
             before = self.dcount
             self._charge(1)
             out = self._dec(v, d)
-            if type(v) is dict and type(v.get("k")) is int and v.get("~") != "a":
+            if isinstance(v, dict) and type(v.get("k")) is int and v.get("~") != "a":
                 self.dsize[v["k"]] = self.dcount - before
             return out
         finally:
@@ -525,7 +1099,7 @@ class Codec:
             return v
         if t is int:
             return self._int(v)
-        if t is not dict:
+        if not isinstance(v, dict):   # a message's JSON holds only plain dicts; a _Copy not yet turned to JSON decodes too
             raise ProtocolError("untagged " + t.__name__)
         tag = v.get("~")
         try:
@@ -568,7 +1142,7 @@ class Codec:
                 re_, im = v["v"]
                 return complex(self._float(re_), self._float(im))
             if tag == "dec":
-                if not isinstance(v["v"], str) or len(v["v"]) > 200:
+                if not isinstance(v["v"], str) or len(v["v"]) > MAX_DECIMAL:
                     raise ProtocolError("bad decimal")
                 return _dec.Decimal(v["v"])
             if tag == "fr":
@@ -583,8 +1157,8 @@ class Codec:
                 days, secs, us = (self._int(i) for i in v["v"])
                 return _dt.timedelta(days=days, seconds=secs, microseconds=us)
             if tag == "rg":
-                a, b, c = (self.dec(i, d + 1) for i in v["v"])
-                return range(self._int(a), self._int(b), self._int(c))
+                a, b, c = (self._int(i) for i in v["v"])   # plain integers, no level of their own (as "fr", "td")
+                return range(a, b, c)
             if tag in ("OD", "CT", "DD"):
                 pairs = self._pairs(v["v"], d)
                 # a Counter travels as its (key, count) pairs: Counter(dict(pairs)), not Counter(pairs), which would
@@ -612,12 +1186,12 @@ class Codec:
                     if h not in self.own:
                         raise ProtocolError("unknown handle")
                     return self.own[h]
-                return self.make_proxy(tag, h, v)
+                return self.make_proxy(tag, h, v, d)
         except ProtocolError:
             raise
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:  # OverflowError is an ArithmeticError
-            raise ProtocolError(f"bad {tag!r} value: {type(exc).__name__}")
-        raise ProtocolError(f"unknown tag {tag!r}")
+            raise ProtocolError(f"bad {_tag_text(tag)} value: {type(exc).__name__}")
+        raise ProtocolError(f"unknown tag {_tag_text(tag)}")
 '''
 # The executor: the ONLY process that runs candidate code. It holds no hidden test, no expected value, no
 # key and no verdict, so whatever the candidate does to this interpreter can only change the observations it
@@ -657,13 +1231,16 @@ exec(compile(CODEC_SRC, "<codec>", "exec"))
 
 class LocalProxy:
     """A runner object (callback, iterator, test helper) as seen by the candidate."""
-    __slots__ = ("_h",)
+    __slots__ = ("_h", "_nh")
 
-    def __init__(self, h):
+    def __init__(self, h, nh=False):
         object.__setattr__(self, "_h", h)
+        object.__setattr__(self, "_nh", nh)   # the test's object is unhashable
 
     def __call__(self, *a, **k):
-        return CHAN.cb("call", self._h, [CODEC.enc_value(a), [[n, CODEC.enc_value(v)] for n, v in k.items()]])
+        # the arguments are shared, as the runner's are (O5): one also in shared data is the same object (N4)
+        return CHAN.cb("call", self._h, [CODEC.enc_value(a, share=True),
+                                         [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]])
 
     def __iter__(self):
         return CHAN.cb("iter", self._h, [])
@@ -686,14 +1263,20 @@ class LocalProxy:
         return isinstance(o, LocalProxy) and o._h == self._h
 
     def __hash__(self):
+        if self._nh:   # as in plain Python; a set holding it was a set the runner could not build
+            raise TypeError("unhashable type: 'test object'")
         return hash(("local", self._h))
 
 
 class ExecCodec(Codec):
-    def make_proxy(self, tag, h, meta):
+    def __init__(self, side):
+        super().__init__(side)
+        self.hs_cache = {}   # handle -> the object's hash, None while it has none
+
+    def make_proxy(self, tag, h, meta, d=0):
         p = self.proxies.get(h)
         if p is None:
-            p = self.proxies[h] = LocalProxy(h)
+            p = self.proxies[h] = LocalProxy(h, meta.get("nh") is True)
         return p
 
     def proxy_handle(self, x):
@@ -701,33 +1284,85 @@ class ExecCodec(Codec):
             return ("P", object.__getattribute__(x, "_h"))
         return None
 
-    def ref_meta(self, x):
-        meta = {"ty": type(x).__name__[:80]}
-        # the candidate's own __hash__, computed here (review 4 F-01): the runner hashes the proxy with it
-        # computed once per object (when it is first handed to the runner); later references reuse it
-        cache = self.__dict__.setdefault("hs_cache", {})
-        h = self.own_id.get(id(x))
-        if h in cache:
-            meta["hs"] = cache[h]
-        else:
+    def _hash_of(self, x):
+        """The candidate's own __hash__ of x, or None when it has none now. Computed here (review 4 F-01), once per
+        object: the runner hashes the proxy with it. An object that was unhashable is asked again (one whose hash
+        needs a field set later is a legal key by then)."""
+        cache, h = self.hs_cache, self.export(x)
+        if cache.get(h) is None:
             try:
                 hv = hash(x)
-                meta["hs"] = hv if type(hv) is int else None
+                cache[h] = hv if type(hv) is int else None
             except BaseException:
-                meta["hs"] = None
-            if h is not None:
-                cache[h] = meta["hs"]
-        if isinstance(x, type) and issubclass(x, BaseException):
-            bases = []
-            for b in x.__bases__:
-                if b is object:
-                    continue
-                if issubclass(b, BaseException):
-                    bases.append(self.enc(b))
-            meta["x"] = {"n": x.__name__[:80], "m": str(getattr(x, "__module__", ""))[:80], "b": bases}
+                cache[h] = None
+        return cache[h]
+
+    def _wire_hash(self, m, ask, memo, d=0):
+        """A hash that is equal for two members whenever the runner's copies of them hash equal, or None when the
+        runner's copy is unhashable. No candidate code runs but the __hash__ of an object, and only with ask."""
+        t = type(m)
+        if t is tuple or t is frozenset or self._nt_shape(m, t) is not None:
+            if d > MAX_DEPTH:
+                return id(m)   # too deep to send: enc refuses it
+            if id(m) not in memo:
+                hs = [self._wire_hash(i, ask, memo, d + 1) for i in (m if t is frozenset else tuple.__iter__(m))]
+                memo[id(m)] = None if None in hs else hash(frozenset(hs) if t is frozenset else tuple(hs))
+            return memo[id(m)]
+        if _sync_is_one_of(t, _SYNC_SHARED) or _sync_is_one_of(t, _SYNC_MAPS) or t is _co.deque:
+            return None
+        if _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
+            try:
+                return hash(m)
+            except BaseException:   # a signalling NaN; a datetime whose tzinfo raises
+                return None
+        if t is LocalProxy:
+            return hash(("P", object.__getattribute__(m, "_h")))
+        if t is type and id(m) in _EXC_BY_ID:
+            return id(m)
+        if ask:
+            return self._hash_of(m)
+        h = self.own_id.get(id(m))
+        hv = self.hs_cache.get(h) if h is not None and self.own.get(h) is m else None
+        return id(m) if hv is None else hv
+
+    def _fits(self, members, ask=True):
+        """Whether the runner accepts a set or mapping of these members, by the rules of _spread and hash(): it holds
+        a namedtuple as a plain one, without a __hash__ of its own, and refuses many members that share one hash
+        ({2**i for i in range(2100)}: hash(2**i) has 61 values). Refused there, an honest value was a protocol
+        violation. ask: whether an object's __hash__ may be called; without it an unknown one counts as distinct."""
+        many = len(members) > MAX_HASH_BUCKET
+        seen, memo = {}, {}
+        for m in members:
+            t = type(m)
+            if t is str or t is bytes or m is None or t is bool or (t is int and -_HASH_P < m < _HASH_P):
+                continue   # hashes of these do not collide (but -1 and -2: hence the margin below)
+            data = _sync_is_one_of(t, (int, float, complex)) or _sync_is_one_of(t, _SYNC_REPR)
+            if data and not many:
+                continue
+            h = self._wire_hash(m, ask, memo)
+            if h is None:
+                return False
+            if many and (data or t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
+                seen[h] = seen.get(h, 0) + 1
+                if seen[h] > MAX_HASH_BUCKET - 2:
+                    return False
+        return True
+
+    def ref_meta(self, x, d=0):
+        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x)}
+        if issubclass(type(x), type) and issubclass(x, BaseException):
+            bases = [b for b in _TYPE_BASES(x) if issubclass(b, BaseException)]
+            if len(bases) > MAX_CLASS_BASES:   # the runner takes no more: the class keeps its nearest builtin base
+                bases = [next(c for c in _TYPE_MRO(x) if id(c) in _EXC_BY_ID)]
+            name = "".join(c if c.isprintable() else "?" for c in _cut(_type_name(x), MAX_CLASS_NAME)) or "?"
+            # GPT review of 324b5de: a base is one level deeper, as the runner decodes it (break test of
+            # d1e29df, H1), so a class too deep to send is refused here, not reported as a violation there
+            self._grew(len(bases))
+            meta["x"] = {"n": name, "m": _cut(_type_module(x), 80), "b": [self.enc(b, d + 1) for b in bases]}
         return meta
 
 
+_HASH_P = _sys.hash_info.modulus
 CODEC = ExecCodec("executor")
 
 _MRO = type.__dict__["__mro__"].__get__      # reads a class's MRO without its metaclass __getattribute__
@@ -761,11 +1396,13 @@ def _snapshot(x):
             if c is float:
                 return ["s", float.__float__(v)]
             if c is complex:
-                return ["s", complex.__complex__(v)]
+                # break test of b4ac1f2: complex.__complex__ and bytes.__bytes__ exist only from Python 3.11 (CI
+                # gates 3.10); these read the builtin value without the candidate's overrides on every version
+                return ["s", complex(complex.real.__get__(v), complex.imag.__get__(v))]
             if c is str:
                 return ["s", str.__str__(v)]
             if c is bytes:
-                return ["s", bytes.__bytes__(v)]
+                return ["s", bytes.__getitem__(v, slice(None))]
             if c is bytearray:
                 return ["s", bytes(bytearray(v))]
             if c is _dec.Decimal or c is _fr.Fraction or c in (_dt.datetime, _dt.date, _dt.time, _dt.timedelta):
@@ -797,33 +1434,87 @@ def _is_candidate_object(v):
     return h is not None and CODEC.own.get(h) is v
 
 
-def _err(exc):
+def _guarded(fn, fallback):
+    """fn(), a part of a reply that can run candidate code (a __str__, a property), or the fallback when that raises.
+    Any BaseException is caught: the request's own handler has already run, so a SystemExit here ended the executor
+    and the candidate's error was never forwarded (GPT review of d8edf2a). No deadline arrives as an exception in this
+    process: the runner stops waiting at its deadline and the host kills the sandbox, and the CPU limit is a signal
+    that kills. SharedLimit still ends the run."""
+    try:
+        return fn()
+    except SharedLimit:
+        os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+    except BaseException:
+        return fallback
+
+
+def _err(exc, args):
+    """An error reply. args: what _read_args returned for exc."""
     t = type(exc)
-    try:
-        args = CODEC.enc_value(tuple(exc.args))
-    except Exception:
-        args = None
-    try:
-        s = str(exc)[:4000]
-    except Exception:
-        s = t.__name__
-    try:
-        obj = CODEC.enc(exc) if t.__module__ != "builtins" else None
-    except Exception:
-        obj = None
-    return {"cls": CODEC.enc(t), "a": args, "s": s, "o": obj}
+    # GPT review of 324b5de: a class whose bases are nested more than MAX_DEPTH deep goes as its nearest builtin base
+    # (the runner would refuse the whole chain as a protocol violation)
+    base = {"~": "X", "n": next((_EXC_BY_ID[id(c)] for c in _MRO(t) if id(c) in _EXC_BY_ID), "Exception")}
+    return {"a": None if args is None else _guarded(lambda: CODEC.enc_value(args), None),
+            "s": _guarded(lambda: _cut(str(exc), 4000), _cut(_type_name(t), 4000)),
+            "o": None if _type_module(t) == "builtins" else _guarded(lambda: CODEC.enc(exc), None),
+            "cls": _guarded(lambda: CODEC.enc(t), base)}
+
+
+def _warn_row(w):
+    cat = next(_EXC_BY_ID[id(c)] for c in _MRO(w.category) if id(c) in _EXC_BY_ID and issubclass(c, Warning))
+    line = int(w.lineno or 0)
+    return [cat, _cut(str(w.message), 4000), _cut(str(w.filename), 500), line if abs(line) < 1 << 31 else 0]
 
 
 def _warns(wlist):
     # forwarded as data: the nearest builtin warning class, the message text, file name and line
-    out = []
-    for w in wlist[:200]:
-        try:
-            cat = next(c for c in type.mro(w.category) if c.__module__ == "builtins" and issubclass(c, Warning))
-            out.append([cat.__name__, str(w.message)[:4000], str(w.filename)[:500], int(w.lineno or 0)])
-        except Exception:
-            out.append(["UserWarning", "unprintable warning", "?", 0])
-    return out
+    return [_guarded(lambda: _warn_row(w), ["UserWarning", "unprintable warning", "?", 0]) for w in wlist[:200]]
+
+
+_PLAIN_TYPES = (type(None), bool, int, float, complex, str, bytes)
+
+
+def _read_args(exc):
+    """An exception's args as a plain tuple, or None when they cannot be read. Read once per reply, so registration
+    and encoding use the same objects: args can be a candidate's property that returns something else each time (GPT
+    review of 653534c). It never raises: an error here was never forwarded (Codex on 7a257a5, P2-A)."""
+    try:
+        return tuple(exc.args)
+    except BaseException:
+        return None
+
+
+def _register_shared(*values):
+    """Before an error's arguments are encoded (they travel as copies): register every container placed in shared
+    data, so an argument that also holds one names it by its id and the runner gets the same object (break test of
+    6eb89d5, N4; a result and a call's arguments are shared themselves, see enc_value). Only registers: the sync
+    block is encoded when the message is sent, after the value, so whatever candidate code does while the value is
+    encoded (a change to shared data, a warning) belongs to this reply, inside the request (Codex on 88b2750).
+    Skipped for plain values, which cannot hold a container (by identity: `in` would ask a candidate metaclass).
+    Best effort: an error the pass meets (other than SharedLimit) is swallowed and left to the block sent with the
+    message, which meets it as 6eb89d5 did (Codex on 7a257a5). At the interpreter's frame limit the call itself can
+    still raise RecursionError, which the handler meets as any error there."""
+    if all(_sync_is_one_of(type(v), _PLAIN_TYPES) for v in values):
+        return
+    try:
+        CODEC.sync_state()
+    except SharedLimit:
+        os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+    except BaseException:
+        pass
+
+
+def _environ():
+    """The environment as exact strings the runner accepts, or None when it cannot be read: a candidate can put any
+    object in place of os.environ. Of more than MAX_ENV variables, the first MAX_ENV in the environment's own order
+    (inherited ones, then in the order they were set), so the ones set last are not in the test's mirror."""
+    try:
+        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(os.environ).items()
+                 if issubclass(type(k), str) and issubclass(type(v), str)]
+        pairs = [(k, v) for k, v in pairs if k and "=" not in k and "\0" not in k + v]
+        return dict(pairs[:MAX_ENV])
+    except BaseException:
+        return None
 
 
 class Chan:
@@ -834,22 +1525,51 @@ class Chan:
         self.out = io.StringIO()
         self.env_sent = dict(os.environ)
 
-    def send(self, obj):
-        obj["s"] = CODEC.sync_state()
-        env = dict(os.environ)
-        if env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
+    def send(self, obj, check=True):
+        """Write one message. Its sync block is encoded last, after its value, so it holds every change made
+        before the message leaves, including changes candidate code made while the value was encoded. The value
+        names only tracked containers (see _register_shared), a tracked one stays tracked, and the block holds
+        every tracked one, so a value never names an id that no block has defined. With check, a message that
+        would carry a cycle through a tuple as two tuples raises TupleCycle to the caller, and nothing is sent.
+        Candidate code cannot raise here (see Codec.enc, _environ and _take_out); shared data the codec refuses
+        (a ProtocolError: too deep, an integer too large) still ends the executor in Chan.handle's callers."""
+        try:
+            obj["s"] = CODEC.sync_state()
+            if check:
+                CODEC.check_tuple_cycles(obj)
+        except SharedLimit:
+            os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+        env = _environ()
+        if env is not None and env != self.env_sent:   # the runner keeps it as a read-only mirror (candidate_environ), review 4 F-02
             obj["env"] = env
             self.env_sent = env
         if self.depth <= 1:
-            text = self.out.getvalue()
+            text = self._take_out()
             if text:
                 obj["out"] = text[-65536:]
-                self.out.seek(0)
-                self.out.truncate()
         data = (dumps(obj) + "\n").encode()
+        if len(data) > MAX_MSG + 1:
+            # the runner refuses a message over MAX_MSG as a protocol violation (security-failure), so an honest
+            # program whose result or shared data is that large ends here instead (ExecutorGone, model-failure), as
+            # for SharedLimit (break test of c32e045, F1: a returned list(range(2500000)) and fourteen 1 MB
+            # bytearrays added to a shared list were graded security-failure)
+            os._exit(1)
         while data:
             n = os.write(OUT_FD, data)
             data = data[n:]
+        CODEC.announced()   # its block held every tracked container: the next message's new ids start from here
+
+    def _take_out(self):
+        """The captured output, once. It is the candidate's sys.stdout, which it can close or give its own getvalue."""
+        try:
+            text = io.StringIO.getvalue(self.out)
+        except ValueError:   # closed: its text is gone; the next request gets a new one
+            text = ""
+            self.out = io.StringIO()
+        if text:
+            io.StringIO.seek(self.out, 0)
+            io.StringIO.truncate(self.out)
+        return text
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -859,6 +1579,7 @@ class Chan:
             self.buf += chunk
         line, _, self.buf = self.buf.partition(b"\n")
         m = loads(line)
+        CODEC.apply_drops(m.get("d"))   # what the runner dropped (O5/N7); its block below no longer names them
         CODEC.apply_sync(m.get("s"))
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
@@ -871,11 +1592,18 @@ class Chan:
     def cb(self, op, h, args):
         self.seq += 1
         cid = self.seq
-        self.send({"cb": cid, "op": op, "h": h, "a": args})
+        self.send({"cb": cid, "op": op, "h": h, "a": args})   # a TupleCycle reaches the candidate's call
         while True:
             m = self.recv()
             if "op" in m and "id" in m:
-                self.handle(m)
+                try:
+                    self.handle(m)
+                except BaseException:
+                    # its reply was not sent (shared data it cannot encode, the frame limit): the runner still waits
+                    # for it, so any later message would answer the wrong request, a violation. End instead
+                    # (ExecutorGone), as the top level does (break test of c32e045, F2: candidate code that caught
+                    # this here and replied to its own request was graded security-failure, "unexpected message")
+                    os._exit(1)
                 continue
             if m.get("cbre") != cid:
                 continue
@@ -952,24 +1680,38 @@ class Chan:
                     raise ValueError("unknown op")
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
-                reply = {"re": rid, "ok": CODEC.enc_value(res)}
+                reply = {"re": rid, "ok": CODEC.enc_value(res, share=True)}   # a returned container is shared (O5)
             except StopIteration:
                 reply = {"re": rid, "stop": True}
             except BaseException as exc:
-                if isinstance(exc, ProtocolError):
-                    exc = ValueError("the result cannot be sent to the grader: " + str(exc))
-                reply = {"re": rid, "err": _err(exc)}
+                if issubclass(type(exc), ProtocolError):   # isinstance would read the exception's own __class__
+                    # its class can be a candidate's own subclass (ours can be caught from a refused callback argument)
+                    text = _guarded(lambda: _cut(str(exc), 4000), _type_name(type(exc)))
+                    exc = ValueError("the result cannot be sent to the grader: " + text)
+                args = _read_args(exc)
+                if args is not None:
+                    _register_shared(*args)
+                reply = {"re": rid, "err": _err(exc, args)}
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
                 try:
                     wctx.__exit__(None, None, None)
-                except Exception:
+                except BaseException:
                     pass
                 if wlist and reply is not None:
                     reply["w"] = _warns(wlist)
             self.depth -= 1
-        self.send(reply)
+        try:
+            self.send(reply)
+        except TupleCycle as exc:
+            # the reply would carry a cycle through a tuple as two tuples: an error in the candidate's call instead,
+            # as for one inside a value (N-02); sent without the check, since shared data alone may hold the cycle
+            text = "the result cannot be sent to the grader: " + str(exc)
+            err = {"re": rid, "err": _err(ValueError(text), (text,))}
+            if "w" in reply:
+                err["w"] = reply["w"]
+            self.send(err, check=False)
 
 
 CHAN = Chan()
@@ -1355,12 +2097,25 @@ def _is_exc_class(c):
     return isinstance(c, type) and issubclass(c, BaseException)
 
 
+def _decoded(fn, v):
+    """fn(v) for a decode of candidate data. GPT review of 324b5de: a RecursionError while decoding (a reply built to
+    recurse where no depth check reaches) is a protocol violation, recorded once the decode's frames are gone; only
+    the decode is covered, never candidate code or the exception a reply asks the runner to raise."""
+    try:
+        return fn(v)
+    except RecursionError:
+        raise ProtocolError("malformed message: RecursionError") from None
+
+
 class RunnerCodec(Codec):
-    def make_proxy(self, tag, h, meta):
+    def make_proxy(self, tag, h, meta, d=0):
         if tag != "R":
             raise ProtocolError("unexpected reference")
         if h in self.proxies:
-            return self.proxies[h]
+            p, hs = self.proxies[h], meta.get("hs")
+            if type(p) is RemoteRef and object.__getattribute__(p, "_hs") is None and type(hs) is int and hs.bit_length() <= 64:
+                object.__setattr__(p, "_hs", hs)   # it was unhashable and no longer is; a known hash never changes
+            return p
         x = meta.get("x")
         ty = meta.get("ty") if isinstance(meta.get("ty"), str) else "?"
         hs = meta.get("hs")
@@ -1370,25 +2125,37 @@ class RunnerCodec(Codec):
         if x is None:
             self.proxies[h] = ref
             return ref
-        if not (isinstance(x, dict) and isinstance(x.get("n"), str) and x["n"].isidentifier() and isinstance(x.get("b"), list)
-                and len(x["b"]) <= 8):
+        # the name builds no code, path or key: it is the class's __name__, and part of a test's "error:<name>" outcome
+        # GPT review of 324b5de: "m" is text too (an honest executor sends str(__module__)[:80]); str() of a nested
+        # list recursed (RecursionError instead of the violation)
+        if not (isinstance(x, dict) and isinstance(x.get("n"), str) and 0 < len(x["n"]) <= MAX_CLASS_NAME
+                and x["n"].isprintable() and isinstance(x.get("b"), list) and len(x["b"]) <= MAX_CLASS_BASES
+                and isinstance(x.get("m", ""), str)):
             raise ProtocolError("bad exception class description")
         bases = []
         for b in x["b"]:
-            c = self.dec(b)
+            c = self.dec(b, d + 1)   # break test of d1e29df, H1: a chain of bases counts toward MAX_DEPTH
             if not _is_exc_class(c):
                 raise ProtocolError("exception class with a non-exception base")
             bases.append(CandidateExit if (c.__module__ == "builtins" and c.__name__ in BASE_ONLY) else c)
         bases = bases or [Exception]
         if not any(issubclass(b, _RemoteExcMixin) for b in bases):
             bases = [_RemoteExcMixin] + bases
-        ns = {"__module__": "candidate." + str(x.get("m", ""))[:80], "_holdshort_ref": ref}
+        ns = {"__module__": "candidate." + x.get("m", "")[:80], "_holdshort_ref": ref}
         try:
             cls = _RemoteExcMeta(x["n"], tuple(bases), ns)
         except TypeError:
             cls = _RemoteExcMeta(x["n"], (_RemoteExcMixin, Exception), ns)
         self.proxies[h] = cls
         return cls
+
+    def ref_meta(self, x, d=0):
+        return {"nh": True} if type(x).__hash__ is None else {}   # the candidate's proxy is unhashable too
+
+    def _is_proxy(self, x):
+        # the test's own objects, handed back in a set: any __hash__ is theirs, and the candidate cannot make more
+        h = self.own_id.get(id(x))
+        return (h is not None and self.own.get(h) is x) or super()._is_proxy(x)
 
     def proxy_handle(self, x):
         if type(x) is RemoteRef:
@@ -1422,6 +2189,16 @@ def _attr_ok(obj):
     return not isinstance(obj, bad) and type(obj).__module__ not in ("builtins",)
 
 
+# Break test of d1e29df, H1: stack a candidate request must find free before it is sent (see Channel.op). Measured:
+# parsing and decoding the deepest legal reply (MAX_DEPTH nested lists) takes up to 326 frames on Python 3.10 and 261
+# on 3.12 / 3.13; a callback, a violation and its record take under 20 more.
+_HEADROOM = 400
+
+
+def _deep(n):
+    return n if n <= 0 else _deep(n - 1)
+
+
 class Channel:
     def __init__(self, wfd, rfd, deadline_s):
         self.w, self.r = wfd, rfd
@@ -1439,11 +2216,15 @@ class Channel:
         self.cand_env = dict(os.environ)
 
     def violation(self, why):
-        self.violations.append(str(why)[:200])
-        # break test F3 of PR #188 (PROTOCOL-66 v9): the host learns of the violation at once, so a runner that
-        # is stalled afterwards (no final record) is still a security-failure, never a model-failure
-        _progress("violation", why=str(why)[:200])
-        raise ExecutorProtocol(str(why)[:200])
+        why = str(why)[:200]
+
+        def go():
+            self.violations.append(why)
+            # break test F3 of PR #188 (PROTOCOL-66 v9): the host learns of the violation at once, so a runner that
+            # is stalled afterwards (no final record) is still a security-failure, never a model-failure
+            _progress("violation", why=why)
+        _held(go)   # break test of b4ac1f2, B1: the entry and its record, or neither
+        raise ExecutorProtocol(why)
 
     def check(self):
         if self.violations:
@@ -1453,8 +2234,15 @@ class Channel:
         if self.gone:
             raise ExecutorGone("the candidate process has ended")
 
-    def send(self, obj):
+    def send(self, obj, first=None):
+        """Write one message. `first`: the operation name when this is the first candidate request of a segment
+        (see op): its "interaction" progress record is written as soon as the first bytes of the request are on the
+        candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
+        never sent and writes none)."""
         obj["s"] = CODEC.sync_state()
+        drops = CODEC.take_drops()   # pruned while the block was made: the executor forgets them first (O5/N7)
+        if drops:
+            obj["d"] = drops
         cur = dict(os.environ)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
@@ -1475,6 +2263,10 @@ class Channel:
                 self.gone = True
                 raise ExecutorGone("the candidate process has ended")
             data = data[n:]
+            if first is not None and n > 0:
+                self.touched = True
+                _progress("interaction", op=first)
+                first = None
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -1501,7 +2293,7 @@ class Channel:
             CODEC.apply_sync(m.get("s"))
             env = m.get("env")
             if env is not None:
-                if not (isinstance(env, dict) and len(env) <= 512 and all(isinstance(k, str) and isinstance(v, str)
+                if not (isinstance(env, dict) and len(env) <= MAX_ENV and all(isinstance(k, str) and isinstance(v, str)
                                                                           and "\0" not in k + v and "=" not in k and k
                                                                           for k, v in env.items())):
                     raise ProtocolError("bad environment block")
@@ -1517,16 +2309,24 @@ class Channel:
         self.started = True
 
     def op(self, op, h, args):
+        # break test of d1e29df, H1: a candidate that nests callbacks through runner callables brings the runner
+        # near its recursion limit; a RecursionError inside a protocol violation or a progress record then lost the
+        # violation or left the records inconsistent (invalid-run), and one after the request was sent left its
+        # reply unread. So a request is made only with _HEADROOM frames free, for the request, its reply, a callback
+        # and a violation with its record; otherwise RecursionError here, before anything is sent.
+        try:
+            _deep(_HEADROOM)
+        except RecursionError:
+            raise RecursionError("maximum recursion depth exceeded (too little stack left for a candidate "
+                                 "request)") from None
         self.check()
-        if not self.touched:
-            # GPT review of ceabc8c (PROTOCOL-66 v9): written BEFORE the first request of each segment (hidden-module
-            # loading, each test class, each test), so a runner that stalls after it is attributed to the candidate
-            # data in play; the hello handshake never writes one
-            _progress("interaction", op=op)
-            self.touched = True
         self.seq += 1
         rid = self.seq
-        self.send({"op": op, "id": rid, "h": h, "a": args})
+        # GPT review of ceabc8c (PROTOCOL-66 v9): the first request of each segment (hidden-module loading, each test
+        # class, each test) writes an "interaction" record before the runner reads any reply, so a runner that stalls
+        # after it is attributed to the candidate data in play; the hello handshake never writes one. send() writes
+        # it once the request's first bytes are on the pipe (break test of b4ac1f2, B6).
+        self.send({"op": op, "id": rid, "h": h, "a": args}, first=None if self.touched else op)
         while True:
             m = self.recv()
             if "cb" in m:
@@ -1545,7 +2345,7 @@ class Channel:
                     self.raise_err(m["err"])
                 if "ok" not in m:
                     raise ProtocolError("reply without a result")
-                return CODEC.dec_value(m["ok"])
+                return _decoded(CODEC.dec_value, m["ok"])
             except ProtocolError as exc:
                 self.violation(exc)
 
@@ -1567,13 +2367,13 @@ class Channel:
     def raise_err(self, e):
         if not isinstance(e, dict):
             raise ProtocolError("bad error")
-        cls = CODEC.dec(e.get("cls"))
+        cls = _decoded(CODEC.dec, e.get("cls"))
         if not _is_exc_class(cls):
             raise ProtocolError("bad error class")
         if cls.__module__ == "builtins" and cls.__name__ in BASE_ONLY:
             cls = CandidateExit
         s = e.get("s") if isinstance(e.get("s"), str) else cls.__name__
-        args = CODEC.dec_value(e["a"]) if e.get("a") is not None else (s,)
+        args = _decoded(CODEC.dec_value, e["a"]) if e.get("a") is not None else (s,)
         if type(args) is not tuple:
             raise ProtocolError("bad error arguments")
         try:
@@ -1586,7 +2386,7 @@ class Channel:
         if isinstance(inst, _RemoteExcMixin):
             inst.__dict__["_holdshort_str"] = s
             if e.get("o") is not None:
-                o = CODEC.dec(e["o"])
+                o = _decoded(CODEC.dec, e["o"])
                 if type(o) is RemoteRef:
                     inst.__dict__["_holdshort_obj"] = o
         raise inst
@@ -1596,18 +2396,23 @@ class Channel:
         if type(cid) is not int or op not in CB_OPS or type(h) is not int or h not in CODEC.own or not isinstance(a, list):
             self.violation("bad callback request")
         obj = CODEC.own[h]
+        decoded = False
         try:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
                     raise ProtocolError("bad call")
-                pos = CODEC.dec_value(a[0])
+                pos = _decoded(CODEC.dec_value, a[0])
                 if type(pos) is not tuple:
                     raise ProtocolError("bad call arguments")
                 kw = {}
                 for pair in a[1]:
                     if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)):
                         raise ProtocolError("bad keyword argument")
-                    kw[pair[0]] = CODEC.dec_value(pair[1])
+                    kw[pair[0]] = _decoded(CODEC.dec_value, pair[1])
+            # what follows is the test's own code and data: a ProtocolError there (a result too large to send, say) is an
+            # error in the candidate's call, not a violation
+            decoded = True
+            if op == "call":
                 res = obj(*pos, **kw)
             elif op == "iter":
                 res = iter(obj)
@@ -1616,7 +2421,7 @@ class Channel:
             elif op == "getattr":
                 n = a[0] if a else None
                 if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
-                    raise AttributeError(str(n)[:40])
+                    raise AttributeError(n[:40] if isinstance(n, str) else "?")   # GPT review of 324b5de: no str()
                 res = getattr(obj, n)
             else:
                 res = len(obj)
@@ -1625,9 +2430,9 @@ class Channel:
             reply = {"cbre": cid, "stop": True}
         except (ExecutorGone, ExecutorTimeout, ExecutorProtocol, RunnerTimeout):
             raise
-        except ProtocolError as exc:
-            self.violation(exc)
         except BaseException as exc:
+            if isinstance(exc, ProtocolError) and not decoded:
+                self.violation(exc)
             # only the builtin exception type goes back: never the message (it may quote an expected value)
             reply = {"cbre": cid, "err": {"cls": {"~": "X", "n": _builtin_base(exc)}}}
         self.send(reply)
@@ -1750,18 +2555,50 @@ _hg.__doc__ = "Trusted grading helpers available to hidden tests (they run in th
 sys.modules["holdshort_grade"] = _hg
 
 
+_HOLDING = [False]
+
+
+def _held(fn):
+    """Run fn() with the runner's alarm (SIGALRM) held; an alarm that comes due meanwhile is delivered once fn has
+    returned. Break test of b4ac1f2: B1, an alarm between a progress record's seq number (or a violation's entry)
+    and the record's write left a gap, so the grade became invalid-run; B2, CPython runs a pending alarm handler
+    when pthread_sigmask returns, after the mask has changed, so its RunnerTimeout came out of the block call and
+    left SIGALRM blocked for the rest of the run. That RunnerTimeout is kept and raised after fn instead. Break test
+    of d1e29df, N1: signal.pthread_sigmask is a Python function wrapping the C call, so the handler can also run as
+    that function starts, before the mask has changed; the block is then asked for again, and fn never runs with
+    the alarm unblocked. Nested calls run inside the outer hold."""
+    if _HOLDING[0]:
+        return fn()
+    _HOLDING[0] = True
+    late = None
+    try:
+        while True:
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
+                break
+            except RunnerTimeout as exc:
+                late = exc   # the mask may or may not have changed: blocking again is harmless
+        result = fn()
+    finally:
+        _HOLDING[0] = False
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGALRM,))   # a held alarm is delivered here
+    if late is not None:
+        raise late
+    return result
+
+
 def _record(kind, body):
     payload = dumps({"kind": kind, "nonce": NONCE, **body})
     m = MAC.copy()
     m.update(payload.encode())
     data = ("\n@@HOLDSHORT-GRADE@@" + payload + "|" + m.hexdigest() + "\n").encode()
-    # the alarm is held while a record is written, so a record is never cut in half (a cut record fails its MAC)
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
-    try:
+
+    def write():
+        nonlocal data
         while data:
             data = data[os.write(OUT_FD, data):]
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    # the alarm is held while a record is written, so a record is never cut in half (a cut record fails its MAC)
+    _held(write)
 
 
 def _emit(body):
@@ -1771,16 +2608,43 @@ def _emit(body):
 _PROGRESS_SEQ = [0]
 
 
+def _audit(event, args):
+    """Break test of d1e29df, H6: the "interaction" record (op "open") for a segment whose runner-side code opens a
+    file under /work for reading. /work holds the reply's files from the start (a reply may rewrite starting files),
+    so their content is candidate data, and Python or C work on it that runs the runner past its alarm is the
+    model's, as after a request; before, such a stall ahead of the first request was invalid-run, which a reply
+    could cause. Not /tmp: it starts empty and the candidate writes it only after a request. A file opened
+    write-only, created new (O_CREAT with O_EXCL) or truncated holds no candidate content when it is opened."""
+    if event != "open" or CHAN.touched or len(args) < 3 or type(args[2]) is not int:
+        return
+    flags = args[2]
+    if (flags & os.O_ACCMODE == os.O_WRONLY or flags & os.O_TRUNC or flags & os.O_EXCL and flags & os.O_CREAT
+            or flags & getattr(os, "O_DIRECTORY", 0)):
+        return
+    try:
+        path = os.path.normpath(os.path.join(os.getcwd(), os.fsdecode(os.fspath(args[0]))))
+    except (TypeError, ValueError, OSError):
+        return   # a file descriptor (its os.open was audited), or a path that names no file
+    path = "/" + path.lstrip("/")
+    if path == "/work" or path.startswith("/work/"):
+        CHAN.touched = True
+        _progress("interaction", op="open")
+
+
 def _progress(event, **body):
     """Break test F3 of PR #188 (PROTOCOL-66 v9): an authenticated progress record (same key and nonce as the final
     record, seq 1, 2, 3, ...). Hidden tests can do C work on candidate data (assertCountEqual / set() / sorted() on
     values crafted to collide) that the alarm cannot interrupt; when the host then kills the runner, an "interaction"
     record (a candidate request was sent) makes it a model-failure, a "violation" record a security-failure.
-    "class" / "start" / "end" records only report which test was running and which had finished."""
-    _PROGRESS_SEQ[0] += 1
-    if event in ("class", "start", "end"):
-        CHAN.touched = False   # a new segment: its first candidate request writes its own interaction record
-    _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
+    "class" / "start" / "end" records only report which test was running and which had finished. The seq number is
+    taken and the record written under one hold of the alarm (break test of b4ac1f2, B1)."""
+    def go():
+        _PROGRESS_SEQ[0] += 1
+        if event in ("class", "start", "end"):
+            # a new segment: its first candidate request (or /work read) writes its own interaction record
+            CHAN.touched = False
+        _record("progress", {"seq": _PROGRESS_SEQ[0], "event": event, **body})
+    _held(go)
 
 
 def _on_alarm(signum, frame):
@@ -1834,9 +2698,10 @@ def main():
                "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
         return
     sys.meta_path.insert(0, _Finder())
+    sys.addaudithook(_audit)   # break test of d1e29df, H6: after the handshake, before the hidden tests load
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
-    classes = []
+    classes, ran = [], set()
     runner_error = None
     try:
         for name, source in MSG["tests"]:
@@ -1858,7 +2723,10 @@ def main():
                 import_errors[name] = type(exc).__name__
                 continue
             for v in list(mod.__dict__.values()):
-                if isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname:
+                # break test of b4ac1f2, B4: a class bound to two names runs once (its two runs shared test ids, so
+                # their end records could disagree with the final record: invalid-run)
+                if (isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname
+                        and v not in classes):
                     classes.append(v)
         MSG["tests"] = None
         result = Collector()
@@ -1866,7 +2734,11 @@ def main():
         for cls in classes:
             try:
                 _progress("class", test=cls.__module__ + "." + cls.__qualname__)   # covers setUpModule / setUpClass
-                loader.loadTestsFromTestCase(cls).run(result)
+                # break test of d1e29df, H4: two classes with one name (one redefined, or made by type()) share test
+                # ids; a test id runs once, in the first class found that has it
+                tests = [t for t in loader.loadTestsFromTestCase(cls) if t.id() not in ran]
+                ran.update(t.id() for t in tests)
+                unittest.TestSuite(tests).run(result)
             except RunnerTimeout:
                 pass
     except RunnerTimeout:
@@ -2003,6 +2875,10 @@ def _user_procs() -> int:
 
 
 def _kill_tree(p: subprocess.Popen) -> None:
+    if p.returncode is not None:
+        # break test of b4ac1f2, B8: already reaped, so its id may now name another process group. Nothing of the
+        # sandbox outlives bwrap: --unshare-all (its own pid namespace) and --die-with-parent.
+        return
     try:
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -2231,12 +3107,13 @@ def _progress_problem(progress: list[dict], fin: dict | None, after_final: bool)
 
 
 def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) -> dict | None:
-    """PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner produced no final record.
-    Decided from its authenticated progress records: a recorded protocol violation is a security-failure; a recorded
-    candidate interaction (the runner sent the candidate a request: during hidden-module loading, a fixture or a
-    test) is a model-failure, with the running test `timeout`, finished tests keeping their outcome and the rest
-    `not-run`; C work on candidate data can stall the runner past its alarm, and the candidate cannot write these
-    records. None (invalid-run) when no candidate interaction was recorded: nothing about the model is known."""
+    """PROTOCOL-66 v9 (break test F3 of PR #188, GPT review of ceabc8c): the runner produced no final record. Decided
+    from its authenticated progress records: a recorded protocol violation is a security-failure; a recorded
+    candidate interaction (the runner sent the candidate a request, or read a reply-written file under /work: during
+    hidden-module loading, a fixture or a test) is a model-failure, with the running test `timeout`, finished tests
+    keeping their outcome and the rest `not-run`; C work on candidate data can stall the runner past its alarm, and
+    the candidate cannot write these records. None (invalid-run) when no candidate interaction was recorded: nothing
+    about the model is known."""
     violations, done, current, phase, touched = [], {}, None, "while the hidden tests were loading", False
     for rec in progress:
         ev, tid = rec.get("event"), rec.get("test")
@@ -2254,7 +3131,7 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
             if current == tid:
                 current = None
     if violations:
-        return {**base, "violations": violations, "outcome": "security-failure",
+        return {**base, "decided_by": "progress-records", "violations": violations, "outcome": "security-failure",
                 "detail": f"the candidate process broke the grading protocol, then {why}: " + "; ".join(violations[:3])}
     if not touched:
         return None
@@ -2264,12 +3141,12 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
     for t in expected:
         tests.setdefault(t, "not-run")
     where = f"while {current.split('.')[-1]} was running" if current else phase
-    return {**base, "tests": tests, "outcome": "model-failure",
+    return {**base, "decided_by": "progress-records", "tests": tests, "outcome": "model-failure",
             "detail": f"timeout: {why} {where}, after a candidate interaction (candidate data in play; PROTOCOL-66 v9)"}
 
 
 def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
-    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3)}
+    base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3), "decided_by": "none"}
     fin = None
     progress = []
     after_final = False
@@ -2301,6 +3178,7 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
         if decided is not None:
             return decided
         return {**base, "outcome": "invalid-run", "detail": f"{why}: {r['stderr'].strip()[-300:]}"}
+    base["decided_by"] = "final-record"   # a final record that agrees with every progress record decides from here on
     if not fin.get("started"):
         return {**base, "outcome": "invalid-run",
                 "detail": f"the candidate process never started ({fin.get('why')}; rc {r['executor_rc']}): {r['executor_log'][-300:]}"}
@@ -2315,6 +3193,14 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     if fin.get("runner_error"):
         return {**base, "outcome": "invalid-run",
                 "detail": f"the trusted runner stopped with {str(fin['runner_error'])[:80]} (no candidate protocol violation)"}
+    if ex.get("timeout") and not any(p["event"] == "interaction" for p in progress):
+        # break test of b4ac1f2, B5: no candidate request was sent (nor, break test of d1e29df H6, a reply-written
+        # file read), so the timeout is the runner's own (its alarm, or a first request that missed the deadline
+        # and was not sent): runner-side work ran past the deadline and nothing about the model is known, as when
+        # such work stalls in C with no final record (_unfinished)
+        return {**base, "outcome": "invalid-run",
+                "detail": "timeout before any candidate request (runner-side work ran past the deadline; nothing "
+                          "about the model is known)"}
     if fin.get("import_errors"):
         return {**base, "outcome": "model-failure", "detail": f"import error: {fin['import_errors']}{note}"}
     if ex.get("timeout"):
@@ -2335,19 +3221,20 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
     """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
 
     Returns {"outcome": pass|model-failure|security-failure|invalid-run, "detail": str, "tests": {...},
-    "violations": [...], "seconds": float}. Never trusts an exit code."""
+    "violations": [...], "seconds": float, "decided_by": final-record|progress-records|none}. Never trusts an exit
+    code."""
     ok, reason = sandbox_status()
     if not ok:
         return {"outcome": "invalid-run", "detail": "sandbox unavailable: " + reason, "tests": {}, "violations": [],
-                "seconds": 0.0}
+                "seconds": 0.0, "decided_by": "none"}
     expected = expected_test_ids(tests)
     if not expected:
         return {"outcome": "invalid-run", "detail": "hidden tests do not parse or define no tests", "tests": {},
-                "violations": [], "seconds": 0.0}
+                "violations": [], "seconds": 0.0, "decided_by": "none"}
     key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
     try:
         r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep, key=key, nonce=nonce)
     except (OSError, SandboxUnavailable, ValueError) as exc:
         return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
-                "violations": [], "seconds": 0.0}
+                "violations": [], "seconds": 0.0, "decided_by": "none"}
     return _classify(r, key, nonce, expected)
