@@ -118,6 +118,11 @@ jobs:
           HOLDSHORT_REQUIRE_ATTR_SOURCE: "1"
           HOLDSHORT_REQUIRE_MERGE_TREE: "1"
           HOLDSHORT_REQUIRE_LATIN1: "1"
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here. This git has merge-tree,
+          # so only the old-git fallback test does.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: python tools/run_regression.py
       - name: Onboarding proof — clone, wire hooks, prove clean-pass + leak-refusal
         if: github.event_name != 'push'
@@ -192,6 +197,11 @@ jobs:
         env:
           HOLDSHORT_REQUIRE_OLD_GIT: "1"
           HOLDSHORT_REQUIRE_LATIN1: "1"  # as in the gate job above
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here, the 21 that merge for real
+          # (this git has no merge-tree --write-tree).
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_a_commit_two_branches_only_carry_is_not_a_hot_spot,test_a_conflict_with_newer_base_is_marked_but_still_counts_for_the_pair,test_a_file_and_a_directory_of_one_name_conflict_without_a_shared_path,test_a_non_ascii_branch_found_by_glob_works_on_an_ascii_locale,test_a_pair_is_never_called_clean_when_git_reports_a_conflict,test_a_rename_on_both_sides_reports_the_new_paths_too,test_a_stack_whose_lower_branch_moved_on_is_diverged_not_double_counted,test_an_ascii_console_gets_escaped_names_and_the_right_exit_code,test_disjoint_branches_do_not_overlap,test_distinct_non_utf8_names_stay_distinct,test_glob_and_json,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_long_file_lists_are_capped_in_text_but_whole_in_json,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_path_with_spaces_and_non_ascii_letters_arrives_intact,test_raw_byte_names_hold_under_a_latin1_locale,test_same_file_different_regions_merges_cleanly,test_same_line_is_a_conflict,test_stacked_branch_overlaps_an_independent_branch_through_its_own_files,test_the_run_moves_no_ref_and_leaves_worktree_and_index_alone"
         run: python tools/run_regression.py
       # The tests that need a newer Git skip in the step above, and the gate job runs them on Python 3.12 only, so
       # they run here once more on Python 3.10 with the image's Git, required not to skip for want of it.
@@ -200,6 +210,11 @@ jobs:
           HOLDSHORT_REQUIRE_MERGE_TREE: "1"
           HOLDSHORT_REQUIRE_ATTR_SOURCE: "1"
           HOLDSHORT_REQUIRE_LATIN1: "1"
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here. The image's git has
+          # merge-tree, so only the old-git fallback test does.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: |
           set -euo pipefail
           image_git="${RUNNER_TEMP}/image-git"
@@ -261,6 +276,19 @@ jobs:
         run: python tools/test_run_regression.py
       - name: A git-using test on its own
         run: python tools/test_task_ids.py
+      # tools/test_pr_overlap.py on Windows: 8 of its tests skip here, and
+      # HOLDSHORT_EXPECTED_SKIPS makes the run fail if any other does. The 3 raw-byte file
+      # name tests (the names are not UTF-8, or hold a carriage return), the 2 Latin-1
+      # tests (file names do not follow the locale), the 2 that stand a bash script in for
+      # git (POSIX only), and the old-git fallback test (this git has merge-tree).
+      - name: PR overlap tests on Windows
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
+          # Exactly these may skip here; any other skip, or one of these running, fails.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/test_pr_overlap.py
 
   # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
   # shows: there "x.CSV" and its CSV "x.csv" are one directory entry, and pilot_close must refuse the pair before
@@ -281,6 +309,18 @@ jobs:
         env:
           HOLDSHORT_REQUIRE_CASEFOLD: "1"
         run: python tools/test_pilot_close.py -v PilotCloseSheetMode.test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet
+      # tools/test_pr_overlap.py on macOS: 5 of its tests skip here, and
+      # HOLDSHORT_EXPECTED_SKIPS makes the run fail if any other does. The 2 non-UTF-8 file
+      # name tests (APFS refuses the names), the 2 Latin-1 tests (file names do not follow
+      # the locale), and the old-git fallback test (this git has merge-tree).
+      - name: PR overlap tests on macOS
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
+          # Exactly these may skip here; any other skip, or one of these running, fails.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/test_pr_overlap.py
 
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no
   # descendant running, the watchdog returns, its memory stays bounded, and the reason states the cleanup it verified.
