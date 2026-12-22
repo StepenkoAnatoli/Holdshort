@@ -280,6 +280,13 @@ class FakeApi:
                 raw = self.refresh_parents_raw
             return 200, {"sha": sha, "tree": {"sha": "7" * 40}, "parents": raw}
 
+        if method == "GET" and path.startswith(f"{repo_prefix}/git/trees/"):
+            # Unless a test lists its trees, commits differ in nothing but their workflow files.
+            listing = getattr(self, "tree_listing", {}).get(path.rsplit("/", 1)[1], [("README.md", "blob", "ff" * 20)])
+            return 200, {"truncated": False, "tree": [
+                {"path": name, "mode": "040000" if kind == "tree" else "100644", "type": kind, "sha": sha}
+                for name, kind, sha in listing]}
+
         if method == "POST" and path == f"{repo_prefix}/git/trees":
             self.trees.append(body or {})
             return 201, {"sha": "8" * 40}
@@ -2056,6 +2063,7 @@ class ReadRetry(unittest.TestCase):
         # Break test of 9dde98c, F1: the needle above is used up by the tip's listing, so a candidate's own listing
         # read (in the walk's loop) was never failed.
         ("workflow files past the tip", f"/contents/.github/workflows?ref={'f' * 40}", 0),
+        ("tree listing", "/git/trees/", 0),  # break test of 7f2bcd2: a read without the retry passed every test
         ("branch ref", "/git/ref/heads/", 0),
         ("base commit", f"/git/commits/{BASE}", 1),  # since #202: read before the marker tree, after the walk's
         ("compare", "/compare/", 0),
@@ -3986,7 +3994,6 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 3, canary.failure)
         self.assertNotIn("CANARY_TOKEN", canary.failure)
-        self.assertIn("whatever the token", canary.failure)
 
     def test_the_cannot_probe_message_names_the_commit_that_ends_it(self):
         # Break test of 9dde98c, F2: the message said "run again once main has a commit after it". A commit after the
@@ -4005,7 +4012,7 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
                 api.workflow_listing = listing
                 canary, code = run_probe(api)
                 self.assertEqual(code, 3, canary.failure)
-                self.assertIn("a later commit that changes files but not .github/workflows", canary.failure)
+                self.assertIn("a later commit that changes a file other than those", canary.failure)
                 self.assertNotIn("once main has a commit after it", canary.failure)
                 self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
@@ -4018,8 +4025,7 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 3, canary.failure)
         self.assertNotIn("This follows a merge", canary.failure)
-        self.assertIn("can follow a merge that changed .github/workflows, or commits that change no file",
-                      canary.failure)
+        self.assertIn("differs from the tip in a file other than .github/workflows", canary.failure)
 
     def test_a_revert_of_the_workflow_change_ends_cannot_probe(self):
         # Break test of 4b1eede, F2: the module docstring said another workflow change leaves exit 3 in place. One that
@@ -4034,7 +4040,27 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         self.assertEqual(self.parent_of_marker(api), [self.B1])
         docs = " ".join(sc.__doc__.split())
         self.assertNotIn("another workflow change, or a commit that changes no file, leaves it in place", docs)
-        self.assertIn("another workflow change, unless that one brings back the workflow files", docs)
+        self.assertIn("it must differ from the tip in a file other than the workflow files", docs)
+
+    def test_a_revert_takes_the_commit_with_the_same_workflow_files_not_a_nearer_one(self):
+        # The test above passes without the workflow comparison: its other bases fall out by tree or depth. Here X and
+        # BASE both have the reverted workflow files, and BASE is the first at the stale depth.
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(self.parent_of_marker(api), [self.B1])
+        self.assertEqual([e["path"] for e in api.trees[0]["tree"]], [sc.MARKER_PATH], "nothing to overlay")
+
+    def test_a_revert_whose_only_match_has_the_tips_tree_still_cannot_probe(self):
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE]
+        api.commit_trees = {TIP: "1" * 40, BASE: "1" * 40}
+        api.workflow_listing = {self.X: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
 
     def test_a_workflow_listing_github_refuses_is_not_read_as_no_workflow_files(self):
         # Break test of 4b1eede, F1: only a 404 means a commit has no .github/workflows. Reading any other refusal (a
@@ -4065,6 +4091,499 @@ class WorkflowFilesOfTheStaleBase(unittest.TestCase):
         canary, code = run_probe(api)
         self.assertEqual(code, 3, canary.failure)
         self.assertIn("Resource not accessible by integration", canary.failure)
+
+
+class WorkflowOverlay(unittest.TestCase):
+    """After a merge that changes .github/workflows no earlier commit has the tip's, and the canary could only say
+    CANNOT PROBE until main had a later commit that left them alone. The marker commit now carries the tip's workflow
+    files over an older base, provided the base differs from the tip in something else (else the head would hold all
+    of main's content and never be `behind`)."""
+
+    X, B1 = "c" * 40, "d" * 40
+    TIP_WF, OLD_WF = "10" * 20, "20" * 20
+
+    def api(self, changed_outside=(), cls=None, tip_workflows=True, **kwargs):
+        """Every commit behind the tip has other workflow files; those in `changed_outside` also another README."""
+        api = (cls or FakeApi)(**kwargs)
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {sha: f"{i + 1:x}" * 40 for i, sha in enumerate(api.history)}
+        api.workflow_listing = {sha: OTHER_WORKFLOWS for sha in api.history[1:]}
+        api.tree_listing = {}
+        for i, sha in enumerate(api.history):
+            github = f"{i + 1:x}a" * 20
+            readme = ("ee" if sha in changed_outside else "ff") * 20
+            api.tree_listing[api.commit_trees[sha]] = [(".github", "tree", github), ("README.md", "blob", readme)]
+            workflows = self.TIP_WF if sha == TIP else self.OLD_WF
+            api.tree_listing[github] = [("CODEOWNERS", "blob", "cc" * 20)]
+            if sha != TIP or tip_workflows:
+                api.tree_listing[github].append(("workflows", "tree", workflows))
+        if not tip_workflows:
+            api.workflow_listing[TIP] = None
+        return api
+
+    def overlay(self, api):
+        self.assertEqual(len(api.trees), 1)
+        return [e for e in api.trees[0]["tree"] if e["path"] == ".github/workflows"]
+
+    def test_the_marker_carries_the_tips_workflow_files_when_no_base_has_them(self):
+        api = self.api(changed_outside=(self.X, BASE, self.B1))
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [BASE])
+        self.assertEqual(api.trees[0]["base_tree"], api.commit_trees[BASE])
+        self.assertEqual(self.overlay(api), [
+            {"path": ".github/workflows", "mode": "040000", "type": "tree", "sha": self.TIP_WF}])
+        self.assertIn(sc.MARKER_PATH, [e["path"] for e in api.trees[0]["tree"]])
+        self.assertTrue(any(s.startswith("base-picked") and "overlaid" in s for s in canary.steps), canary.steps)
+
+    def test_the_pull_requests_body_says_what_its_head_carries(self):
+        for changed, listing, said in (((BASE,), None, True), ((BASE,), {}, False)):
+            with self.subTest(overlay=said):
+                api = self.api(changed_outside=changed)
+                if listing is not None:
+                    api.workflow_listing = listing
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                body = [c[2]["body"] for c in api.calls_matching("POST", "/pulls")][0]
+                self.assertEqual("with `main`'s current `.github/workflows` over it." in body, said, body)
+
+    def test_a_base_that_differs_only_in_workflow_files_is_never_overlaid(self):
+        # Overlaid, such a base is the tip's own content plus the marker: not `behind` (run 50849202747).
+        for changed, expected in (((self.B1,), self.B1), ((self.X,), self.X)):
+            with self.subTest(expected=expected[:7]):
+                api = self.api(changed_outside=changed)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 0, canary.failure)
+                self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [expected])
+        api = self.api()
+        canary, code = run_probe(api)
+        self.assertEqual(code, 3, canary.failure)
+        self.assertIn("other than .github/workflows", canary.failure)
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_change_beside_the_workflow_files_under_github_counts(self):
+        api = self.api()
+        api.tree_listing["3a" * 20][0] = ("CODEOWNERS", "blob", "dd" * 20)  # BASE's
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [BASE])
+
+    def test_no_overlay_where_a_commit_has_the_tips_workflow_files(self):
+        api = self.api(changed_outside=(self.X, BASE, self.B1))
+        del api.workflow_listing[self.X]  # X has the tip's
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [self.X])
+        self.assertEqual(self.overlay(api), [])
+
+    def test_a_tip_without_workflow_files_removes_the_bases(self):
+        api = self.api(changed_outside=(BASE,), tip_workflows=False)
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual([e["sha"] for e in self.overlay(api)], [None])
+
+    def test_a_refused_overlay_cannot_probe_and_never_passes(self):
+        # Whether a job's token may write these files at all is GitHub's call, at any of the three writes that carry
+        # them (no blob is written: the entry names the tip's own tree). No later write follows, and none replaces it.
+        writes = ("/git/trees", "/git/commits", "/git/refs")
+
+        def refusing(write, status):
+            class Refuses(FakeApi):
+                def call(self, method, path, body=None):
+                    if method == "POST" and path.endswith(write):
+                        self.calls.append((method, path, body))
+                        return status, {"message": "Resource not accessible by integration"}
+                    return super().call(method, path, body)
+            return Refuses
+
+        for i, write in enumerate(writes):
+            for status in (401, 403, 404):
+                with self.subTest(write=write, status=status):
+                    api = self.api(changed_outside=(BASE,), cls=refusing(write, status))
+                    canary, code = run_probe(api)
+                    self.assertEqual(code, 3, canary.failure)
+                    self.assertIn("with main's .github/workflows on it", canary.failure)
+                    self.assertIn("lacks `contents: write`, or is rate limited", canary.failure)
+                    self.assertIn("once a commit that changes other files follows main's last workflow change",
+                                  canary.failure)
+                    self.assertIn("Resource not accessible by integration", canary.failure)
+                    self.assertNotIn("PASS", sc.render(canary))
+                    sent = [c[1].split(REPO)[1] for c in api.calls if c[0] != "GET"]
+                    self.assertEqual(sent, list(writes[:i + 1]), "a write followed the refused one")
+            with self.subTest(write=write, overlay=False):  # a plain marker: a 404 is no known refusal
+                canary, code = run_probe(refusing(write, 404)())
+                self.assertEqual(code, 1, canary.failure)
+
+    def test_an_unreadable_tree_fails_rather_than_counting_as_different(self):
+        for label, answer in (("truncated", {"truncated": True, "tree": []}), ("no list", {}),
+                              ("junk entry", {"tree": ["junk"]}), ("no id", {"tree": [{"path": "a", "mode": "1"}]})):
+            with self.subTest(answer=label):
+                class Bad(FakeApi):
+                    def call(self, method, path, body=None):
+                        result = super().call(method, path, body)
+                        return (200, answer) if method == "GET" and path.endswith("/git/trees/" + "3" * 40) else result
+
+                api = self.api(changed_outside=(BASE,), cls=Bad)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+
+class UnreadClosedListing(unittest.TestCase):
+    """After a lost pull request create and an empty open listing, the closed listing is the one cleanup lookup whose
+    failure is not by itself a cleanup failure."""
+
+    FAILURES = ("transport", 503, 502, 403, 404, "malformed")
+
+    def _lost(self, failure, with_status):
+        class Lost(FakeApi):
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/pulls"):
+                    super().call(method, path, body)
+                    raise sc.TransportError("POST pulls: lost", status=201 if with_status else None)
+                if method == "GET" and "/pulls?" in path:
+                    self.calls.append((method, path, body))
+                    if "state=closed" not in path or failure is None:
+                        return 200, []
+                    if failure == "transport":
+                        raise sc.TransportError("GET pulls: TimeoutError: timed out")
+                    return (200, {}) if failure == "malformed" else (failure, {"message": "no"})
+                return super().call(method, path, body)
+
+        api = Lost()
+        canary, code, _ = run_probe_clocked(api)
+        return api, canary, code
+
+    def test_no_answer_and_an_error_answer_are_judged_alike(self):
+        # An exhausted transport retry set cleanup_failed; an exhausted 503 on the same read did not.
+        for failure in self.FAILURES:
+            with self.subTest(failure=failure, create="no answer"):
+                api, canary, code = self._lost(failure, with_status=False)
+                self.assertEqual(code, 1)
+                self.assertFalse(canary.cleanup_failed, canary.cleanup)
+                self.assertTrue(any("absence not proven" in entry for entry in canary.cleanup), canary.cleanup)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+            with self.subTest(failure=failure, create="2xx"):  # the pull request exists: never settled unread
+                api, canary, code = self._lost(failure, with_status=True)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_control_every_other_unanswered_cleanup_lookup_is_a_cleanup_failure(self):
+        for needle in ("state=open", "/git/ref/heads/"):
+            with self.subTest(lookup=needle):
+                class Unanswered(FakeApi):
+                    def call(self, method, path, body=None):
+                        closed = any(c[0] == "PATCH" for c in self.calls)
+                        if method == "GET" and needle in path and closed:
+                            self.calls.append((method, path, body))
+                            raise sc.TransportError("GET: TimeoutError: timed out")
+                        return super().call(method, path, body)
+
+                api = Unanswered()
+                canary, code, _ = run_probe_clocked(api)
+                self.assertEqual(code, 1)
+                self.assertTrue(canary.cleanup_failed)
+                self.assertEqual(api.calls_matching("DELETE", "/git/refs/heads/"), [])
+
+    def test_the_alarm_names_a_number_only_an_incomplete_merged_entry_bears(self):
+        # A merged full match with no number, a full match #99 that is not merged, and an incomplete #99 that is: the
+        # first was reported as "(number not readable)" before the evidence under #99 was looked at.
+        full = {"state": "closed", "merged_at": None}
+        listing = [dict(full, number=None, merged_at=ReviewRound071af82.MERGED_AT), dict(full, number=99),
+                   {"raw": True, "number": 99, "state": "closed", "merged_at": ReviewRound071af82.MERGED_AT}]
+        for with_status in (True, False):
+            for order in (listing, listing[::-1]):
+                with self.subTest(with_status=with_status, first=order[0]["number"]):
+                    api, canary, code = ReviewRound071af82._lost(self, order, with_status)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(canary.merged)
+                    self.assertIn("PROTECTION REGRESSED: pull request #99 of this run", canary.failure)
+
+    def test_the_report_says_how_each_listing_was_read(self):
+        # "(N reads over Xs; absence not proven)" counted the open listing's reads only and did not say the closed one
+        # had not been read at all.
+        said = {None: "one read of the closed listing", "transport": "could not be read (no answer)",
+                503: "could not be read (HTTP 503)", 502: "could not be read (HTTP 502)",
+                403: "could not be read (HTTP 403)", 404: "could not be read (HTTP 404)",
+                "malformed": "could not be read (a malformed answer)"}
+        for failure, expected in said.items():
+            for with_status in (True, False):
+                with self.subTest(failure=failure, with_status=with_status):
+                    api, canary, code = self._lost(failure, with_status)
+                    text = sc.render(canary)
+                    self.assertIn(expected, text)
+                    # With no answer to the create, the open listing is read once more before the branch delete.
+                    reads = len(api.calls_matching("GET", "state=open")) - (0 if with_status else 1)
+                    self.assertGreater(reads, 1)
+                    self.assertIn(f"({reads} reads of the open listing over ", text)
+        docs = " ".join(sc.__doc__.split())
+        self.assertNotIn("a closed listing that never answers", docs)
+        self.assertIn("a closed listing that cannot be read (no answer, an error status such as 403, 404 or 502", docs)
+
+
+class MarkerFileOfTheBase(unittest.TestCase):
+    """Break test of bbd2b78, H2: after a canary pull request was merged and reverted, the merged one could be picked as
+    the base. The marker commit writes the file main then removed, so the head conflicts, GitHub says `dirty`, and the
+    run blamed strict mode."""
+
+    X, B1 = "c" * 40, "d" * 40
+
+    def api(self, marked, workflows=None):
+        """`marked` maps a commit to its marker blob; every commit's tree and README differ from the others'."""
+        api = FakeApi()
+        api.history = [TIP, self.X, BASE, self.B1]
+        api.commit_trees = {sha: f"{i + 1:x}" * 40 for i, sha in enumerate(api.history)}
+        api.tree_listing = {}
+        for i, sha in enumerate(api.history):
+            root = [("README.md", "blob", f"{i + 1:x}e" * 20)]
+            if sha in marked:
+                folder = f"{i + 1:x}c" * 20
+                root.append(("canary", "tree", folder))
+                api.tree_listing[folder] = [("strict-probe.md", "blob", marked[sha])]
+            api.tree_listing[api.commit_trees[sha]] = root
+        api.workflow_listing = workflows or {}
+        return api
+
+    def assert_base(self, api, expected):
+        canary, code = run_probe(api)
+        self.assertEqual(code, 0, canary.failure)
+        self.assertEqual(api.calls_matching("POST", "/git/commits")[0][2]["parents"], [expected])
+
+    def test_a_base_that_holds_a_marker_main_has_removed_is_skipped(self):
+        self.assert_base(self.api({BASE: "77" * 20}), self.B1)
+
+    def test_a_base_without_the_marker_main_holds_is_skipped(self):
+        # The regression not yet reverted: both sides would add the file, with different content.
+        self.assert_base(self.api({TIP: "77" * 20, self.X: "77" * 20}), self.X)
+
+    def test_control_a_base_with_the_tips_marker_is_used(self):
+        self.assert_base(self.api({sha: "77" * 20 for sha in (TIP, self.X, BASE)}), BASE)
+
+    def test_the_overlay_skips_it_too(self):
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        self.assert_base(self.api({BASE: "77" * 20}, others), self.B1)
+
+    def test_a_marker_on_main_with_no_usable_base_is_the_alarm_not_cannot_probe(self):
+        # Break test of 25e3cfd: strict mode off, a canary merge accepted (its answer perhaps lost), main still at that
+        # merge. No earlier commit has the marker, so none can be the base, and the run said "cannot probe".
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        for overlay in (False, True):
+            with self.subTest(overlay=overlay):
+                api = self.api({TIP: "77" * 20}, others if overlay else None)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("PROTECTION REGRESSED", canary.failure)
+                self.assertIn(sc.MARKER_PATH, canary.failure)
+                self.assertIn("Revert that merge", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_a_marker_kept_on_main_on_purpose_fails_no_run_after_the_next_commit(self):
+        others = {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}
+        kept = "77" * 20
+        for overlay in (False, True):
+            workflows = others if overlay else None
+            with self.subTest(overlay=overlay, main="at the commit that added it"):
+                canary, code = run_probe(self.api({TIP: kept}, workflows))
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("on purpose, run again once main has a later commit", canary.failure)
+            for marked, base in (((TIP, self.X), self.X), ((TIP, self.X, BASE), BASE)):
+                with self.subTest(overlay=overlay, commits_with_it=len(marked)):
+                    self.assert_base(self.api({sha: kept for sha in marked}, workflows), base)
+
+    def test_when_no_other_commit_is_left_the_run_cannot_probe_and_says_why(self):
+        for workflows in ({}, {sha: OTHER_WORKFLOWS for sha in (self.X, BASE, self.B1)}):
+            with self.subTest(overlay=bool(workflows)):
+                api = self.api({sha: "77" * 20 for sha in (self.X, BASE, self.B1)}, workflows)
+                canary, code = run_probe(api)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("at least one was passed over for its marker file", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+
+class WorkflowListing404(unittest.TestCase):
+    """Break test of bbd2b78, H1: a 404 for the listing was read as "no workflow files", but GitHub also sends one for
+    a commit it does not find ("No commit found for the ref ..."). The commit's tree says which it is."""
+
+    def probe(self, refused, with_files=True):
+        class NotFound(FakeApi):
+            def call(self, method, path, body=None):
+                result = super().call(method, path, body)
+                if method == "GET" and "/contents/.github/workflows?ref=" in path and path[-40:] in refused:
+                    return 404, {"message": "No commit found for the ref"}
+                return result
+
+        api = NotFound()
+        api.history = [TIP, "c" * 40, BASE, "d" * 40]
+        api.commit_trees = {sha: f"{i + 1:x}" * 40 for i, sha in enumerate(api.history)}
+        api.tree_listing = {"ab" * 20: [("workflows", "tree", "cd" * 20)] if with_files else [("x", "blob", "cd" * 20)]}
+        for i, sha in enumerate(api.history):
+            api.tree_listing[api.commit_trees[sha]] = [(".github", "tree", "ab" * 20),
+                                                       ("README.md", "blob", f"{i + 1:x}e" * 20)]
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    def test_a_404_for_a_commit_whose_tree_has_workflow_files_cannot_probe(self):
+        for label, refused in (("the tip", [TIP]), ("a candidate", [BASE]), ("every", [TIP, "c" * 40, BASE, "d" * 40])):
+            with self.subTest(refused=label):
+                api, canary, code = self.probe(refused)
+                self.assertEqual(code, 3, canary.failure)
+                self.assertIn("answered 404 for .github/workflows at", canary.failure)
+                self.assertIn("No commit found for the ref", canary.failure)
+                self.assertEqual([c for c in api.calls if c[0] != "GET"], [], "a write was sent anyway")
+
+    def test_control_a_404_for_commits_whose_trees_have_none_is_none(self):
+        api, canary, code = self.probe([TIP, "c" * 40, BASE, "d" * 40], with_files=False)
+        self.assertEqual(code, 0, canary.failure)
+
+
+class MainMovesBackDuringTheRun(unittest.TestCase):
+    """Break test of bbd2b78, H6: when main returned to the base's content after the base was picked, the head was never
+    `behind`, and the failure did not say that main had moved. Break test of 7f2bcd2, F2: ending such a run as exit 3
+    hid a strict mode that is off, whose signs were seen before main moved back. It stays a failure, and says so."""
+
+    NEW = "12" * 20
+
+    def probe(self, new_root, state="unstable", overlay=False, fail=None):
+        """Main is at TIP until the pull request is open, then at NEW, whose root tree lists `new_root`."""
+        new, x = self.NEW, "c" * 40
+
+        class Moves(FakeApi):
+            def call(self, method, path, body=None):
+                opened = any(c[0] == "POST" and c[1].endswith("/pulls") for c in self.calls)
+                if method == "GET" and opened:
+                    if path.endswith("/commits/main"):
+                        self.calls.append((method, path, body))
+                        return (500, {}) if fail == "tip" else (200, {"sha": new if new_root else TIP})
+                    if path.endswith(f"/git/commits/{new}"):
+                        self.calls.append((method, path, body))
+                        return (404, {}) if fail == "commit" else (
+                            200, {"sha": new, "tree": {"sha": "9" * 40}, "parents": [{"sha": TIP}]})
+                return super().call(method, path, body)
+
+        api = Moves(states=("unknown", state))
+        api.history = [TIP, x, BASE]
+        api.commit_trees = {TIP: "1" * 40, x: "2" * 40, BASE: "3" * 40}
+        github = lambda i: (".github", "tree", i * 20)
+        api.tree_listing = {"1" * 40: [github("a1"), ("README.md", "blob", "1e" * 20)],
+                            "2" * 40: [github("a2" if overlay else "a1"), ("README.md", "blob", "2e" * 20)],
+                            "3" * 40: [github("a2" if overlay else "a1"), ("README.md", "blob", "3e" * 20)],
+                            "9" * 40: new_root or [],
+                            "a1" * 20: [("workflows", "tree", "b1" * 20)], "a2" * 20: [("workflows", "tree", "b2" * 20)]}
+        if overlay:
+            api.workflow_listing = {x: OTHER_WORKFLOWS, BASE: OTHER_WORKFLOWS}
+        canary, code = run_probe(api)
+        return api, canary, code
+
+    BACK = [(".github", "tree", "a1" * 20), ("README.md", "blob", "3e" * 20)]  # BASE's README, the tip's workflows
+
+    def test_main_back_at_the_bases_content_is_still_a_failure_and_says_main_moved(self):
+        reverted = [(".github", "tree", "a2" * 20), self.BACK[1]]  # with the overlay: BASE's own workflow files
+        for overlay, root in ((False, self.BACK), (True, self.BACK), (True, reverted)):
+            for state in ("unstable", "clean", "blocked"):
+                with self.subTest(overlay=overlay, state=state):
+                    api, canary, code = self.probe(root, state=state, overlay=overlay)
+                    self.assertEqual(code, 1, canary.failure)
+                    self.assertIn("either strict mode is off", canary.failure)
+                    self.assertIn("Main moved from aaaaaaa to 1212121 during the run", canary.failure)
+                    self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
+                    self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_nothing_is_said_when_main_did_not_move_or_cannot_be_read(self):
+        for label, root, fail in (("main did not move", None, None), ("the tip cannot be read", self.BACK, "tip")):
+            with self.subTest(case=label):
+                api, canary, code = self.probe(root, fail=fail)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("either strict mode is off", canary.failure)
+                self.assertNotIn("Main moved", canary.failure)
+
+    def test_a_refreshed_head_behind_again_says_main_moved(self):
+        api = FakeApi(refreshed_state="behind")
+        api.main_tip_after_refresh = self.NEW
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("blanket block", canary.failure)
+        self.assertIn("Main moved from aaaaaaa to 1212121 during the run", canary.failure)
+
+
+class RefusalReason(unittest.TestCase):
+    """Break test of 7f2bcd2, F1: any HTTP 405 counted as strict mode's refusal, so a run could PASS on a merge refused
+    for something else. The overlay makes that matter: its pull request changes .github/workflows until the refresh, so
+    a refusal for that would be gone at the positive control."""
+
+    OTHER = (
+        "refusing to allow a GitHub App to create or update workflow `.github/workflows/regression-gate.yml` without "
+        "`workflows` permission",
+        "Merge commits are not allowed on this repository.",
+        "Base branch was modified. Review and try the merge again.",
+        "Pull Request is not mergeable",
+        "",
+        'Required status check "another-check" is expected.',
+        'Required status check "regression-gate" is failing.',
+        '2 of 2 required status checks are expected.',
+        'Required status check "regression-gate" is expected. At least 1 approving review is required.',
+    )
+
+    def assert_inconclusive(self, api, said):
+        canary, code = run_probe(api)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("not for a reason that proves strict mode", canary.failure)
+        self.assertIn(repr(said), canary.failure)
+        self.assertFalse(canary.merged)
+        self.assertEqual(api.calls_matching("PUT", "/update-branch"), [], "the probe went on")
+        self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_405_for_any_other_reason_is_inconclusive(self):
+        for message in self.OTHER:
+            with self.subTest(message=message):
+                self.assert_inconclusive(FakeApi(merge_message=message), message)
+
+    def test_a_405_whose_body_carries_no_message_is_inconclusive(self):
+        for body in ({}, [], None, {"message": None}, {"message": 7}):
+            with self.subTest(body=body):
+                class Odd(FakeApi):  # {} is what a body that is not JSON decodes to
+                    def call(self, method, path, payload=None):
+                        status, answer = super().call(method, path, payload)
+                        return (status, body) if method == "PUT" and path.endswith("/merge") else (status, answer)
+
+                said = str(body.get("message", "")) if isinstance(body, dict) else ""
+                self.assert_inconclusive(Odd(), said)
+
+    def test_an_overlaid_run_is_held_to_the_same_reason(self):
+        api = WorkflowOverlay().api(changed_outside=(BASE,), merge_message=self.OTHER[0])
+        self.assert_inconclusive(api, self.OTHER[0])
+
+    def test_control_the_live_message_passes_with_and_without_its_period(self):
+        for message in ('Required status check "regression-gate" is expected.', sc.MERGE_REFUSED_MESSAGE):
+            with self.subTest(message=message):
+                canary, code = run_probe(FakeApi(merge_message=message))
+                self.assertEqual(code, 0, canary.failure)
+
+
+class ConflictWithMain(unittest.TestCase):
+    """Break test of 7f2bcd2, F3: an overlaid head conflicts with main when a workflow file was moved out of
+    .github/workflows since the base, or when main changes the workflow files again. GitHub then says `dirty`, and the
+    run blamed strict mode."""
+
+    def test_a_conflict_is_a_failure_that_names_the_conflict(self):
+        for overlay in (True, False):
+            with self.subTest(overlay=overlay):
+                api = WorkflowOverlay().api(changed_outside=(BASE,), states=("unknown", "dirty")) if overlay else \
+                    FakeApi(states=("unknown", "dirty"))
+                canary, code = run_probe(api)
+                self.assertEqual(code, 1, canary.failure)
+                self.assertIn("conflicts with main", canary.failure)
+                self.assertNotIn("strict mode is off", canary.failure)
+                self.assertEqual("the marker commit carries main's .github/workflows" in canary.failure, overlay)
+                self.assertEqual(api.calls_matching("PUT", "/merge"), [], "a merge was attempted anyway")
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), 1)
+
+    def test_a_conflict_with_a_main_that_moved_says_so(self):
+        moves = MainMovesBackDuringTheRun()
+        api, canary, code = moves.probe(moves.BACK, state="dirty", overlay=True)
+        self.assertEqual(code, 1, canary.failure)
+        self.assertIn("conflicts with main", canary.failure)
+        self.assertIn("Main moved from aaaaaaa to 1212121", canary.failure)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,29 @@ answer with wrong fields, and 2 for malformed or unreadable evidence.
 from __future__ import annotations
 
 import argparse
+import ast
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import sys
+
+
+def _doc() -> str:
+    """This module's docstring, also when python -OO has stripped it. Never raises.
+
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
+
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/reservation-comparison"
 CASH_FIELDS = ("free_cash", "all_in_bound", "additional_cash")
@@ -91,7 +110,7 @@ def score(response, answer_key):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--responses", type=Path, required=True)
     parser.add_argument("--answer-key", type=Path, default=FIXTURES / "answer-key.json")
     args = parser.parse_args(argv)
