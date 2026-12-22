@@ -2095,8 +2095,14 @@ class Runner:
     def _scheduled_fields(self, cell: dict) -> dict:
         """The value of every SCHEDULED_FIELDS path for a scheduled cell, computed as the runner computes it."""
         base, profile = self._base(cell), self.profiles[cell["profile_id"]]
-        prompt = cp.render_prompt(self.bodies[cell["order_condition"]], base["cell_id"])
-        values = {"cell": cell, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        try:
+            prompt = cp.render_prompt(self.bodies[cell["order_condition"]], base["cell_id"])
+        except cp.PacketError:
+            # a cell id longer than a prompt can carry (a legal manifest can schedule one): the runner refuses or
+            # skips such a cell before it renders a prompt, so no row it writes holds a digest, and one that does
+            # is refused (break test of #317 at ef33246, H1)
+            prompt = None
+        values = {"cell": cell, "prompt_sha256": prompt and hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                   "attribution.run_id": self.run_id, "attribution.task_id": base["cell_id"],
                   "attribution.policy_sha256": base["packet_sha256"], "attribution.requested_model": profile["model"],
                   "attribution.settings": self._settings_record(profile), "attribution.clock": "utc+monotonic",

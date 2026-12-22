@@ -163,12 +163,13 @@ class ORFixture(Fixture):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self._sheet), encoding="utf-8")
 
+        extra_edit = kwargs.pop("extra_edit", None)  # popped first: the closure below must still see it
+
         def edit(doc):
             doc["price_sheets"][name] = {"revision": self._sheet["revision"],
                                          "sha256": cp.lf_sha256(target.read_bytes())}
-            if kwargs.get("extra_edit"):
-                kwargs["extra_edit"](doc)
-        kwargs.pop("extra_edit", None)
+            if extra_edit:
+                extra_edit(doc)
         super().__init__(tmp, profiles=profiles if profiles is not None else [or_profile()], edit=edit, **kwargs)
         self.http["openrouter"] = ORHTTP(respond or (lambda body: or_doc(model=body["model"])), headers or {},
                                          key_info)
@@ -1678,6 +1679,32 @@ class OpenRouterRun(Temp):
                 if path.is_file():
                     out[str(path)] = path.read_bytes()
         return out
+
+    def test_a_refused_cell_whose_id_is_too_long_to_render_still_exports(self):
+        """A legal manifest can schedule a cell id over render_prompt's 200 characters (an 80-character run id, a
+        100-character profile id, longer order ids). The runner refuses such a cell before rendering anything (here
+        an unresolved profile), so its rows hold no prompt digest; the scheduled-field check must not render it
+        either. The run, its export and a re-score succeed, as on main (break test of #317 at ef33246, H1)."""
+        def longer_orders(doc):
+            for order in doc["order_conditions"]:
+                order["id"] = (order["id"] + "-order-condition-x")[:40]
+        long = {**or_profile(profile_id="p" * 100, row="or-luna"), "identity_status": "unresolved", "model": None}
+        fx = build(self, profiles=[or_profile(), long], extra_edit=longer_orders)
+        run_id = "r" * 80
+        runner = fx.runner(live=False, run_id=run_id)
+        self.assertGreater(max(len(runner._cell_id(c)) for c in runner.schedule), 200)
+        runner.run()
+        self.assertEqual({c["status"] for c in fx.cells()}, {"completed", "refused"})
+        fx.runner(live=False, run_id=run_id).export()
+        fx.runner(live=False, run_id=run_id).rescore()
+        # a saved row of such a cell that claims a prompt digest was never written by the runner: refused
+        path = fx.private / run_id / "journal.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        index = next(i for i, r in enumerate(rows) if r.get("profile_id") == "p" * 100)
+        rows[index]["prompt_sha256"] = "0" * 64
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        with self.assertRaisesRegex(rn.RunRefused, f"journal line {index + 1} .*its prompt_sha256 is not"):
+            fx.runner(live=False, run_id=run_id).export()
 
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
