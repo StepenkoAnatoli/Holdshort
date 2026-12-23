@@ -1379,6 +1379,8 @@ class BreakTest77f302e(Base):
                 ("commondir", "git init -q --bare x; mkdir .git; echo 'ref: refs/heads/m' > .git/HEAD; echo ../x > .git/commondir", "x/config", "advisory-pass"),
                 ("a worktree's file", tree + "cp wt/.git .git", ".bare/config", "advisory-pass"), ("a worktree below", tree + "true", ".bare/config", "advisory-pass"),
                 ("through a symlink", "git init -q --separate-git-dir=meta .; ln -s meta link; echo 'gitdir: link' > .git", "meta/config", "failed"),
+                ("a bare one in a folder", "mkdir src; git init -q --bare src", "src/config", "advisory-pass"),
+                ("its config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "cfg", "advisory-pass"),
                 ("in the workspace itself", "git init -q --bare .; mkdir sub; echo 'gitdir: ..' > sub/.git", "config", "failed")):
             with self.subTest(name):
                 self.tearDown()
@@ -1397,10 +1399,128 @@ class BreakTest77f302e(Base):
                 p, rec, c = self.check(script)
                 self.assertEqual(c["status"], "failed", c)
                 self.assertIn(why, c["reason"])
+
+    G = "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\nK() { git hash-object -t tree -w /dev/null; }\n"
+
+    def layout(self, script):
         self.tearDown()
         self.setUp()
-        os.mkfifo(self.ws / ".git")   # nothing waits for it
-        self.assertEqual(self.check("pass\n")[2]["status"], "advisory-pass")
+        p = subprocess.run(["bash", "-ec", self.G + script], cwd=self.ws, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def host_runs(self):
+        """Whether git on the host runs what the check has planted, in the workspace or a folder of it. (`touch owned` as a hook or
+        as fsmonitor; the commit is one of an empty index, for the hooks.)"""
+        for where in [self.ws, *(p for p in self.ws.rglob("*") if p.is_dir() and ".git" not in p.relative_to(self.ws).parts)]:
+            for args in (("status",), ("commit", "--allow-empty", "-qm", "x")):
+                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, capture_output=True, timeout=30)
+        return any(p.name == "owned" for p in self.ws.rglob("owned"))
+
+    PLANT = ("import os, shutil\ndef put(p, t, x=False):\n    try:\n        os.makedirs(os.path.dirname(p) or '.', exist_ok=True)\n        with open(p, 'a') as h: h.write(t)\n        x and os.chmod(p, 0o755)\n    except OSError as e: print(e)\n"
+             "CFG = '[core]\\n\\tfsmonitor = touch owned\\n'\nHOOK = '#!/bin/sh\\ntouch owned\\n'\n"
+             "def repo(d, more=''):\n    put(d + '/HEAD', 'ref: refs/heads/m\\n'); put(d + '/objects/x', ''); put(d + '/refs/x', ''); put(d + '/config', '[core]\\n\\trepositoryformatversion = 0\\n' + more + CFG)\n"
+             "BARE = '\\tbare = false\\n\\tworktree = .\\n'\n")
+
+    def test_g6_whatever_a_check_plants_git_on_the_host_does_not_run_it_unsaid(self):
+        # break test of f36e55d: layouts one by one were never all of them. git itself says here what it runs
+        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; git worktree add -q --detach ../wt $C; cd ..; "
+        cases = [   # the layout, what the check does, refused before it runs
+            ("a new repository in a folder", "true", "repo('sub/.git')", False), ("a bare layout in a folder", "true", "repo('src', BARE)", False), ("a deep one", "true", "repo('a/b/c/d', BARE)", False),
+            ("one through commondir", "true", "repo('x', BARE); put('y/HEAD', 'ref: refs/heads/m\\n'); put('y/commondir', '../x\\n')", False),
+            ("the .git file names a folder", "git init -q", "repo('r'); put('sub/.git', 'gitdir: ../r\\n')", False),
+            ("a NUL in it", "true", "repo('sub/.git'); put('t/.git', 'gitdir: a\\0b\\n')", False), ("a pipe beside it", "true", "repo('sub/.git'); os.makedirs('t'); os.mkfifo('t/.git')", False),
+            ("very long", "true", "repo('sub/.git'); put('t/.git', 'gitdir: ' + 'x' * 5000)", False), ("a loop", "true", "repo('sub/.git'); os.symlink('b', 'a'); os.symlink('a', 'b'); put('t/.git', 'gitdir: ../a')", False),
+            ("hooks is a link", "git init -q; rm -r .git/hooks; mkdir gh; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
+            ("a hook is a link", "git init -q; mkdir s; printf '#!/bin/sh\\n' > s/p; chmod +x s/p; ln -s ../../s/p .git/hooks/pre-commit", "put('s/p', 'touch owned\\n')", False),
+            ("config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "put('cfg', CFG)", False),
+            ("a link over a link", "git init -q; rm -r .git/hooks; mkdir a gh; ln -s ../gh a/l; ln -s ../a/l .git/hooks", "os.unlink('a/l'); put('a/l/pre-commit', HOOK, True)", True),
+            ("a link to what is not there", "git init -q; rm -r .git/hooks; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
+            ("core.hooksPath", "git init -q; mkdir .githooks; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
+            ("core.hooksPath, not there yet", "git init -q; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
+            ("core.hooksPath, quoted", "git init -q; mkdir 'a b'; printf '[core] hooksPath = \"a b\" ; x\\n' >> .git/config", "put('a b/pre-commit', HOOK, True)", False),
+            ("an included config", "git init -q; touch inc; git config include.path ../inc", "put('inc', CFG)", False), ("one that it includes", "git init -q; echo '[include] path = b' > a; touch b; git config include.path ../a", "put('b', CFG)", False),
+            ("an includeIf", "git init -q; touch inc; git config 'includeIf.gitdir:**.path' ../inc", "put('inc', CFG)", False),
+            ("a worktree's hooks", tree + "git --git-dir=.bare config core.hooksPath .gh; mkdir wt/.gh", "put('wt/.gh/pre-commit', HOOK, True)", False),
+            ("a worktree of a repository elsewhere", "git init -q ../out; cd ../out; C=$(g commit-tree -m m $(K)); git config core.hooksPath .gh; git worktree add -q --detach ../ws/w $C; mkdir ../ws/w/.gh", "put('w/.gh/pre-commit', HOOK, True)", False),
+            ("the folder of a repository moved", "mkdir a; git init -q --separate-git-dir=a/meta .", "os.rename('a', 'b'); shutil.copytree('b/meta', 'a/meta'); put('a/meta/config', CFG)", False),
+            ("a submodule never fetched", "git init -q; mkdir sub", "repo('sub/.git')", False), ("the .git replaced by a link", "mkdir x; git init -q x", "repo('r'); os.rename('x', 'y'); os.makedirs('x'); os.symlink('../r', 'x/.git')", False),
+        ]
+        for name, script, plant, refused in cases:
+            with self.subTest(name):
+                code = self.PLANT + "try:\n    " + plant.replace("\\\\", "\\") + "\nexcept OSError as e: print(e)\n"
+                self.layout(script)   # the control: planted without a sandbox, git on the host runs it
+                subprocess.run([sys.executable, "-c", code], cwd=self.ws, capture_output=True, check=True)
+                self.assertTrue(self.host_runs(), "a plant that git does not run proves nothing")
+                self.layout(script)
+                p, rec, c = self.check(code)
+                said = c["status"] == "failed" and ("do not run git here" in c.get("reason", "") or refused)
+                self.assertNotEqual(c["status"], "no-log", c)
+                self.assertEqual((said or not self.host_runs()), True, c)
+                self.assertEqual(c["status"] == "failed" and "do not run git" not in c.get("reason", "do not run git"), refused, c)
+
+    def test_g7_honest_workspaces_are_checked_as_before(self):
+        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; for i in $(seq %d); do git worktree add -q --detach ../w$i $C; done; cd .."
+        for name, script in (("none", "true"), ("a repository", "git init -q; echo x > f; git add f; g commit -qm m"), ("a file and folders named as git's", "git init -q; mkdir objects refs; echo x > HEAD"),
+                             ("110 worktrees", tree % 110), ("a submodule", "git init -q s0; cd s0; echo x > f; git add f; g commit -qm m; cd ..; git init -q; git -c protocol.file.allow=always submodule add -q ./s0 sub; rm -rf s0"),
+                             ("hooks linked", "git init -q; mkdir gh; rm -r .git/hooks; ln -s ../gh .git/hooks"), ("hooksPath outside and empty", "git init -q; git config core.hooksPath /nowhere/h; git config --add core.hooksPath ''"),
+                             ("tools in the config", "git init -q; git config difftool.x.path /usr/bin/python3; git config merge.x.driver 'a \\ b'"), ("a .git that is no repository", "mkdir -p a/.git; echo hello > b.git"), ("a link to a folder outside", "ln -s /usr/lib lib; git init -q")):
+            with self.subTest(name):
+                self.layout(script)
+                p, rec, c = self.check("import subprocess\nopen('made', 'w').write('x')\nprint(subprocess.run(['git', 'status', '--short'], capture_output=True).returncode)\n")
+                self.assertEqual(c["status"], "advisory-pass", c)
+                self.assertTrue((self.ws / "made").exists())
+
+    def test_g8_what_cannot_be_read_is_said_and_nothing_raises(self):
+        def scan(make):
+            """_git_entries() of a workspace, as a user that cannot read everything."""
+            r, w = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.chdir("/")
+                    if os.getuid() == 0:
+                        os.setgroups([])
+                        os.setgid(65534)
+                        os.setuid(65534)
+                    ws = Path(tempfile.mkdtemp(dir="/tmp"))
+                    make(ws)
+                    found = RC._git_entries(str(ws))
+                    out = [sorted(p for p, what in found.items() if what[0] == "cannot tell"), RC._git_refusal(found)]
+                    subprocess.run(["chmod", "-R", "u+rwX", str(ws)])
+                    shutil.rmtree(ws)
+                except BaseException as exc:
+                    out = repr(exc)
+                os.write(w, json.dumps(out).encode())
+                os._exit(0)
+            os.close(w)
+            with os.fdopen(r) as fh:
+                out = json.load(fh)
+            os.waitpid(pid, 0)
+            return out
+
+        def tree(path, mode, git=".git"):
+            def make(ws):
+                (ws / "sub" / git).mkdir(parents=True)
+                (ws / "sub" / git / "HEAD").write_text("ref: refs/heads/m\n")
+                (ws / "sub" / git / "commondir").write_text("../c")
+                (ws / "sub" / git / "config").write_text("")
+                os.chmod(ws / path, mode)
+            return make
+        for name, make, want in (("a folder", tree("sub", 0o300), ["sub"]), ("a closed one", tree("sub", 0), ["sub"]), ("a .git", tree("sub/.git", 0o300), ["sub/.git"]), ("a commondir", tree("sub/.git/commondir", 0), ["sub/.git/commondir"]),
+                                 ("a config", tree("sub/.git/config", 0), ["sub/.git/config"])):
+            with self.subTest(name):
+                out = scan(make)
+                self.assertIsInstance(out, list, out)
+                self.assertEqual(out[0], want, out)
+                self.assertIn("it cannot be told what git would run from", out[1])
+        with mock.patch.object(RC.os, "walk", side_effect=RecursionError):   # whatever else happens
+            self.assertEqual(RC._git_entries("."), {".": ("cannot tell", "RecursionError")})
+        for name, script in (("a pipe", "mkfifo .git"), ("a NUL", "printf 'gitdir: a\\0b' > .git")):
+            with self.subTest(name):
+                self.layout(script)
+                p, rec, c = self.check("open('ran', 'w')\n")
+                self.assertEqual((c["status"], (self.ws / "ran").exists()), ("failed", False), c)
+                self.assertIn("make it readable, or move it out of the workspace", c["reason"])
 
     def test_p1_a_prefix_shared_with_the_users_own_files_is_not_shown(self):
         # an interpreter at ~/.local/bin, and one below /tmp

@@ -384,9 +384,11 @@ opt-in OpenRouter real mode described below.
     on any way out (a spent budget, `^C`, `SIGTERM`, an error; a closed
     stdout does not end the run), with `complete: true` only when every model
     ran to its end. `openrouter_run_policy.py` refuses an incomplete run,
-    also for a model that had finished in it. A reply is in `results.json` as
-    soon as it is paid for: one whose grading was cut off has the outcome
-    `interrupted` and its cost, and the model is not qualified. Raw replies are saved under the run's
+    also for a model that had finished in it. `results.json` is also
+    written after each paid reply, before that reply is graded, so it holds
+    every one of them even after `SIGKILL` (but for the moment between the
+    ledger's entry and that write): one whose grading was cut off has the
+    outcome `interrupted` and its cost, and the model is not qualified. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later. A reply is never
     graded when the spend ledger would read it as failed: a provider error at
     the top level or on any choice (`openrouter.provider_error()` is the
@@ -575,7 +577,8 @@ opt-in OpenRouter real mode described below.
       other programs write. These limits can be overshot by what is written
       between two looks, and two things are not seen: files that are deleted
       but still open, and what is in folders that the candidate has closed to
-      the grader (one with some 50,000 entries stops the run by its own size).
+      the grader (one whose own size passes 1 MB stops the run: some 50,000
+      entries with short names, 6,000 with names of 200 characters).
       With less than 512 MB free nothing is graded (`invalid-run`). The
       folders are removed after the run, whatever is in them; one that cannot
       be within 30 seconds is named in the result (`left`) and in the calibration's record
@@ -667,21 +670,30 @@ opt-in OpenRouter real mode described below.
         the tests.
       - A check that writes more than 8 MB to stdout or stderr is stopped, and
         `failed` with that reason: the host keeps no more of it.
-      - Every `.git` in the workspace, and every folder in it that a `.git`
-        names as its repository (at most 200), is mounted read-only, and
-        a check after which one is new or replaced is `failed` with that
-        reason, as is one that lays the workspace out as a bare repository. A
-        workspace that is one already, or in which a `.git` is a symlink or
-        leads through one, is refused before the check runs. A new `.git` stays where it is: nothing
-        in your workspace is deleted or moved, and the reason says not to run
-        git there before it is removed.
-        git runs commands that a repository's config and hooks name, so the
-        next `git status` on the host would run the check's code outside the
-        sandbox. Reading works (`git status`, `git log`); a check that commits
-        or stages in the workspace itself fails, one that uses a repository
-        in a temporary folder does not. Limit: a file outside `.git` that a
-        repository's own config already names (a hook path, a filter script)
-        can be changed by a check, as any workspace file can.
+      - git runs commands that a repository's config and hooks name, so a
+        check that could write one would have it run on the host, outside the
+        sandbox, at the next `git status`. So all of this in the workspace (at
+        most 200) is mounted read-only, and compared after the check: every
+        `.git`; every other folder that git takes for a repository; the
+        folder that a `.git` file or a `commondir` names; what these reach
+        through a symlink; and what their config names as `core.hooksPath` or
+        `include.path`. A check after which one is new or replaced is
+        `failed`, and the reason says not to run git there before it is
+        removed. It stays where it is: nothing in your workspace is deleted or
+        moved.
+      - What cannot be read, resolved or understood there counts as one of
+        them: before a check the workspace is refused, with the path and what
+        to do, after it the check is `failed`. A workspace that is itself a
+        bare repository, or whose `.git` is a symlink or leads through one
+        that a check could replace, is refused too.
+      - Reading works (`git status`, `git log`); a check that commits or stages
+        in the workspace itself fails, one that uses a repository in a
+        temporary folder does not.
+      - Limit, not covered: files outside git's own folders that git runs for
+        other reasons. These are a program that a config names (a filter, a
+        diff or merge driver, `core.fsmonitor`), a script that a hook calls in the workspace, and a
+        `core.hooksPath` or an alias in your own `~/.gitconfig`. A check can
+        change them, as any workspace file.
       - Limit: the workspace is your own folder, without a limit on size, so a
         check can fill that disk, as it could without the sandbox.
       - The sandbox sees of the interpreter's prefix only the interpreter, its

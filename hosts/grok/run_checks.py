@@ -13,8 +13,8 @@ A check that writes more than 8 MB to stdout or stderr is stopped, and failed wi
 workspace is mounted read-only, and a check after which one is new or replaced is failed with that reason: git runs what
 a repository's config and hooks name, so the next `git status` on the host would run the check's code outside the
 sandbox (break test of 77f302e).
-So is every folder of the workspace that a .git names as its repository. A workspace that is itself a bare repository, or
-in which a symlink leads to one, is refused before a check runs (GPT review of 2377ad9).
+So is what a .git leads to in the workspace: the folder it names, what a symlink in it reaches, the hooks and the config that
+its config names. What cannot be protected or understood is refused before a check runs, and failed after it (_GitScan).
 Only commands starting with python3 are run; anything else is reported as not run, as is unittest in any spelling
 but `python3 -m unittest ...` (it would skip the host runner).
 
@@ -273,54 +273,221 @@ def _unittest_elsewise(argv: list[str]) -> bool:
     return module is not None and (module == "unittest" or module.startswith("unittest.")) and not _is_unittest(argv)
 
 
-def _is_git_dir(path: str) -> bool:
-    has = lambda *names: all(os.path.lexists(os.path.join(path, n)) for n in names)
-    return has("HEAD") and (has("objects", "refs") or has("commondir"))   # commondir: git looks for the other two where it says
+class _CannotTell(Exception):
+    """What git would do with a path cannot be found out."""
 
 
-def _git_dirs(dotgit: str) -> list[str]:
-    """The folders whose config git reads for this .git: itself, or the one that a .git file names, and the one that commondir
-    names there (a worktree, a submodule, `git init --separate-git-dir`, a bare repository beside its worktrees)."""
-    def text(path):   # a regular file only: opening a pipe would wait for ever
-        if not os.path.isfile(path):
+class _GitScan:
+    """What git on the host would read its config and hooks from, in the workspace: .found, path -> what it is. git runs commands
+    that these name, so a check that could write one would have it run at the next `git status` (break test of 77f302e, item
+    7). They are mounted read-only for the check, and compared after it. In .found are
+    - every .git, every other folder that git takes for a repository (a bare one), and the folders that a .git file or a
+      commondir names (a worktree, a submodule, --separate-git-dir);
+    - what these reach through a symlink, and what their config names as core.hooksPath or include.path, in the workspace;
+    - ("bare",) for the workspace itself, ("symlink", ...) for a link that a check could replace, and ("cannot tell", why)
+      for all that cannot be read, resolved or understood. Nothing is skipped and nothing raises: a child refuses these."""
+
+    def __init__(self, root: str = "."):
+        self.root, self.found, self.links, self.todo, self.configs = root, {}, set(), [], set()
+        try:
+            self.top = os.path.realpath(root)
+            for where, dirs, files in os.walk(root, onerror=self.unread):
+                self.folder(where, dirs, {*dirs, *files})
+            while self.todo:
+                self.inside(self.todo.pop())
+            for link in self.links:
+                if not self.covered(link):
+                    self.found[link] = ("symlink", stat.S_IFLNK)
+        except Exception as exc:
+            self.found["."] = ("cannot tell", type(exc).__name__)
+        self.found = {p: what for p, what in self.found.items() if type(what[0]) is str or not self.covered(os.path.dirname(p))}
+
+    def covered(self, path: str) -> bool:
+        """Whether path is in (or is) one of the read-only ones."""
+        while path:
+            if type(self.found.get(path, ("",))[0]) is int:
+                return True
+            path = os.path.dirname(path)
+        return False
+
+    def unread(self, exc: OSError) -> None:
+        self.found[os.path.relpath(exc.filename, self.root)] = ("cannot tell", exc.strerror or type(exc).__name__)
+
+    def protect(self, path: str) -> None:
+        if not self.covered(path):
+            st = os.lstat(os.path.join(self.root, path))
+            self.found[path] = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+            if stat.S_ISDIR(st.st_mode):
+                self.todo.append(path)
+
+    def folder(self, where: str, dirs: list[str], names: set[str]) -> None:
+        """One folder of the workspace itself. What git takes for a repository is not walked as a part of it."""
+        here = os.path.relpath(where, self.root)
+        dotgit, valid = os.path.normpath(os.path.join(here, ".git")), False
+        if ".git" in names:
+            mode = os.lstat(os.path.join(where, ".git")).st_mode
+            if stat.S_ISLNK(mode):
+                self.found[dotgit] = ("symlink", stat.S_IFLNK)
+            elif stat.S_ISDIR(mode):
+                valid = self.is_repository(set(os.listdir(os.path.join(where, ".git")))) if os.access(os.path.join(where, ".git"), os.R_OK) else True
+                self.protect(dotgit)
+                self.config(dotgit, here)
+            elif stat.S_ISREG(mode):
+                valid = True   # git takes it, or stops
+                self.protect(dotgit)
+                self.reach(dotgit, lambda text: text[8:] if text.startswith("gitdir: ") else None, here)
+            else:
+                self.found[dotgit] = ("cannot tell", "it is no file and no folder")
+            dirs[:] = [d for d in dirs if d != ".git"]
+        if self.is_repository(names) and not valid:   # git takes a .git there before the folder itself
+            if here == ".":
+                self.found["."] = ("bare",)
+            else:
+                self.protect(here)
+                self.config(here, here)
+                dirs[:] = []
+
+    @staticmethod
+    def is_repository(names: set[str]) -> bool:
+        return "HEAD" in names and ({"objects", "refs"} <= names or "commondir" in names)   # commondir names a folder with the two
+
+    def inside(self, path: str) -> None:
+        """One read-only path: what it reaches from there. (Of its objects, which git does not run, only info.)"""
+        for where, dirs, files in os.walk(os.path.join(self.root, path), onerror=self.unread):
+            if os.path.basename(where) == "objects":
+                dirs[:] = [d for d in dirs if d == "info" or os.path.islink(os.path.join(where, d))]
+                files = []
+            for name in (*dirs, *files):
+                if os.path.islink(os.path.join(where, name)):
+                    self.go(os.path.relpath(os.path.join(where, name), self.root))
+            if "commondir" in files:
+                self.reach(os.path.relpath(os.path.join(where, "commondir"), self.root), lambda text: text, None)
+
+    def text(self, path: str) -> str:
+        real, exists = self.resolve(os.path.join(self.top, path))
+        if not exists:
             return ""
-        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
-            return fh.read(1 << 20).rstrip("\r\n")
-    out = [dotgit] if os.path.isdir(dotgit) else []
-    named = text(dotgit)
-    if named.startswith("gitdir: "):
-        out.append(os.path.join(os.path.dirname(dotgit), named[8:]))
-    common = text(os.path.join(out[0], "commondir")) if out else ""
-    return out + ([os.path.join(out[0], common)] if common else [])
+        if not stat.S_ISREG(os.lstat(real).st_mode):   # opening a pipe would wait for ever
+            raise _CannotTell("it is no file")
+        with open(real, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read((1 << 20) + 1)
+        if len(text) > 1 << 20:
+            raise _CannotTell("it is too long")
+        return text
+
+    def reach(self, path: str, names, worktree: str | None) -> None:
+        """The folder that the text of this file names, from the folder it is in."""
+        try:
+            target = names(self.text(path).rstrip("\r\n"))
+            if target:
+                found = self.go(os.path.join(os.path.dirname(path), target))
+                if found is not None and worktree is not None:
+                    self.config(found, worktree)
+        except (_CannotTell, OSError, ValueError) as exc:
+            self.unclear(path, exc)
+
+    def unclear(self, path: str, exc: Exception) -> None:
+        self.found[os.path.normpath(path).replace("\0", "?")[:200]] = (
+            "cannot tell", str(exc) if isinstance(exc, _CannotTell) else getattr(exc, "strerror", None) or type(exc).__name__)
+
+    def go(self, path: str) -> str | None:
+        """Protect what path leads to, if it is in the workspace. Where that is, if it is there."""
+        try:
+            real, exists = self.resolve(os.path.join(self.top, path))
+        except _CannotTell as exc:
+            self.unclear(path, exc)
+            return None
+        rel = os.path.relpath(real, self.top)
+        if not exists:   # a check that makes it is found out after it
+            return None
+        if rel == ".":
+            self.found["."] = ("bare",)
+        elif rel.split(os.sep)[0] != "..":
+            self.protect(rel)
+        return rel
+
+    def resolve(self, path: str) -> tuple[str, bool]:
+        """(the real path, whether it is there), one name at a time: every link in the workspace that is passed is noted."""
+        at, names, passed = "/", path.split("/"), 0
+        while names:
+            name = names.pop(0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                at = os.path.dirname(at)
+                continue
+            step = os.path.join(at, name)
+            try:
+                mode = os.lstat(step).st_mode
+                if stat.S_ISLNK(mode):
+                    passed += 1
+                    if passed > 40:
+                        raise _CannotTell("too many symlinks")
+                    if step.startswith(self.top + os.sep):
+                        self.links.add(os.path.relpath(step, self.top))
+                    target = os.readlink(step)
+                    at, names = "/" if target.startswith("/") else at, target.split("/") + names
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
+                return os.path.normpath(os.path.join(step, *names)), False
+            except (OSError, ValueError) as exc:   # not to be read, too long, a NUL
+                raise _CannotTell(getattr(exc, "strerror", None) or str(exc)) from None
+            at = step
+        return at, True
+
+    def config(self, repository: str, worktree: str) -> None:
+        """What the config of a repository names as its hooks and as more config."""
+        for path in (os.path.join(repository, "config"), os.path.join(repository, "config.worktree")):
+            self.read_config(path, worktree)
+        try:
+            common = self.text(os.path.join(repository, "commondir")).rstrip("\r\n")
+            if common:
+                self.read_config(os.path.join(repository, common, "config"), worktree)
+        except (_CannotTell, OSError, ValueError):
+            pass   # inside() meets the same file and says so
+
+    def read_config(self, path: str, worktree: str) -> None:
+        if (path, worktree) in self.configs:
+            return
+        self.configs.add((path, worktree))
+        try:
+            section = ""
+            for line in self.text(path).splitlines():
+                head = re.match(r'\s*\[\s*([\w.-]+)[^\]"]*(?:"(?:[^"\\]|\\.)*"[^\]]*)?\]', line)
+                if head:
+                    section, line = head[1].lower(), line[head.end():]
+                name, found, value = line.partition("=")
+                name = name.strip().lower()
+                if not found or (section, name) not in (("core", "hookspath"), ("include", "path"), ("includeif", "path")):
+                    continue
+                m = re.fullmatch(r'(?:"([^"\\]*)"|([^"\\#;]*?))\s*(?:[#;].*)?', value.strip())
+                if not m:
+                    raise _CannotTell(f"its {name} cannot be read")
+                value = os.path.expanduser(m[1] if m[1] is not None else m[2].strip())
+                if value and name == "path":
+                    file = os.path.join(os.path.dirname(path), value)
+                    self.go(file)
+                    self.read_config(file, worktree)
+                elif value:
+                    self.go(os.path.join(worktree, value))
+        except (_CannotTell, OSError, ValueError) as exc:
+            self.unclear(path, exc)
 
 
 def _git_entries(root: str = ".") -> dict[str, tuple]:
-    """Every .git below root (a repository, a linked worktree's or a submodule's file, a symlink), every folder below root that
-    one of them names as its repository, and root itself when git takes it for a bare one: path -> what it is. git runs
-    commands that a repository's config and hooks name, so one a check could write would run on the host at the next `git
-    status` (break test of 77f302e, item 7)."""
-    found, top = {}, os.path.realpath(root)
+    return _GitScan(root).found
 
-    def note(path):
-        st = os.lstat(os.path.join(root, path))
-        found[path] = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
-    for where, dirs, files in os.walk(root):
-        if ".git" in dirs or ".git" in files:
-            dotgit = os.path.join(where, ".git")
-            note(os.path.relpath(dotgit, root))
-            for d in _git_dirs(dotgit) if not os.path.islink(dotgit) else ():
-                named, real = (os.path.relpath(f(d), top) for f in (os.path.abspath, os.path.realpath))
-                if real == ".":
-                    found["."] = ("bare",)
-                elif named != real and named.split(os.sep)[0] != "..":   # by a symlink, which a check could replace
-                    found[named] = ("symlink", stat.S_IFLNK)
-                elif not {"..", ".git"} & set(real.split(os.sep)) and os.path.isdir(d):   # what is in a .git is covered by it
-                    note(real)
-        dirs[:] = [d for d in dirs if d != ".git"]
-    dotgit = os.path.join(root, ".git")
-    if _is_git_dir(root) and not (os.path.isfile(dotgit) or _is_git_dir(dotgit)):   # git takes a .git there before the folder itself
-        found["."] = ("bare",)
-    return found
+
+def _git_refusal(repos: dict[str, tuple]) -> str:
+    """Why no check may run in a workspace with these, or ''. How to put it right is a part of it."""
+    for path, what in sorted(repos.items()):
+        if what[0] == "cannot tell":
+            return f"it cannot be told what git would run from {path!r} ({what[1]}): make it readable, or move it out of the workspace"
+        if what[0] == "symlink":
+            return f"git reaches a repository through {path!r}, which is a symlink that a check could replace: put the folder there itself"
+        if what[0] == "bare":
+            return "the workspace itself is a bare git repository, or git reads a repository's files from it: use a worktree of it"
+    return f"more than {MAX_REPOS} git repositories in the workspace" if len(repos) > MAX_REPOS else ""
 
 
 def child(argv) -> int:
@@ -336,18 +503,14 @@ def child(argv) -> int:
     nonce = secrets.token_hex(16)
     run_argv = ["PYTHON", "-c", GUARD + RUNNER, identity, *cmd[3:]] if unit else ["PYTHON", "-c", PLAIN, identity, *cmd[1:]]
     repos = _git_entries()
-    odd = sorted(p for p, what in repos.items() if stat.S_IFLNK in what)
-    # a symlink cannot be kept from being replaced, and a bare repository's files are the workspace's own: a check could write its
-    # config (GPT review of 2377ad9). The others are mounted read-only
-    if odd or "." in repos or len(repos) > MAX_REPOS:
-        why = (f"the git repository {odd[0]!r} is a symlink" if odd else "the workspace itself is a bare git repository" if "." in repos
-               else f"more than {MAX_REPOS} git repositories in the workspace")
+    why = _git_refusal(repos)
+    if why:
         _write_new(log, f"$ {shlex.join(cmd)}  (not started)\nrun: {run_id}\nexit 1\ntimed-out: no\nrefused: {why}\n"
                         f"unittest: none\nevidence: {EVIDENCE}\n--- stdout\n\n--- stderr\n")
         return 0
     try:
         r = SG.run_sandboxed(run_argv, BIND_SOURCE, stdin=(nonce + "\n").encode() if unit else b"",
-                             timeout=timeout, read_only=sorted(p for p in repos if p != "."))
+                             timeout=timeout, read_only=sorted(repos))
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
         return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
@@ -361,7 +524,9 @@ def child(argv) -> int:
     refused, now = "", _git_entries()
     if now != repos:
         path = sorted(p for p in {*now, *repos} if now.get(p) != repos.get(p))[0]
-        refused = f"the check made or replaced a git repository ({path!r}): do not run git here before it is removed"
+        what = now.get(path, ("",))
+        refused = (f"after the check it cannot be told what git would run from {path!r} ({what[1]}): do not run git here before it is removed"
+                   if what[0] == "cannot tell" else f"the check made or replaced a git repository ({path!r}): do not run git here before it is removed")
     elif r.get("over_limit"):
         refused = f"the check wrote more than {SG.MAX_CHECK_OUTPUT >> 20} MB to {r['over_limit']} and was stopped"
     result = "not-applicable"

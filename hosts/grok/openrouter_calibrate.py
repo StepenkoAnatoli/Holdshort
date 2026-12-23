@@ -646,7 +646,7 @@ def _attempt(model, t, args, prices, label, out_dir, kept=None):
     rec = _rec(r, {"task": t["id"], "category": t["category"], "outcome": "interrupted", "passed": False, "left-on-host": None,
                    "detail": "the run ended before this reply was graded", "decided-by": None, "reply-sha256": None})
     if kept is not None:
-        kept.append(rec)
+        kept(rec)
     content, malformed = _reply_content(r)
     perr = _provider_error(r)
     text = content if isinstance(content, str) else ""
@@ -725,7 +725,7 @@ def _say(text: str) -> None:
 
 
 class _Results:
-    """results.json, written whole (a new file renamed over it) at the start, after each model and on any way out, so
+    """results.json, written whole (a new file renamed over it) at the start, after each paid reply and on any way out, so
     paid calls are never without a record (break test of 77f302e, item 5: ^C, a full disk or a closed stdout left
     none). "complete" is true only once every model has been run to its end: openrouter_run_policy.py takes no other.
     Room for it is set aside at the start, so that a disk the run has filled still takes it."""
@@ -877,22 +877,10 @@ def main(argv=None, launch: dict | None = None) -> int:
     try:
         for model in args.models:
             attempts, repeats, probe, exhausted = [], [], None, False
-            try:
-                # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
-                # cannot spend the budget it needs
-                r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-                probe = _probe_record(r, probe_want)
-                for t in protocol["task-order"]:
-                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out, attempts)
-                    _say(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
-                for tid in protocol["repeat-panel"]["tasks"]:
-                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out, repeats)
-                    _say(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
-            except OR.BudgetError as exc:
-                _say(f"STOP: {exc}")
-                results["stopped"] = str(exc)
-                exhausted = True
-            finally:   # whatever ends the run, what this model has so far is kept; cut short, it is "incomplete run"
+
+            def note(into=None, rec=None):   # results.json with what this model has: after every paid reply, before it is graded
+                if into is not None:
+                    into.append(rec)
                 c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
                 all_recs = attempts + repeats + ([probe] if probe else [])
                 results["models"][model] = {
@@ -902,6 +890,25 @@ def main(argv=None, launch: dict | None = None) -> int:
                     "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
                     "attempts": attempts, "repeats": repeats}
                 kept.save()
+                return c
+            try:
+                # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
+                # cannot spend the budget it needs
+                r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+                probe = _probe_record(r, probe_want)
+                note()
+                for t in protocol["task-order"]:
+                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out, lambda rec: note(attempts, rec))
+                    _say(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+                for tid in protocol["repeat-panel"]["tasks"]:
+                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out, lambda rec: note(repeats, rec))
+                    _say(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+            except OR.BudgetError as exc:
+                _say(f"STOP: {exc}")
+                results["stopped"] = str(exc)
+                exhausted = True
+            finally:   # whatever ends the run, what this model has so far is kept; cut short, it is "incomplete run"
+                c = note()
             _say(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
                  f" => {c['label']} {c['reasons']}")
             if exhausted:

@@ -2252,6 +2252,33 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.policy(self.dir / ("g%d" % at))
 
+    def test_a_run_killed_outright_has_every_paid_reply_in_the_results(self):
+        # break test of f36e55d: results.json was written after each model only, and SIGKILL cannot be caught
+        for at, attempts, repeats in ((1, 1, 0), (3, 3, 0), (4, 3, 1)):
+            with self.subTest(at=at):
+                pid = os.fork()
+                if pid == 0:
+                    count = [0]
+
+                    def grade(t, text):
+                        count[0] += 1
+                        if count[0] == at:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        return {"outcome": "pass", "detail": "", "decided_by": "final-record"}
+                    try:
+                        self.main("--models", self.A, out="k%d" % at, grade=grade)
+                    finally:
+                        os._exit(0)
+                self.assertEqual(os.WTERMSIG(os.waitpid(pid, 0)[1]), signal.SIGKILL)
+                doc = json.loads((self.dir / ("k%d" % at) / "results.json").read_text())
+                m = doc["models"][self.A]
+                self.assertEqual((doc["complete"], m["label"], len(m["attempts"]), len(m["repeats"])), (False, "not-qualified", attempts, repeats), m)
+                self.assertEqual([x["outcome"] for x in m["attempts"] + m["repeats"]], ["pass"] * (at - 1) + ["interrupted"])
+                self.assertAlmostEqual(m["cost-usd"], 1.5e-5 * (1 + at), places=9)   # the probe and each reply
+                self.assertGreater(doc["spent-total-usd"], 0)
+                with self.assertRaises(SystemExit):
+                    self.policy(self.dir / ("k%d" % at))
+
     def test_a_closed_stdout_does_not_end_a_paid_run(self):
         self.assertEqual(self.main("--models", self.A, printer=BrokenPipeError()), 0)
         self.assertEqual((self.results["complete"], self.results["models"][self.A]["label"]), (True, "smoke-qualified"))
