@@ -4442,10 +4442,22 @@ elif case == "replaced":  # GPT's fifth review, as PID 1 of a pid namespace of i
     sent_fd = reports.take_fd() if hasattr(reports, "take_fd") else None
     out["kernel_reaped"] = reaped_by_kernel(keeper.pid)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    with open("/proc/sys/kernel/ns_last_pid", "w") as f:
-        f.write(str(keeper.pid - 1))
-    other = subprocess.Popen(["sleep", "30"], start_new_session=True)  # this process's child, with the keeper's pid
-    out["reused"] = other.pid == keeper.pid
+    # A child the kernel reaps at its exit is no child to waitpid a moment before its pid is free (exit_notify() marks it
+    # dead, then release_task() frees the pid): a fork in between is given the pid after it. On one CPU that failed a
+    # test in 25, and refused commits. So a child given another pid is ended and reaped, and the pid chosen again,
+    # for at most 10 s; "reused" says whether the kernel gave it.
+    out["pid_tries"], given_by = 0, time.monotonic() + 10
+    while True:
+        out["pid_tries"] += 1
+        with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+            f.write(str(keeper.pid - 1))
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)  # this process's child, with the keeper's pid
+        out["reused"] = other.pid == keeper.pid
+        if out["reused"] or time.monotonic() >= given_by:
+            break
+        other.kill()
+        other.wait()
+        time.sleep(0.01)
     keeper_fd = he._child_pidfd(keeper) if hasattr(he, "_child_pidfd") else sent_fd
     out["owns"] = he._owns_unreaped(keeper, watch)
     out["kill"] = he._kill_keeper_group(keeper, watch, keeper_fd)
@@ -6851,7 +6863,8 @@ class GroupIdReuse(unittest.TestCase):
     def need_chosen_pids(self, prefix: tuple[str, ...]) -> None:
         """Two capabilities are probed before a case that reuses pids, and only their identified absence skips (GPT's
         fourth review of #175; its fifty-fifth review): a pid namespace of the test's own, and choosing the next pid in
-        it. Once both are shown, a case that does not give the chosen pid fails."""
+        it. Once both are shown, a case that does not give the chosen pid fails; R15's, whose keeper the kernel reaps on
+        its own, chooses it again for 10 s, then skips, or fails with HOLDSHORT_REQUIRE_PIDNS=1."""
         self.need_unshare()
         self.need_namespace(prefix, self.no_pid_namespace)
         self.need_chosen_pid(prefix, self.no_pid_namespace)
@@ -7216,11 +7229,42 @@ class GroupIdReuse(unittest.TestCase):
             with self.subTest(old_kernel=old):
                 r = self.case("replaced", old, prefix)
                 self.assertTrue(r["hello"] and r["kernel_reaped"], r)
-                self.assertTrue(r["reused"], f"the kernel did not give the keeper's pid again, though it gave a chosen pid: {r}")
+                if not r["reused"]:  # nothing took the keeper's pid, so nothing is shown of production
+                    self.no_pid_namespace(f"the kernel did not give the keeper's pid again in {r['pid_tries']} tries over "
+                                          "10 s, though it gave a chosen pid")
                 self.assertTrue(r["other_alive"], f"the child that took the keeper's pid was killed: {r}")
                 self.assertFalse(r["owns"], r)
                 self.assertIn(r["kill"], ("empty", "nothing"), r)
                 self.assertEqual(r["killpg"], [], r)
+
+    @unittest.skipUnless(LINUX, "pid namespaces and pidfds are Linux")
+    def test_r15_linux_a_pid_that_is_not_given_again_skips_or_fails_where_required(self):
+        """The coordinator's follow-up to #239: R15's test failed where the kernel did not give the keeper's pid again,
+        which says nothing of production and refused commits. It skips with that reason, and fails with
+        HOLDSHORT_REQUIRE_PIDNS=1; a pid given again to a child that is then killed fails either way."""
+        from unittest import mock
+        name = "test_r15_linux_a_child_that_took_an_autoreaped_keepers_pid_is_never_signalled"
+        not_given = {"hello": True, "kernel_reaped": True, "pid_tries": 7, "reused": False, "other_alive": True,
+                     "owns": False, "kill": "nothing", "killpg": []}
+        for strict in (False, True):
+            for r, kind, words in ((not_given, "fail" if strict else "skip", "did not give the keeper's pid again in 7 tries"),
+                                   (dict(not_given, reused=True), "pass", None),
+                                   (dict(not_given, reused=True, other_alive=False), "fail", "keeper's pid was killed")):
+                with self.subTest(required=strict, case=kind):
+                    env = {k: v for k, v in os.environ.items() if k != "HOLDSHORT_REQUIRE_PIDNS"}
+                    if strict:
+                        env["HOLDSHORT_REQUIRE_PIDNS"] = "1"
+                    driven = type(self)(name)
+                    result = DrivenRows(driven)
+                    with mock.patch.dict(os.environ, env, clear=True), \
+                            mock.patch.object(driven, "need_chosen_pids", lambda prefix: None), \
+                            mock.patch.object(driven, "case", lambda *args, r=r: dict(r)):
+                        driven.run(result)
+                    rows = [row for row in result.rows if row[0] != "whole"]
+                    self.assertEqual([(where, got) for where, got, _ in rows],
+                                     [({"old_kernel": old}, kind) for old in (False, True)], result.rows)
+                    for _, _, why in rows:
+                        self.assertIn(words or "", why or "")
 
     def test_r16_a_group_signal_says_what_it_did_and_a_refusal_is_never_success(self):
         own_pid_view()  # what production does here rests on its own /proc being its PID view (_proc_is_ours)
