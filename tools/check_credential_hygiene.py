@@ -116,7 +116,8 @@ Where it looks (tools/run_regression.py chooses; the pre-commit hook names the u
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
-password part of a .git-credentials URL is never retained, and no credential helper is
+password part of a .git-credentials URL is never retained, what a name may still hold of a
+secret is hidden (shown(), and printed() for every line), and no credential helper is
 ever executed (the chain comes from config; `git credential fill` is not run, so this
 check cannot prompt for or emit a credential).
 
@@ -185,28 +186,86 @@ class FailClosed(Exception):
 
 
 # ---------------------------------------------------------------- what a message may show
+#
+# Whether a thing may be SHOWN never decides whether it is VALID: the parsers keep each name as it is, a finding is
+# judged by it, and shown() is applied to what is printed or written alone.
 
-# GitHub's, GitLab's, OpenAI's and Anthropic's tokens and a JWT, by how they start (no host name with a dot is one).
-TOKEN = re.compile(r"(?:gh[pousr]_|github_pat_|glpat-|sk-)[\w-]{16,}|eyJ[\w.-]{16,}")
+HIDDEN = "***"
+# tokens by how they start: GitHub's, GitLab's (the newer ones hold dots), Hugging Face's, npm's, OpenAI's and
+# Anthropic's, Slack's, a JWT
+KNOWN_TOKEN = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|gl(?:pat|ptt|rt|dt|cbt|ft|soat|imt|agent|oas)-"
+                         r"|hf_|npm_|sk-|xox[a-z]-|eyJ)[\w.-]{16,}")
+RUN = re.compile(r"[A-Za-z0-9_+=-]{20,}")
+PLAIN_ACCOUNT = re.compile(r"[\w.%+*-]+(?:\\[\w.%+*-]+)?")         # me, me%40example.com, DOMAIN\me
+HOST_AND_PATH = re.compile(r"[\w*-]+(?:\.[\w*-]+)+(?::\d+)?(?:/[\w.%+*-]*)*/")      # github.com/ before @scope
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.-]+")
+A_PATH = re.compile(r"""["'`(\[]*(?:[/~.]|\\\\|[A-Za-z]:[\\/]|file:|(?:commit:)?plaintext-file:)""")
 
 
-def shown_url(text: str) -> str:
-    """`text` (a store target, a URL, a config key) with what a URL in it has before its last `@` as `***`, but for a
-    plain account name: a password or a token stands there, and an unencoded `/`, `@` or space in it does not end it.
-    A name is taken for a token where it is written as one (TOKEN), or is 20 or more letters and digits; a short
-    password written as the account alone (`https://PASSWORD@host`) cannot be told from a name."""
-    def shown(m: re.Match) -> str:
-        name = m[0][:-1]
-        plain = (re.fullmatch(r"[\w.%+-]+", name) and not TOKEN.fullmatch(name)
-                 and not re.fullmatch(r"(?=.*\d)[\w-]{20,}", name))
-        return m[0] if plain else "***@"
-    return re.sub(r"(?<=://).*@", shown, text, flags=re.S)
+def looks_random(run: str) -> bool:
+    """Whether a run of 20 or more letters, digits, `_`, `-`, `+` and `=` reads as a key and not as words."""
+    parts = re.split(r"[^A-Za-z0-9]+", run)
+    return (any(len(p) >= 20 for p in parts)
+            or any(len(p) >= 8 and re.search("[0-9]", p) and re.search("[A-Za-z]", p) for p in parts)
+            or all(re.search(c, run) for c in ("[a-z]", "[A-Z]", "[0-9]"))
+            or len(re.findall("[a-z][A-Z]", run)) >= 3)
+
+
+def shown(text: str, path: bool = False) -> str:
+    """`text`, one value from outside (a store target, a host, an account, a config key), as a message or the
+    baseline may hold it, with `***` for:
+      * what stands before a URL's last `@`, or that of `me:PASSWORD@host` without a scheme, but for a plain account
+        name: an unencoded `/`, `@` or space in a password does not end it;
+      * the value of a URL's query field, and what follows a word like `oauth_token`;
+      * a token known by its start (KNOWN_TOKEN), anywhere;
+      * a run that looks random (looks_random()), anywhere. Not in a `path`, whose directories do, nor in the name of
+        a file of .secrets/holdshort: the reader needs both to act.
+    Applied to its own result it changes nothing. A password under 20 characters that stands where a name does
+    (`https://PASSWORD@host`, a host, an account) cannot be told from a name, and shows."""
+    path = path or re.match("(?:commit:)?plaintext-file:", text) is not None
+
+    def before_at(m: re.Match) -> str:
+        name = m["name"]
+        plain = not name or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name)
+        return m[0] if plain else f"{m['lead']}{HIDDEN}@"
+    if "://" in text:
+        text = re.sub(r"(?P<lead>://)(?P<name>.*)@", before_at, text, count=1, flags=re.S)
+    elif not path:
+        text = re.sub(r"""\A(?P<lead>["'`(\[]*(?:(?:commit:)?(?:git|gh|store-file|hosts\.yml|hosts-token):)?)"""
+                      r"(?P<name>.*)@", before_at, text, count=1, flags=re.S)
+    text = re.sub(r"([?&;][\w.%-]+=)[^&;#\s]+", rf"\1{HIDDEN}", text)
+    text = re.sub(r"(?i)((?<![\w-])(?:oauth_token|private_token|access_token|token|password|passwd|secret)[\s:=]+)"
+                  r"[^\s:=]+", rf"\1{HIDDEN}", text)
+    text = KNOWN_TOKEN.sub(HIDDEN, text)
+    return text if path else RUN.sub(lambda m: HIDDEN if looks_random(m[0]) else m[0], text)
+
+
+def printed(line: str) -> str:
+    """shown() for each word of a line this check prints: every line goes through it (_say()), so one that forgets
+    shown() hides too much, not too little. A password that holds a space is hidden by shown() on the value alone."""
+    return re.sub(r"\S+", lambda m: shown(m[0], path=A_PATH.match(m[0]) is not None), line)
+
+
+def labels(names) -> dict[str, str]:
+    """{name: shown(name)}, for baseline keys and findings' subjects. Names that differ only in what is hidden are
+    numbered (`gh:github.com:***`, `gh:github.com:*** #2`), so a baseline entry for one covers no second."""
+    out: dict[str, str] = {}
+    taken: set[str] = set()
+    for name in names:
+        if name in out:
+            continue
+        label, n = shown(name), 1
+        while HIDDEN in label and label in taken:
+            n += 1
+            label = f"{shown(name)} #{n}"
+        taken.add(label)
+        out[name] = label
+    return out
 
 
 def shown_account(name: str) -> str:
-    """An account hosts.yml names, unless it reads as another line of that file or as a token."""
-    return name if re.fullmatch(r"[\w.@+-]+", name) and not TOKEN.fullmatch(name) else "(not shown)"
+    """An account hosts.yml names, unless it reads as another line of that file."""
+    return shown(name) if re.fullmatch(r"[\w.@+-]+", name) else "(not shown)"
 
 
 def shown_helper(helper: str) -> str:
@@ -360,7 +419,7 @@ def parse_hosts(text: str) -> dict[str, HostInfo]:
         line = raw.strip()
         if indent == 0:
             m = HOST_KEY_RE.match(line)
-            if not m or TOKEN.fullmatch(m.group(1)):
+            if not m:
                 # by its number alone: an `oauth_token: ...` put at column 0 is such a line
                 raise FailClosed(f"unrecognized hosts.yml structure at indent 0: line {number} (not shown: it can hold "
                                  "a token) — refusing to guess whether a host is configured")
@@ -656,7 +715,7 @@ def builtin_system_config(env: dict) -> str | None:
             path = _system_config_unread(unread.group(1), proc.stderr, quiet) if unread is not None else None
             if path is None or not _not_there(path):
                 raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
-                                 f"{decode(proc.stderr)[:200]}")
+                                 f"{printed(decode(proc.stderr))[:200]}")
         _BUILTIN_SYSTEM.append(path)
     return _BUILTIN_SYSTEM[0]
 
@@ -756,7 +815,7 @@ def _git_var_system(quiet: dict) -> bytes | None:
     if proc.returncode != 0 or not proc.stdout.endswith(b"\n") \
             or not os.path.isabs(git_named(path, "git var names its system config file")):
         raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
-                         f"{decode(proc.stdout + proc.stderr)[:200]!r}")
+                         f"{printed(decode(proc.stdout + proc.stderr))[:200]!r}")
     return path
 
 
@@ -830,7 +889,7 @@ def repository_path(checkout: Path, env: dict, option: str) -> str:
         raise FailClosed(f"git rev-parse could not run ({e})") from e
     if proc.returncode != 0:
         raise FailClosed(f"git finds no repository in {checkout} (rev-parse {option}: exit {proc.returncode}), so "
-                         f"the repository's config files cannot be listed: {decode(proc.stderr)[:200]}")
+                         f"the repository's config files cannot be listed: {printed(decode(proc.stderr))[:200]}")
     out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else b""
     if sys.platform == "win32" and out.endswith(b"\r"):
         out = out[:-1]  # no Windows path ends in a carriage return
@@ -895,7 +954,7 @@ def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]
         raise FailClosed(f"git config could not run ({e})") from e
     if proc.returncode != 0:
         raise FailClosed(f"git config --list failed (exit {proc.returncode}): "
-                         f"{decode(proc.stderr)[:200]}")
+                         f"{printed(decode(proc.stderr))[:200]}")
     out: list[ConfigEntry] = []
     for origin, entry in listed_records(proc.stdout, "git config --list"):
         key, newline, value = entry.partition(b"\n")
@@ -957,19 +1016,20 @@ def helper_kind(helper: str) -> str:
 @dataclass(frozen=True)
 class CredentialFileEntry:
     line: int
-    host: str
+    host: str               # as git reads it: decoded, without its port
     user: str
-    host_shown: bool = True
     port: str = ""
+    written: str = ""       # the host as the line has it, which the baseline's older entries name
+    whole: bool = True      # False where the password may go on into the host: the host is not shown then
 
     @property
     def subject(self) -> str:
-        """What a message calls the entry: by its host, or by its line where the host may be a part of the password."""
-        return self.host if self.host_shown else f"line-{self.line}"
+        """The entry's name in a finding, before shown(): its host, or its line where the host is not shown."""
+        return self.host if self.whole and HOST_NAME.fullmatch(self.host) else f"line-{self.line}"
 
     @property
     def shown_host(self) -> str:
-        return self.host if self.host_shown else "a host (not shown: it may be a part of the password)"
+        return shown(self.host) if self.subject == self.host else "a host (not shown: it may be a part of the password)"
 
     @property
     def url(self) -> str:
@@ -983,15 +1043,14 @@ class MalformedCredentialLine:
 
 
 def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[MalformedCredentialLine]]:
-    """Parse git's store-file format. Only host and username are returned: the
-    password part of the URL is never retained. As git reads a line (credential.c): the password ends at the first
-    `@`, the host at a `/`, `?` or `#`, and it is percent-decoded before its port is split off (git writes
-    `git.example.com%3a8443`, `%5b%3a%3a1%5d`). An `@` the password holds unencoded puts the rest of it in the host: a
-    second `@` in the host is a malformed line, and one after it may be the path's or the password's, so that entry's
-    host is not shown."""
+    """Parse git's store-file format. Only host and username are returned: the password part of the URL is never
+    retained. As git reads a line (credential.c): the password ends at the first `@`, the host at a `/`, `?` or `#`,
+    and it is percent-decoded before its port is split off (git writes `git.example.com%3a8443`, `%5b%3a%3a1%5d`). An
+    `@` the password holds unencoded puts the rest of it in the host: a second `@` in the host is a malformed line,
+    and one after it may be the path's or the password's, so that entry's host is not shown."""
     good: list[CredentialFileEntry] = []
     bad: list[MalformedCredentialLine] = []
-    for n, raw in enumerate(text.splitlines(), 1):
+    for n, raw in enumerate(re.split(r"\r?\n|\r", text), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -1001,6 +1060,7 @@ def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[M
         scheme, _, rest = line.partition("://")
         userinfo, _, hostpart = rest.partition("@")
         authority = re.split("[/?#]", hostpart, maxsplit=1)[0]
+        written = hostpart.split("/", 1)[0].split(":", 1)[0]
         if "@" in authority:
             bad.append(MalformedCredentialLine(n, "it has more than one `@` before its path, so git reads a wrong "
                                                   "host: write an `@` in the user name or the password as %40"))
@@ -1012,12 +1072,8 @@ def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[M
         if not host or not scheme:
             bad.append(MalformedCredentialLine(n, "missing scheme or host"))
             continue
-        if not HOST_NAME.fullmatch(host) or TOKEN.fullmatch(host):
-            bad.append(MalformedCredentialLine(n, "what follows its `@` is no host name: a character of the password "
-                                                  "may need to be percent-encoded, or a line end is missing"))
-            continue
         user = userinfo.split(":", 1)[0]
-        good.append(CredentialFileEntry(n, host, user, "@" not in hostpart, port))
+        good.append(CredentialFileEntry(n, host, user, port, written, "@" not in hostpart))
     return good, bad
 
 
@@ -1097,12 +1153,21 @@ def plaintext_names(secrets_dir: Path | None) -> tuple[list[str], str]:
 @dataclass
 class Finding:
     cls: str
-    subject: str        # stable baseline key: a store target, or file:<host>/hosts:<host>
+    subject: str        # stable baseline key: a store target, or file:<host>/hosts:<host>, as labels() shows it
     reason: str
     fix: str
+    was: str = ""       # the key an older baseline has for it, where that is another
 
     def render(self) -> list[str]:
         return [f"  - {self.cls}: {self.subject}", f"      {self.reason}", f"      fix: {self.fix}"]
+
+
+def named_findings(findings: list[Finding]) -> list[Finding]:
+    """`findings` with each subject as it may be shown and as the baseline holds it."""
+    names = labels(f.subject for f in findings)
+    for f in findings:
+        f.subject, f.was = names[f.subject], shown(f.was)
+    return findings
 
 
 def hygiene_findings(entries: list[StoreEntry], store_available: bool,
@@ -1128,35 +1193,33 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
             user = user.strip()
             if host not in hosts:
                 where = ("no hosts.yml at all (no persisted gh session)" if hosts == {}
-                         else f"gh's hosts.yml has no entry for {host}")
+                         else f"gh's hosts.yml has no entry for {shown(host)}")
                 findings.append(Finding(
                     "orphaned-gh-keyring-token", target,
                     f"{where}: a live credential no gh session manages — `gh auth status` "
                     "cannot see it, yet gh's git-credential helper still serves it to git",
-                    f'adopt it (`gh auth login`) or delete it (`cmdkey /delete:"{target}"`)'))
+                    f'adopt it (`gh auth login`) or delete it (`cmdkey /delete:"{shown(target)}"`)'))
             elif user and hosts[host].users and user not in hosts[host].users:
                 findings.append(Finding(
                     "stale-gh-keyring-token", target,
-                    f"token for account '{user}', which hosts.yml does not list for {host} "
+                    f"token for account '{shown(user)}', which hosts.yml does not list for {shown(host)} "
                     f"(configured: {', '.join(sorted(map(shown_account, hosts[host].users))) or 'none'})",
-                    f'cmdkey /delete:"{target}"  (or `gh auth logout --hostname {host}`)'))
+                    f'cmdkey /delete:"{shown(target)}"  (or `gh auth logout --hostname {shown(host)}`)'))
         elif target.startswith("git:"):
             url = target[len("git:"):]
             chain = chain_for(url)
             kinds = [helper_kind(h) for h in chain]
             if "manager" not in kinds:
-                shown = ", ".join(map(shown_helper, chain)) if chain else "(none)"
-                # the subject goes into the baseline, a file of the repository
-                subject = shown_url(target)
+                helpers = ", ".join(map(shown_helper, chain)) if chain else "(none)"
                 findings.append(Finding(
-                    "stale-git-credential", subject,
-                    f"no OS-store helper reads this entry for {shown_url(url)} — effective chain: "
-                    f"{shown}",
-                    f'cmdkey /delete:"{subject}"  (' + ("with the target as `cmdkey /list` names it; "
-                                                        if subject != target else "")
+                    "stale-git-credential", target,
+                    f"no OS-store helper reads this entry for {shown(url)} — effective chain: "
+                    f"{helpers}",
+                    f'cmdkey /delete:"{shown(target)}"  (' + ("with the target as `cmdkey /list` names it; "
+                                                              if shown(target) != target else "")
                     + "restore Git Credential Manager for this URL only if the entry should be live)"))
         else:
-            other.append(shown_url(target))
+            other.append(shown(target))
 
     if store_available and hosts:
         targets = [e.target for e in entries]
@@ -1165,12 +1228,12 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
             if not has_token and not hinfo.inline_token:
                 findings.append(Finding(
                     "stale-hosts-entry", f"hosts.yml:{host}",
-                    f"hosts.yml lists {host} but the OS store holds no gh token for it and "
+                    f"hosts.yml lists {shown(host)} but the OS store holds no gh token for it and "
                     "hosts.yml has no inline token — gh believes it is logged in and has "
                     "nothing to authenticate with",
-                    f"`gh auth login --hostname {host}`  (or `gh auth logout --hostname {host}`)"))
+                    f"`gh auth login --hostname {shown(host)}`  (or `gh auth logout --hostname {shown(host)}`)"))
             elif hinfo.inline_token:
-                info.append(f"hosts.yml lists {host} with an inline oauth_token (plaintext "
+                info.append(f"hosts.yml lists {shown(host)} with an inline oauth_token (plaintext "
                             "at rest by the operator's choice) — the OS store would be safer")
 
     for entry in cred_entries:
@@ -1181,9 +1244,10 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
                 f"{CREDENTIALS_FILE_NAME} line {entry.line} holds a credential for "
                 f"{entry.shown_host}, whose helper chain does not include the `store` helper — "
                 "git will never read it",
-                f"remove that line (or configure credential.helper=store if it is intended)"))
+                f"remove that line (or configure credential.helper=store if it is intended)",
+                was=f"store-file:{entry.written}"))
         else:
-            info.append(f"{CREDENTIALS_FILE_NAME} is in use for {entry.subject} "
+            info.append(f"{CREDENTIALS_FILE_NAME} is in use for {shown(entry.subject)} "
                         "(plaintext at rest, by the operator's own helper choice)")
     for bad in malformed:
         findings.append(Finding(
@@ -1199,7 +1263,7 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
             "move each key into Windows Credential Manager, delete the file, then prune "
             "this baseline entry"))
 
-    return findings, info, other
+    return named_findings(findings), info, other
 
 
 def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path, "user_checkout.Location"]]]:
@@ -1264,7 +1328,7 @@ def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
             except UnicodeEncodeError:
                 named = None
             if named is not None and proc.stderr == UNEXPANDED_USER % git_shown(named):
-                refused.append(f"exit {proc.returncode}: {decode(proc.stderr).strip()[:200]}")
+                refused.append(f"exit {proc.returncode}: {printed(decode(proc.stderr).strip())[:200]}")
         return None
     if not proc.stdout.endswith(b"\0"):
         return None
@@ -1432,7 +1496,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
         if proc.returncode != 0:
             if judged:
                 raise FailClosed(f"{label} cannot be read as git config (exit {proc.returncode}): "
-                                 f"{decode(proc.stderr)[:200]}")
+                                 f"{printed(decode(proc.stderr))[:200]}")
             return
         if judged:
             read.append(label.rstrip(","))
@@ -1459,7 +1523,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
                 continue
             if not newline:
                 if judged:
-                    raise FailClosed(f"{label} has {shown_url(decode(key))} with no value: git refuses it")
+                    raise FailClosed(f"{label} has {shown(decode(key))} with no value: git refuses it")
                 continue
             try:
                 value = git_path(raw_value)         # POSIX keeps every byte; Windows takes UTF-8 alone
@@ -1556,7 +1620,7 @@ def committed_git_config(tree: Path, checkout: Path) -> list[str]:
     judged_urls = [(where, key) for where, key, judged in urls_below_if if judged]
     if remote_ifs and urls_below_if and (judged_ifs or judged_urls):
         where, key = judged_urls[0] if judged_urls else urls_below_if[0][:2]
-        raise FailClosed(f"{where} sets {shown_url(key)}, where an includeIf includes it, and "
+        raise FailClosed(f"{where} sets {shown(key)}, where an includeIf includes it, and "
                          f"{judged_ifs[0] if judged_ifs else remote_ifs[0][0]} has an includeIf "
                          "hasconfig:remote.*.url: key: git then refuses a remote URL there and does not run")
     if unseen:
@@ -1711,15 +1775,17 @@ def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[
                 findings.append(Finding(
                     "committed-credential", f"commit:hosts-token:{host}",
                     f"{named(where, loc)} in the commit holds an inline oauth_token for "
-                    f"{host}: a plaintext credential in the repository",
+                    f"{shown(host)}: a plaintext credential in the repository",
                     f"take {held(loc)} out of the commit"))
     read += committed_git_config(tree, checkout)
-    return findings, read
+    return named_findings(findings), read
 
 
 # ---------------------------------------------------------------- baseline
 
 def load_baseline(path: Path) -> dict[str, str]:
+    """{key: why it is known}, each key as labels() shows it now: one an older version wrote as it was still names its
+    finding, and the next --update-baseline writes it so."""
     if not path.is_file():
         return {}
     try:
@@ -1727,7 +1793,8 @@ def load_baseline(path: Path) -> dict[str, str]:
         entries = doc.get("entries", {})
         if not isinstance(entries, dict):
             raise ValueError("'entries' must be an object")
-        return {str(k): str(v) for k, v in entries.items()}
+        names = labels(map(str, entries))
+        return {names[str(k)]: str(v) for k, v in entries.items()}
     except Exception as e:
         raise FailClosed(f"baseline {path} is unreadable/malformed: {e}") from e
 
@@ -1738,10 +1805,10 @@ def save_baseline(path: Path, entries: dict[str, str], note: str) -> None:
                  "git credentials). Keyed by store target / finding subject — never a secret "
                  "value. Remove an entry once the store entry is deleted (or adopted); add "
                  "new ones only after triage: --update-baseline --note \"...\""),
-        "entries": {k: entries[k] for k in sorted(entries)},
+        "entries": {k: shown(entries[k], path=True) for k in sorted(entries)},
     }
     if note:
-        doc["last_update_note"] = note
+        doc["last_update_note"] = shown(note, path=True)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
     _replace_atomically(path, lambda fh: fh.write(text))
@@ -1878,21 +1945,21 @@ def run_committed(args) -> int:
     findings, read = committed_findings(tree, checkout)
     baseline = load_baseline(args.baseline)
     if findings:
-        print(f"credential_hygiene: {len(findings)} NEW finding(s) in the committed tree {tree} — "
+        _say(f"credential_hygiene: {len(findings)} NEW finding(s) in the committed tree {tree} — "
               "DO NOT COMMIT until triaged:")
         for f in findings:
             for line in f.render():
-                print(line)
-        print("  take each out of the commit (a baseline entry does not cover a credential the commit holds)")
+                _say(line)
+        _say("  take each out of the commit (a baseline entry does not cover a credential the commit holds)")
         return 1
     if args.update_baseline:
         save_baseline(args.baseline, baseline, args.note)
-        print(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
+        _say(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
         return 0
     # a file name the commit chose (one its .gitconfig includes) may hold a line end, which put a line of its own in
     # this report: control characters are shown escaped
     names = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], ", ".join(read))
-    print(f"credential_hygiene: committed tree {tree} clean (0 findings; "
+    _say(f"credential_hygiene: committed tree {tree} clean (0 findings; "
           f"read: {names or 'nothing the commit holds where this check reads'})")
     return 0
 
@@ -1901,7 +1968,9 @@ def _say(text: str = "", **kw) -> None:
     """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
     (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
     so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
-    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold. Every line this check prints
+    goes through here, and through printed()."""
+    text = printed(text)
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -1929,9 +1998,13 @@ def run(args) -> int:
         baseline = load_baseline(args.baseline)
         findings, info, other = hygiene_findings(
             entries, store_available, hosts, creds, malformed, config, secret_names)
-        new = [f for f in findings if f.subject not in baseline]
-        known = [f for f in findings if f.subject in baseline]
+        new = [f for f in findings if f.subject not in baseline and f.was not in baseline]
+        known = [f for f in findings if f.subject in baseline or f.was in baseline]
         if args.update_baseline:
+            renamed = [f for f in known if f.subject not in baseline]
+            baseline.update({f.subject: baseline[f.was] for f in renamed})
+            for old in {f.was for f in renamed} - {f.subject for f in findings}:
+                del baseline[old]
             added = 0
             for f in new:
                 if f.subject not in baseline:
@@ -1963,7 +2036,7 @@ def run(args) -> int:
                  f"targets): {shown}")
         return 0
     except FailClosed as e:
-        print(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)
+        _say(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
 
 

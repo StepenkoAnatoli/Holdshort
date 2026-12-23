@@ -195,6 +195,7 @@ import ntpath
 import os
 import random
 import re
+import string
 import subprocess
 import sys
 import tempfile
@@ -4572,10 +4573,13 @@ class CredentialHygiene(unittest.TestCase):
         cases = {  # .git-credentials, hosts.yml, store targets, helper: exit code, words that must be there
             "hosts.yml, a token at column 0": ("", f"github.com:\n    user: me\noauth_token: {FAKE_PAT}\n", (), "store",
                                                2, "unrecognized hosts.yml structure at indent 0: line 3"),
-            "hosts.yml, a token as a host": ("", f"{FAKE_PAT}:\n    user: me\n", (), "store", 2, "line 1"),
+            "hosts.yml, a token as a host": ("", f"{FAKE_PAT}:\n    user: me\n", (), "store", 1,
+                                             "stale-hosts-entry: hosts.yml:***"),
             "hosts.yml, a token among the accounts": (
                 "", f"github.com:\n    users:\n        oauth_token: {FAKE_PAT}:\n    user: me\n",
                 ("gh:github.com:other",), "store", 1, "(configured: (not shown), me)"),
+            "hosts.yml, a token after its key": ("", f"oauth_token {FAKE_PAT}:\n    user: me\n", (), "store", 1,
+                                                 "stale-hosts-entry: hosts.yml:oauth_token ***"),
             "an unencoded @": ("https://me:Zq7rTx@9wVb2@github.com\n", "", (), "store", 1,
                                "line 1 is not a usable entry (it has more than one `@` before its path, so git reads a "
                                "wrong host: write an `@` in the user name or the password as %40)"),
@@ -4583,7 +4587,7 @@ class CredentialHygiene(unittest.TestCase):
                                          "store-file:line-1"),
             "the same, read by git's store": ("https://me:Zq7rTx@9wVb2/x@github.com\n", "", (), "store", 0,
                                               "in use for line-1"),
-            "a host that is none": (f"https://me:x@github.com {password}\n", "", (), "store", 1, "store-file:line-1"),
+            "a host that is none": (f"https://me:x@github.com {password}\n", "", (), "manager", 1, "store-file:line-1"),
             "a target's password": ("", "", (f"git:https://me:{password}@github.com",), "store", 1,
                                     "stale-git-credential: git:https://***@github.com"),
             "a target's password with a / and an @": ("", "", ("git:https://me:Zq7rTx/9wVb2@x@github.com",), "store", 1,
@@ -4594,6 +4598,14 @@ class CredentialHygiene(unittest.TestCase):
                                                    "stale-git-credential: git:https://me%40example.com@dev.azure.com"),
             "a target's token": ("", "", (f"git:https://{FAKE_PAT}@github.com",), "store", 1,
                                  "stale-git-credential: git:https://***@github.com"),
+            "a target's password without a scheme": ("", "", (f"git:me:{password}@github.com",), "store", 1,
+                                                     "stale-git-credential: git:***@github.com"),
+            "a token in a target's query": ("", "", (f"git:https://h.example/x?private_token={password}",), "store", 1,
+                                            "stale-git-credential: git:https://h.example/x?private_token=***"),
+            "a token as a gh account": ("", "", (f"gh:github.com:{FAKE_PAT}",), "store", 1,
+                                        "orphaned-gh-keyring-token: gh:github.com:***"),
+            "control: a scope in a target's path": ("", "", ("git:https://github.com/@scope/pkg",), "store", 1,
+                                                    "stale-git-credential: git:https://github.com/@scope/pkg"),
             "another program's target": ("", "", (f"https://me:{password}@example.com",), "store", 0,
                                          "not judged (not git:/gh: targets): https://***@example.com"),
             "an inline helper": ("", "", ("git:https://github.com",), f"!f() {{ echo password={password}; }}; f", 1,
@@ -4656,8 +4668,8 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertNotIn(part, r.stdout + r.stderr)
         for key in (f"includeif.hasconfig:remote.*.url:https://me:{password}@h/x.path",
                     f"remote.https://{FAKE_PAT}@h/x.url"):
-            self.assertNotIn(FAKE_PAT, cch.shown_url(key))
-            self.assertNotIn(password, cch.shown_url(key))
+            self.assertNotIn(FAKE_PAT, cch.shown(key))
+            self.assertNotIn(password, cch.shown(key))
 
     def test_c78_the_entries_git_itself_writes_are_read_as_git_reads_them(self):
         """The coordinator's test of 760af888: credential-store percent-encodes the host it writes (`%3a8443`, `%5b`,
@@ -4700,6 +4712,139 @@ class CredentialHygiene(unittest.TestCase):
             listing = f"    Target: git:https://me:Zq7\u00e0rTx@h.example{end}    User: me{end}{end}    Target: b{end}"
             self.assertEqual([(e.target, e.user) for e in cch.parse_store_listing(cch.decode(listing.encode("cp850")))],
                              [("git:https://me:Zq7\x85rTx@h.example", "me"), ("b", "")])
+
+    def test_c80_a_baseline_written_before_names_are_hidden_still_covers_its_entries(self):
+        """A baseline key an older version wrote holds the name as it was. It still covers its finding, the next
+        --update-baseline writes it as it is shown now, and a second entry that differs only in what is hidden is
+        new."""
+        password = "Zq7rTx" + "9wVb2"
+        one, two = (f"git:https://{c * 8}-1a2b-4c3d-8e9f-0123456789{d}@dev.azure.com" for c, d in (("a1", "ab"),
+                                                                                                  ("b2", "cd")))
+        targets = [one, "git:https://DOM\\me@h.example", f"git:https://me:{password}@h.example"]
+        creds = (f"https://me:{password}@git.example.com%3a8443\n" "https://me:x@github.com/@scope/a\n")
+        keys = [*targets, "store-file:git.example.com%3a8443", "store-file:github.com"]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, lst, baseline = tmp / "userhome", tmp / "listing.txt", tmp / "baseline.json"
+            home.mkdir()
+            (home / ".git-credentials").write_text(creds, encoding="utf-8")
+            env = env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, "[credential]\n\thelper = gone\n"))
+
+            def check(targets, *more):
+                lst.write_text("".join(f"    Target: {t}\n    User: me\n\n" for t in targets), encoding="utf-8")
+                return run_cli(tmp, env, "--store-listing", str(lst), "--gh-config-dir", str(tmp / "no-gh"), *more)
+            entries = {k: f"why {n}, https://me:{password}@h" for n, k in enumerate(keys)}
+            baseline.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+            r = check(targets)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("5 baselined", r.stdout)
+            r = check([*targets, two])
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("1 NEW finding(s)", r.stdout)
+            self.assertIn("stale-git-credential: git:https://***@dev.azure.com #2\n", r.stdout)
+            r = check(targets, "--update-baseline", "--note", f"see https://me:{password}@h")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            held = baseline.read_text(encoding="utf-8")
+            self.assertEqual({k: v.split(",")[0] for k, v in json.loads(held)["entries"].items()},
+                             {"git:https://***@dev.azure.com": "why 0", "git:https://DOM\\me@h.example": "why 1",
+                              "git:https://***@h.example": "why 2", "store-file:git.example.com": "why 3",
+                              "store-file:line-2": "why 4"})
+            self.assertNotIn(password, held)
+            r = check(targets)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_c81_random_secrets_in_every_field_never_show(self):
+        """A random secret in every field this check reads, and no 6 characters of it in what it prints or in the
+        baseline: a token (20 characters or more) where a name can stand, any password where a password stands."""
+        rng = random.Random(81)
+        letters = string.ascii_letters
+        b64 = letters + string.digits + "-_"
+
+        def some(alphabet: str, low: int, high: int) -> str:
+            return "".join(rng.choice(alphabet) for _ in range(rng.randint(low, high)))
+
+        def token() -> str:
+            return rng.choice((lambda: some("0123456789abcdef", 40, 40), lambda: some(letters, 20, 40),
+                               lambda: some(letters + string.digits, 20, 60), lambda: some(b64, 28, 60),
+                               lambda: "gh" + "p_" + some(letters + string.digits, 36, 36),
+                               lambda: "h" + "f_" + some(letters, 34, 34),
+                               lambda: "glp" + "at-" + some(b64, 27, 27) + ".01." + some(letters, 9, 9)))()
+
+        def password() -> str:
+            return some(letters + string.digits, 1, 1) + some(b64 + "@/: ?#%&=+!$'()*,;[]~\u00e0", 8, 30) + "x"
+        creds = (lambda p, t: f"https://me:{p}@github.com", lambda p, t: f"https://{t}@github.com",
+                 lambda p, t: f"https://me:x@{t}", lambda p, t: f"https://me:x@{t}.example.com:8443/a",
+                 lambda p, t: f"https:me:{p}@github.com", lambda p, t: f"{p}")
+        targets = (lambda p, t: f"git:https://me:{p}@h.example", lambda p, t: f"git:me:{p}@h.example",
+                   lambda p, t: f"git:https://{t}@h.example", lambda p, t: f"git:https://h.example/{t}",
+                   lambda p, t: f"git:https://me@h.example/a?private_token={t}&b=c", lambda p, t: f"gh:github.com:{t}",
+                   lambda p, t: f"gh:{t}:me", lambda p, t: f"https://me:{p}@h.example", lambda p, t: f"other {t}")
+        hosts = (lambda p, t: f"github.com:\n    oauth_token: {p}",
+                 lambda p, t: f"github.com:\n    user: me\noauth_token: {p}",
+                 lambda p, t: f"{t}:\n    user: me", lambda p, t: f'"{t}":\n    user: me',
+                 lambda p, t: f"oauth_token {t}:\n    user: me", lambda p, t: f"github.com:\n    user: {t}",
+                 lambda p, t: f"github.com:\n    users:\n        {t}:\n            oauth_token: {p}")
+        codes = set()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, lst, baseline, gh = tmp / "userhome", tmp / "listing.txt", tmp / "baseline.json", tmp / "gh"
+            home.mkdir()
+            gh.mkdir()
+            env = env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, ""))
+            for n in range(150):
+                secrets = [(password(), token()) for _ in range(8)]
+                made = iter(secrets)
+                helper = next(made)
+                config = [cch.ConfigEntry("file:x", "credential.helper", rng.choice(
+                    ("store", f"!f() {{ echo password={helper[0]}; }}; f", f"/opt/helper {helper[1]}", helper[1])))]
+                (home / ".git-credentials").write_text(
+                    "".join(rng.choice(creds)(*next(made)) + "\n" for _ in range(3)), encoding="utf-8", newline="")
+                names = [rng.choice(targets)(*next(made)) for _ in range(3)] + ["gh:github.com:stale"]
+                # as cmdkey prints it, in a code page of the console's
+                lst.write_bytes("".join(f"    Target: {t}\r\n    User: me\r\n" for t in names).encode("cp850"))
+                (gh / "hosts.yml").write_text(rng.choice(hosts)(*next(made)) + "\n", encoding="utf-8")
+                baseline.write_text(json.dumps({"entries": {names[0]: "x"}} if n % 2 else {}), encoding="utf-8")
+                said = io.StringIO()
+                for more in ([], ["--update-baseline"]):
+                    args = cch.parse_args(["--store-listing", str(lst), "--gh-config-dir", str(gh), "--baseline",
+                                           str(baseline), *more])
+                    with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(said), \
+                            contextlib.redirect_stderr(said), \
+                            mock.patch.object(cch, "config_entries", lambda *_: config):
+                        code = cch.run(args)
+                    codes.add(code)
+                # an older baseline's key stays as it was where the update was refused
+                held = said.getvalue() + (baseline.read_text(encoding="utf-8") if code == 0 else "")
+                for secret in {part for pair in secrets for part in pair}:
+                    for i in range(len(secret) - 5):
+                        self.assertNotIn(secret[i:i + 6], held, f"round {n}, of {secret!r}")
+        self.assertEqual(codes, {0, 1, 2}, "precondition: the rounds reach every answer")
+
+    def test_c82_what_is_shown(self):
+        """shown() hides what looks like a secret anywhere in a value, leaves a name as it is, and changes nothing in
+        its own result; a line that forgets it is covered by printed()."""
+        run = "Zq7rTx9wVb2" * 2
+        uuid = "a1b2c3d4-1a2b-4c3d-8e9f-0123456789ab"
+        for text, want in (("git:https://github.com", None), ("git:https://me@github.com", None),
+                           ("git:https://DOM\\me@h.example", None), ("git:https://h.example:8443/a/b.git", None),
+                           ("gh:github.com:some-long-account-name-for-work", None), ("hosts.yml:my_host-1", None),
+                           ("store-file:[2001:db8::1]", None), ("plaintext-file:" + run, None),
+                           ("commit:hosts-token:github.com", None),
+                           (f"git:https://{uuid}@dev.azure.com", "git:https://***@dev.azure.com"),
+                           (f"store-file:{run}.example.com", "store-file:***.example.com"),
+                           ("git:https://me:a@b/c d@h.example/x", "git:https://***@h.example/x"),
+                           ("git:https://h.example/x?sig=Zq7rTx&a=b", "git:https://h.example/x?sig=***&a=***"),
+                           ("hosts.yml:oauth_token Zq7rTx", "hosts.yml:oauth_token ***"),
+                           ("s" + "k-bratislava-gitlab01", "***")):
+            with self.subTest(text):
+                self.assertEqual(cch.shown(text), text if want is None else want)
+                self.assertEqual(cch.shown(cch.shown(text)), cch.shown(text))
+        line = f"a new message: {run} at /var/{run}/x (C:\\{run}\\y): git:https://me:{run}@h.example"
+        self.assertEqual(cch.printed(line), f"a new message: *** at /var/{run}/x (C:\\{run}\\y): "
+                                            "git:https://***@h.example")
+        # whether a name may be shown never decides whether its line is read
+        self.assertEqual(list(cch.parse_hosts("s" + "k-bratislava-gitlab01:\n    user: me\n")),
+                         ["s" + "k-bratislava-gitlab01"])
 
 
 if __name__ == "__main__":
