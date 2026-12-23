@@ -199,6 +199,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -4737,6 +4738,7 @@ class CredentialHygiene(unittest.TestCase):
         a, b = cred("git-server01-production.corp.com"), cred("git-server02-production.corp.com")
         port = cred("git.example.com%3a8443")
         mine, other = "gh:github.com:anatoli-stepenko2024", "gh:github.com:somebody-elsewhere99"
+        encoded = f"git:https://gh%70_{FAKE_PAT[4:]}@github.com"
         token, rotated = f"gh:github.com:{FAKE_PAT}", f"gh:github.com:{FAKE_PAT[:4]}{FAKE_PAT[:3:-1]}"
         scope, part = cred("github.com/@scope/a"), "https://me:Zq7rTx@9wVb2/x@github.com"
         uuids = [f"git:https://{c * 8}-1a2b-4c3d-8e9f-0123456789ab@dev.azure.com" for c in ("a1", "b2")]
@@ -4768,10 +4770,11 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(code, 1 if new else 0, said)
                 self.assertIn(f"{new} NEW finding(s)" if new else f"{len(keys)} baselined", said)
         for what, known, now in (("a token", token, token), ("a rotated token", token, rotated),
+                                 ("a percent-encoded token", encoded, encoded),
                                  ("a part of a password", part, part)):
             with self.subTest(what), tempfile.TemporaryDirectory() as td:
                 tmp, baseline = Path(td), Path(td) / "baseline.json"
-                key = known if known == token else "store-file:9wVb2"
+                key = known if known != part else "store-file:9wVb2"
                 old = {key: "why", mine: f"why, https://me:{FAKE_PAT[4:]}@h"}
                 baseline.write_text(json.dumps({"entries": old}), encoding="utf-8")
                 entries = ([now], [mine]) if now == part else ([], [now, mine])
@@ -4830,6 +4833,10 @@ class CredentialHygiene(unittest.TestCase):
                                lambda: "s" + "k-ant-api03-" + some(b64, 80, 80) + "aA1",
                                lambda: "glp" + "at-" + some(b64, 27, 27) + ".01." + some(letters, 9, 9)))()
 
+        def maybe_encoded(name: str) -> str:
+            i = rng.randrange(len(name))
+            return f"{name[:i]}%{ord(name[i]):02x}{name[i + 1:]}" if rng.random() < 0.4 else name
+
         def password() -> str:
             return some(letters + string.digits, 1, 1) + some(b64 + "@/: ?#%&=+!$'()*,;[]~\u00e0", 8, 30) + "x"
         creds = (lambda p, t: f"https://me:{p}@github.com", lambda p, t: f"https://{t}@github.com",
@@ -4852,7 +4859,7 @@ class CredentialHygiene(unittest.TestCase):
             gh.mkdir()
             env = env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, ""))
             for n in range(150):
-                secrets = [(password(), token()) for _ in range(8)]
+                secrets = [(password(), maybe_encoded(token())) for _ in range(8)]
                 made = iter(secrets)
                 helper = next(made)
                 config = [cch.ConfigEntry("file:x", "credential.helper", rng.choice(
@@ -4899,6 +4906,16 @@ class CredentialHygiene(unittest.TestCase):
                           ("git:https://h.example/x?sig=Zq7rTx&a=b", "git:https://h.example/x?sig=***&a=b"),
                           (f"git:https://h.example/{FAKE_PAT}", "git:https://h.example/***"),
                           (f"plaintext-file:{FAKE_PAT}.txt", "plaintext-file:***.txt"),
+                          (f"git:https://gh%70_{FAKE_PAT[4:]}@github.com", "git:https://***@github.com"),
+                          (f"git:https://h.example/{FAKE_PAT[:-9]}%41{FAKE_PAT[-8:]}", "git:https://h.example/***"),
+                          (f"gh:github.com:%67hp_{FAKE_PAT[4:]}", "gh:github.com:***"),
+                          (f"store-file:%67hp%5f{FAKE_PAT[4:]}", "store-file:***"),
+                          (f"hosts.yml:gh%70_{FAKE_PAT[4:]}", "hosts.yml:***"),
+                          (f"plaintext-file:gh%70_{FAKE_PAT[4:]}", "plaintext-file:***"),
+                          ("gh:github.com:h" + "f_" + "aBcDeF" * 6, "gh:github.com:***"),
+                          ("gh:github.com:n" + "pm_" + "aB1cD2" * 6, "gh:github.com:***"),
+                          ("gh:github.com:hf_internationalbusinessmachinescorp", None),
+                          ("gh:github.com:npm_internationalbusinessmachinescorp", None),
                           (f"store-file:{password}@h", "store-file:***"), ("store-file:a b", "store-file:***"),
                           (f"store-file:{'0a' * 20}", "store-file:***"),
                           ("hosts.yml:oauth_token Zq7rTx", "hosts.yml:***")):
@@ -4907,6 +4924,15 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(cch.printed(cch.shown_key(key)), cch.shown_key(key))
         self.assertEqual(cch.printed(f"a new message: {FAKE_PAT} at /var/{uuid}: git:https://me:{password}@h.example"),
                          f"a new message: *** at /var/{uuid}: git:https://***@h.example")
+        self.assertEqual(cch.printed(f"a new message: gh%70_{FAKE_PAT[4:]}"), "a new message: ***")
+        # a long name is read in linear time: a pattern that looks ahead to its end took over 10 s for these
+        began = time.monotonic()
+        for part in ("s" + "k-", "://", "token", "h" + "f_", "n" + "pm_", "%70", "a.", "/a", "?"):
+            for name in (part * (48000 // len(part)), "://" + part * (48000 // len(part)) + "@h",
+                         "?" + part * (48000 // len(part))):
+                cch.shown_key(f"git:{name}")
+                cch.printed(name)
+        self.assertLess(time.monotonic() - began, 10)
         # an `@` after the host: a path's, or the password's
         for line, named in (("https://me:x@github.com/@scope/a", True), ("https://me:x@github.com/a/@types/node", True),
                             ("https://me:Zq7rTx@9wVb2/x@github.com", False), ("https://me:Zq7rTx@9w.Vb2/x@host", False),

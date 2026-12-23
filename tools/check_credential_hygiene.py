@@ -146,7 +146,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote, unquote_to_bytes
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
@@ -191,26 +191,40 @@ class FailClosed(Exception):
 # is a password or a token that stands beside one, or in its place in a form that is known for one.
 
 HIDDEN = "***"
-# GitHub's tokens, GitLab's (the newer ones go on after a dot), Hugging Face's, npm's, Slack's, OpenAI's and
-# Anthropic's (which hold a digit, a small and a capital letter, as a host such as sk-bratislava-01 does not), a JWT,
-# and 40 hex digits
+# GitHub's tokens, GitLab's (the newer ones go on after a dot), Slack's, a JWT, 40 hex digits; and Hugging Face's
+# (letters alone), npm's, OpenAI's and Anthropic's, which need the capitals, and all but the first the digits, that a
+# name such as hf_internationalbusinessmachines or sk-bratislava-01 lacks. Each looks ahead a bounded way, so a long
+# name is read in linear time
 KNOWN_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}"
     r"|gl(?:pat|ptt|rt|dt|cbt|ft|soat|imt|agent|oas)-[\w-]{16,}(?:\.[\w-]+)*"
-    r"|(?:hf|npm)_[A-Za-z0-9]{16,}|xox[a-z]-[\w-]{16,}|eyJ[\w-]{16,}(?:\.[\w-]*)*"
-    r"|sk-(?=[\w-]*[a-z])(?=[\w-]*[A-Z])(?=[\w-]*[0-9])[\w-]{20,}|[0-9a-f]{40}(?![A-Za-z0-9]))")
+    r"|xox[a-z]-[\w-]{16,}|eyJ[\w-]{16,}(?:\.[\w-]*)*|[0-9a-f]{40}(?![A-Za-z0-9])"
+    r"|hf_(?=[A-Za-z0-9]{0,40}[a-z])(?=[A-Za-z0-9]{0,40}[A-Z])[A-Za-z0-9]{30,}"
+    r"|npm_(?=[A-Za-z0-9]{0,40}[A-Z])(?=[A-Za-z0-9]{0,40}[0-9])[A-Za-z0-9]{30,}"
+    r"|sk-(?=[\w-]{0,200}[a-z])(?=[\w-]{0,200}[A-Z])(?=[\w-]{0,200}[0-9])[\w-]{20,})")
 A_DOMAIN = r"[\w-]+(?:\.[\w-]+)+"
 # before a URL's last `@`: me, me%40example.com, DOMAIN\me, me@example.com; or no account but github.com/ of @scope
 PLAIN_ACCOUNT = re.compile(rf"[\w.%+-]+(?:\\[\w.%+-]+|@{A_DOMAIN})?")
 HOST_AND_PATH = re.compile(rf"(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?(?:/[\w.%+-]*)*/")
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.-]+")
-A_SECRET_FIELD = re.compile(r"(?i)([?&;][\w.%-]*(?:token|secret|pass|pwd|key|auth|sig|cred)[\w.%-]*=)[^&;#\s]+")
+A_SECRET_FIELD = re.compile(r"(?i)([?&;][\w.%-]{0,64}(?:token|secret|pass|pwd|key|auth|sig|cred)[\w.%-]{0,64}=)"
+                            r"[^&;#\s]+")
 
 
-def _before_at(m: re.Match) -> str:
-    name = m["name"]
-    plain = name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name)
-    return m[0] if plain else f"{m['lead']}{HIDDEN}@"
+def _no_password(text: str, start: int) -> str:
+    """`text` with what stands between `start` and its last `@` hidden, unless it is a plain account name."""
+    end = text.rfind("@")
+    name = text[start:max(start, end)]
+    if name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name):
+        return text
+    return text[:start] + HIDDEN + text[end:]
+
+
+def _no_token(text: str) -> str:
+    """`text` with each KNOWN_TOKEN and secret field hidden, and each run that holds a token once it is percent-decoded
+    (`gh%70_...`), as git decodes a URL's parts."""
+    text = re.sub(r"[\w.%-]+", lambda m: HIDDEN if "%" in m[0] and KNOWN_TOKEN.search(unquote(m[0])) else m[0], text)
+    return KNOWN_TOKEN.sub(HIDDEN, A_SECRET_FIELD.sub(rf"\1{HIDDEN}", text))
 
 
 def shown(text: str) -> str:
@@ -219,19 +233,19 @@ def shown(text: str) -> str:
     unencoded `/`, `@` or space in a password does not end it); the value of a URL's `?token=`; a KNOWN_TOKEN
     anywhere. A password that stands where a name does, alone, cannot be told from one, and shows."""
     # `git:me:PASSWORD@host`: a `://` further on is the password's
-    without_scheme = "://" not in text or re.match(r"git:(?![A-Za-z][\w+.-]*://)", text)
-    if not without_scheme:
-        text = re.sub(r"(?P<lead>://)(?P<name>.*)@", _before_at, text, count=1, flags=re.S)
+    if "://" in text and not re.match(r"git:(?![A-Za-z][\w+.-]*://)", text):
+        text = _no_password(text, text.index("://") + len("://"))
     elif not text.startswith("gh:"):
-        text = re.sub(r"\A(?P<lead>(?:git:)?)(?P<name>.*)@", _before_at, text, count=1, flags=re.S)
-    return KNOWN_TOKEN.sub(HIDDEN, A_SECRET_FIELD.sub(rf"\1{HIDDEN}", text))
+        text = _no_password(text, len("git:") if text.startswith("git:") else 0)
+    return _no_token(text)
 
 
 def printed(line: str) -> str:
     """A line as this check prints it, each through here (_say()): what a message that forgot shown() still holds of a
     URL's password or of a KNOWN_TOKEN is hidden. No name is."""
-    line = re.sub(r"(?P<lead>://)(?P<name>\S*)@", _before_at, line)
-    return KNOWN_TOKEN.sub(HIDDEN, A_SECRET_FIELD.sub(rf"\1{HIDDEN}", line))
+    def word(m: re.Match) -> str:
+        return _no_password(m[0], m[0].index("://") + len("://")) if "://" in m[0] else m[0]
+    return _no_token(re.sub(r"\S+", word, line))
 
 
 def a_host(text: str) -> bool:
@@ -249,7 +263,7 @@ def shown_key(key: str) -> str:
     if kind == "hosts.yml":
         return key if a_host(name.strip("\"'")) else f"{kind}:{HIDDEN}"
     if kind == "plaintext-file" or key.startswith("commit:"):
-        return KNOWN_TOKEN.sub(HIDDEN, key)
+        return _no_token(key)
     return shown(key)
 
 
