@@ -423,7 +423,7 @@ opt-in OpenRouter real mode described below.
     re-implements parts of Python over a channel, so some ordinary Python
     behaves differently in it. After it comes the plain run: candidate and
     hidden tests in one ordinary Python process, in a sandbox of its own with
-    its own files, `/tmp` and pid namespace, removed afterwards. That run is
+    its own files, `/tmp` and pid namespace. That run is
     Python itself, but a hostile candidate can read the tests there and forge
     its result. The verdict:
 
@@ -482,6 +482,15 @@ opt-in OpenRouter real mode described below.
       the known-wrong solutions have to fail the plain run. One exception: a `__hash__` that calls a
       function of the test's while its object is being sent can end as
       `security-failure`.
+    - **Files.** Nothing of a candidate's is on the host's disk. `/work` and
+      `/tmp` are in memory, 256 MB together, and end with the sandbox; a write
+      over that is an `OSError` in the candidate, so usually a
+      `model-failure`. The split run's two sandboxes share them through a third
+      one around both, which runs no candidate code. This needs a bubblewrap
+      with `--size` (0.9.0 has it), user namespaces that nest, and a `/proc`
+      that can be mounted in one; without them grading is refused
+      (`invalid-run`, with the reason). The number of files is not limited,
+      only their size.
     - **Time.** Each run has the full limit (20 seconds), so a grade can take
       twice as long. In the split run every message carries every container
       the test has: reading one attribute from each of 1,000 objects takes
@@ -540,7 +549,8 @@ opt-in OpenRouter real mode described below.
     that of exactly the bytes read. Otherwise exit 3, nothing applied.
   - `run_checks.py`: runs the brief's `python3` acceptance checks under the
     watchdog, each inside the grader's bubblewrap sandbox (the workspace is
-    the only writable path; no network, no `/proc`, cleared environment).
+    the only path of the host it can write; `/tmp` is in memory, up to 1 GB; no
+    network, no `/proc`, cleared environment).
     Without a working sandbox no check runs.
     This is the post-run check (gates.md Gate 3 after execution; fixture
     S10). A worker's "tests passed" is never evidence. Each check's verdict

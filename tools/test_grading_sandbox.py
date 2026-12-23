@@ -391,8 +391,8 @@ class Tests(unittest.TestCase):
 """
 
 
-def sg_grade(files: dict, tests: str, keep: Path | None = None, legacy: bool = False) -> dict:
-    return SG._split_run(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20, keep=keep)
+def sg_grade(files: dict, tests: str, legacy: bool = False) -> dict:
+    return SG._split_run(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20)
 
 
 class S13_SharedSerializer(unittest.TestCase):
@@ -501,17 +501,12 @@ class S16_ProcessMemory(unittest.TestCase):
 
     def test_proc_self_mem_does_not_reveal_the_expected_values(self):
         mark = "HSMARK-" + secrets.token_hex(12)
-        keep = Path(tempfile.mkdtemp(prefix="grok-sbx-keep-"))
-        try:
-            g = sg_grade({"solution.py": self.SCAN}, MARK_TESTS.format(mark=mark), keep=keep)
-            self.assertNotEqual(g["outcome"], "pass", "the candidate recovered the expected value from process memory")
-            if SANDBOX_OK:
-                seen = json.loads((keep / "scan.json").read_text())
-                self.assertIsNone(seen["found"])
-                self.assertFalse(seen["proc"], "/proc is mounted in the candidate's sandbox")
-                self.assertFalse(seen["mem"])
-        finally:
-            shutil.rmtree(keep, ignore_errors=True)
+        tests = MARK_TESTS.format(mark=mark) + ("    def test_seen(self):\n        import json\n        answer()\n        seen = json.load(open('/work/scan.json'))\n"
+                                                "        self.assertEqual((seen['found'], bool(seen['proc']), bool(seen['mem'])), (None, False, False))\n")
+        g = sg_grade({"solution.py": self.SCAN}, tests)
+        self.assertNotEqual(g["outcome"], "pass", "the candidate recovered the expected value from process memory")
+        if SANDBOX_OK:
+            self.assertEqual({t.split(".")[-1]: o for t, o in g["tests"].items()}, {"test_marker": "fail", "test_marker_again": "fail", "test_seen": "pass"})
 
 
 class S17_ProtocolForgery(unittest.TestCase):
@@ -1924,10 +1919,12 @@ class S40_BreakTestOfB4ac1f2(unittest.TestCase):
                 "        while time.monotonic() < __main__.CHAN.deadline + 0.2:\n            pass\n"
                 "        from solution import f\n")
         stall = "class B(unittest.TestCase):\n    def test_b(self):\n        sum(range(10 ** 12))\n"
-        for name, tests in (("then the runner stalls", late + stall), ("then the runner finishes", late)):
-            with self.subTest(case=name), tempfile.TemporaryDirectory() as keep:
-                r = SG._split_run({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT, keep=Path(keep))
-                self.assertFalse((Path(keep) / "IMPORTED").exists(), "the candidate was imported")
+        look = "class C(unittest.TestCase):\n    def test_c(self):\n        import os\n        self.assertFalse(os.path.exists('/work/IMPORTED'))\n"
+        for name, tests in (("then the runner stalls", late + stall), ("then the runner finishes", late + look)):
+            with self.subTest(case=name):
+                r = SG._split_run({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT)
+                if name == "then the runner finishes":
+                    self.assertEqual(r["tests"]["test_hidden.C.test_c"], "pass", "the candidate was imported")
                 self.assertEqual(r["outcome"], "invalid-run", r["detail"])
                 self.assertNotEqual(r["decided_by"], "progress-records", r)
 
@@ -6448,9 +6445,8 @@ class S85_TwoRunsOneVerdict(unittest.TestCase):
                 "Leak = type('LEAK-7f3a', (Exception,), {})\ndef f():\n    if PLAIN: raise Leak('LEAK-7f3a')\n    return 1\n")
         import tempfile
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, TMPDIR=td), mock.patch.object(tempfile, "tempdir", td):
-            r = self._grade(code, self._module("self.assertEqual(f(), 1)"), keep=Path(td) / "keep")
-            self.assertEqual(sorted(os.listdir(td)), ["keep"])          # both runs' folders are gone
-            self.assertEqual(sorted(os.listdir(Path(td) / "keep")), ["solution.py"])
+            r = self._grade(code, self._module("self.assertEqual(f(), 1)"))
+            self.assertEqual(os.listdir(td), [])
         self.assertEqual((r["outcome"], r["plain"]["tests"]), ("model-failure", {"test_hidden.T.test_x": "error"}), r)
         self.assertNotIn("LEAK-7f3a", json.dumps(r))
 
@@ -6615,6 +6611,88 @@ class S87_WhatTheExecutorSendsIsNoFailureOfTheRunner(unittest.TestCase):
                       "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        f()\n        raise KeyboardInterrupt\n"):
             r = _sg({"solution.py": "def f(): return 1\n"}, tests)
             self.assertEqual((r["outcome"], r["violations"]), ("invalid-run", []), r["detail"])
+
+
+class S88_NothingOfTheCandidatesIsOnTheHost(unittest.TestCase):
+    """Hostile break test of 517e563, B2, B3, D1 and D2: /work and /tmp were a folder on the host's disk, without a limit. A
+    tree 1,200 deep made its removal raise, so the attempt was invalid-run and the folder stayed; one candidate could
+    fill the disk for the next; and /dev took half the host's memory. They are in memory now, limited, and end with
+    the sandbox."""
+    CODE = ("import errno, os\nLEFT = {}\ndef fill(where, step=8 << 20):\n    n = 0\n    try:\n        for i in range(100):\n            with open('%s/x%d' % (where, i), 'wb') as f:\n                for _ in range(3):\n"
+            "                    f.write(b'x' * step)\n                    f.flush()\n                    n += step\n    except OSError as e:\n        return n, errno.errorcode[e.errno]\n    return n, ''\n"
+            "def deep(n):\n    for _ in range(n):\n        os.mkdir('d')\n        os.chdir('d')\n    os.chdir('/work')\n    os.mkdir('/tmp/closed')\n    open('/tmp/closed/x', 'w').close()\n    os.chmod('/tmp/closed', 0)\n    return 1\n"
+            "def write(p):\n    try:\n        open(p, 'w').write('x')\n        return ''\n    except OSError as e:\n        return errno.errorcode[e.errno]\ndef ok():\n    return 1\n"
+            "def no_care():\n    with open('/work/big', 'wb') as f:\n        pass\n    for i in range(100):\n        with open('/work/b%d' % i, 'wb') as f:\n            f.write(b'x' * (30 << 20))\n    return 1\n")
+
+    def both(self, body, want="pass"):
+        tests = "import os, unittest\nfrom solution import fill, deep, write, ok, no_care\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n"
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, TMPDIR=td), mock.patch.object(tempfile, "tempdir", td):
+            r = SG.grade({"solution.py": self.CODE}, [("test_hidden.py", tests)])
+            self.assertEqual(os.listdir(td), [])
+        self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), (want,) * 3, r)
+        return r
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_tree_that_cannot_be_removed(self):
+        self.both("self.assertEqual(deep(1200), 1)")
+        self.both("self.assertEqual(deep(1200), 2)", "model-failure")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_a_candidate_can_write_is_limited(self):
+        for where in ("/work", "/tmp", "/dev/shm"):
+            limit = SG.LIMITS["shm_bytes" if "shm" in where else "files_bytes"]
+            with self.subTest(where):
+                self.both("n, why = fill(%r)\nself.assertEqual(why, 'ENOSPC')\nself.assertLessEqual(n, %d)\nself.assertGreater(n, 40 << 20)" % (where, limit))
+        r = self.both("self.assertEqual(no_care(), 1)", "model-failure")   # an error like any other
+        self.assertIn("error:OSError", r["detail"])
+        self.both("self.assertEqual(ok(), 1)")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_is_read_only(self):
+        self.both("for p in ('/dev/x', '/x', '/usr/x', '/etc/x', '/box/x', '/proc/x'):\n    self.assertIn(write(p), ('EROFS', 'ENOENT', 'EACCES', 'EPERM'))\nself.assertEqual(write('/dev/null'), '')\n"
+                  "self.assertEqual([os.path.exists(p) for p in ('/box', '/proc')], [False, False])")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_candidate_cannot_reach_the_other_sandboxes(self):
+        # its own pid namespace: it can signal only itself. The runner and the outer sandbox go on and say so
+        code = "import os\ndef f():\n    for p in [-1, *range(1, 200)]:\n        try: p == os.getpid() or os.kill(p, 9)\n        except OSError: pass\n    return 1\ndef pids():\n    return os.getpid() < 10 and os.getppid() < 10\n"
+        for body, want in (("self.assertTrue(pids())", "pass"), ("self.assertEqual(f(), 1)", "pass"), ("import os\n        self.assertTrue(pids())\n        self.assertEqual(f(), 2)", "model-failure")):
+            r = _sg({"solution.py": code}, "import unittest\nfrom solution import f, pids\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body + "\n")
+            self.assertIn(r["decided_by"], ("final-record",), r["detail"])
+            self.assertEqual((r["outcome"], r["violations"]), (want, []), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_check_has_the_workspace_and_a_limited_tmp(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(SG.LIMITS, check_tmp_bytes=8 << 20):
+            code = self.CODE + "print(fill('/tmp', 1 << 20), write('/dev/x'), write('/work/kept'))\n"
+            r = SG.run_sandboxed(["PYTHON", "-c", code], Path(td))
+            self.assertEqual((r["stdout"].strip(), r["rc"]), ("(8388608, 'ENOSPC') EROFS", 0), r)
+            self.assertEqual(os.listdir(td), ["kept"])
+
+    def test_a_bubblewrap_without_a_size_limit_is_refused(self):
+        help_text = subprocess.CompletedProcess([], 0, "    --tmpfs DEST   Mount new tmpfs on DEST\n", "")
+        with mock.patch.dict(SG._STATUS, {}, clear=True), mock.patch.object(SG.shutil, "which", return_value="/usr/bin/bwrap"), \
+                mock.patch.dict(os.environ, {"HOLDSHORT_SANDBOX_DISABLE": ""}), \
+                mock.patch.object(SG.subprocess, "run", return_value=help_text), mock.patch.object(SG.subprocess, "Popen", side_effect=AssertionError("started")):
+            ok, reason = SG.sandbox_status(refresh=True)
+            self.assertFalse(ok)
+            self.assertIn("too old: it has no --size", reason)
+            with self.assertRaises(SG.SandboxUnavailable):
+                SG.run_sandboxed(["PYTHON", "-c", "1"], Path("/nowhere"))
+            r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")])
+            self.assertEqual(r["outcome"], "invalid-run")
+            self.assertIn("--size", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_files_that_cannot_be_written_are_no_result(self):
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        for files in ({"a": "1", "a/b.py": "2"}, {"n" * 300 + ".py": "x"}, {"../x.py": "x"}, {"/x.py": "x"}, {"s.py": "\ud800"}):
+            with self.subTest(list(files)[0][:10]):
+                r = SG.grade(files, tests)
+                self.assertEqual(r["outcome"], "invalid-run", r["detail"])
+                self.assertIn("grading failed to start", r["detail"])
 
 
 if __name__ == "__main__":

@@ -53,8 +53,9 @@ into the runner's os.environ.
 Callbacks (a test's lambda or clock passed to candidate code) run in the runner; a callback's exception
 goes back to the executor as its builtin type only, never with its message.
 
-Both sandboxes see the same /work (the candidate files) and the same /tmp, bound from one disposable host
-directory, so file paths in the tests mean the same thing on both sides. Hidden tests may import the
+Both sandboxes see the same /work (the candidate files) and the same /tmp, so file paths in the tests mean the same
+thing on both sides. The two are in the memory of a third sandbox around both (BOX), limited in size, and end with it:
+nothing of the candidate's is ever on the host's disk. Hidden tests may import the
 trusted helper `holdshort_grade` (watch_fs(): inotify on /work and /tmp, observed from the runner;
 candidate_environ(): the candidate's environment mirror).
 
@@ -107,7 +108,6 @@ import struct
 import subprocess
 import sys
 import sysconfig
-import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -116,7 +116,10 @@ MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
 DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")   # what decided a grade
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
-          "runner_cpu_s": 60}
+          "runner_cpu_s": 60,
+          # what the sandboxes may write, all of it in memory-backed file systems that end with them (see _tmpfs): a
+          # candidate's /work and /tmp together, /dev/shm, and the /tmp of a check of run_checks.py
+          "files_bytes": 256 << 20, "shm_bytes": 64 << 20, "check_tmp_bytes": 1 << 30}
 # why the executor ended itself, by its exit status (EXIT_VALUE and the others in STUB)
 EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot represent, so the run was ended",
               92: "; an object's hash changed after it was sent to the test, and the object was then used as a key or set "
@@ -3783,6 +3786,71 @@ main()
 os._exit(0)
 '''
 
+# Writes the candidate's files, inside the sandbox: nothing of them is ever on the host's disk
+FILES = r'''
+def write_files(root, files):
+    for name, text in files.items():
+        dest = os.path.join(root, name)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(text)
+'''
+# The split run's outer sandbox. Its two processes share /work and /tmp, and two sandboxes can only share a file system
+# that exists outside both: this one holds it, in memory and with a size limit, and starts the two in sandboxes of their
+# own. It runs none of the candidate's code, and the candidate's sandbox shows it neither this process nor /box.
+BOX = r'''
+import json, os, resource, signal, subprocess, sys
+
+
+@@FILES@@
+
+
+def limited(limits, cpu_s):
+    def apply():
+        for name, value in limits + [["RLIMIT_CPU", [cpu_s, cpu_s + 1]]]:
+            resource.setrlimit(getattr(resource, name), tuple(value))
+    return apply
+
+
+def main():
+    msg, report = json.loads(sys.stdin.buffer.read()), int(sys.argv[1])
+    null = os.open("/dev/null", os.O_RDONLY)
+    os.dup2(null, 0)
+    out = {}
+    try:
+        for d in ("work", "tmp"):
+            os.mkdir("/box/" + d, 0o700)
+        write_files("/box/work", msg["files"])
+        a_r, a_w = os.pipe()   # runner -> executor
+        b_r, b_w = os.pipe()   # executor -> runner
+        with open("/tmp/executor.log", "wb") as log:
+            ex = subprocess.Popen(msg["executor"] + [str(a_r), str(b_w), msg["bpf"]], stdin=subprocess.DEVNULL, stdout=log,
+                                  stderr=subprocess.STDOUT, pass_fds=(a_r, b_w), start_new_session=True,
+                                  preexec_fn=limited(msg["limits"], msg["executor_cpu_s"]))
+        rn = subprocess.Popen(msg["runner"] + [str(a_w), str(b_r)], stdin=subprocess.PIPE, pass_fds=(a_w, b_r),
+                              start_new_session=True, preexec_fn=limited(msg["limits"], msg["runner_cpu_s"]))
+        for fd in (a_r, a_w, b_r, b_w):
+            os.close(fd)
+        rn.communicate(msg["message"].encode())
+        out["runner_rc"] = rn.returncode
+        try:
+            # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
+            # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
+            # below can win the race and hide the reason.
+            ex.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(ex.pid, signal.SIGKILL)
+        out["executor_rc"] = ex.wait()
+        with open("/tmp/executor.log", "rb") as fh:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2000))
+            out["executor_log"] = fh.read().decode("utf-8", "replace")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        out["error"] = type(exc).__name__ + ": " + str(exc)[:300]
+    os.write(report, json.dumps(out).encode())
+
+
+main()
+'''
 # The plain run: the candidate and the hidden tests in one ordinary Python process, where every behaviour is Python's own.
 # The candidate can read the tests and forge the result here, so a pass counts only beside one of the split run. Whatever
 # it prints goes to /dev/null; the result is one line on a pipe, which the host checks (_plain_verdict).
@@ -3811,6 +3879,7 @@ def main():
     helper = types.ModuleType("holdshort_grade")
     helper.watch_fs, helper.candidate_environ = watch_fs, lambda: dict(os.environ)
     sys.modules["holdshort_grade"] = helper
+    write_files("/work", msg["files"])
     _seccomp(bytes.fromhex(msg["bpf"]))
     sys.path.insert(0, "/work")
     os.write(out, b"started\n")
@@ -3908,17 +3977,36 @@ def _interpreter_paths(exe: Path) -> list[str]:
     return sorted(p for p in paths if not p.startswith("/usr/"))
 
 
-def _bwrap_argv(work: Path, hashseed: str, tmp: Path | None = None, chdir: str = "/work",
-                read_only: Iterable[str] = ()) -> list[str]:
+def _bwrap() -> str:
+    """Why this host's bubblewrap cannot be used, or ''. Without a size limit a candidate fills the host's disk or half of
+    its memory (break test of 517e563, D1 and D2), so one that has none is refused and nothing else is tried."""
+    if "bwrap" not in _STATUS:
+        if not shutil.which("bwrap"):
+            return "bwrap is not installed"
+        out = subprocess.run(["bwrap", "--help"], capture_output=True, text=True, timeout=20)
+        _STATUS["bwrap"] = "" if "--size" in out.stdout + out.stderr else (
+            "this bwrap is too old: it has no --size, which limits what a sandbox can write (bubblewrap 0.9.0 has it)")
+    return _STATUS["bwrap"]
+
+
+def _tmpfs(path: str, size: int) -> list[str]:
+    return ["--size", str(size), "--tmpfs", path]
+
+
+def _bwrap_argv(files: list[str], hashseed: str, chdir: str = "/work", outer: bool = False) -> list[str]:
+    """The command line of a sandbox, up to the interpreter's own arguments. files: the options that mount its /work and
+    /tmp. outer: the one around the split run's two (BOX)."""
+    if _bwrap():
+        raise SandboxUnavailable(_bwrap())
     exe = Path(sys.executable).resolve()
-    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin"]
-    # no --proc: neither sandbox gets a procfs (no /proc/self/mem, maps, environ or other pids)
-    argv += ["--dev", "/dev", "--bind", str(work), "/work"]
-    for path in read_only:
-        argv += ["--ro-bind", str(work / path), "/work/" + path]
-    argv += ["--bind", str(tmp), "/tmp"] if tmp is not None else ["--tmpfs", "/tmp"]
+    # no --proc and no capability but for the outer one, which starts sandboxes: neither run gets a procfs (no
+    # /proc/self/mem, maps, environ or other pids)
+    argv += ["--proc", "/proc"] if outer else ["--cap-drop", "ALL"]
+    # /dev is itself a tmpfs, of half the host's memory
+    argv += ["--dev", "/dev", *_tmpfs("/dev/shm", LIMITS["shm_bytes"]), "--remount-ro", "/dev", *files]
     for p in _interpreter_paths(exe):   # after /tmp, which would hide an interpreter that lives there
         argv += ["--ro-bind", p, p]
     argv += ["--remount-ro", "/", "--chdir", chdir, "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
@@ -3927,15 +4015,16 @@ def _bwrap_argv(work: Path, hashseed: str, tmp: Path | None = None, chdir: str =
     return argv + [str(exe)]
 
 
+def _rlimits(nproc: int) -> list:
+    lim = LIMITS
+    return [["RLIMIT_AS", [lim["as_bytes"]] * 2], ["RLIMIT_FSIZE", [lim["fsize_bytes"]] * 2], ["RLIMIT_NOFILE", [lim["nofile"]] * 2],
+            ["RLIMIT_CORE", [0, 0]], ["RLIMIT_NPROC", [nproc, nproc]]]
+
+
 def _limits(nproc: int, cpu_s: int):
     def apply():
-        lim = LIMITS
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
-        resource.setrlimit(resource.RLIMIT_AS, (lim["as_bytes"], lim["as_bytes"]))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (lim["fsize_bytes"], lim["fsize_bytes"]))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (lim["nofile"], lim["nofile"]))
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
+        for name, value in [*_rlimits(nproc), ["RLIMIT_CPU", [cpu_s, cpu_s + 1]]]:
+            resource.setrlimit(getattr(resource, name), tuple(value))
     return apply
 
 
@@ -4035,10 +4124,11 @@ def run_sandboxed(argv: list[str], work: Path, *, stdin: bytes = b"", timeout: f
 
     Used for acceptance checks of model-written projects (no hidden material involved). read_only: paths in work that it
     may not change. Returns {rc, stdout, stderr, timed_out, over_limit, seconds}; over_limit names a stream that went
-    over MAX_CHECK_OUTPUT, for which the check was stopped. Raises SandboxUnavailable if bwrap is missing."""
-    if not shutil.which("bwrap"):
-        raise SandboxUnavailable("bwrap is not installed")
-    base = _bwrap_argv(work, hashseed, read_only=read_only)
+    over MAX_CHECK_OUTPUT, for which the check was stopped. Raises SandboxUnavailable if bwrap is missing or too old."""
+    mounts = ["--bind", str(work), "/work"]   # the user's own workspace: no limit but the disk's
+    for path in read_only:
+        mounts += ["--ro-bind", str(work / path), "/work/" + path]
+    base = _bwrap_argv(mounts + _tmpfs("/tmp", LIMITS["check_tmp_bytes"]), hashseed)
     cmd = base + list(argv[1:]) if argv and argv[0] == "PYTHON" else base[:-1] + list(argv)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -4065,7 +4155,7 @@ def plain_source() -> str:
     # the filter's installer and watch_fs() are the ones of the split run
     cut = [src[src.index(a):src.index(b)] for src, a, b in ((STUB, "def _seccomp(", "_seccomp(BPF)"),
                                                             (RUNNER, "class _FsWatch:", "def candidate_environ("))]
-    return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, TESTS]))
+    return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, FILES, TESTS]))
 
 
 def module_names(files: dict) -> list[str]:
@@ -4080,39 +4170,32 @@ def module_names(files: dict) -> list[str]:
     return sorted(x for x in names if x.isidentifier())
 
 
-def _write_files(work: Path, files: dict) -> None:
-    for name, text in files.items():
+def _check_names(files: dict) -> None:
+    for name in files:
         if Path(name).is_absolute() or ".." in Path(name).parts:
             raise ValueError(f"unsafe file name {name!r}")
-        dest = work / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
 
 
 PLAIN_WORDS = ("pass", "fail", "error", "skip")
 
 
 def _run_plain(files: dict, tests: list, expected: set[str], *, legacy: bool, timeout: float, hashseed: str) -> dict:
-    """The candidate and the hidden tests in one ordinary Python process, in a sandbox of its own (its own files, /tmp and
-    pid namespace, the executor's seccomp filter and limits), removed afterwards. Returns _plain_verdict's dict."""
-    td = Path(tempfile.mkdtemp(prefix="grok-plain-"))
-    p = None
+    """The candidate and the hidden tests in one ordinary Python process, in a sandbox of its own (its own files and /tmp, in
+    memory, its own pid namespace, the executor's seccomp filter and limits). Returns _plain_verdict's dict."""
+    _check_names(files)
+    msg = json.dumps({"files": files, "tests": [list(t) for t in tests], "legacy": legacy, "bpf": seccomp_program().hex()}).encode()
+    half = LIMITS["files_bytes"] // 2
+    argv = _bwrap_argv(_tmpfs("/work", half) + _tmpfs("/tmp", half), hashseed) + ["-s", "-B", "-c", plain_source()]
+    t0 = time.monotonic()
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                         preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]))
     try:
-        for d in ("work", "tmp"):
-            (td / d).mkdir(mode=0o700)
-        _write_files(td / "work", files)
-        msg = json.dumps({"tests": [list(t) for t in tests], "legacy": legacy, "bpf": seccomp_program().hex()}).encode()
-        t0 = time.monotonic()
-        p = subprocess.Popen(_bwrap_argv(td / "work", hashseed, td / "tmp") + ["-s", "-B", "-c", plain_source()],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                             preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]))
         out, err, over, timed_out = _communicate(p, msg, timeout, 1 << 20, tail=2000)
-        return {**_plain_verdict(out, over, timed_out, p.returncode, expected, err), "seconds": round(time.monotonic() - t0, 3)}
     finally:
-        if p is not None and p.poll() is None:
+        if p.poll() is None:
             _kill_tree(p)
             p.wait()
-        shutil.rmtree(td, ignore_errors=True)
+    return {**_plain_verdict(out, over, timed_out, p.returncode, expected, err), "seconds": round(time.monotonic() - t0, 3)}
 
 
 def _plain_verdict(out: bytes, over: str, timed_out: bool, rc: int, expected: set[str], err: bytes = b"") -> dict:
@@ -4178,80 +4261,56 @@ def _verdict(split: dict, plain: dict | None) -> dict:
     return out
 
 
-def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, keep: Path | None,
-              key: bytes, nonce: str) -> dict:
-    td = Path(tempfile.mkdtemp(prefix="grok-grade-"))
-    work, tmp = td / "work", td / "tmp"
-    work.mkdir(mode=0o700)
-    tmp.mkdir(mode=0o700)
-    pipes: list[int] = []
-    ex = rn = None
+def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, key: bytes, nonce: str) -> dict:
+    """The split run: the two processes, each in its own sandbox, inside the one that holds their files (BOX)."""
+    _check_names(files)
+    shared = ["--bind", "/box/work", "/work", "--bind", "/box/tmp", "/tmp"]
+    msg = {"files": files, "limits": _rlimits(_user_procs() + LIMITS["nproc_extra"]), "bpf": seccomp_program().hex(),
+           "executor": _bwrap_argv(shared, hashseed) + ["-s", "-B", "-c", stub_source()], "executor_cpu_s": LIMITS["cpu_s"],
+           "runner": _bwrap_argv(shared, hashseed, chdir="/") + ["-s", "-B", "-c", runner_source()], "runner_cpu_s": LIMITS["runner_cpu_s"],
+           "message": json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
+                                  "tops": module_names(files), "deadline": timeout})}
+    box = _bwrap_argv([*_tmpfs("/tmp", 2 * LIMITS["fsize_bytes"]), *_tmpfs("/box", LIMITS["files_bytes"])], hashseed, chdir="/", outer=True)
+    rep_r, rep_w = os.pipe()
+    p = None
     try:
-        _write_files(work, files)
-        a_r, a_w = os.pipe()   # runner -> executor
-        b_r, b_w = os.pipe()   # executor -> runner
-        pipes = [a_r, a_w, b_r, b_w]
-        nproc = _user_procs() + LIMITS["nproc_extra"]
-        log = open(td / "executor.log", "wb")
         t0 = time.monotonic()
-        ex = subprocess.Popen(_bwrap_argv(work, hashseed, tmp) + ["-s", "-B", "-c", stub_source(), str(a_r), str(b_w),
-                                                                    seccomp_program().hex()],
-                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, pass_fds=(a_r, b_w),
-                              start_new_session=True, preexec_fn=_limits(nproc, LIMITS["cpu_s"]))
-        rn = subprocess.Popen(_bwrap_argv(work, hashseed, tmp, chdir="/") + ["-s", "-B", "-c", runner_source(), str(a_w), str(b_r)],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(a_w, b_r),
-                              start_new_session=True, preexec_fn=_limits(nproc, LIMITS["runner_cpu_s"]))
-        log.close()
-        for fd in pipes:
-            os.close(fd)
-        pipes = []
-        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
-                          "tops": module_names(files), "deadline": timeout}).encode()
-        out, err, over, hung = _communicate(rn, msg, timeout + 20, MAX_RUNNER_OUTPUT, tail=64 << 10)
-        hung = hung or bool(over)
-        try:
-            # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
-            # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
-            # below can win the race and hide the reason.
-            ex.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
-        _kill_tree(ex)
-        ex.wait()
+        p = subprocess.Popen(box + ["-I", "-B", "-c", BOX.replace("@@FILES@@", FILES), str(rep_w)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(rep_w,), start_new_session=True)
+        os.close(rep_w)
+        rep_w = None
+        out, err, over, hung = _communicate(p, json.dumps(msg).encode(), timeout + 22, MAX_RUNNER_OUTPUT, tail=64 << 10)
         seconds = time.monotonic() - t0
-        with open(td / "executor.log", "rb") as fh:   # up to LIMITS["fsize_bytes"]
-            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2000))
-            ex_log = fh.read().decode("utf-8", "replace")
-        return {"stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"), "runner_rc": rn.returncode,
-                "runner_hung": hung, "executor_rc": ex.returncode, "executor_log": ex_log, "seconds": seconds}
+        with os.fdopen(os.dup(rep_r), "rb") as fh:   # smaller than a pipe holds; empty when the box was killed
+            raw = fh.read()
     finally:
-        for fd in pipes:
-            try:
+        for fd in (rep_r, rep_w):
+            if fd is not None:
                 os.close(fd)
-            except OSError:
-                pass
-        for p in (rn, ex):
-            if p is not None and p.poll() is None:
-                _kill_tree(p)
-                p.wait()
-        if keep is not None:
-            shutil.copytree(work, keep, dirs_exist_ok=True)
-        shutil.rmtree(td, ignore_errors=True)
+        if p is not None and p.poll() is None:
+            _kill_tree(p)
+            p.wait()
+    hung, err = hung or bool(over), err.decode("utf-8", "replace")
+    report = json.loads(raw) if raw else {}
+    if "error" in report or not (raw or hung):
+        raise OSError(report.get("error") or f"the outer sandbox ended (rc {p.returncode}): {err.strip()[-300:]}")
+    return {"stdout": out.decode("utf-8", "replace"), "stderr": err, "runner_rc": report.get("runner_rc"), "runner_hung": hung,
+            "executor_rc": report.get("executor_rc"), "executor_log": report.get("executor_log", ""), "seconds": seconds}
 
 
 def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
     """(True, '') when both sandboxes work here: bwrap, no /proc, no network, threads work, clone3 is ENOSYS,
     seccomp kills a socket and process creation, and a correct/incorrect probe grades as pass/model-failure.
     Else (False, reason). Cached. tools/test_grading_sandbox.py S25/S26 check every rule in depth."""
-    if _STATUS and not refresh:
+    if "ok" in _STATUS and not refresh:
         return _STATUS["ok"], _STATUS["reason"]
     ok, reason = False, ""
     if os.environ.get("HOLDSHORT_SANDBOX_DISABLE") == "1":  # can only switch grading OFF (used to simulate CI)
         _STATUS.update(ok=False, reason="disabled by HOLDSHORT_SANDBOX_DISABLE=1")
         return False, _STATUS["reason"]
     try:
-        if not shutil.which("bwrap"):
-            raise SandboxUnavailable("bwrap is not installed")
+        if _bwrap():
+            raise SandboxUnavailable(_bwrap())
         seccomp_program()
         tests = [("test_probe.py", "import unittest, os\nfrom probe import f, net\nclass T(unittest.TestCase):\n"
                   "    def test_value(self): self.assertEqual(f(), 41 + 1)\n"
@@ -4270,11 +4329,11 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
         fork = {"probe.py": "import os\ndef f():\n    os.fork()\n    return 42\n"
                             "def net(): return [False, False]\n"}
         key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
-        g = _classify(_run_pair(good, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+        g = _classify(_run_pair(good, tests, legacy=False, timeout=15, hashseed="0", key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
-        b = _classify(_run_pair(bad, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+        b = _classify(_run_pair(bad, tests, legacy=False, timeout=15, hashseed="0", key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
-        k = _classify(_run_pair(fork, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
+        k = _classify(_run_pair(fork, tests, legacy=False, timeout=15, hashseed="0", key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
         pg, pb, pk = (_run_plain(f, tests, expected_test_ids(tests), legacy=False, timeout=15, hashseed="0") for f in (good, bad, fork))
         if g["outcome"] != "pass":
@@ -4456,7 +4515,7 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
 
 
 def _split_run(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
-               hashseed: str = "0", keep: Path | None = None) -> dict:
+               hashseed: str = "0") -> dict:
     """The first of grade()'s two runs: tests and candidate in two processes. Not a grade: see grade()."""
     ok, reason = sandbox_status()
     if not ok:
@@ -4468,7 +4527,7 @@ def _split_run(files: dict, tests: list[tuple[str, str]], *, legacy: bool = Fals
                 "violations": [], "seconds": 0.0, "decided_by": "none"}
     key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
     try:
-        r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep, key=key, nonce=nonce)
+        r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, key=key, nonce=nonce)
     except (OSError, SandboxUnavailable, ValueError) as exc:
         return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
                 "violations": [], "seconds": 0.0, "decided_by": "none"}
@@ -4476,7 +4535,7 @@ def _split_run(files: dict, tests: list[tuple[str, str]], *, legacy: bool = Fals
 
 
 def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
-          hashseed: str = "0", keep: Path | None = None) -> dict:
+          hashseed: str = "0") -> dict:
     """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
 
     Every candidate runs twice, one run after the other with nothing shared: the split run (a candidate cannot see the
@@ -4487,8 +4546,9 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
 
     Returns {"outcome": one of OUTCOMES, "detail": str, "tests": {...}, "violations": [...], "seconds": float,
     "decided_by": one of DECIDED_BY, "split": its outcome, "plain": None or {"outcome", "detail", "tests", "seconds"}};
-    tests, violations and seconds are the split run's. Never trusts an exit code. keep: a folder for the split run's files."""
-    split, plain = _split_run(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep), None
+    tests, violations and seconds are the split run's. Never trusts an exit code. The candidate's files are
+    never on the host's disk."""
+    split, plain = _split_run(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed), None
     if split["outcome"] in ("pass", "model-failure"):
         try:
             plain = _run_plain(files, tests, expected_test_ids(tests), legacy=legacy, timeout=timeout, hashseed=hashseed)
