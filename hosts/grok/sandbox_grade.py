@@ -119,7 +119,7 @@ from pathlib import Path
 MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
 DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")   # what decided a grade
-LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256,
+LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "stack_bytes": 8 << 20,
           "nproc_extra": 1024,   # above the user's processes now: others may start some meanwhile, and the filter forbids new ones
           "runner_cpu_s": 60,
           # what may be written: a candidate's /work and /tmp together (in memory in the plain run, see _tmpfs; on the host's
@@ -4189,6 +4189,9 @@ def _limits(nproc: int, cpu_s: int):
         resource.setrlimit(resource.RLIMIT_FSIZE, (lim["fsize_bytes"], lim["fsize_bytes"]))
         resource.setrlimit(resource.RLIMIT_NOFILE, (lim["nofile"], lim["nofile"]))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # a thread's stack is as large as this limit, and counts towards RLIMIT_AS: a host with 16 MB had half the threads
+        hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+        resource.setrlimit(resource.RLIMIT_STACK, (lim["stack_bytes"] if hard == resource.RLIM_INFINITY else min(lim["stack_bytes"], hard), hard))
         resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     return apply
 

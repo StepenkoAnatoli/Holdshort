@@ -7375,6 +7375,20 @@ class S94_ThreadsOfTheTests(unittest.TestCase):
         r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)])
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r)
 
+    def test_the_hosts_stack_limit_changes_no_grade(self):
+        # CI of bb9020a: the host's limit was 16 MB, each thread took that much, and 150 threads did not fit
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        for size in (16 << 20, 64 << 20, 1 << 20, resource.RLIM_INFINITY):
+            if hard != resource.RLIM_INFINITY and (size == resource.RLIM_INFINITY or size > hard):
+                continue
+            with self.subTest(size=size):
+                resource.setrlimit(resource.RLIMIT_STACK, (size, hard))
+                try:
+                    self.test_many_threads_of_the_candidates()
+                finally:
+                    resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
+
     def test_other_programs_may_start_processes_meanwhile(self):
         # the count of the user's processes is taken once; run as an ordinary user, 100 more failed an honest pool of 8
         self.assertGreaterEqual(SG.LIMITS["nproc_extra"], 512)
