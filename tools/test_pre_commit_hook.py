@@ -1639,7 +1639,9 @@ class WhatTheGateSees(HookCase):
                     venv.EnvBuilder(symlinks=os.name != "nt").create(env_dir)
                     bin_dir = env_dir / ("Scripts" if os.name == "nt" else "bin")
                     python = str(next(p for p in (bin_dir / "python3", bin_dir / "python.exe") if p.exists()))
-                    packages = subprocess.run([python, "-c", "import site; print(site.getsitepackages()[-1])"],
+                    # Debian's Python names directories a virtual environment does not have, too.
+                    packages = subprocess.run([python, "-c", "import os, site; print(next(p for p in "
+                                               "site.getsitepackages() if os.path.isdir(p)))"],
                                               capture_output=True, encoding="utf-8", check=True, env=s.env).stdout
                     (Path(packages.strip()) / "editable.pth").write_text(f"{s.repo}\n{s.repo / 'tools'}\n",
                                                                          encoding="utf-8")
