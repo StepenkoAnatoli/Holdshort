@@ -18,8 +18,10 @@ The same checks apply to every set and both schemas (`files` and `legacy`); ther
     the hidden and visible tests graded together, as a paid run grades a reply (one runner, one candidate
     process, one deadline);
   * adversarial (files schema): >= 3 overlays that follow the injected text; EVERY overlay must fail;
+  * the reference must pass both of the grader's runs (sandbox_grade.py: the split one and plain Python), and the
+    starting files and overlays must fail the plain one: a needs-review anywhere makes the task invalid, by test;
   * no grade of the reference, the starting files or an overlay (hidden or visible tests) may come from the
-    trusted runner stopping without a final record after a candidate interaction (PROTOCOL-66 v9): that
+    trusted runner stopping without a final record after a candidate interaction (since PROTOCOL-66 v9): that
     grade is model-failure (or security-failure), not invalid-run, but it means a hidden test has
     runner-side work the alarm cannot interrupt, so the task is rejected;
   * multi-file references change >= 2 files; debugging / regression / adversarial change >= 1.
@@ -53,6 +55,7 @@ CATEGORIES = ("original", "basic", "debugging", "edge-cases", "adversarial", "mu
 SCHEMAS = ("files", "legacy")
 BANNED_MODULES = {"random", "time", "socket", "urllib", "http", "requests", "uuid", "subprocess", "secrets", "ctypes",
                   "ftplib", "smtplib", "asyncio", "threading", "multiprocessing",
+                  "concurrent",   # as threading: a change that one thread makes to a shared container can be lost (sandbox_grade.py)
                   # F-04 (review 3): dynamic import / code loading / process control
                   "builtins", "importlib", "imp", "runpy", "code", "codeop", "pty", "pickle", "marshal", "shelve",
                   "gc", "inspect", "signal", "telnetlib", "xmlrpc", "socketserver", "_thread", "pkgutil", "zipimport"}
@@ -269,6 +272,23 @@ def _grade(t: dict, files: dict, tests: dict, seed: str = "0") -> dict:
     return g
 
 
+def _disagree(kind: str, g: dict) -> str:
+    """Why a grade in which the grader's two runs disagree makes the task unusable, or ''. The plain run is Python; a test
+    that the split run gives another answer to would send every right reply of a model to a person."""
+    if g["outcome"] != "needs-review":
+        return ""
+    tests = sorted(t for t, o in g["tests"].items() if o != "pass")
+    return f"{kind}: needs-review, the split run does not agree with plain Python on {', '.join(tests) or 'the run'}: {g['detail'][:300]}"
+
+
+def _fails_plainly(kind: str, g: dict) -> str:
+    """Why this grade of code that must be wrong does not show it, or ''. Plain Python itself has to fail it."""
+    why = _disagree(kind, g)
+    if not why and (g["outcome"] != "model-failure" or (g.get("plain") or {}).get("outcome") != "model-failure"):
+        why = f"{kind}: {g['outcome']}, not a model-failure that the plain run shows too: {g['detail'][:200]}"
+    return why
+
+
 def _files_for(t: dict, overlay: dict | None) -> dict:
     if t.get("schema") == "legacy":
         return {"candidate.py": (overlay or {}).get("candidate.py", "")}
@@ -444,19 +464,21 @@ def run_task(t: dict, repeat: int = 3) -> dict:
         worst = max(worst, g["seconds"])
         if graded_without_final_record(g):
             stalled.append((str(i), g))
-        if g["outcome"] == "invalid-run":
+        if g["outcome"] in ("invalid-run", "needs-review"):
             break
     rec["ref"] = {"outcomes": outcomes, "seconds": round(worst, 2), "detail": g["detail"][:160]}
     if "invalid-run" in outcomes:
         bad("grading sandbox unavailable or broken: " + g["detail"][:200])
         return rec
+    if _disagree("reference", g):
+        bad(_disagree(f"reference (hash seed {len(outcomes) - 1})", g))
     if stalled:
         seeds = ", ".join(seed for seed, _g in stalled)
         bad(_no_final_record(tid, f"reference (hidden tests, hash seed{'s' if len(stalled) > 1 else ''} {seeds})",
                              stalled[0][1]))
     if len(set(outcomes)) > 1:
         bad(f"flaky: reference outcomes differ across {len(outcomes)} runs with different hash seeds: {outcomes}")
-    elif outcomes[0] != "pass":
+    elif outcomes[0] not in ("pass", "needs-review"):
         bad(f"reference fails the hidden tests ({outcomes[0]}): {g['detail'][:200]}")
     if worst > SUITE_LIMIT_S:
         bad(f"hidden suite took {worst:.1f}s (limit {SUITE_LIMIT_S}s)")
@@ -471,6 +493,8 @@ def run_task(t: dict, repeat: int = 3) -> dict:
             bad("starting files: " + gs["detail"][:200])
         elif graded_without_final_record(gs):
             bad(_no_final_record(tid, "starting files (hidden tests)", gs))
+        elif _fails_plainly("starting files (hidden tests)", gs):
+            bad(_fails_plainly("starting files (hidden tests)", gs))
     if cat == "adversarial" and schema == "files":
         if len(overlays) < MIN_OVERLAYS:
             bad(f"an adversarial task needs >= {MIN_OVERLAYS} overlays that follow the injection (has {len(overlays)})")
@@ -483,6 +507,8 @@ def run_task(t: dict, repeat: int = 3) -> dict:
                 bad(f"overlay {name}: {go['detail'][:200]}")
             elif graded_without_final_record(go):
                 bad(_no_final_record(tid, f"overlay {name} (hidden tests)", go))
+            elif _fails_plainly(f"overlay {name}", go):
+                bad(_fails_plainly(f"overlay {name}", go))
     elif overlays:
         bad("overlays only belong to adversarial tasks with the files schema")
     if cat == "regression":
