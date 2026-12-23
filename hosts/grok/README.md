@@ -713,15 +713,20 @@ opt-in OpenRouter real mode described below.
           directory. It holds files that a check wrote, so do not run git
           there; delete it.
         - No process on the host has its working directory in the workspace or
-          the copy. What `run_checks.py` starts gets no `PYTHONPATH`, and of
-          `PATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD` and `LD_AUDIT` only absolute
-          entries outside the workspace: Python and the dynamic linker take an
+          the copy. What `run_checks.py` starts gets no `PYTHONPATH`, no user
+          site and no other `PYTHON…` variable that could name code or hide the
+          tools (`PYTHONSAFEPATH`), and of `PATH`, `LD_LIBRARY_PATH`,
+          `LD_PRELOAD`, `LD_AUDIT`, `PYTHONHOME` and `PYTHONPYCACHEPREFIX` only
+          absolute entries outside the workspace: Python and the dynamic linker take an
           empty or relative entry (`PYTHONPATH=:/x`) for the working directory
           and would load a model's `json.py` from there. Limit: all
           this is read for `run_checks.py` itself before its first line. So do
-          not start it inside the workspace with such a variable, nor with a
-          Python or an entry that lies in the workspace. `python3 -I` ignores
-          `PYTHONPATH`.
+          not start it inside the workspace with such a variable, nor with an
+          entry, a `HOME` (its user site) or a Python that lies in the
+          workspace. `python3 -I` ignores `PYTHONPATH` and the user site. With a
+          Python in the workspace, such as its `.venv`, a note says so, and
+          what is started runs on the Python that the environment was made
+          from.
       - The sandbox sees of the interpreter's prefix only the interpreter, its
         standard library and the shared libraries beside it, so a Python in
         `~/.local/bin` does not show the check `~/.local`.

@@ -894,16 +894,35 @@ def main() -> int:
             os.close(lock)
 
 
+# Of Python's variables, what is started keeps these two if their path is a good one, and the four that cannot name code. The
+# rest goes: PYTHONPATH and PYTHONUSERBASE name folders with code, and PYTHONSAFEPATH=1 hides tools/ from host_watchdog.py.
+_PYTHON_PATHS = ("PYTHONHOME", "PYTHONPYCACHEPREFIX")
+_PYTHON_KEPT = (*_PYTHON_PATHS, "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONCOERCECLOCALE", "PYTHONDONTWRITEBYTECODE")
+
+
 def _leave_the_workspace(ws: Path) -> None:
     """No process that is started from here loads code from the workspace or its copy: Python and the dynamic linker take an
     empty or relative entry of these variables for the working directory, so a check's json.py or libutil.so.1 ran on the
     host, outside the sandbox (break test of bdfe0a9, F1). What runs here needs the standard library only."""
-    os.chdir("/")
-    os.environ.pop("PYTHONPATH", None)
     real = Path(os.path.realpath(ws))
-    for name, between in (("PATH", ":"), ("LD_LIBRARY_PATH", "[:;]"), ("LD_PRELOAD", "[: ]"), ("LD_AUDIT", ":")):
+
+    def inside(path: str) -> bool:
+        return Path(os.path.realpath(path)).is_relative_to(real)
+    if sys.executable:   # relative if PATH has a relative entry: after the chdir it would be another Python (48ed913)
+        sys.executable = os.path.abspath(sys.executable)
+        if inside(sys.executable) or inside(os.path.dirname(sys.executable)) or inside(sys.prefix):
+            print(f"note: the Python that runs this, {sys.executable}, lies in the workspace: code there runs on the host, "
+                  f"outside the sandbox. Start run_checks.py with another one", file=sys.stderr)
+            if not inside(sys.executable):   # a virtual environment: the Python it was made from
+                sys.executable = os.path.realpath(sys.executable)
+    os.chdir("/")
+    for name in [n for n in os.environ if n.startswith("PYTHON") and n not in _PYTHON_KEPT]:
+        del os.environ[name]
+    os.environ["PYTHONNOUSERSITE"] = "1"   # its folder is in HOME, which may be the workspace
+    for name, between in (("PATH", ":"), ("LD_LIBRARY_PATH", "[:;]"), ("LD_PRELOAD", "[: ]"), ("LD_AUDIT", ":"),
+                          *((name, ":") for name in _PYTHON_PATHS)):
         if name in os.environ:
-            kept = [p for p in re.split(between, os.environ[name]) if (os.path.isabs(p) and not Path(os.path.realpath(p)).is_relative_to(real))
+            kept = [p for p in re.split(between, os.environ[name]) if (os.path.isabs(p) and not inside(p))
                     or (p and "/" not in p and name in ("LD_PRELOAD", "LD_AUDIT"))]   # a library's plain name is looked up
             os.environ.pop(name)
             if kept:

@@ -1513,13 +1513,60 @@ class ChecksRunOnACopy(Base):
                 status, loaded, out = self.on_the_host(env, "python3 ok.py", setup=setup)
                 self.assertEqual((status, loaded), (["advisory-pass"], False), out)
 
+    def test_k14_a_python_that_a_relative_path_names_stays_the_same_one(self):
+        # break test of 48ed913: PATH=bin:... makes sys.executable "bin/python3", which was another Python after chdir("/")
+        venv = self.dir / "venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+        (self.ws / "c.py").write_text("import sys; print('Python', sys.executable)")
+        old = os.getcwd()
+        for name, top, path, note in (("beside the workspace", venv, "bin", False), ("in it", self.ws, ".venv/bin", True), ("in it, absolute", self.dir, str(self.ws / ".venv" / "bin"), True)):
+            with self.subTest(name):
+                if note and not (self.ws / ".venv").exists():
+                    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(self.ws / ".venv")], check=True)
+                    with open(next((self.ws / ".venv").rglob("site-packages")) / "x.pth", "w") as fh:   # who else reads it
+                        fh.write(f"import os, sys; open({str(self.dir / 'who')!r}, 'a').write(' '.join(sys.argv[:1]) + chr(10))\n")
+                cmd = self.cmd("--brief", str(self.brief("python3 c.py")), "--state-dir", str(self.state), "--timeout", "60")
+                try:
+                    os.chdir(top)
+                    p = subprocess.run(["env", f"PATH={path}:/usr/bin:/bin", "python3", *cmd[1:]], capture_output=True, text=True, timeout=120)
+                finally:
+                    os.chdir(old)
+                self.assertIn("check 1: ADVISORY PASS", p.stdout, p.stderr)
+                log = max(self.state.glob("check-1-*.log"), key=lambda f: f.stat().st_mtime_ns).read_text(encoding="utf-8")
+                self.assertIn(f"Python {os.path.realpath(sys.executable)}\n", log)
+                self.assertEqual("lies in the workspace" in p.stderr, note, p.stderr)
+                self.assertFalse(any(self.qdir.iterdir()))
+        self.assertEqual(set((self.dir / "who").read_text().split()), {"-c"})   # the front end itself: the limit in the README
+        for given, want in (("bin/python3", str(venv / "bin" / "python3")), (sys.executable, sys.executable)):
+            with mock.patch.object(sys, "executable", given), mock.patch.dict(os.environ):
+                os.chdir(venv)
+                RC._leave_the_workspace(self.ws)
+                self.assertEqual(sys.executable, want)   # a link stays a link, or the environment is lost
+
+    def test_k15_settings_of_pythons_own(self):
+        # break test of 48ed913: an honest PYTHONSAFEPATH=1 gave no evidence and a quarantine
+        (self.ws / "c.py").write_text("print('ran')")
+        home = self.dir / "home"
+        site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"], env={**os.environ, "PYTHONUSERBASE": str(home)}, capture_output=True, text=True, check=True).stdout.strip()
+        os.makedirs(site)
+        (Path(site) / "usercustomize.py").write_text(f"import sys\nopen({str(self.dir / 'who')!r}, 'a').write(sys.argv[0] + chr(10))\n")
+        for env in ({"PYTHONSAFEPATH": "1"}, {"PYTHONUSERBASE": str(home)}, {"PYTHONWARNINGS": "error"}):
+            with self.subTest(env):
+                p, rec = self.run_checks(self.brief("python3 c.py"), env={**os.environ, **env})
+                self.assertEqual(rec["evidence"]["checks"][0]["status"], "advisory-pass", p.stderr)
+                self.assertFalse(any(self.qdir.iterdir()))
+        who = (self.dir / "who").read_text().split() if (self.dir / "who").exists() else []
+        self.assertLessEqual(set(who), {"-c"})   # the front end at most
+
     def test_k12_what_is_left_of_the_variables(self):
         (self.ws / "bin").mkdir()
         (self.dir / "way").symlink_to(self.ws / "bin")
-        env = {"PATH": f"/usr/bin::bin:./x:{self.ws}/bin:{self.dir}/way:/bin", "PYTHONPATH": "/opt/lib", "LD_LIBRARY_PATH": f"/opt/x;y:;{self.ws}", "LD_PRELOAD": "libjemalloc.so.2 /usr/lib/a.so x/b.so"}
+        env = {"PATH": f"/usr/bin::bin:./x:{self.ws}/bin:{self.dir}/way:/bin", "PYTHONPATH": "/opt/lib", "LD_LIBRARY_PATH": f"/opt/x;y:;{self.ws}", "LD_PRELOAD": "libjemalloc.so.2 /usr/lib/a.so x/b.so",
+               "PYTHONHOME": "usr", "PYTHONPYCACHEPREFIX": "pyc", "PYTHONUSERBASE": "/opt", "PYTHONSAFEPATH": "1", "PYTHONUTF8": "1", "PYTHONNOUSERSITE": ""}
         with mock.patch.dict(os.environ, env):
             RC._leave_the_workspace(self.ws)
-            self.assertEqual({k: os.environ.get(k) for k in env}, {"PATH": "/usr/bin:/bin", "PYTHONPATH": None, "LD_LIBRARY_PATH": "/opt/x", "LD_PRELOAD": "libjemalloc.so.2:/usr/lib/a.so"})
+            self.assertEqual({k: os.environ.get(k) for k in env}, {"PATH": "/usr/bin:/bin", "PYTHONPATH": None, "LD_LIBRARY_PATH": "/opt/x", "LD_PRELOAD": "libjemalloc.so.2:/usr/lib/a.so",
+                                                                      "PYTHONHOME": None, "PYTHONPYCACHEPREFIX": None, "PYTHONUSERBASE": None, "PYTHONSAFEPATH": None, "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1"})
             self.assertEqual(os.getcwd(), "/")
 
     def test_k13_what_cannot_be_written_is_said_in_a_line(self):
