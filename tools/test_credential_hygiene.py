@@ -4561,6 +4561,104 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertIsNone(cch.working_tree_differs(where[b], str(where[ended])), b)
                 self.assertIsNone(cch.working_tree_differs(where[ended], str(where[b])), b)
 
+    def test_c77_no_message_holds_a_part_of_a_secret(self):
+        """The coordinator's follow-up to #239: an `oauth_token:` at column 0 of hosts.yml was printed, its first 40
+        characters, and a .git-credentials password with an unencoded `@` was printed from there on, as the host. The
+        class: every other place a secret can stand in what this check prints: a store target's URL (a password, or a
+        token in the account's place), an inline helper command, a config key's URL. The baseline is a file of the
+        repository, so what --update-baseline writes is read too."""
+        password = "Zq7rTx" + "9wVb2"
+        parts = ("Zq7rTx", "9wVb2", FAKE_PAT, FAKE_PAT[4:14])
+        cases = {  # .git-credentials, hosts.yml, store targets, helper: exit code, words that must be there
+            "hosts.yml, a token at column 0": ("", f"github.com:\n    user: me\noauth_token: {FAKE_PAT}\n", (), "store",
+                                               2, "unrecognized hosts.yml structure at indent 0: line 3"),
+            "hosts.yml, a token as a host": ("", f"{FAKE_PAT}:\n    user: me\n", (), "store", 2, "line 1"),
+            "hosts.yml, a token among the accounts": (
+                "", f"github.com:\n    users:\n        oauth_token: {FAKE_PAT}:\n    user: me\n",
+                ("gh:github.com:other",), "store", 1, "(configured: (not shown), me)"),
+            "an unencoded @": ("https://me:Zq7rTx@9wVb2@github.com\n", "", (), "store", 1,
+                               "line 1 is not a usable entry (it has more than one `@` before its path, so git reads a "
+                               "wrong host: write an `@` in the user name or the password as %40)"),
+            "an unencoded @, then a /": ("https://me:Zq7rTx@9wVb2/x@github.com\n", "", (), "manager", 1,
+                                         "store-file:line-1"),
+            "the same, read by git's store": ("https://me:Zq7rTx@9wVb2/x@github.com\n", "", (), "store", 0,
+                                              "in use for line-1"),
+            "a host that is none": (f"https://me:x@github.com {password}\n", "", (), "store", 1, "store-file:line-1"),
+            "a target's password": ("", "", (f"git:https://me:{password}@github.com",), "store", 1,
+                                    "stale-git-credential: git:https://***@github.com"),
+            "a target's password with a / and an @": ("", "", ("git:https://me:Zq7rTx/9wVb2@x@github.com",), "store", 1,
+                                                      "stale-git-credential: git:https://***@github.com"),
+            "a target's password with a space": ("", "", ("git:https://me:Zq7rTx 9wVb2@github.com",), "store", 1,
+                                                 "stale-git-credential: git:https://***@github.com"),
+            "control: an account's mail address": ("", "", ("git:https://me%40example.com@dev.azure.com",), "store", 1,
+                                                   "stale-git-credential: git:https://me%40example.com@dev.azure.com"),
+            "a target's token": ("", "", (f"git:https://{FAKE_PAT}@github.com",), "store", 1,
+                                 "stale-git-credential: git:https://***@github.com"),
+            "another program's target": ("", "", (f"https://me:{password}@example.com",), "store", 0,
+                                         "not judged (not git:/gh: targets): https://***@example.com"),
+            "an inline helper": ("", "", ("git:https://github.com",), f"!f() {{ echo password={password}; }}; f", 1,
+                                 "effective chain: a command (not shown: it can hold a password)"),
+            "control: an account's name": ("https://me:x@github.com/@scope/a\n", "", ("git:https://me@github.com",),
+                                           "store", 1, "stale-git-credential: git:https://me@github.com"),
+            "control: a host and a port": (f"https://me:{password}@git.example.com:8443\n", "", (), "store", 0,
+                                           "in use for git.example.com"),
+            "control: IPv6": (f"https://me:{password}@[2001:db8::1]:8443\n", "", (), "store", 0,
+                              "in use for [2001:db8::1]"),
+        }
+        for what, (creds, hosts, targets, helper, code, words) in cases.items():
+            for write in (False, True):
+                with self.subTest(what, update_baseline=write), tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    home = tmp / "userhome"
+                    home.mkdir()
+                    if creds:
+                        (home / ".git-credentials").write_text(creds, encoding="utf-8")
+                    lst = tmp / "listing.txt"
+                    lst.write_text("".join(f"    Target: LegacyGeneric:target={t}\n    User: me\n\n" for t in targets),
+                                   encoding="utf-8")
+                    helper_line = helper.replace(chr(92), chr(92) * 2).replace('"', chr(92) + '"')
+                    env = env_for(tmp, home_dir=home,
+                                  gitconfig_path=gitconfig(tmp, f'[credential]\n\thelper = "{helper_line}"\n'))
+                    gh = gh_dir(tmp, hosts) if hosts else tmp / "no-gh"
+                    r = run_cli(tmp, env, "--store-listing", str(lst), "--gh-config-dir", str(gh),
+                                *(["--update-baseline"] if write else []))
+                    said = r.stdout + r.stderr
+                    self.assertEqual(r.returncode, 0 if write and code == 1 else code, said)
+                    if not write:
+                        self.assertIn(words, said)
+                    baseline = tmp / "baseline.json"
+                    said += baseline.read_text(encoding="utf-8") if baseline.exists() else ""
+                    for part in parts:
+                        self.assertNotIn(part, said)
+        # a line git's store writes, or a person may, reads as before
+        for line, host, user in ((f"https://me:{password}@github.com", "github.com", "me"),
+                                 (f"https://me:{password}@github.com/", "github.com", "me"),
+                                 (f"https://me:{password}@github.com/a/b.git", "github.com", "me"),
+                                 (f"https://me:{password}@git.example.com:8443", "git.example.com", "me"),
+                                 (f"https://me%40example.com:{password}%40x@my_host-1", "my_host-1", "me%40example.com"),
+                                 ("https://me@github.com", "github.com", "me"),
+                                 ("https://me:@github.com", "github.com", "me"),
+                                 (f"https://:{password}@github.com", "github.com", "")):
+            good, bad = cch.parse_credentials_file(line + "\n")
+            self.assertEqual(([(e.host, e.user, e.subject) for e in good], bad), ([(host, user, host)], []), line)
+        with tempfile.TemporaryDirectory() as td:  # and what the commit's own run prints
+            tmp = Path(td)
+            env, tree = env_for(tmp), tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(tree)], env=env, check=True)
+            (tree / ".git-credentials").write_text("https://me:Zq7rTx@9wVb2/x@github.com\n"
+                                                   "https://me:Zq7rTx@9wVb2@github.com\n", encoding="utf-8")
+            r = subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),
+                                "--committed-tree", str(tree)], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            for n in (1, 2):
+                self.assertIn(f"committed-credential: commit:store-file:line-{n}\n", r.stdout)
+            for part in parts:
+                self.assertNotIn(part, r.stdout + r.stderr)
+        for key in (f"includeif.hasconfig:remote.*.url:https://me:{password}@h/x.path",
+                    f"remote.https://{FAKE_PAT}@h/x.url"):
+            self.assertNotIn(FAKE_PAT, cch.shown_url(key))
+            self.assertNotIn(password, cch.shown_url(key))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
