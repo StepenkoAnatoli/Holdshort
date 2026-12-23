@@ -3029,6 +3029,9 @@ class FailClosed(HookCase):
                             (signal.SIGUSR1, None)):
             with self.subTest(first=first.name, then=then.name if then else "nothing (control)"):
                 if int(first) in ignored:
+                    # ChatGPT's review of 0463bff: CI's gate-older-toolchain job (Git 2.34) must run it, not skip it
+                    if os.environ.get("HOLDSHORT_REQUIRE_OLD_GIT") == "1":
+                        self.fail(f"HOLDSHORT_REQUIRE_OLD_GIT=1, but this git starts its hooks with {first.name} ignored")
                     self.skipTest(f"git starts its hooks with {first.name} ignored: it ends nothing")
                 s = self.scratch()
                 s.write("f.txt", "1\n2-x\n3\n")
