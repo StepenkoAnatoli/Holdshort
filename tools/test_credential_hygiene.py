@@ -4708,6 +4708,46 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("in use for " + (host if host.isascii() else "b"), r.stdout)
 
+    def test_c84_the_helper_chain_is_asked_with_the_scheme_of_the_entry(self):
+        """GPT's review of df668ac6: an smtp or http entry was judged as https. Here git writes the entry, a helper is
+        reset for one URL, and the check says the entry is in use exactly where git still reads it. The key of an
+        entry, which a baseline holds, has no scheme."""
+        for protocol, host, reset, read in (("smtp", "smtp.example.com", "smtp://smtp.example.com", False),
+                                            ("smtp", "smtp.example.com", "https://smtp.example.com", True),
+                                            ("http", "h.example", "http://h.example", False),
+                                            ("http", "h.example", "https://h.example", True),
+                                            ("https", "h.example", "http://h.example", True),
+                                            ("https", "h.example", "https://h.example", False),
+                                            ("http", "h.example:80", "http://h.example", False),
+                                            ("http", "h.example:443", "http://h.example", True),
+                                            ("https", "h.example:443", "https://h.example", False),
+                                            ("https", "h.example:80", "https://h.example", True)):
+            with self.subTest(f"{protocol}://{host}", reset=reset), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                home = tmp / "userhome"
+                home.mkdir()
+                store = home / ".git-credentials"
+                config = f'[credential]\n\thelper =\n\thelper = store --file={store.as_posix()}\n'
+                asked = f"protocol={protocol}\nhost={host}\n"
+
+                def git(what: str, said: str, config: str) -> subprocess.CompletedProcess:
+                    env = {**env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, config)),
+                           "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+                    return subprocess.run(["git", "credential", what], input=f"{asked}{said}\n".encode(), env=env,
+                                          capture_output=True, timeout=60, cwd=tmp)
+                r = git("approve", "username=me\npassword=x\n", config)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                config += f'[credential "{reset}"]\n\thelper =\n'
+                self.assertEqual(b"username=me" in git("fill", "", config).stdout, read, "precondition: git's answer")
+                lst = tmp / "listing.txt"
+                lst.write_text("", encoding="utf-8")
+                r = run_cli(tmp, env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, config)), "--store-listing",
+                            str(lst), "--gh-config-dir", str(tmp / "no-gh"))
+                self.assertEqual(r.returncode, 0 if read else 1, r.stdout + r.stderr)
+                key = host.replace(":", "%3a")
+                self.assertIn(f"in use for {host} " if read else f"stale-plaintext-credential: store-file:{key}\n",
+                              r.stdout)
+
     def test_c79_a_store_target_ends_at_a_line_end_alone(self):
         """cmdkey writes in the console's code page: in code page 850 an `\u00e0` is the byte 0x85, U+0085 where the
         listing is read as Latin-1, and str.splitlines() cut the target there."""
@@ -4799,6 +4839,7 @@ class CredentialHygiene(unittest.TestCase):
                  "git.example.com%3a8443", "git.example.com%3a8444", "%5b%3a%3a1%5d", "b%c3%bccher.example")
         users = ("", "me", "TheRealAnatoliStepenko", "anatoli-stepenko2024", "a1b2c3d4-1a2b-4c3d-8e9f-0123456789ab")
         entries = {f"https://me:x{n}@{h}{rest}": f"store-file:{h}" for n, h in enumerate(names) for rest in ("", "/a")}
+        entries |= {f"{scheme}://me:x@{h}": f"store-file:{h}" for scheme in ("http", "smtp") for h in names[:3]}
         entries |= {f"gh:github.com:{u}": f"gh:github.com:{u}" for u in users}
         entries |= {f"git:https://{u}{'@' if u else ''}{h}": f"git:https://{u}{'@' if u else ''}{h}"
                     for u in users for h in names[:5]}
@@ -4810,7 +4851,7 @@ class CredentialHygiene(unittest.TestCase):
                 (tmp / "baseline.json").write_text(json.dumps({"entries": dict.fromkeys(known, "why")}),
                                                    encoding="utf-8")
                 new = [e for e in now if entries[e] not in known]
-                code, said = self.judged(tmp, [e for e in now if e[0] == "h"], [e for e in now if e[0] == "g"])
+                code, said = self.judged(tmp, [e for e in now if e[0] != "g"], [e for e in now if e[0] == "g"])
                 self.assertEqual(code, 1 if new else 0, (now, known, said))
                 if new:
                     self.assertIn(f": {len(new)} NEW finding(s)", said, (now, known))

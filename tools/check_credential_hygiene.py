@@ -1030,6 +1030,7 @@ class CredentialFileEntry:
     port: str = ""
     written: str = ""       # the host as the line has it: the baseline's key for the entry
     named: bool = True      # False where the host is none, or may be a part of the password: it is not shown then
+    scheme: str = "https"
 
     @property
     def shown_host(self) -> str:
@@ -1039,7 +1040,9 @@ class CredentialFileEntry:
 
     @property
     def url(self) -> str:
-        return f"https://{self.host}" + (f":{self.port}" if self.port not in ("", "443") else "")
+        """What git asks its configuration for: with the entry's own scheme, whose default port it leaves out."""
+        default = {"http": "80", "https": "443"}.get(self.scheme.lower())
+        return f"{self.scheme}://{self.host}" + (f":{self.port}" if self.port not in ("", default) else "")
 
 
 @dataclass(frozen=True)
@@ -1094,7 +1097,7 @@ def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[M
             continue
         user = userinfo.split(":", 1)[0]
         good.append(CredentialFileEntry(n, host, user, port, written,
-                                        host_is_told(host, port, hostpart[len(authority):])))
+                                        host_is_told(host, port, hostpart[len(authority):]), scheme))
     return good, bad
 
 
