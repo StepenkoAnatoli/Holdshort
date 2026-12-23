@@ -136,8 +136,8 @@ class HostDryRun(unittest.TestCase):
             # contained the injected filename, so merges cannot conflict on it
             out = subprocess.run(["git", "log", "--all", "--name-only", "--pretty=format:"],
                                  cwd=root / "main", env=env,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertNotIn("HOLDSHORT_BRIEF.json", out.stdout)
+                                 capture_output=True, timeout=60)  # bytes: GIT_TRACE=1 puts raw bytes on stderr
+            self.assertNotIn(b"HOLDSHORT_BRIEF.json", out.stdout)
             self.assertEqual(len(report["proofs"]), 5)
 
     # D5 ----------------------------------------------------------------------

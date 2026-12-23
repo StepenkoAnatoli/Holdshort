@@ -114,6 +114,34 @@ LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# The deepest a provider document may nest, in containers (`[]` is 1 deep): far above what a provider sends (its
+# documents nest under ten deep) and far below the least json limit of the interpreters this runs on (about 990 on
+# Python 3.10, less the caller's frames). Python's own limit is no bound. It differs between versions and between
+# json.loads and json.dumps, and from 3.14 it follows the C stack, so a body json.loads took could raise
+# RecursionError when the runner wrote the document back to its raw file after the paid call, and the run ended
+# (newer-python (3.14), 2026-12-20). A document nested deeper is a malformed response on every interpreter.
+MAX_JSON_DEPTH = 256
+TOO_DEEP = f"provider response nests deeper than {MAX_JSON_DEPTH} containers; usage is unknown"
+
+
+def nested_deeper_than(doc, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether parsed JSON `doc` nests its objects and arrays more than `limit` deep. It keeps one iterator per open
+    container, so it never recurses and holds at most `limit` of them, however deep or wide `doc` is."""
+    if not isinstance(doc, (dict, list)):
+        return False
+    open_containers = [iter(doc.values() if isinstance(doc, dict) else doc)]
+    while open_containers:
+        for child in open_containers[-1]:
+            if isinstance(child, (dict, list)):
+                if len(open_containers) >= limit:
+                    return True
+                open_containers.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            open_containers.pop()
+    return False
+
+
 # Sent on every request `_post_json` makes (OpenAI, Arena, local). Arena's edge refuses urllib's default
 # `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), which would stop the provider at its first cell.
 USER_AGENT = "holdshort-model-comparison/1"
@@ -393,7 +421,12 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
         if len(body) > MAX_RESPONSE_BYTES:
             raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
                                    "kept, and usage is unknown", reason="response-too-large", sent=True)
-        return json.loads(body.decode("utf-8"))
+        doc = json.loads(body.decode("utf-8"))
+        if nested_deeper_than(doc):  # paid for, so kept as its bytes, as a body json.loads refuses is
+            failure = TransportFailure(TOO_DEEP, reason="malformed-response", sent=True, raw=unparsed_body(body))
+            failure.document = doc  # for the caller's identity check of its top level (_identify_too_deep); not kept
+            raise failure
+        return doc
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
@@ -505,6 +538,30 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
     return payload
 
 
+def _openai_identity(doc: dict, requested, expected_observed, identity_fn) -> tuple:
+    """(observed, identity, why) for a Responses document, as parse_openai checks it: the top-level model, and what
+    the profile's identity check reads. No check recurses (OpenRouter's walk of usage keeps its own stack:
+    tool_use_problem, _nonzero), so a document refused for its depth is checked too, however deep."""
+    observed = doc.get("model") if type(doc.get("model")) is str else None
+    mismatch_why = None
+    if identity_fn is not None:
+        identity, mismatch_why = identity_fn(doc, observed)
+    elif expected_observed is not None:
+        identity = router_identity_check(expected_observed, observed)
+    else:
+        identity = None if requested is None else identity_check(requested, observed)
+    return observed, identity, mismatch_why
+
+
+def _identify_too_deep(failure: TransportFailure, requested, *, expected_observed=None, identity_fn=None) -> None:
+    """A Responses document _post_json refused for its depth still gets the identity check parse_openai gives it, as
+    one with malformed usage does, so an answer from another model json.loads parsed stops its profile however deeply
+    it nests (break test of fd17a8b; for OpenRouter's tool counters, of d4d926a)."""
+    doc = failure.__dict__.pop("document", None)
+    if isinstance(doc, dict):
+        failure.observed_model, failure.identity, _ = _openai_identity(doc, requested, expected_observed, identity_fn)
+
+
 def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None, *,
                  expected_observed: Optional[str] = None, trace_id=None,
                  identity_fn: Optional[Callable] = None) -> CallResult:
@@ -515,14 +572,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
                                raw={"unexpected_document": doc})
-    observed = doc.get("model") if type(doc.get("model")) is str else None
-    mismatch_why = None
-    if identity_fn is not None:
-        identity, mismatch_why = identity_fn(doc, observed)
-    elif expected_observed is not None:
-        identity = router_identity_check(expected_observed, observed)
-    else:
-        identity = None if requested is None else identity_check(requested, observed)
+    observed, identity, mismatch_why = _openai_identity(doc, requested, expected_observed, identity_fn)
     echo = reasoning_echo(doc, requested_effort)
     seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra(),
             "fingerprint": response_fingerprint(doc, trace_id)}
@@ -600,8 +650,12 @@ def _responses_transport(provider: str, endpoint: str, model: str, settings: dic
     def call(prompt: str) -> CallResult:
         payload = openai_payload(model, prompt, settings, provider=provider)
         received: dict = {}
-        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
-                         received=received)
+        try:
+            doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
+                             received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, expected_observed=expected_observed)
+            raise
         # a router's cost (its only price basis) is checked by the runner for every sent cell, whatever its status
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
@@ -829,15 +883,24 @@ TOOL_USAGE_MARKERS = ("web_search", "server_tool")
 
 
 def _nonzero(value) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, dict):
-        return any(_nonzero(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_nonzero(v) for v in value)
-    if type(value) in (int, float):
-        return value != 0
-    return True  # a bool, a string or anything else unreadable counts as use
+    """Whether a usage value shows use: anywhere inside it, a nonzero number, or anything but a number, None or a
+    container. It keeps a stack, not the call stack, so it reads a value of any depth: a document refused for its
+    depth still gets OpenRouter's identity check (_identify_too_deep; break test of d4d926a, B2)."""
+    stack = [value]
+    while stack:
+        value = stack.pop()
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif type(value) in (int, float):
+            if value != 0:
+                return True
+        else:
+            return True  # a bool, a string or anything else unreadable counts as use
+    return False
 
 
 def tool_use_problem(doc: dict) -> Optional[str]:
@@ -852,8 +915,11 @@ def tool_use_problem(doc: dict) -> Optional[str]:
         if not isinstance(node, dict):
             continue
         for key, value in node.items():
-            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS) and _nonzero(value):
-                return f"the reply's usage reports {_provider_token(key)} (a tool or search the request never asked for)"
+            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS):
+                if _nonzero(value):
+                    return (f"the reply's usage reports {_provider_token(key)} (a tool or search the request never "
+                            "asked for)")
+                continue  # all zero, so no counter inside it is nonzero: each value is read once, at any depth
             stack.append(value)
     return None
 
@@ -898,8 +964,13 @@ def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, t
     def call(prompt: str) -> CallResult:
         payload = build(prompt)
         received: dict = {}
-        doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
-                         timeout_s=timeout_s, opener=http, received=received)
+        try:
+            doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
+                             timeout_s=timeout_s, opener=http, received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, identity_fn=openrouter_identity(
+                route, cache_status=received.get("x-openrouter-cache-status")))
+            raise
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             identity_fn=openrouter_identity(route,
                                                             cache_status=received.get("x-openrouter-cache-status")))
@@ -938,6 +1009,19 @@ def parse_anthropic(doc) -> CallResult:
     return CallResult(text, doc["model"], counters, "completed", stop, doc)
 
 
+def _from_the_parse(error: BaseException, reader) -> bool:
+    """Whether `error` was raised inside the json.loads that `reader` (the adapter function that reads the provider's
+    body: dispatch_adapter._post, gemini_adapter's wire) calls on that body. Only then is a RecursionError a body too
+    deep for this stack; one raised anywhere else in the adapter is a fault of its own (break test of fd17a8b, F1)."""
+    code = getattr(reader, "__code__", None)
+    codes = []
+    tb = error.__traceback__
+    while tb is not None:
+        codes.append(tb.tb_frame.f_code)
+        tb = tb.tb_next
+    return code is not None and any(a is code and b is json.loads.__code__ for a, b in zip(codes, codes[1:]))
+
+
 def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeout_s: float,
                         qualification_path: Path = da.QUALIFICATION_PATH, prices_path: Path = da.PRICES_PATH,
                         now_fn=None) -> Callable:
@@ -958,8 +1042,14 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
         except da.DispatchRefused as error:
             raise TransportFailure(f"dispatch_adapter refused: {error}", reason="adapter-refused",
                                    sent=True) from None
+        except RecursionError as error:  # before RuntimeError, its base
+            if not _from_the_parse(error, da._post):  # not the body's parse: recorded as the exception it is
+                raise
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
         except RuntimeError as error:  # the adapter's missing/invalid usage
             raise TransportFailure(f"dispatch_adapter: {error}", reason="malformed-usage", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         return parse_anthropic(doc)
     return call
 
@@ -1004,6 +1094,12 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
             raise refused(error, {}) from None
+        except RecursionError as error:
+            if not _from_the_parse(error, wire):  # not the body's parse: recorded as the exception it is
+                raise
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         try:
             result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
         except ga.GeminiRefused as error:  # a received, paid-for document the adapter will not accept

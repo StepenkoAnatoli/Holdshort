@@ -8,6 +8,7 @@ isolation before checking a model-produced workspace; this tool is not a sandbox
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -17,6 +18,24 @@ import secrets
 import subprocess
 import sys
 import tempfile
+
+
+def _doc() -> str:
+    """This module's docstring, also when python -OO has stripped it. Never raises.
+
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
+
 
 DEFAULT_POOL = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "prospective-eval" / "pool-v1.json"
 EXPECTED_MANIFEST_SHA256 = "c6efcd0a114c9a07c1a565f31a0ac5efa518fdd182c03b629168954aa55effd4"
@@ -258,7 +277,7 @@ def self_check(pool: dict) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--pool", type=Path, default=DEFAULT_POOL)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")

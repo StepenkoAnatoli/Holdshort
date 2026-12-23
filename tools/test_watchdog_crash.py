@@ -916,6 +916,17 @@ After GPT's sixty-ninth review of #179 (test code only):
   - R9's supervisor opens no pidfd (it is given the keeper's), yet it shared R6's gate: a supervisor without
     pidfd_open ended R9 before production ran. Its case now needs pidfd_send_signal alone, and R9 runs each kernel's
     row without the supervisor's pidfd_open too (R9_NO_OPEN)
+
+After #179, Python 3.15's lazy imports (the owner's follow-up of 2026-12-20; test code only):
+  - with PYTHON_LAZY_IMPORTS=all, an import a child program makes at its top level is deferred to the first use of the
+    name it binds, and the 3.15 standard library defers some of its own imports with no setting at all. B3's case,
+    which refuses every import once its children may run, refused tempfile, imported at its start and first used only
+    then, and failed closed. CleanupFixes' B3 took the subprocess module's own import-time pidfd check, made inside the
+    sweep it recorded because subprocess was imported only there, for the sweep's. The case program (REUSE) and the
+    cleanup probe (CLEANUP_PROBE) now turn lazy imports off first, before any import of their own, and resolve what
+    the interpreter's startup left deferred (settle_imports). Resolving their own deferred imports later, before B3's
+    guard, was not enough: on 3.15.0b4 a deferred `import a.b`, resolved, binds a and leaves a.b to its first use, and
+    the guard refused ctypes._layout. What they start inherits the setting unchanged
 """
 from __future__ import annotations
 
@@ -1274,7 +1285,7 @@ class Crash(unittest.TestCase):
 
     def test_c5_a_normal_exit_still_leaves_a_detached_child_running(self):
         p = self.start("detach", 60, self.tree("detach"))
-        self.assertEqual(p.wait(timeout=60), 0, (self.dir / "first.out").read_text(errors="replace"))
+        self.assertEqual(p.wait(timeout=60), 0, (self.dir / "first.out").read_text(encoding="utf-8", errors="replace"))
         _, grand = self.pids_of_tree()
         time.sleep(1)
         self.assertTrue(alive(grand), "a normal exit killed a detached background child (a behaviour change)")
@@ -1400,7 +1411,7 @@ class Crash(unittest.TestCase):
         keepers = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
         self.assertEqual(len(keepers), 1, f"the watchdog should have one child, its keeper: {keepers}")
         os.kill(int(keepers[0]), signal.SIGKILL)
-        self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(errors="replace"))
+        self.assertEqual(p.wait(timeout=60), 2, (self.dir / "first.out").read_text(encoding="utf-8", errors="replace"))
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertIn("outcome unknown", state["terminal_reason"])
         self.assertNotIn("in_flight", state)
@@ -1531,6 +1542,45 @@ class Crash(unittest.TestCase):
         self.assertEqual(he._proc_stat(z.pid)[0], "Z", "a real zombie is still a zombie")
         self.assertFalse(alive(z.pid))
         z.wait()
+
+# Python 3.15's lazy imports (PEP 810), in the child programs here whose checks rest on when their imports are made.
+# With PYTHON_LAZY_IMPORTS=all (or -X lazy_imports=all), an import a program makes at its top level is deferred to the
+# first use of the name it binds, and the 3.15 standard library defers some of its own imports with no setting at all
+# (`lazy import`, in site, collections and dataclasses among others). A deferred module is imported, and its top-level
+# code run, wherever that first use comes: inside a window a test records, or after B3's case has started refusing
+# every import. So with the setting, B3's case refused tempfile, imported at its start and first used once its children
+# could run, and failed closed; and CleanupFixes' B3 took the subprocess module's own import-time pidfd check of its
+# process (_can_use_pidfd_open), made inside the sweep it recorded, for the sweep's (the follow-up of #179,
+# 2026-12-20). The case program (REUSE) and the cleanup probe (CLEANUP_PROBE) call settle_imports() first, before any
+# import of their own. Called later, it could not complete their imports: on 3.15.0b4 a deferred `import a.b`, resolved,
+# binds a and leaves a.b to its first use, so B3's `import ctypes._layout` was still refused by its guard.
+SETTLE_IMPORTS = r'''
+def settle_imports():
+    """From here on every import this process makes is made where it is written: lazy imports are turned off for the
+    rest of this process (mode "normal", and a filter that makes an explicit `lazy import` eager too). Then each lazy
+    binding left in a module that sys.modules holds is resolved (getattr on its module, which replaces the binding
+    there) until none is left. Called before a program's own imports, that leaves only what the interpreter's startup
+    deferred. Two limits: a binding in a namespace sys.modules does not hold (the globals of a wrapper that runs the
+    program with runpy) stays deferred, and a deferred `import a.b`, resolved, binds a and leaves a.b unimported. Only
+    this process changes: what it starts inherits the environment, and the setting with it, unchanged. Before Python
+    3.15 there is nothing to do. A binding whose import fails raises here, as its import would have where it is
+    written."""
+    import sys, types
+    lazy = getattr(types, "LazyImportType", None)
+    if lazy is None:
+        return
+    sys.set_lazy_imports("normal")
+    sys.set_lazy_imports_filter(lambda importer, name, fromlist=None: False)
+    for _ in range(100):
+        pending = [(module, name) for module in list(sys.modules.values())
+                   for namespace in (getattr(module, "__dict__", None),) if isinstance(namespace, dict)
+                   for name, value in list(namespace.items()) if isinstance(value, lazy)]
+        if not pending:
+            return
+        for module, name in pending:
+            getattr(module, name)
+    raise ImportError(f"lazy imports still left after 100 rounds: {[(m.__name__, n) for m, n in pending[:5]]}")
+'''
 
 PROC_STAT_OWNER = r'''
 def proc_stat_owner():
@@ -3704,6 +3754,8 @@ def record_env(test: unittest.TestCase, python: str = sys.executable) -> dict[st
     return {hook["variable"]: hook["value"]}
 
 REUSE = r'''
+#@SETTLE_IMPORTS@
+settle_imports()  # first: every import below is made where it is written (SETTLE_IMPORTS)
 import errno, json, mmap, os, signal, socket, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
 import host_execution as he
@@ -4622,6 +4674,9 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if sys.version_info >= (3, 14):  # every module needed once the guard is armed is imported before it: from Python
         import ctypes._layout  # 3.14, ctypes imports this one when a Structure is first made (SockFprog, below); the
         # check read 3.15, so on 3.14 the guard refused it and B3 failed (the break test of f92b645, 3.14)
+    # and none of them is deferred to its first use: the case program's start turned Python 3.15's lazy imports off.
+    # With PYTHON_LAZY_IMPORTS=all, tempfile, imported above and first used by run_bounded, was imported only then,
+    # and the guard refused it (SETTLE_IMPORTS)
     class NoImports:  # first on sys.meta_path: any module not yet imported is refused, so no child's file is run here
         @staticmethod
         def find_spec(name, path=None, target=None):
@@ -5688,6 +5743,7 @@ except OSError as e:
     sys.exit(0)
 print("CONTROL", sys.argv[1], "ok", flush=True)
 '''
+REUSE = REUSE.replace("#@SETTLE_IMPORTS@\n", SETTLE_IMPORTS.lstrip("\n"))
 REUSE = REUSE.replace("#@PROC_STAT_OWNER@\n", PROC_STAT_OWNER.lstrip("\n"))
 REUSE = REUSE.replace("#@STAT_PARSER@\n", STAT_PARSER.lstrip("\n"))  # the runner's parser, the same source
 REUSE = REUSE.replace("#@PIDFD_RECORD@\n", PIDFD_RECORD.lstrip("\n"))
@@ -11951,6 +12007,8 @@ class GroupIdReuse(unittest.TestCase):
 # cannot be: the probe then fails within its bound (10 s a child, inside the test's 120 s), and its children are left
 # to whoever reaps its orphans (the runner's subreaper, or init)
 CLEANUP_PROBE = '''
+#@SETTLE_IMPORTS@
+settle_imports()  # first: every import below is made where it is written (SETTLE_IMPORTS)
 import errno, fcntl, json, os, signal, subprocess, sys, time, types
 sys.path.insert(0, sys.argv[1])
 import host_execution as he
@@ -12085,6 +12143,7 @@ def teardown(failed, *steps):  # each cleanup STEP run whatever the others met. 
     if errors and not failed:
         raise RuntimeError(f"teardown: {[repr(e) for e in errors]}") from errors[0]
 '''
+CLEANUP_PROBE = CLEANUP_PROBE.replace("#@SETTLE_IMPORTS@\n", SETTLE_IMPORTS.lstrip("\n"))
 
 
 class CleanupFixes(unittest.TestCase):

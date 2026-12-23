@@ -35,11 +35,13 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import math
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -163,12 +165,13 @@ class ORFixture(Fixture):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self._sheet), encoding="utf-8")
 
+        extra_edit = kwargs.pop("extra_edit", None)  # popped first: the closure below must still see it
+
         def edit(doc):
             doc["price_sheets"][name] = {"revision": self._sheet["revision"],
                                          "sha256": cp.lf_sha256(target.read_bytes())}
-            if kwargs.get("extra_edit"):
-                kwargs["extra_edit"](doc)
-        kwargs.pop("extra_edit", None)
+            if extra_edit:
+                extra_edit(doc)
         super().__init__(tmp, profiles=profiles if profiles is not None else [or_profile()], edit=edit, **kwargs)
         self.http["openrouter"] = ORHTTP(respond or (lambda body: or_doc(model=body["model"])), headers or {},
                                          key_info)
@@ -296,6 +299,155 @@ class OpenRouterRequest(Temp):
                                             route or LUNA_ROUTE, key="test-openrouter", timeout_s=30, opener=http,
                                             private_task_set=private)
         return transport, http
+
+    def test_an_answer_from_another_model_nested_past_the_bound_is_a_mismatch(self):
+        # Break test of fd17a8b (H2): a document refused for its depth still carries its top level's identity check
+        other = {**or_doc(model="openai/gpt-6-sol"), "extra": base.nested(ct.MAX_JSON_DEPTH)}
+        same = {**or_doc(model="openai/gpt-6-luna"), "extra": base.nested(ct.MAX_JSON_DEPTH)}
+        for doc, identity in ((other, "mismatch"), (same, "exact")):
+            with self.subTest(identity=identity):
+                transport, _ = self.call(respond=lambda body, doc=doc: doc)
+                with self.assertRaises(ct.TransportFailure) as caught:
+                    transport("p")
+                self.assertEqual((caught.exception.reason, str(caught.exception), caught.exception.identity),
+                                 ("malformed-response", ct.TOO_DEEP, identity))
+
+    def test_a_tool_counter_nested_past_the_bound_keeps_the_body_and_its_identity_check(self):
+        # Break test of d4d926a (B2): the identity check a document refused for its depth still gets walked a usage
+        # counter with a recursive helper, so one nested past about 335 containers (3.10) or 500 (3.15) raised
+        # RecursionError out of the transport: the cell was a transport error and its paid body was lost. 700 deep
+        # still parses through json.loads on every interpreter; the walk keeps its own stack now.
+        for leaf, identity in (([], "exact"), ([1], "mismatch")):
+            for key in ("server_tool_use", "web_search_requests"):
+                with self.subTest(key=key, identity=identity):
+                    counter = leaf
+                    for _ in range(699):
+                        counter = [counter]
+                    doc = or_doc()
+                    doc["usage"][key] = counter
+                    transport, _ = self.call(respond=lambda body, doc=doc: doc)
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        transport("p")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure), failure.identity),
+                                     ("malformed-response", ct.TOO_DEEP, identity))
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+
+    def test_the_usage_walk_answers_as_before_on_shallow_documents(self):
+        # Break test of d4d926a (B2): _nonzero and tool_use_problem keep their own stack now. On documents within the
+        # bound they answer exactly as the recursive versions did (kept below as they were on d4d926a).
+        def old_nonzero(value) -> bool:
+            if value is None:
+                return False
+            if isinstance(value, dict):
+                return any(old_nonzero(v) for v in value.values())
+            if isinstance(value, list):
+                return any(old_nonzero(v) for v in value)
+            if type(value) in (int, float):
+                return value != 0
+            return True
+
+        def old_tool_use_problem(doc):
+            for item in doc.get("output") or []:
+                kind = item.get("type") if isinstance(item, dict) else None
+                if kind not in ct.PLAIN_OUTPUT_ITEMS:
+                    return (f"the reply has a {ct._provider_token(kind)} output item (a tool or search the request "
+                            "never asked for)")
+            stack = [doc.get("usage")]
+            while stack:
+                node = stack.pop()
+                if not isinstance(node, dict):
+                    continue
+                for key, value in node.items():
+                    if type(key) is str and any(m in key for m in ct.TOOL_USAGE_MARKERS) and old_nonzero(value):
+                        return (f"the reply's usage reports {ct._provider_token(key)} (a tool or search the request "
+                                "never asked for)")
+                    stack.append(value)
+            return None
+
+        rng = random.Random(291)
+        leaves = (None, 0, 0.0, -0.0, 1, -3, 2.5, float("nan"), True, False, "", "x", "0", [], {})
+        keys = ("a", "b", "server_tool_use", "server_tool_use_details", "web_search_requests", "tool_calls")
+
+        def value(depth):
+            if depth == 0 or rng.random() < 0.3:
+                return copy.deepcopy(rng.choice(leaves))
+            if rng.random() < 0.4:
+                return [value(depth - 1) for _ in range(rng.randrange(4))]
+            return {rng.choice(keys): value(depth - 1) for _ in range(rng.randrange(5))}
+        for _ in range(3000):
+            usage = value(rng.randrange(1, 8))
+            output = [rng.choice(({"type": "message"}, {"type": "reasoning"}, {"type": "web_search_call"}, "x"))
+                      for _ in range(rng.randrange(3) * (rng.random() < 0.3))]
+            doc = {"usage": usage, "output": output}
+            self.assertEqual(ct._nonzero(usage), old_nonzero(usage), usage)
+            self.assertEqual(ct.tool_use_problem(doc), old_tool_use_problem(doc), doc)
+
+    def test_every_identity_check_of_a_document_refused_for_its_depth_walks_it_without_recursion(self):
+        # Break test of d4d926a (B2): each HTTP transport whose document refused for its depth still gets an identity
+        # check (_identify_too_deep), with a value 20000 containers deep under each key that check reads: the top level
+        # of the document, its usage, and OpenRouter's router metadata. No recursive walk reaches that on any
+        # interpreter. json.loads cannot take such a body on every one, so the transports' own json.loads is given
+        # the document instead; the rest of the call is the transports' own.
+        def chain(depth, leaf):
+            value = leaf
+            for _ in range(depth - 1):
+                value = [value]
+            return value
+        zero, one = chain(20000, []), chain(20000, [1])
+        marked = 0  # a chain of tool counters: a walk that started again at each of them would be quadratic
+        for _ in range(2000):
+            marked = {"server_tool_use": marked}
+        markers = ("server_tool_use", "server_tool_use_details", "web_search_requests")
+        luna = {"max_output_tokens": 10}
+        transports = (
+            ("openai", base.openai_doc(model="gpt-6-luna"), lambda http: ct.openai_transport(
+                "gpt-6-luna", luna, key="k", timeout_s=1, opener=http)),
+            ("arena", base.openai_doc(model="gpt-6-luna"), lambda http: ct.arena_transport(
+                "gpt-6-luna", luna, key="k", timeout_s=1, opener=http)),
+            ("arena-router", base.probe_as("arena-router"), lambda http: ct.arena_router_transport(
+                "coding-router-preview", "arena-router", {"max_output_tokens": 16000, "reasoning_effort": "medium"},
+                key="k", timeout_s=1, opener=http)),
+            ("openrouter", or_doc(), lambda http: ct.openrouter_transport(
+                "openai/gpt-6-luna", {"max_output_tokens": 2000, "reasoning_effort": "low"}, LUNA_ROUTE, key="k",
+                timeout_s=1, opener=http)))
+
+        def cases(name, doc):
+            # (where, the answer, whether the check must find a mismatch there)
+            for key in set(doc) | {"model", "provider", "output", "usage", "service_tier", "openrouter_metadata"}:
+                for deep in (zero, one):
+                    yield key, {**doc, key: deep}, key == "model"
+            for key in set(doc.get("usage") or {}) | set(markers):
+                for deep in (zero, one, marked):
+                    yield (f"usage.{key}", {**doc, "usage": {**(doc.get("usage") or {}), key: deep}},
+                           name == "openrouter" and key in markers and deep is one)
+            meta = doc.get("openrouter_metadata")
+            if isinstance(meta, dict):
+                for key in set(meta) | {"endpoints", "attempts", "attempt", "is_byok", "pipeline"}:
+                    for deep in (zero, one):
+                        yield f"openrouter_metadata.{key}", {**doc, "openrouter_metadata": {**meta, key: deep}}, False
+                yield "openrouter_metadata.endpoints.available", {
+                    **doc, "openrouter_metadata": {**meta, "endpoints": {**meta["endpoints"], "available": one}}}, False
+        count = 0
+        for name, doc, build in transports:
+            for where, answer, mismatch in cases(name, doc):
+                count += 1
+                with self.subTest(name=name, where=where):
+                    loads = types.SimpleNamespace(dumps=json.dumps, loads=lambda text, answer=answer: answer)
+                    with mock.patch.object(ct, "json", loads), \
+                            mock.patch.object(ct, "_nonzero", wraps=ct._nonzero) as walk, \
+                            self.assertRaises(ct.TransportFailure) as caught:
+                        build(base.RawBody(b"{}"))("p")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure)), ("malformed-response", ct.TOO_DEEP))
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+                    self.assertIn(failure.identity, ("exact", "dated", "mismatch"))
+                    if mismatch:
+                        self.assertEqual(failure.identity, "mismatch")
+                    elif name != "openrouter":  # these read only the top-level model
+                        self.assertEqual(failure.identity, "exact")
+                    self.assertLessEqual(walk.call_count, len(markers) + 1)
+        self.assertGreater(count, 100)
 
     def test_the_request_is_pinned(self):
         transport, http = self.call()
@@ -541,6 +693,27 @@ class OpenRouterRun(Temp):
         self.assertEqual({c["provider_reported_cost_usd"] for c in cells}, {0.001})
         self.assertEqual(len(fx.http["openrouter"].requests), 20)
         self.assertTrue(all(r["url"] == ct.OPENROUTER_ENDPOINT for r in fx.http["openrouter"].requests))
+
+    def test_an_answer_with_a_tool_counter_nested_past_the_bound_is_kept_with_its_identity(self):
+        # Break test of d4d926a (B2): through the runner, the cell of an answer whose tool counter nests 700 deep was
+        # "transport raised RecursionError" with no raw file. It is a malformed response now, sent, its reservation
+        # kept, its paid body in the private raw file, and its identity checked; the profile stops at it.
+        def respond(body):
+            doc = or_doc(model=body["model"])
+            doc["usage"]["server_tool_use"] = base.nested(700)
+            return doc
+        fx = build(self, profiles=[or_profile()], respond=respond)
+        fx.runner().run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first, rest = cells[0], cells[1:]
+        self.assertEqual((first["status"], first["reason_code"], first["reason"], first["sent"]),
+                         ("failed", "malformed-response", ct.TOO_DEEP, True))
+        self.assertEqual(first["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertEqual((first["identity_check"], first["observed_model"]), ("exact", "openai/gpt-6-luna"))
+        raws = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(fx.private.rglob("raw/*.json"))]
+        self.assertEqual([sorted(r["response"]) for r in raws], [["unparsed_body", "unparsed_body_bytes"]])
+        self.assertTrue(rest and all(c["status"] == "refused" and not c["sent"] for c in rest))
+        self.assertEqual(len(fx.http["openrouter"].requests), 1)
 
     def test_a_reported_cost_above_the_list_charge_settles_at_it_and_stops_the_profile(self):
         """A charge the row does not bound (a plugin an administrator enforces, say) shows as usage.cost above the
@@ -1376,6 +1549,334 @@ class OpenRouterRun(Temp):
             with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} cannot be reported"):
                 fx.runner(live=False).rescore()
         self.assertEqual(sorted(p.name for p in fx.evidence.iterdir()), before)
+
+    def two_profile_journal(self, change):
+        """A dry run's real journal over two profiles with rows changed; returns (fixture, the changed lines)."""
+        fx = build(self, profiles=[or_profile(), deepseek_profile()])
+        fx.runner(live=False).run()
+        path = fx.private / "mc-test-run" / "journal.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        lines = change(rows)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return fx, lines
+
+    def snapshot(self, fx) -> dict:
+        """The bytes of every file under the evidence directory and the run's private directory."""
+        out = {}
+        for top in (fx.evidence, fx.private / "mc-test-run"):
+            for path in sorted(top.rglob("*")) if top.exists() else ():
+                if path.is_file():
+                    out[str(path)] = path.read_bytes()
+        return out
+
+    def test_a_legacy_row_without_case_detail_sets_no_case_baseline(self):
+        """GPT's mixed legacy/current fixture: the earliest scored end has no case detail (legacy), the next keeps
+        its full case map, and a scored end of the other profile lacks one case (aggregate totals unchanged). The case
+        detail has its own baseline, the first row that holds one, so the disagreeing row refuses at load with both
+        lines, for resume, export and re-score, and nothing is written (GPT round 15 of #195, F1)."""
+        def change(rows):
+            scored = [i for i, r in enumerate(rows) if r["event"] == "end" and r.get("score")]
+            first, second = scored[0], scored[1]
+            other = next(i for i in scored if i > second and rows[i]["profile_id"] != rows[second]["profile_id"])
+            rows[first]["score"].pop("cases")
+            cases = rows[other]["score"]["cases"]
+            cases.pop(next(cid for cid, dims in cases.items() if "route" in dims))
+            return second + 1, other + 1
+        fx, (baseline, line) = self.two_profile_journal(change)
+        before = self.snapshot(fx)
+        for action in ("run", "export", "rescore"):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} holds per-case detail .* line "
+                                                           f"{baseline}'s"):
+                    getattr(fx.runner(live=False), action)()
+                self.assertEqual(self.snapshot(fx), before)
+
+        # mixed legacy and current rows that agree are accepted: run, export and re-score of retained scores
+        def mixed(rows):
+            scored = [i for i, r in enumerate(rows) if r["event"] == "end" and r.get("score")]
+            for i in scored[::2]:
+                rows[i]["score"].pop("cases")
+            return 0, 0
+        fx, _ = self.two_profile_journal(mixed)
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
+    def test_a_row_the_export_or_report_cannot_take_refuses_before_resume_advances(self):
+        """Unmocked rows the load checks pass but the export projection or the report cannot take: a 301-character
+        reason (guard_export refuses it) and a settings_echo without reasoning_effort (the report reads it). A
+        resume runs the export projection first, read-only, so it refuses with the row's line before any cell is
+        sent or any line appended; export and re-score refuse with the line and leave every evidence byte as it was
+        (GPT round 15 of #195, F2)."""
+        from unittest import mock
+        edits = {"reason": ("x" * 301, "reason is too long"),
+                 "settings_echo": ({"reasoning_effort_echoed": True}, r"cannot be reported \(KeyError\)")}
+        for field, (value, why) in edits.items():
+            with self.subTest(field=field):
+                def change(rows, field=field, value=value):
+                    index = self.first_completed_end(rows)
+                    rows[index][field] = value
+                    last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+                    del rows[last_start + 1:]  # later cells are still scheduled, and this one is unfinished
+                    return index
+                fx, line = self.journal_with(change)
+                before = self.snapshot(fx)
+                with mock.patch.object(rn.Runner, "_transport_for", side_effect=AssertionError("a cell was sent")):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        fx.runner(live=False).run()
+                self.assertEqual(self.snapshot(fx), before)  # no journal line appended, no raw file, no evidence
+                for action in ("export", "rescore"):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        getattr(fx.runner(live=False), action)()
+                    self.assertEqual(self.snapshot(fx), before)
+        # the nullable and legacy shapes these readers take are accepted: a null reason and settings_echo, an echo
+        # that carries its effort
+        def nullable(rows):
+            for row in rows:
+                if row["event"] == "end":
+                    row["reason"] = None
+                    row["settings_echo"] = None
+            index = self.first_completed_end(rows)
+            rows[index]["settings_echo"] = {"reasoning_effort_echoed": True, "reasoning_effort": "medium"}
+            last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+            del rows[last_start + 1:]
+            return 0
+        fx, _ = self.journal_with(nullable)
+        fx.runner(live=False).run()
+        self.assertIn("Echoed reasoning effort: `medium`", (fx.evidence / "report.md").read_text(encoding="utf-8"))
+
+    def test_every_start_and_end_names_its_scheduled_cell_once(self):
+        """Every start and end a resume reads names a cell of the run's schedule, a start's cell exactly as scheduled
+        and an end's profile and sequence those of its cell, once each, and the journal has one run-start, first. A
+        hand-edited row that breaks this refuses with its line before any cell is sent or any line appended (a start
+        renamed away from its cell would otherwise have that cell re-sent), and the same for export and re-score
+        where they read the row (#195 follow-up: every row the runner reads back)."""
+        from unittest import mock
+
+        def unfinished(rows):
+            last_start = max(i for i, r in enumerate(rows) if r["event"] == "start")
+            del rows[last_start + 1:]
+            return last_start
+
+        def start_renamed(rows):
+            index = unfinished(rows)
+            rows[index]["cell_id"] += "-x"
+            return index
+
+        def start_other_cell(rows):
+            index = unfinished(rows)
+            rows[index]["cell"]["repeat"] += 1
+            return index
+
+        def end_other_profile(rows):
+            unfinished(rows)
+            index = self.first_completed_end(rows)
+            rows[index]["profile_id"] = "or-elsewhere"
+            return index
+
+        def end_other_sequence(rows):  # the #317 review's repro: a valid integer, its cell id left alone
+            unfinished(rows)
+            index = self.first_completed_end(rows)
+            rows[index]["sequence"] = 7
+            return index
+
+        def end_twice(rows):
+            unfinished(rows)
+            rows.append(copy.deepcopy(rows[self.first_completed_end(rows)]))
+            return len(rows) - 1
+
+        def start_twice(rows):
+            index = unfinished(rows)
+            rows.append(copy.deepcopy(rows[index]))
+            return len(rows) - 1
+
+        def second_run_start(rows):
+            unfinished(rows)
+            rows.append(copy.deepcopy(rows[0]))
+            return len(rows) - 1
+
+        def no_run_start(rows):
+            unfinished(rows)
+            del rows[0]
+            return 0
+
+        cases = {"start renamed": (start_renamed, "not a cell of this run's schedule"),
+                 "start of another cell": (start_other_cell, "its cell is not the one the runner writes"),
+                 "end of another profile": (end_other_profile, "its profile_id is not the one the runner writes"),
+                 "end of another sequence": (end_other_sequence, "its sequence is not the one the runner writes"),
+                 "end twice": (end_twice, "second end"), "start twice": (start_twice, "second start"),
+                 "second run-start": (second_run_start, "is a second run-start"),
+                 "no run-start": (no_run_start, "is not a run-start")}
+        for name, (change, why) in cases.items():
+            with self.subTest(case=name):
+                fx, line = self.journal_with(change)
+                if name == "no run-start":  # else the evidence guard refuses first (it finds this run's evidence)
+                    fx.evidence = fx.evidence.parent / "evidence-fresh"
+                before = self.snapshot(fx)
+                with mock.patch.object(rn.Runner, "_transport_for", side_effect=AssertionError("a cell was sent")):
+                    with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                        fx.runner(live=False).run()
+                self.assertEqual(self.snapshot(fx), before)  # no line appended, no raw file, no evidence
+                if name != "no run-start":  # re-score and export refuse a journal with no run-start in their words
+                    for action in ("rescore", "export"):
+                        with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*{why}"):
+                            getattr(fx.runner(live=False), action)()
+                        self.assertEqual(self.snapshot(fx), before)
+                else:
+                    with self.assertRaisesRegex(rn.RunRefused, "nothing to export"):
+                        fx.runner(live=False).export()
+                    self.assertEqual(self.snapshot(fx), before)
+        # the runner's own journal, interrupted mid-run, still resumes: its unfinished cell is recorded interrupted
+        fx, _ = self.journal_with(unfinished)
+        fx.runner(live=False).run()
+        self.assertEqual([c["status"] for c in fx.cells()].count("interrupted"), 1)
+
+    def test_resume_export_and_rescore_check_the_run_start_alike(self):
+        """Resume, export and re-score check the journal's identity through one function: the run-start's run_id,
+        manifest_id and manifest digest must be this runner's, and resume and export also need its mode and smoke
+        setting; re-score takes those from the journal (it sends nothing). Each refusal is in words, before anything
+        is written (#317 review: a journal of another manifest exported with this one's metadata)."""
+        cases = {"manifest_sha256": ("0" * 64, "different manifest digest"),
+                 "manifest_id": ("another-manifest", "different manifest digest"),
+                 "run_id": ("mc-another-run", "different manifest digest"),
+                 "mode": ("live", "started as a live run"), "smoke": (True, "started as --smoke")}
+        follows = {"mode", "smoke"}  # re-score follows the journal's mode and smoke
+        for field, (value, why) in cases.items():
+            for action in ("run", "export", "rescore"):
+                with self.subTest(field=field, action=action):
+                    def change(rows, field=field, value=value):
+                        rows[0][field] = value
+                        return 0
+                    fx, _ = self.journal_with(change)
+                    before = self.snapshot(fx)
+                    if action == "rescore" and field in follows:
+                        fx.runner(live=False).rescore()  # writes its own re-score files beside the evidence
+                        continue
+                    with self.assertRaisesRegex(rn.RunRefused, why):
+                        getattr(fx.runner(live=False), action)()
+                    self.assertEqual(self.snapshot(fx), before)
+        # a run-start without run_id or manifest_id was never written by the runner: refused like a mismatch
+        for field in ("run_id", "manifest_id"):
+            with self.subTest(missing=field):
+                fx, _ = self.journal_with(lambda rows, field=field: rows[0].pop(field) and 0)
+                with self.assertRaisesRegex(rn.RunRefused, "different manifest digest"):
+                    fx.runner(live=False).export()
+        # a legacy run-start without smoke (before --smoke) is a full run: it resumes, exports and re-scores
+        fx, _ = self.journal_with(lambda rows: rows[0].pop("smoke") and 0)
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
+    # Fields of a journaled attribution record that are the provider's answer or the clock, or that
+    # usage_attribution.export itself checks (schema_version); every other record field is copied and listed.
+    ANSWERED_ATTRIBUTION = {"observed_model", "model_match", "started_at", "completed_at", "latency_ms", "interrupted",
+                            "counters", "schema_version"}
+    # _base fields that are not copied from the manifest, schedule or profile: the row kind, the cell id (the key,
+    # checked against the schedule) and sent (the call's outcome).
+    UNCOPIED_BASE = {"event", "cell_id", "sent"}
+
+    def test_the_scheduled_field_table_names_every_copied_field(self):
+        """SCHEDULED_FIELDS lists every field a start or end copies: every non-null field of the runner's _base end
+        (the copied ones) plus the prompt digest, every attribution record field that is not the answer, and the
+        start's cell and prompt digest. A field added to _base or to the attribution record without an entry fails
+        here (#317 review: one table, not one field at a time)."""
+        fx = build(self, profiles=[or_profile(), deepseek_profile()])
+        runner = fx.runner(live=False)
+        base = runner._base(runner.schedule[0])
+        copied = {k for k, v in base.items() if v is not None} - self.UNCOPIED_BASE
+        end = set(rn.SCHEDULED_FIELDS["end"])
+        self.assertEqual({k for k in end if "." not in k}, copied | {"prompt_sha256"})
+        self.assertEqual({k.split(".", 1)[1] for k in end if k.startswith("attribution.")},
+                         set(rn.ua.RECORD_FIELDS) - self.ANSWERED_ATTRIBUTION)
+        self.assertEqual(set(rn.SCHEDULED_FIELDS["start"]), {"cell", "prompt_sha256"})
+        for cell in runner.schedule:  # every path has a computed value for every scheduled cell
+            values = runner._scheduled_fields(cell)
+            self.assertTrue(all(path in values for kind in rn.SCHEDULED_FIELDS.values() for path in kind))
+
+    @staticmethod
+    def another(value):
+        """A different value of the same JSON type."""
+        if isinstance(value, bool):
+            return not value
+        if isinstance(value, int):
+            return value + 1
+        if isinstance(value, str):  # a hex digest stays hex
+            return value[:-1] + ("b" if value[-1:] != "b" else "c")
+        if isinstance(value, dict):  # one of its values changed, its keys kept
+            key = next(k for k, v in value.items() if isinstance(v, (int, str)) and not isinstance(v, bool))
+            return {**value, key: OpenRouterRun.another(value[key])}
+        raise AssertionError(f"no other value for {value!r}")
+
+    def test_every_scheduled_field_edited_in_a_saved_row_refuses_everywhere(self):
+        """Generated from SCHEDULED_FIELDS: each field, edited in a start and in an end of a real dry-run journal
+        across two profiles on two providers, refuses resume, export and re-score in words with its line, every byte
+        unchanged (#317 review: an end's provider changed to the other profile's passed and was exported). The
+        runner's own journal still resumes, exports and re-scores."""
+        from unittest import mock
+        for kind, paths in rn.SCHEDULED_FIELDS.items():
+            for path in paths:
+                for action in ("run", "export", "rescore"):
+                    with self.subTest(kind=kind, field=path, action=action):
+                        def change(rows, kind=kind, path=path):
+                            index = (next(i for i, r in enumerate(rows) if r["event"] == "start") if kind == "start"
+                                     else self.first_completed_end(rows))
+                            target, key = rows[index], path
+                            if "." in path:
+                                outer, key = path.split(".")
+                                target = target[outer]
+                            if path == "provider":  # the review's repro: the other profile's provider
+                                target[key] = "anthropic"
+                            elif path in ("attribution.clock", "attribution.boundary"):  # another allowed value
+                                allowed = rn.ua.CLOCKS if key == "clock" else rn.ua.BOUNDARIES
+                                target[key] = next(v for v in allowed if v != target[key])
+                            else:
+                                target[key] = self.another(target[key])
+                            return index
+                        fx, line = self.two_profile_journal(lambda rows: change(rows) + 1)
+                        before = self.snapshot2(fx)
+                        with mock.patch.object(rn.Runner, "_transport_for",
+                                               side_effect=AssertionError("a cell was sent")):
+                            with self.assertRaisesRegex(rn.RunRefused, f"journal line {line} .*its {path} is not"):
+                                getattr(fx.runner(live=False), action)()
+                        self.assertEqual(self.snapshot2(fx), before)
+        fx, _ = self.two_profile_journal(lambda rows: (0, 0))
+        fx.runner(live=False).run()
+        fx.runner(live=False).export()
+        fx.runner(live=False).rescore()
+
+    def snapshot2(self, fx) -> dict:
+        out = {}
+        for top in (fx.evidence, fx.private):
+            for path in sorted(top.rglob("*")) if top.exists() else ():
+                if path.is_file():
+                    out[str(path)] = path.read_bytes()
+        return out
+
+    def test_a_refused_cell_whose_id_is_too_long_to_render_still_exports(self):
+        """A legal manifest can schedule a cell id over render_prompt's 200 characters (an 80-character run id, a
+        100-character profile id, longer order ids). The runner refuses such a cell before rendering anything (here
+        an unresolved profile), so its rows hold no prompt digest; the scheduled-field check must not render it
+        either. The run, its export and a re-score succeed, as on main (break test of #317 at ef33246, H1)."""
+        def longer_orders(doc):
+            for order in doc["order_conditions"]:
+                order["id"] = (order["id"] + "-order-condition-x")[:40]
+        long = {**or_profile(profile_id="p" * 100, row="or-luna"), "identity_status": "unresolved", "model": None}
+        fx = build(self, profiles=[or_profile(), long], extra_edit=longer_orders)
+        run_id = "r" * 80
+        runner = fx.runner(live=False, run_id=run_id)
+        self.assertGreater(max(len(runner._cell_id(c)) for c in runner.schedule), 200)
+        runner.run()
+        self.assertEqual({c["status"] for c in fx.cells()}, {"completed", "refused"})
+        fx.runner(live=False, run_id=run_id).export()
+        fx.runner(live=False, run_id=run_id).rescore()
+        # a saved row of such a cell that claims a prompt digest was never written by the runner: refused
+        path = fx.private / run_id / "journal.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        index = next(i for i, r in enumerate(rows) if r.get("profile_id") == "p" * 100)
+        rows[index]["prompt_sha256"] = "0" * 64
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        with self.assertRaisesRegex(rn.RunRefused, f"journal line {index + 1} .*its prompt_sha256 is not"):
+            fx.runner(live=False, run_id=run_id).export()
 
     def test_every_field_a_ledger_reader_uses_is_checked(self):
         """For each ledger line, every field a reader indexes is required with its type: a reserve or settle has
