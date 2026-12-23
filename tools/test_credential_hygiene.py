@@ -4967,7 +4967,9 @@ class CredentialHygiene(unittest.TestCase):
                 (gh / "hosts.yml").write_text(rng.choice(hosts)(*next(made)) + "\n", encoding="utf-8")
                 baseline.write_text(json.dumps({"entries": {names[0]: "x"}} if n % 2 else {}), encoding="utf-8")
                 said = io.StringIO()
-                for more in ([], ["--update-baseline"]):
+                read = [e.target for e in cch.parse_store_listing(cch.decode(lst.read_bytes()))]
+                note = f"seen: {read[0]}, {read[1]}; https://h.example/a/pull/3#issue-1"
+                for more in ([], ["--update-baseline", "--note", note]):
                     args = cch.parse_args(["--store-listing", str(lst), "--gh-config-dir", str(gh), "--baseline",
                                            str(baseline), *more])
                     with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(said), \
@@ -5033,8 +5035,30 @@ class CredentialHygiene(unittest.TestCase):
         self.assertEqual(cch.printed(f"a new message: gh%70_{FAKE_PAT[4:]}"), "a new message: ***")
         # nor does a message lose the words around a URL, or a note its link
         for said in ('delete it (`cmdkey /delete:"git:https://h.example/x?***"`)', "for https://***: (none)",
-                     "for https://me@h.example:8443/a/b.git \u2014 effective chain"):
+                     "for https://me@h.example:8443/a/b.git \u2014 effective chain", "git: not found, gh: neither",
+                     'cmdkey /delete:"git:***@h.example"  (or gh:h?***)', "git:me@h.example gh:github.com:me@x.y",
+                     "git:https://github.com, (not git:/gh: targets), gh:github.com:octo; C:\\a\\b at 10:30",
+                     "digit:5 high:2 me:a@b"):
             self.assertEqual(cch.printed(said), said)
+            self.assertEqual(cch.noted(said), said)
+        for said, want in (("a git:me:Zq7rTx@h b", "a git:***@h b"), ("gh:h?token=ab#Zq7rTx b", "gh:h?*** b"),
+                           ('cmdkey /delete:"git:me:Zq7rTx@h"', 'cmdkey /delete:"git:***@h"'),
+                           ("target=git:h/x#Zq7rTx", "target=git:h/x#***"), ("gh:h:me:Zq7rTx@x", "gh:h:***@x")):
+            self.assertEqual(cch.printed(said), want)
+            self.assertEqual(cch.noted(said), want)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, lst = tmp / "userhome", tmp / "listing.txt"
+            home.mkdir()
+            targets = ("git:me:Zq@h", "git:me:Zq@h 7rTx@h.example", "git:https://h.example")
+            lst.write_text("".join(f"    Target: {t}\n    User: me\n\n" for t in targets), encoding="utf-8")
+            r = run_cli(tmp, env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, "")), "--store-listing",
+                        str(lst), "--gh-config-dir", str(tmp / "no-gh"), "--update-baseline",
+                        "--note", f"as {targets[1]} is")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            doc = json.loads((tmp / "baseline.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["entries"], {targets[2]: "class=stale-git-credential; as git:***@h.example is"})
+            self.assertEqual(doc["last_update_note"], "as git:***@h.example is")
         self.assertEqual(cch.printed("for git:me:Zq7rTx://9wVb2@h: https://h/x?t=Zq7rTx@9wVb2; https://h/#Zq7rTx"),
                          "for git:***@h: https://*** https://h/#***")
         link = "triaged: https://h.example/a/pull/3?tab=files#issue-1  and git:https://me@h.example"

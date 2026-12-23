@@ -203,6 +203,9 @@ KNOWN_TOKENS = [re.compile(rf"(?<![A-Za-z0-9]){form}") for form in (
 SK_KEY = re.compile(r"(?<![A-Za-z0-9])sk-([\w-]{20,})")
 A_FIELD = re.compile(r"[?&;]([\w.%-]*)=")
 A_SECRET_NAME = re.compile(r"(?i)token|secret|pass|pwd|key|auth|sig|cred")
+# a store target in a text, up to where its user or host begins: `git:` with no URL's scheme behind it, `gh:HOST:`
+A_GIT_TARGET = re.compile(r"git:(?!//|[A-Za-z][\w+.-]*://)")
+A_GH_TARGET = re.compile(r"gh:(?:[^:]*:)?")
 A_DOMAIN = r"[\w-]+(?:\.[\w-]+)+"
 # before a URL's last `@`: me, me%40example.com, DOMAIN\me, me@example.com; or no account but github.com/ of @scope
 PLAIN_ACCOUNT = re.compile(rf"[\w.%+-]+(?:\\[\w.%+-]+|@{A_DOMAIN})?")
@@ -257,7 +260,7 @@ def _no_url_secret(text: str) -> str:
     """_cut() for a `text` that names a URL, or a `git:` target."""
     end = text.find("://") + len("://") if "://" in text else len(text)
     # `git:me:PASSWORD@host`: a `://` further on is the password's
-    no_scheme = re.search(r"git:(?!//|[A-Za-z][\w+.-]*://)", text[:end])
+    no_scheme = A_GIT_TARGET.search(text[:end])
     return _cut(text, no_scheme.end() if no_scheme else end, True)
 
 
@@ -284,20 +287,26 @@ def shown(text: str) -> str:
     a part of a value: what tells a secret may stand in the part that is cut off."""
     if "://" in text or text.startswith("git:"):
         return _no_token(_no_url_secret(text))
-    return _no_token(_cut(text, re.match("(?:gh:(?:[^:]*:)?)?", text).end(), False))
+    gh = A_GH_TARGET.match(text)
+    return _no_token(_cut(text, gh.end() if gh else 0, False))
 
 
 def printed(line: str) -> str:
-    """A line as this check prints it, each through here (_say()): what a message that forgot shown() still holds of a
-    URL's password or of a known token is hidden. No name is."""
-    return _no_token(re.sub(r"\S+", lambda m: _no_url_secret(m[0]) if "://" in m[0] else m[0], line))
+    """A line as this check prints it, each through here (_say()): each word that holds a URL or a store target has
+    what shown() hides in one hidden, where a message forgot shown(), and so has a known token. No name is."""
+    def word(m: re.Match) -> str:
+        if "://" in m[0] or A_GIT_TARGET.search(m[0]):
+            return _no_url_secret(m[0])
+        gh = A_GH_TARGET.search(m[0])
+        return _cut(m[0], gh.end(), False) if gh else m[0]
+    return _no_token(re.sub(r"\S+", word, line))
 
 
 def noted(note: str) -> str:
     """The operator's own note for the baseline: as printed() has it, but a link to `...?tab=files` or `...#issue-1`,
-    with no `@` and no secret's name in it, stays whole."""
-    return " ".join(printed(word) if "@" in word or A_SECRET_NAME.search(unquote(word)) else _no_token(word)
-                    for word in note.split(" "))
+    with no `@` and no secret's name in it, stays whole where it is no store target."""
+    return " ".join(printed(word) if "@" in word or "git:" in word or A_SECRET_NAME.search(unquote(word))
+                    else _no_token(word) for word in note.split(" "))
 
 
 def a_host(text: str) -> bool:
@@ -2085,14 +2094,16 @@ def run(args) -> int:
             entries, store_available, hosts, creds, malformed, config, secret_names)
         new = [f for f in findings if f.subject not in baseline or f.hidden_as]
         if args.update_baseline:
-            added = 0
+            added, note = 0, args.note
+            for target in sorted((e.target for e in entries), key=len, reverse=True):
+                note = note.replace(target, shown(target))      # one pasted whole: its password may hold a space
             for f in new:
                 if f.subject not in baseline and not f.hidden_as:
-                    baseline[f.subject] = (f"class={f.cls}; {args.note}" if args.note
+                    baseline[f.subject] = (f"class={f.cls}; {note}" if note
                                            else f"class={f.cls}")
                     added += 1
             dropped = drop_secret_keys(baseline, findings)
-            save_baseline(args.baseline, baseline, args.note)
+            save_baseline(args.baseline, baseline, note)
             _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
                  f"{args.baseline}")
             if dropped:
@@ -2117,9 +2128,9 @@ def run(args) -> int:
         for line in info:
             _say(f"  info: {line}")
         if other:
-            shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
+            first = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
             _say(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
-                 f"targets): {shown}")
+                 f"targets): {first}")
         return 0
     except FailClosed as e:
         _say(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)
