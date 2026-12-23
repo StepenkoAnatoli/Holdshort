@@ -3370,7 +3370,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
         elif claude and r.get("status") == 200 and r.get("identity-ok") is True and finish == "refusal":
             print("the model refused the task (stop_reason refusal): not a success")
         elif r.get("status") == 200 and r.get("identity-ok") is True and finish != success_finish:
-            print(shown(f"stop_reason {finish!r} is not 'end_turn' (or the reply is not an Anthropic message of text "
+            print(shown(f"stop_reason {repr(finish)[:200]} is not 'end_turn' (or the reply is not an Anthropic message of text "
                         "blocks)" if claude else
                         f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:

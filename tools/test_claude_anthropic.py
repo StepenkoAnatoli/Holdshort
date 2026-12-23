@@ -19,6 +19,9 @@ the user's real ~/.local/state/holdshort was not created.
   A6. refusals before any reservation or request: key, unqualified record, request fields, unmapped model, output
       above the qualified ceiling, policy price below the pinned rate, a foreign ledger, the stop-at
   A7. pinned prices: tools/prices-2.json by sha256, the owner's figures, Haiku's long-context tier
+  A14. a connection that breaks after the request went out: sent once, never again, booked at the worst case
+  A15. the cap with eight processes at once    A16. usage fields that are no count (missing, null, negative, text ...)
+  A17. a redirect or a proxy never gets the key    A18. two calls at once in one process
   C7. a brief routed between a Grok and a Claude FAKE profile by price; each dispatched in-process to its own
       transport (OpenRouter recorder vs the Anthropic mock), one ledger per account
   C8. dispatch.py --real refusals for Claude (provider, base URL, destination, key, unqualified, request params)
@@ -788,6 +791,41 @@ class ClaudeTransport(Base):
         r = self.run_chat([{"raw": head + b'"x":[1,},' + dup + b"}"}])
         self.assertEqual(r["cost-micro"], self.worst())
 
+    def test_a10h_a_refused_reply_books_the_cache_writes_its_breakdown_proves(self):
+        # review of df02b82e: usage.cache_creation (the cache writes by lifetime) was ignored, so a refused reply that
+        # gave the breakdown without the total, or with a smaller one, booked the worst case though it proved more.
+        # The writes are the higher of the total and the sum of the parts, each part at its highest valid copy
+        def raw(usage):
+            return ('{"id":"msg_x","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],'
+                    '"stop_reason":"end_turn","usage":{"input_tokens":700,"output_tokens":900' + usage + "}}").encode()
+
+        def cost(writes):
+            return (700 + 2 * writes) * 2 + 900 * 10
+        parts = ',"cache_creation":{"ephemeral_5m_input_tokens":%s,"ephemeral_1h_input_tokens":%s}'
+        total = ',"cache_creation_input_tokens":%s'
+        cases = (("one part, no total", ',"cache_creation":{"ephemeral_1h_input_tokens":50000}', 50000),
+                 ("two parts, no total", parts % (20000, 30000), 50000),
+                 ("a total of 0", total % 0 + parts % (0, 50000), 50000),
+                 ("a total below the parts", parts % (20000, 30000) + total % 7, 50000),
+                 ("a total above the parts", total % 50000 + parts % (1, 2), 50000),
+                 ("each part's highest copy", parts % (20000, 1) + parts % (1, 30000), 50000),
+                 ("a part named twice", ',"cache_creation":{"ephemeral_1h_input_tokens":50000,'
+                                        '"ephemeral_1h_input_tokens":1}', 50000),
+                 ("invalid parts beside a valid one", parts % ('"x"', 50000), 50000),
+                 ("only invalid parts", parts % ("true", -5), None),
+                 ("not an object", ',"cache_creation":[50000]', None))
+        for name, usage, writes in cases:
+            with self.subTest(name):
+                r = self.run_chat([{"raw": raw(usage)}])
+                want = self.worst() if writes is None else cost(writes)
+                self.assertEqual((r["ok"], r["cost-known"], r["cost-micro"]), (False, False, want))
+                self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["cost-micro"], want)
+        self.assertGreater(cost(50000), self.worst())
+        # valid parts whose sum passes MAX_TOKEN_COUNT still prove that much; a part above it proves nothing
+        top = self.CA.OR.MAX_TOKEN_COUNT
+        for usage, want in ((parts % (top, top), top), (parts % (top + 1, 5), 5)):
+            self.assertEqual(self.CA._usage_evidence(raw(usage))["usage"]["cache_creation_input_tokens"], want)
+
     def test_a10g_a_number_too_large_to_be_finite_is_no_reply(self):
         # second review, R3: strict_loads reads 1e400 as float("inf"), and the keep check's json.dumps allowed it, so the
         # reply was ok=True with an infinity in it, and dispatch.py's record (written with Infinity) then failed its
@@ -973,6 +1011,20 @@ class ClaudeTransport(Base):
             found = [w for w in windows if w in low]
             self.assertEqual(found[:3], [], f"{len(found)} {width}-character pieces of the key in {name}")
 
+    def test_a13b_a_long_or_odd_stop_reason_is_bounded_and_never_a_success(self):
+        for stop, shown in (("tool_use", "tool_use"), (None, None), ("s" * 5000, "s" * 200), (["end_turn"], "['end_turn']"),
+                            (["x" * 5000], "['" + "x" * 198), (7, "7")):
+            with self.subTest(str(stop)[:20]):
+                r = self.run_chat([{"body": M.reply(stop_reason=stop)}])
+                self.assertEqual((r["ok"], r["stop-reason"], r["cost-micro"], r["cost-known"]), (False, shown, 10400, True))
+                self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["stop-reason"], shown)
+                self.assertEqual(r["response"]["stop_reason"], stop)  # the record keeps the raw value
+        # the reply's own fixed words are never taken for a piece of the key: a paid reply stays a success
+        os.environ["ANTHROPIC_API_KEY"] = "dummy-end_turn-input_tokens-assistant-claude-sonnet-5-5"
+        r = self.run_chat([{"body": M.reply()}])
+        self.assertEqual((r["ok"], r["stop-reason"], r["cost-micro"], r["response"]["model"], r["response"]["role"]),
+                         (True, "end_turn", 10400, SONNET, "assistant"))
+
     def test_a13_no_piece_of_the_key_reaches_a_file_however_the_reply_disguises_it(self):
         # final review, F1: _refusal_cause cut the reported model (200 characters) and a non-int count (repr()[:40])
         # before the scrub, so a reply carrying the key past a cut point left part of it in the error text, the ledger,
@@ -1005,6 +1057,21 @@ class ClaudeTransport(Base):
                                                   usage=json.dumps(u))),
             ("a kept reply echoing the key", raw(model=json.dumps(SONNET), usage=json.dumps(u)).replace(
                 b'"text":"ok"', ('"text":"' + key.swapcase() + " and " + key + '"').encode())),
+            # review of df02b82e: a kept reply's metadata lost only the whole key, so a piece of it in the stop_reason
+            # (or in a name inside usage, or any other member but the content) reached every file and the report
+            *((f"a kept reply with {what}", raw(model=json.dumps(SONNET), usage=json.dumps(u)).replace(
+                b'"stop_reason":"end_turn"', b'"stop_reason":' + json.dumps(stop).encode()))
+              for what, stop in (("a piece as its stop_reason", key[3:63]),
+                                 ("a piece in another case as its stop_reason", key[3:63].swapcase()),
+                                 ("a piece past the stop_reason cut", "s" * 190 + key),
+                                 ("a piece in a stop_reason that is a list", ["x", {key[5:40]: key[40:80]}]))),
+            ("a piece as a name in usage.cache_creation", raw(model=json.dumps(SONNET), usage=json.dumps(
+                dict(u, cache_creation={key[10:60]: 0})))),
+            ("a piece as a name in usage.server_tool_use", raw(model=json.dumps(SONNET), usage=json.dumps(
+                dict(u, server_tool_use={key[10:60]: 0})))),
+            ("a piece in stop_sequence and in an unknown member", raw(
+                model=json.dumps(SONNET), usage=json.dumps(u), stop_sequence=json.dumps(key[10:60]),
+                **{key[50:90]: json.dumps([key[1:30]])})),
             ("a rejection naming a piece of it", None),
             ("a status line holding it, past the 4096 cut", "status"),
             ("a header holding it", "header"))
@@ -1057,11 +1124,234 @@ class ClaudeTransport(Base):
                 with contextlib.redirect_stdout(out):
                     D.report_real(SimpleNamespace(state_dir=st), 0, priv / "response.json", dec)
                 files = {"ledger": self.ledger.read_text(), "request log": self.log.read_text(),
+                         "classification": repr(D.classify_real(r, dec)),
                          "record": json.dumps(r), "record file": (priv / "response.json").read_text(),
                          "report": out.getvalue(),
                          **{f.name: f.read_text(errors="replace") for f in st.glob("response-content*")}}
                 self.assert_no_key_window(key, files)
         os.environ["ANTHROPIC_API_KEY"] = ADUMMY
+
+    def chat_at(self, endpoint, tag, **kw):
+        """One chat() against a server of the test's own at endpoint (loopback)."""
+        with mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", endpoint):
+            q = synthetic_qualification(self.dir / f"qual-{tag}", endpoint)
+            return self.CA.chat(self.body(), SPRICE, ledger=self.ledger, request_log=self.log, kind="test", label="t",
+                                qualification_path=q, **kw)
+
+    def test_a14_a_broken_connection_is_never_sent_twice_and_settles_at_the_worst_case(self):
+        # the request went out and the connection broke: the call may have been billed, so it is never repeated, and it
+        # is booked at the worst case. A real socket: urllib, http.client and the adapter are all in the path
+        import socket
+        import struct
+        import threading
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n"
+        cases = (("closed before any answer", b"", False), ("reset before any answer", b"", True),
+                 ("closed inside the status line", b"HTTP/1.1 2", False), ("closed inside the headers", head[:40], False),
+                 ("closed after the headers", head, False), ("closed inside the body", head + b'{"id":"msg_x"', False),
+                 ("no HTTP at all", b"\x15\x03\x01\x00\x02\x02\x46", False),
+                 ("silent until the deadline", None, False))
+        for n, (name, answer, reset) in enumerate(cases):
+            with self.subTest(name):
+                srv = socket.socket()
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(8)
+                got, stop = [], threading.Event()
+
+                def serve():
+                    while True:
+                        try:
+                            conn, _ = srv.accept()
+                        except OSError:
+                            return
+                        conn.settimeout(5)
+                        data = b""
+                        with contextlib.suppress(OSError):
+                            while b"\r\n\r\n" not in data or not data.endswith(b"}"):
+                                piece = conn.recv(65536)
+                                if not piece:
+                                    break
+                                data += piece
+                        got.append(data)
+                        with contextlib.suppress(OSError):
+                            if answer is None:
+                                stop.wait(10)
+                            else:
+                                conn.sendall(answer)
+                            if reset:
+                                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        conn.close()
+                threading.Thread(target=serve, daemon=True).start()
+                try:
+                    kw = {"deadline_at": time.monotonic() + 1.5} if answer is None else {}
+                    r = self.chat_at(f"http://127.0.0.1:{srv.getsockname()[1]}", f"cut-{n}", **kw)
+                    time.sleep(0.2)  # a second attempt would arrive now
+                finally:
+                    stop.set()
+                    srv.close()
+                self.assertEqual(sum(d.startswith(b"POST /v1/messages ") for d in got), 1, "not sent exactly once")
+                self.assertEqual(len(got), 1)
+                self.assertEqual((r["ok"], r["cost-known"], r["settled"], r["cost-micro"]), (False, False, True, self.worst()))
+                last = self.CA.read_ledger(self.ledger)[-2:]
+                self.assertEqual([(e["entry"], e.get("cost-micro")) for e in last], [("reserve", None), ("settle", self.worst())])
+                for text in (json.dumps(r), self.ledger.read_text(), self.log.read_text()):
+                    self.assertNotIn(ADUMMY, text)
+
+    def test_a15_the_cap_holds_with_several_processes_at_once(self):
+        # eight processes, one Anthropic ledger, room for three worst cases: exactly three calls go out
+        code = GUARD + """
+import importlib.util, os, sys, time
+from pathlib import Path
+from unittest import mock
+spec = importlib.util.spec_from_file_location("ca_child", sys.argv[1])
+CA = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(CA)
+CA.OR.TEST_STATE_ROOT = Path(sys.argv[2])
+body = {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4000}
+Path(sys.argv[3] + ".ready").touch()
+while not os.path.exists(sys.argv[4]):
+    time.sleep(0.005)
+with mock.patch.object(CA.DA, "APPROVED_ENDPOINT", sys.argv[5]):
+    try:
+        r = CA.chat(body, {"input-per-mtok": 2.0, "output-per-mtok": 10.0}, ledger=CA.spend_ledger_path(),
+                    request_log=Path(sys.argv[3] + ".log"), kind="test", label="t", stop_at=float(sys.argv[6]),
+                    qualification_path=Path(sys.argv[7]))
+        print("SENT", r["status"], r["cost-micro"])
+    except CA.BudgetError as exc:
+        print("REFUSED", exc)
+"""
+        n, fit, worst = 8, 3, self.worst()
+        stop_at, go = (fit * worst + worst // 2) / 1e6, self.dir / "go"
+        busy = {"status": 529, "body": {"type": "error", "error": {"type": "overloaded_error"}}}  # books the worst case
+        with M.MockAnthropic([busy] * n) as mk:
+            q = synthetic_qualification(self.dir / "qual-procs", mk.endpoint)
+            procs = [subprocess.Popen([sys.executable, "-c", code, str(CLAUDE / "claude_anthropic.py"),
+                                       str(self.dir / "state-root"), str(self.dir / f"child-{i}"), str(go), mk.endpoint,
+                                       repr(stop_at), str(q)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for i in range(n)]
+            try:
+                end = time.monotonic() + 60
+                while not all((self.dir / f"child-{i}.ready").exists() for i in range(n)):
+                    self.assertLess(time.monotonic(), end, "the processes did not start")
+                    self.assertTrue(all(p.poll() is None for p in procs), "a process ended early")
+                    time.sleep(0.01)
+                go.touch()
+                out = [p.communicate(timeout=60) for p in procs]
+            finally:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                        p.communicate()
+            sent = len(mk.requests)
+        texts = [o for o, _ in out]
+        self.assertEqual([e for _, e in out], [""] * n)
+        self.assertEqual((sum(x.startswith("SENT 529") for x in texts), sum(x.startswith("REFUSED") for x in texts), sent),
+                         (fit, n - fit, fit), texts)
+        entries = self.CA.read_ledger(self.ledger)  # reads and verifies the chain
+        self.assertEqual(sorted(e["entry"] for e in entries), ["reserve"] * fit + ["settle"] * fit)
+        self.assertEqual(self.CA.spent_micro(self.ledger), fit * worst)
+        self.assertTrue(all("stop-at" in x for x in texts if x.startswith("REFUSED")), texts)
+
+    def test_a16_a_usage_field_that_is_no_count_is_no_success_and_books_the_worst_case(self):
+        missing = object()
+        odd = (missing, None, -1, "700", 700.0, True, [700], {"n": 700})
+        cases = [(f"{f} = {'missing' if v is missing else repr(v)}", f, v) for f in ("input_tokens", "output_tokens")
+                 for v in odd]
+        cases += [(f"{f} = {v!r}", f, v) for f in ("cache_read_input_tokens", "cache_creation_input_tokens")
+                  for v in (None, -1, "0", 0.0, False, [], 1)]
+        cases += [(f"usage = {'missing' if v is missing else repr(v)}", None, v) for v in (missing, None, [], "x", 7, {})]
+        for name, field, value in cases:
+            with self.subTest(name):
+                doc = M.reply()
+                where, key = (doc, "usage") if field is None else (doc["usage"], field)
+                if value is missing:
+                    where.pop(key)
+                else:
+                    where[key] = value
+                r = self.run_chat([{"body": doc}])
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual((r["ok"], r["cost-known"], r["settled"], r["cost-micro"]), (False, False, True, self.worst()))
+                self.assertFalse(self.CA.success(r))
+                self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["cost-micro"], self.worst())
+
+    def test_a17_no_redirect_or_proxy_ever_gets_the_key(self):
+        # a second loopback server stands for the other host: whatever the first answers, nothing reaches it
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        with M.MockAnthropic([]) as other:
+            class Redirects(BaseHTTPRequestHandler):
+                seen = []
+
+                def log_message(self, *a):
+                    pass
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("content-length") or 0))
+                    self.seen.append(self.path)
+                    self.send_response(self.server.status)
+                    self.send_header("Location", other.endpoint + "/v1/messages")
+                    self.send_header("content-length", "0")
+                    self.end_headers()
+                do_GET = do_POST
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), Redirects)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                for n, status in enumerate((301, 302, 303, 307, 308)):
+                    with self.subTest(status=status):
+                        srv.status, Redirects.seen[:] = status, []
+                        r = self.chat_at(f"http://127.0.0.1:{srv.server_address[1]}", f"redirect-{n}")
+                        self.assertEqual(Redirects.seen, ["/v1/messages"])
+                        self.assertEqual((r["ok"], r["settled"], r["cost-micro"]), (False, True, self.worst()))
+                        self.assertIn("redirect", r["error"])
+                        self.assertEqual(other.requests, [], "the redirect was followed")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            env = {k: other.endpoint for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY",
+                                               "all_proxy")}
+            with mock.patch.dict(os.environ, env):
+                for k in ("NO_PROXY", "no_proxy"):
+                    os.environ.pop(k, None)
+                self.assertTrue(self.run_chat([{"body": M.reply()}])["ok"])
+            self.assertEqual(other.requests, [], "the request went through the proxy")
+
+    def test_a18_two_calls_at_once_in_one_process_each_settle_their_own(self):
+        # chat() puts its opener into the adapter for the call: a second call of the same process must not take its place
+        import threading
+        out, gate, real = {}, threading.Barrier(2), self.CA.DA._post
+
+        def together(*a, **k):  # both calls have put their opener in place before either one uses it
+            with contextlib.suppress(threading.BrokenBarrierError):
+                gate.wait(1)
+            return real(*a, **k)
+        script = [{"body": M.reply(output_tokens=n)} for n in (100, 200)]
+        with M.MockAnthropic(script) as mk, mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint), \
+                mock.patch.object(self.CA.DA, "_post", together):
+            q = synthetic_qualification(self.dir / "qual-two", mk.endpoint)
+
+            def one(i):
+                try:
+                    out[i] = self.CA.chat(self.body(), SPRICE, ledger=self.ledger, request_log=self.dir / f"two-{i}.jsonl",
+                                          kind="test", label=f"t{i}", qualification_path=q)
+                except Exception as exc:  # noqa: BLE001 - shown by the assertion below
+                    out[i] = exc
+            threads = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+            [th.start() for th in threads]
+            [th.join(30) for th in threads]
+            self.assertEqual(len(mk.requests), 2)
+        self.assertTrue(all(isinstance(r, dict) and r["ok"] for r in out.values()), out)
+        self.assertEqual(sorted(r["cost-micro"] for r in out.values()), [700 * 2 + 100 * 10, 700 * 2 + 200 * 10])
+        spent = 2 * 700 * 2 + 300 * 10
+        self.assertEqual(self.CA.spent_micro(self.ledger), spent)
+        # a call that cannot start before its deadline sends nothing and gives its reservation back
+        self.assertTrue(self.CA._ADAPTER.acquire(timeout=5), "a call kept the adapter")
+        try:
+            with self.assertRaises(self.CA.RecheckRefused) as cm:
+                self.run_chat([{"body": M.reply()}], deadline_at=time.monotonic() + 0.5)
+        finally:
+            self.CA._ADAPTER.release()
+        self.assertIn("nothing sent", str(cm.exception))
+        self.assertEqual((self.requests, self.CA.spent_micro(self.ledger)), ([], spent))
+        self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["cost-micro"], 0)
 
     def test_a7_prices_are_pinned_and_match_the_owners_figures(self):
         raw = (ROOT / "tools" / "prices-2.json").read_bytes()
@@ -1563,6 +1853,28 @@ class ClaudeOutcomes(Base):
                 self.assertEqual(got[2:], want[2:])
                 self.assertIn("not a recognised completion", got[1])
                 self.assertEqual(D.child_exit(got[0], got[2]), D.child_exit(want[0], want[2]))
+
+    def test_e2b_a_reply_in_several_content_blocks(self):
+        D = self.D
+        text = lambda s: {"type": "text", "text": s}  # noqa: E731
+        think = {"type": "thinking", "thinking": "hidden", "signature": "x"}
+        for name, blocks, want in (
+                ("text in two blocks", [text("a"), text("b\n")], "ab\n"),
+                ("thinking before and between", [think, text("a"), think, text("b")], "ab"),
+                ("redacted thinking", [{"type": "redacted_thinking", "data": "x"}, text("a")], "a"),
+                ("a tool call among text", [text("a"), {"type": "tool_use", "id": "t", "name": "n", "input": {}}], None),
+                ("a server tool result", [text("a"), {"type": "web_search_tool_result", "content": []}], None),
+                ("an unknown block", [text("a"), {"type": "new_kind", "text": "b"}], None),
+                ("text that is no string", [text("a"), {"type": "text", "text": None}], None),
+                ("a block that is no object", [text("a"), "b"], None),
+                ("content that is a string", "ab", None)):
+            with self.subTest(name):
+                r = json.loads(json.dumps(self.rec))
+                r["response"]["content"] = blocks
+                cls = D.classify_real(r, self.claude_dec)[0]
+                self.assertEqual(cls, None if want is None else "completed")  # never a part of a reply as the whole
+                if want is not None:
+                    self.assertEqual(D.anthropic_view(r["response"]), ("end_turn", want))
 
     def test_e3_the_branch_is_the_decisions_provider_never_the_replys_shape(self):
         D = self.D

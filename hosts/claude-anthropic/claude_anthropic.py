@@ -591,7 +591,10 @@ def _usage_evidence(raw):
     measurement is unknown, never an error); NaN and the infinities read as nothing; its _count() (an int in
     0..MAX_TOKEN_COUNT); and its scan, one top-level member at a time, stopping at the first member that cannot be read,
     so trailing data or a bad member never throws away a usage copy read before it. Only the field names are this
-    transport's (Anthropic's usage fields); each takes the highest valid value of every copy (R17-4, review R2)."""
+    transport's (Anthropic's usage fields); each takes the highest valid value of every copy (R17-4, review R2).
+    usage.cache_creation breaks the cache writes down by lifetime: cache_creation_input_tokens is the higher of the
+    reported total and the sum of the parts, each part at its highest valid copy (review of df02b82e). A sum above
+    MAX_TOKEN_COUNT counts as MAX_TOKEN_COUNT: its parts are valid, so it proves at least that much."""
     if not raw:
         return None
     try:
@@ -599,7 +602,7 @@ def _usage_evidence(raw):
     except (LookupError, TypeError):
         return None
     dec = json.JSONDecoder(parse_int=OR._bounded_int, parse_constant=lambda _c: None, object_pairs_hook=OR._Pairs)
-    usage, models, i, n = {}, [], 0, len(text)
+    usage, writes, models, i, n = {}, {}, [], 0, len(text)
 
     def ws(j):
         while j < n and text[j] in " \t\r\n":
@@ -625,6 +628,10 @@ def _usage_evidence(raw):
                 models.append(value)
             if key == "usage" and isinstance(value, OR._Pairs):
                 for field, v in value:
+                    if field == "cache_creation" and isinstance(v, OR._Pairs):
+                        for part, c in v:
+                            if OR._count(c) is not None:
+                                writes[part] = max(writes.get(part, 0), c)
                     v = OR._count(v)
                     if field in EVIDENCE_FIELDS and v is not None:
                         usage[field] = max(usage.get(field, 0), v)
@@ -635,6 +642,9 @@ def _usage_evidence(raw):
             break
     except (ValueError, RecursionError):
         pass
+    if writes:
+        usage["cache_creation_input_tokens"] = max(usage.get("cache_creation_input_tokens", 0),
+                                                   min(sum(writes.values()), OR.MAX_TOKEN_COUNT))
     if not usage:
         return None
     return {"model": models[0] if models else None, "models": models, "usage": usage}
@@ -693,14 +703,51 @@ def _scrub(obj, key: str):
     """obj with every occurrence of the key, in any case, removed from its strings (openrouter.py's _redact_key, for
     this module's key; case-insensitively: a reply that changes the key's case still names it). Applied to decoded
     values, so a key a reply spells with JSON escapes is the key here. For model output and the request: only the
-    whole key is replaced, so text that merely shares a piece of it stays as written. Diagnostics, which are cut,
-    go through _scrub_text() first."""
+    whole key is replaced, so text that merely shares a piece of it stays as written. A reply's other members go
+    through _scrub_meta(), and diagnostics, which are cut, through _scrub_text() first."""
     if not key:
         return obj
     pattern = _key_pattern(key)
+    return _map_strings(obj, lambda v: pattern.sub("[REDACTED]", v) if isinstance(v, str) else v)
 
-    def leaf(v):
-        return pattern.sub("[REDACTED]", v) if isinstance(v, str) else v
+
+# the names and values this module and dispatch.py read in a reply the adapter kept: Anthropic's own fixed words, never
+# taken for a piece of the key, so a key that shares one cannot break a paid reply
+REPLY_WORDS = frozenset((
+    "id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage", "message", "assistant",
+    "end_turn", "max_tokens", "refusal", "tool_use", "pause_turn", "input_tokens", "output_tokens",
+    "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation", "ephemeral_5m_input_tokens",
+    "ephemeral_1h_input_tokens", "server_tool_use", "output_tokens_details", "thinking_tokens", "inference_geo",
+    "service_tier", "speed", "standard", "global"))
+
+
+def _scrub_meta(obj, key: str, limit: int | None = None):
+    """obj, a reply's metadata, with every piece of the key removed from its names and strings (_scrub_text), then each
+    cut to limit characters; REPLY_WORDS stay as they are."""
+    return _map_strings(obj, lambda v: _scrub_text(v, key, limit) if isinstance(v, str) and v not in REPLY_WORDS else v)
+
+
+def _scrub_reply(doc, key: str, model: str):
+    """A kept reply fit for a file: its content (model output) without the whole key (_scrub), every other member, name
+    or value, without any piece of it (review of df02b82e: a stop_reason, a name inside usage or an unknown member lost
+    only the whole key). The model is the requested one (the adapter checked it), so it is kept as it is."""
+    if not isinstance(doc, dict):
+        return _scrub(doc, key)
+    return {_scrub_meta(k, key): _scrub(v, key) if k == "content" else v if k == "model" and v == model
+            else _scrub_meta(v, key) for k, v in doc.items()}
+
+
+def _shown_stop(v, key: str):
+    """The stop_reason for the ledger, the log and the record's own field: None as it is, a string scrubbed and then cut
+    to 200 characters, anything else as its text, the same. Never equal to a known stop_reason unless it was one."""
+    if v is None or isinstance(v, str) and v in REPLY_WORDS:
+        return v
+    return _scrub_text(v if isinstance(v, str) else repr(v), key, 200)
+
+
+def _map_strings(obj, leaf):
+    """obj with leaf() applied to every name and every value that is not an object or a list; iterative, so no nesting
+    depth can raise RecursionError between the paid call and its settlement."""
     if not isinstance(obj, (dict, list)):
         return leaf(obj)
     root = {} if isinstance(obj, dict) else []
@@ -959,13 +1006,21 @@ def _chat_logged(body, ledger, log_fd, kind, label, stop_at, est, mt, worst, cei
                  beside, timeout, deadline_at)
 
 
+# the adapter reads its opener from a module global, which holds this call's capture while it sends: one call at a time in
+# this process, or two would share a capture and one that was sent would be booked as not sent
+_ADAPTER = threading.Lock()
+
+
 def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, call_id, call, timer, key, beside,
           timeout, deadline_at) -> dict:
     model = body["model"]
     doc, error, failure = None, None, None
     capture = None
+    held = _ADAPTER.acquire(timeout=max(0.0, call.at - time.monotonic()))
     saved = DA._HTTP_OPENER
     try:
+        if not held:
+            raise _NotSent("another call of this process was still sending at the call's deadline")
         capture = _Capture(OPENER_FACTORY(), check=_qualification_check(fn, pid))
         DA._HTTP_OPENER = capture  # this module's private adapter instance only
         doc = fn.complete(pid, body["messages"][0]["content"])
@@ -975,7 +1030,9 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
         # http.client's IncompleteRead, BadStatusLine and LineTooLong are not OSError (break test of #192, H-1)
         error, failure = _exc_full(exc), exc  # uncut: scrubbed below, then cut
     finally:
-        DA._HTTP_OPENER = saved
+        if held:
+            DA._HTTP_OPENER = saved
+            _ADAPTER.release()
         timer.cancel()
         OR._CALL.deadline = None
         call_expired = call.expired or time.monotonic() >= call.at
@@ -999,10 +1056,11 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
                 raise ValueError(f"reply nested deeper than {OR.MAX_REPLY_DEPTH} levels")
         except (ValueError, RecursionError) as exc:
             doc, error = None, f"reply cannot be kept ({type(exc).__name__}: {exc})"
-    doc = _scrub(doc, key)
+    doc = _scrub_reply(doc, key, model)
     error = OR._diag(_scrub_text(error, key)) if error is not None else None  # scrubbed whole, then cut
     usage = doc.get("usage") if isinstance(doc, dict) else None
-    stop = doc.get("stop_reason") if isinstance(doc, dict) else None
+    usage_shown = _scrub_meta(usage, key, 200)  # for the log and the record's own field: names and strings bounded
+    stop = _shown_stop(doc.get("stop_reason"), key) if isinstance(doc, dict) else None
     status = seen.get("http-status")
     # the reply as it arrived, when the adapter did not keep it: evidence of cost and of what answered, never a reply
     raw = None if doc is not None or capture is None else _decoded(capture.body if status == 200 else capture.error_body)
@@ -1069,7 +1127,7 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
     try:  # best effort: a failing log line must not lose the paid reply
         OR._write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "status": status, "stop-reason": stop,
                                "contract-violation": violation, "incomplete": incomplete,
-                               "model-reported": meta["model-reported"], "usage": usage, "error": meta["error"]})
+                               "model-reported": meta["model-reported"], "usage": usage_shown, "error": meta["error"]})
     except Exception:  # noqa: BLE001
         pass
     # status: the HTTP status observed; provider-reported: Anthropic's API reports none (break test of #192, H-8)
@@ -1082,7 +1140,7 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
             "provider-reported": None, "transport": "api.anthropic.com", "prompt-tokens": meta["prompt-tokens"],
             "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking,
             "http-status": meta["http-status"], "response-headers": meta["response-headers"],
-            "usage": usage}
+            "usage": usage_shown}
     r["ok"] = success(r)
     return r
 
