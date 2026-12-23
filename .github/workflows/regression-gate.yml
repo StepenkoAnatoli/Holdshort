@@ -58,6 +58,10 @@ name: regression-gate
 # gate-older-toolchain runs the same gate on ubuntu-22.04 (Git 2.34, Python 3.10),
 # the toolchain a contributor may actually have; see the job's comment.
 #
+# grader-sandbox runs the Grok grader's and run_checks.py's suites in a real
+# bubblewrap sandbox, where a missing sandbox is a failure. In the two gate jobs
+# those tests skip. It is not a required status context.
+#
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
 # trigger the gate job runs on, because the Python regression gate has no Node
@@ -212,6 +216,40 @@ jobs:
         env:
           HOLDSHORT_REQUIRE_PIDNS: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_watchdog_crash.py
+
+  # The Grok host's grader and its acceptance checks in their real sandbox (bubblewrap). The hosted gate jobs have none
+  # (no bubblewrap, and ubuntu-24.04 restricts unprivileged user namespaces), so there these tests skip and a green gate
+  # says nothing about the sandbox. Here a missing sandbox fails the job (HOLDSHORT_REQUIRE_SANDBOX). Not a required
+  # context.
+  grader-sandbox:
+    name: grader-sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HOLDSHORT_REQUIRE_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install bubblewrap and allow unprivileged user namespaces (this throwaway runner only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The grader in its sandbox
+        run: python tools/test_grading_sandbox.py
+      - name: The acceptance checks in the same sandbox
+        if: ${{ !cancelled() }}
+        run: python tools/test_grok_run_checks.py
+      - name: The calibration's tests (those that need the private tasks still skip)
+        if: ${{ !cancelled() }}
+        run: python tools/test_calibration_tasks.py
+      - name: The transport's suite (three of its tests need the sandbox)
+        if: ${{ !cancelled() }}
+        run: python tools/test_grok_openrouter.py
 
   strict-canary:
     name: strict-canary

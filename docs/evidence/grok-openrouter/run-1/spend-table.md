@@ -18,4 +18,4 @@
 | 14 | 2026-12-05 07:30:00 | calibration | x-ai/grok-4.20:headroom | x-ai/grok-4.20 | xAI | 200 | 22635 | 563 | 546 | 0.029567 | usage.cost |
 | 15 | 2026-12-05 07:34:00 | dispatch | txn-report | x-ai/grok-4.20 | xAI | 200 | 781 | 4692 | 3956 | 0.012572 | usage.cost |
 
-15 settled calls; ledger total $0.135909: the exact sum of the raw costs, $0.13590885 (`calibration.log`'s ledger total $0.123337 plus `dispatch-txn.txt`'s cost $0.01257185), rounded to six places. The rounded cells above add up to $0.135908. 'usage.cost' rows book the cost OpenRouter reported; 'tokens x bound price' rows book a deliberate upper bound (the billed amount is in key-usage.md).
+15 settled calls; ledger total $0.135909: the exact sum of the 15 reported costs, $0.13590855 (14 in `calibration-results.json`, $0.12333670, and $0.01257185 in `dispatch-txn.txt`), rounded to six places. The rounded cells above add up to $0.135908. 'usage.cost' rows book the cost OpenRouter reported; 'tokens x bound price' rows book a deliberate upper bound (the billed amount is in key-usage.md).

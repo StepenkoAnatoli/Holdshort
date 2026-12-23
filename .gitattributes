@@ -27,3 +27,6 @@
 # execution-path-sha256, calibrate66.PROTOCOL_66_SHA256, MANIFEST.json): a core.autocrlf=true checkout otherwise
 # fails 18 of test_calibration_tasks' pin checks and the launcher refuses every run (break test of b4ac1f2).
 /hosts/grok/** text eol=lf
+# The Grok runs' evidence: protocol and results files are hashed as raw bytes (hashes.txt, the results' protocol-sha256;
+# tools/check_grok_evidence.py). No file there holds a CR of its own, so LF everywhere changes none of them.
+/docs/evidence/grok-openrouter/** text eol=lf
