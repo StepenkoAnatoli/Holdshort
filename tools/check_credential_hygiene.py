@@ -1818,8 +1818,11 @@ def run_committed(args) -> int:
         save_baseline(args.baseline, baseline, args.note)
         print(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
         return 0
+    # a file name the commit chose (one its .gitconfig includes) may hold a line end, which put a line of its own in
+    # this report: control characters are shown escaped
+    names = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], ", ".join(read))
     print(f"credential_hygiene: committed tree {tree} clean (0 findings; "
-          f"read: {', '.join(read) or 'nothing the commit holds where this check reads'})")
+          f"read: {names or 'nothing the commit holds where this check reads'})")
     return 0
 
 

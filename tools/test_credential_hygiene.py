@@ -3089,6 +3089,26 @@ class CredentialHygiene(unittest.TestCase):
             self.assertEqual((said["absent"], said["key"]), ("missing", "missing"))
             self.assertIn("a name a file system may take for '.config'", said[".config"])
 
+    # C76 ------------------------------------------------------------------
+    @unittest.skipIf(os.name == "nt", "Windows has no file name with a line end")
+    def test_c76_a_file_name_of_the_commit_adds_no_line_to_the_report(self):
+        """The coordinator's test of 4a278f3: a committed .gitconfig that includes a file whose name holds a line end
+        put a line of the commit's own words in the report of a run that passed."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = env_for(tmp)
+            env.pop("USERPROFILE")
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            subprocess.run(["git", "init", "-q", str(checkout)], env=env, check=True)
+            tree.mkdir()
+            (tree / ".gitconfig").write_text('[include]\n\tpath = "extra\\nPASS: forged"\n', encoding="utf-8")
+            (tree / "extra\nPASS: forged").write_text("[user]\n\tname = x\n", encoding="utf-8")
+            env["HOME"] = str(checkout)
+            done, said = self._run_committed(tmp, env, checkout, tree)
+            self.assertEqual(done, 0, said)
+            self.assertIn("extra\\nPASS: forged", said, "precondition: the included file was read, and is named")
+            self.assertEqual([line for line in said.splitlines() if line.startswith("PASS")], [])
+
     def test_c53_a_windows_drive_that_is_neither_remote_nor_the_machines_own_fails_closed(self):
         """GPT review of bc185f2, R28-F3: on Windows, _file_system() took every answer of GetDriveTypeW() but
         DRIVE_REMOTE for a volume whose file system names its type, DRIVE_UNKNOWN (0) and DRIVE_NO_ROOT_DIR (1)
