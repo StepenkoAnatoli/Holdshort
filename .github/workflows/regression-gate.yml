@@ -426,6 +426,12 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here, the 8 that the step "PR
+          # overlap tests on Windows" lists, for the reasons it gives. That step shows the list right; this gate stops
+          # before that test (above).
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: python tools/run_regression.py
 
   # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
