@@ -1025,7 +1025,8 @@ def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]
 
 
 def _normalize_url(url: str) -> str:
-    return url.strip().rstrip("/").lower()
+    url = url.strip().rstrip("/").lower()
+    return re.sub(r"^(https(?=://[^/]*:443(?:/|$))|http(?=://[^/]*:80(?:/|$)))(://[^/]*):\d+", r"\1\2", url)
 
 
 def _subsection_matches(subsection: str, url: str) -> bool:
@@ -1034,26 +1035,17 @@ def _subsection_matches(subsection: str, url: str) -> bool:
 
 
 def helper_chain(url: str, entries: list[ConfigEntry]) -> list[str]:
-    """Effective credential helper list for `url` (gitcredentials(7) reset semantics:
-    an empty value clears the accumulated list; entries apply in config file order)."""
-    subs = [e.key[len("credential."):-len(".helper")]
-            for e in entries
-            if e.key.startswith("credential.") and e.key.endswith(".helper")
-            and e.key != "credential.helper"]
-    best = ""
-    for sub in subs:
-        if _subsection_matches(sub, url) and len(sub) > len(best):
-            best = sub
+    """Effective credential helper list for `url`: each `credential.helper` and `credential.<URL>.helper` whose URL
+    matches, in config file order, as git takes them (C85 asks it), not those of the longest URL alone; an empty value
+    clears the list so far (gitcredentials(7))."""
     chain: list[str] = []
     for e in entries:
-        if e.key == "credential.helper":
-            value = e.value
-        elif e.key == f"credential.{best}.helper" and best:
-            value = e.value
-        else:
+        if e.key != "credential.helper" and not (e.key.startswith("credential.") and e.key.endswith(".helper")
+                                                 and _subsection_matches(e.key[len("credential."):-len(".helper")],
+                                                                         url)):
             continue
-        if value.strip():
-            chain.append(value.strip())
+        if e.value.strip():
+            chain.append(e.value.strip())
         else:
             chain = []          # the documented reset
     return chain

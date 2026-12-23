@@ -4760,6 +4760,44 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertIn(f"in use for {host} " if read else f"stale-plaintext-credential: store-file:{key}\n",
                               r.stdout)
 
+    def test_c85_the_helper_chain_is_the_one_git_asks(self):
+        """The break test of 19bfc002: with one URL spelled with and without a trailing slash in the configuration,
+        the longer spelling's helpers alone were taken, where git takes each section that matches, in order. Here git
+        asks each helper of a random configuration, and helper_chain() names the same ones."""
+        rng = random.Random(85)
+        urls = [f"{scheme}://{host}{port}{path}" for scheme in ("https", "http") for host in ("h.example", "H.example")
+                for port in ("", ":443", ":80", ":8443") for path in ("", "/", "/a", "/a/")]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            log = tmp / "asked"
+            told = 0
+            for n in range(40):
+                protocol, port, path = rng.choice(("https", "http")), rng.choice(("", ":8443")), rng.choice(("", "a/b"))
+                url = f"{protocol}://h.example{port}" + (f"/{path}" if path else "")
+                near = [u for u in urls if cch._subsection_matches(u, url)]
+                entries = [cch.ConfigEntry("f", "credential.helper", "")]
+                for i in range(rng.randint(2, 5)):
+                    of = rng.choice([f"credential.{rng.choice(near)}.helper", f"credential.{rng.choice(urls)}.helper",
+                                     "credential.helper"])
+                    value = f"!echo {i} >>'{log.as_posix()}';:" if rng.random() < 0.7 else ""
+                    entries.append(cch.ConfigEntry("f", of, value))
+                config = "[credential]\n\tuseHttpPath = true\n"
+                for e in entries:
+                    sub = e.key[len("credential."):-len(".helper")]
+                    config += f'[credential "{sub}"]\n' if sub else "[credential]\n"
+                    config += f'\thelper = "{e.value}"\n'
+                log.write_text("", encoding="utf-8")
+                env = {**env_for(tmp, home_dir=tmp, gitconfig_path=gitconfig(tmp, config)),
+                       "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+                asked = f"protocol={protocol}\nhost=h.example{port}\n" + (f"path={path}\n" if path else "")
+                r = subprocess.run(["git", "credential", "fill"], input=asked.encode(), env=env, capture_output=True,
+                                   timeout=60, cwd=tmp)
+                self.assertIn(b"terminal prompts disabled", r.stderr, "precondition: git asked every helper")
+                want = [f"!echo {i} >>'{log.as_posix()}';:" for i in log.read_text(encoding="utf-8").split()]
+                self.assertEqual(cch.helper_chain(url, entries), want, f"{url}\n{config}")
+                told += len(want) > 1
+            self.assertGreater(told, 5, "precondition: the rounds reach chains of more than one helper")
+
     def test_c79_a_store_target_ends_at_a_line_end_alone(self):
         """cmdkey writes in the console's code page: in code page 850 an `\u00e0` is the byte 0x85, U+0085 where the
         listing is read as Latin-1, and str.splitlines() cut the target there."""
