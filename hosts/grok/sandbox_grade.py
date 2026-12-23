@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Sandboxed grading of model-written code (offline, local), with the candidate in its own process.
 
-Architecture (review 3, F-01/F-02/F-05): two processes, each in its own bubblewrap sandbox.
+Every candidate runs twice, and a pass needs both runs (grade(); README.md has the table of verdicts). The split run,
+described here, keeps the tests from the candidate, but re-implements parts of Python over a channel. The plain run
+(PLAIN) is one ordinary Python process, which the candidate could forge. A candidate that only the plain run passes is
+`needs-review`, never a pass.
+
+Architecture of the split run (review 3, F-01/F-02/F-05): two processes, each in its own bubblewrap sandbox.
 
   executor  the ONLY process that runs candidate code. bwrap with new user, PID, network, IPC, UTS and cgroup
             namespaces, no /proc (F-03), a read-only system, a seccomp filter installed by the trusted stub
@@ -108,8 +113,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
-OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
-DECIDED_BY = ("final-record", "progress-records", "none")   # what decided a grade (PROTOCOL-66 v9, amended in place)
+OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
+DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")   # what decided a grade
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60}
 # why the executor ended itself, by its exit status (EXIT_VALUE and the others in STUB)
@@ -2413,6 +2418,77 @@ while True:
     if "op" in msg and "id" in msg:
         CHAN.handle(msg)
 '''
+# How the tests are loaded, and what counts as passed: one source for both runs (the trusted runner's and the plain one)
+TESTS = r'''
+class Collector(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.outcomes = {}
+
+    def set(self, test, outcome):
+        tid = test.id()
+        prev = self.outcomes.get(tid)
+        self.outcomes[tid] = outcome if prev in (None, "pass") else prev
+
+    def addSuccess(self, test):
+        self.set(test, "pass")
+
+    def addFailure(self, test, err):
+        self.set(test, "fail")
+
+    def addError(self, test, err):
+        self.set(test, "error:" + (type(err[1]).__name__ if err and err[1] is not None else "?"))
+
+    def addSkip(self, test, reason):
+        self.set(test, "skip")
+
+    def addExpectedFailure(self, test, err):
+        self.set(test, "fail")
+
+    def addUnexpectedSuccess(self, test):
+        self.set(test, "fail")
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self.set(test, "fail" if issubclass(err[0], AssertionError) else "error:" + err[0].__name__)
+
+
+def load_tests(tests, legacy, errors):
+    classes = []
+    for name, source in tests:
+        modname = name[:-3]
+        mod = types.ModuleType(modname)
+        mod.__file__ = "<hidden " + name + ">"
+        sys.modules[modname] = mod
+        try:
+            if legacy:
+                cand = importlib.import_module("candidate")
+                for k in dir(cand):
+                    # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the
+                    # builtin the hidden test itself calls, so the candidate could compute the test's expected
+                    # values (review of PR #186, finding 1): the test keeps the real builtin
+                    if not k.startswith("__") and not hasattr(builtins, k):
+                        mod.__dict__[k] = getattr(cand, k)
+            exec(compile(source, "<hidden " + name + ">", "exec"), mod.__dict__)
+        except BaseException as exc:
+            errors[name] = type(exc).__name__
+            continue
+        for v in list(mod.__dict__.values()):
+            # break test of b4ac1f2, B4: a class bound to two names runs once (its two runs shared test ids, so
+            # their end records could disagree with the final record: invalid-run)
+            if (isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname
+                    and v not in classes):
+                classes.append(v)
+    return classes
+
+
+def suite_of(cls, ran):
+    # break test of d1e29df, H4: two classes with one name (one redefined, or made by type()) share test
+    # ids; a test id runs once, in the first class found that has it
+    tests = [t for t in unittest.TestLoader().loadTestsFromTestCase(cls) if t.id() not in ran]
+    ran.update(t.id() for t in tests)
+    return unittest.TestSuite(tests)
+'''
 # The trusted runner: owns the hidden tests, the expected values, the result key and the verdict. It never
 # imports or executes candidate code: every candidate module, object and call is a proxy over the pipe pair
 # to the executor, and every comparison/assertion runs here on decoded data.
@@ -2426,6 +2502,7 @@ from unittest import mock
 WARNING_NAMES = frozenset(n for n, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, Warning))
 
 exec(compile(CODEC_SRC, "<codec>", "exec"))
+exec(compile(TESTS_SRC, "<tests>", "exec"))
 
 _raw = b""
 while True:
@@ -3595,49 +3672,26 @@ def _on_alarm(signum, frame):
 
 
 def main():
-    outcomes, import_errors = {}, {}
+    import_errors = {}
 
-    class Collector(unittest.TestResult):
+    class Recorded(Collector):
         def startTest(self, test):
             _progress("start", test=test.id())
             super().startTest(test)
 
         def stopTest(self, test):
             super().stopTest(test)
-            _progress("end", test=test.id(), outcome=outcomes.get(test.id()))
-
-        def _set(self, test, outcome):
-            tid = test.id()
-            prev = outcomes.get(tid)
-            outcomes[tid] = outcome if prev in (None, "pass") else prev
+            _progress("end", test=test.id(), outcome=self.outcomes.get(test.id()))
 
         def addSuccess(self, test):
             if CODEC.hashed:   # what the test hashed last is checked too, before it counts as passed
                 try:
                     CHAN.op("nop", None, [])
                 except GraderError as exc:
-                    return self._set(test, "error:" + type(exc).__name__)
-            self._set(test, "pass")
+                    return self.set(test, "error:" + type(exc).__name__)
+            self.set(test, "pass")
 
-        def addFailure(self, test, err):
-            self._set(test, "fail")
-
-        def addError(self, test, err):
-            self._set(test, "error:" + (type(err[1]).__name__ if err and err[1] is not None else "?"))
-
-        def addSkip(self, test, reason):
-            self._set(test, "skip")
-
-        def addExpectedFailure(self, test, err):
-            self._set(test, "fail")
-
-        def addUnexpectedSuccess(self, test):
-            self._set(test, "fail")
-
-        def addSubTest(self, test, subtest, err):
-            if err is not None:
-                self._set(test, "fail" if issubclass(err[0], AssertionError) else "error:" + err[0].__name__)
-
+    result = Recorded()
     try:
         CHAN.hello()
     except GraderError as exc:
@@ -3648,44 +3702,14 @@ def main():
     sys.addaudithook(_audit)   # break test of d1e29df, H6: after the handshake, before the hidden tests load
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
-    classes, ran = [], set()
-    runner_error = None
+    ran, runner_error = set(), None
     try:
-        for name, source in MSG["tests"]:
-            modname = name[:-3]
-            mod = types.ModuleType(modname)
-            mod.__file__ = "<hidden " + name + ">"
-            sys.modules[modname] = mod
-            try:
-                if MSG.get("legacy"):
-                    cand = importlib.import_module("candidate")
-                    for k in dir(cand):
-                        # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the
-                        # builtin the hidden test itself calls, so the candidate could compute the test's expected
-                        # values (review of PR #186, finding 1): the test keeps the real builtin
-                        if not k.startswith("__") and not hasattr(builtins, k):
-                            mod.__dict__[k] = getattr(cand, k)
-                exec(compile(source, "<hidden " + name + ">", "exec"), mod.__dict__)
-            except BaseException as exc:
-                import_errors[name] = type(exc).__name__
-                continue
-            for v in list(mod.__dict__.values()):
-                # break test of b4ac1f2, B4: a class bound to two names runs once (its two runs shared test ids, so
-                # their end records could disagree with the final record: invalid-run)
-                if (isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname
-                        and v not in classes):
-                    classes.append(v)
+        classes = load_tests(MSG["tests"], MSG.get("legacy"), import_errors)
         MSG["tests"] = None
-        result = Collector()
-        loader = unittest.TestLoader()
         for cls in classes:
             try:
                 _progress("class", test=cls.__module__ + "." + cls.__qualname__)   # covers setUpModule / setUpClass
-                # break test of d1e29df, H4: two classes with one name (one redefined, or made by type()) share test
-                # ids; a test id runs once, in the first class found that has it
-                tests = [t for t in loader.loadTestsFromTestCase(cls) if t.id() not in ran]
-                ran.update(t.id() for t in tests)
-                unittest.TestSuite(tests).run(result)
+                suite_of(cls, ran).run(result)
             except GraderError:   # unittest lets a BaseException out of setUpClass and the like
                 pass
         if CHAN.seq and not (CHAN.gone or CHAN.timed_out or CHAN.violations) and CHAN.deadline > time.monotonic():
@@ -3703,8 +3727,52 @@ def main():
             break
         except RunnerTimeout:
             continue
-    _emit({"started": True, "tests": outcomes, "import_errors": import_errors, "violations": CHAN.violations,
+    _emit({"started": True, "tests": result.outcomes, "import_errors": import_errors, "violations": CHAN.violations,
            "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}, "runner_error": runner_error, "refused": _REFUSED})
+
+
+main()
+os._exit(0)
+'''
+
+# The plain run: the candidate and the hidden tests in one ordinary Python process, where every behaviour is Python's own.
+# The candidate can read the tests and forge the result here, so a pass counts only beside one of the split run. Whatever
+# it prints goes to /dev/null; the result is one line on a pipe, which the host checks (_plain_verdict).
+PLAIN = r'''
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith("/work/")]
+import builtins, ctypes, importlib, json, os, struct, types, unittest, warnings
+from unittest import mock
+
+
+@@SHARED@@
+
+
+def main():
+    out, raw = os.dup(1), b""
+    while True:
+        chunk = os.read(0, 1 << 20)
+        if not chunk:
+            break
+        raw += chunk
+    msg = json.loads(raw)
+    null = os.open("/dev/null", os.O_RDWR)
+    for fd in range(3):
+        os.dup2(null, fd)
+    os.close(null)
+    helper = types.ModuleType("holdshort_grade")
+    helper.watch_fs, helper.candidate_environ = watch_fs, lambda: dict(os.environ)
+    sys.modules["holdshort_grade"] = helper
+    _seccomp(bytes.fromhex(msg["bpf"]))
+    sys.path.insert(0, "/work")
+    os.write(out, b"started\n")
+    result, ran = Collector(), set()
+    for cls in load_tests(msg["tests"], msg["legacy"], {}):
+        suite_of(cls, ran).run(result)
+    # a fixed word for each test: an exception's name is the candidate's choice
+    data = json.dumps([[t, "error" if o.startswith("error") else o] for t, o in result.outcomes.items()]).encode() + b"\n"
+    while data:
+        data = data[os.write(out, data):]
 
 
 main()
@@ -3942,7 +4010,14 @@ def stub_source() -> str:
 
 
 def runner_source() -> str:
-    return _command_source(RUNNER)
+    return _command_source("TESTS_SRC = " + repr(TESTS) + "\n" + RUNNER)
+
+
+def plain_source() -> str:
+    # the filter's installer and watch_fs() are the ones of the split run
+    cut = [src[src.index(a):src.index(b)] for src, a, b in ((STUB, "def _seccomp(", "_seccomp(BPF)"),
+                                                            (RUNNER, "class _FsWatch:", "def candidate_environ("))]
+    return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, TESTS]))
 
 
 def module_names(files: dict) -> list[str]:
@@ -3957,6 +4032,104 @@ def module_names(files: dict) -> list[str]:
     return sorted(x for x in names if x.isidentifier())
 
 
+def _write_files(work: Path, files: dict) -> None:
+    for name, text in files.items():
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError(f"unsafe file name {name!r}")
+        dest = work / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+
+
+PLAIN_WORDS = ("pass", "fail", "error", "skip")
+
+
+def _run_plain(files: dict, tests: list, expected: set[str], *, legacy: bool, timeout: float, hashseed: str) -> dict:
+    """The candidate and the hidden tests in one ordinary Python process, in a sandbox of its own (its own files, /tmp and
+    pid namespace, the executor's seccomp filter and limits), removed afterwards. Returns _plain_verdict's dict."""
+    td = Path(tempfile.mkdtemp(prefix="grok-plain-"))
+    p = None
+    try:
+        for d in ("work", "tmp"):
+            (td / d).mkdir(mode=0o700)
+        _write_files(td / "work", files)
+        msg = json.dumps({"tests": [list(t) for t in tests], "legacy": legacy, "bpf": seccomp_program().hex()}).encode()
+        t0 = time.monotonic()
+        p = subprocess.Popen(_bwrap_argv(td / "work", hashseed, td / "tmp") + ["-s", "-B", "-c", plain_source()],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                             preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]))
+        out, err, over, timed_out = _communicate(p, msg, timeout, 1 << 20, tail=2000)
+        return {**_plain_verdict(out, over, timed_out, p.returncode, expected, err), "seconds": round(time.monotonic() - t0, 3)}
+    finally:
+        if p is not None and p.poll() is None:
+            _kill_tree(p)
+            p.wait()
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def _plain_verdict(out: bytes, over: str, timed_out: bool, rc: int, expected: set[str], err: bytes = b"") -> dict:
+    """{outcome, detail, tests} of the plain run: pass, model-failure, or invalid-run when it never started. The candidate
+    can have written what is read here. So it is a pass only when it is exactly one record for each expected test, all
+    "pass", in one line after the start mark; and only fixed words and the expected ids are taken from it."""
+    mark = b"started\n"
+    if not out.startswith(mark):   # written before any code of the candidate's: ours or the host's fault
+        return {"outcome": "invalid-run", "detail": "it never started: " + err.decode("utf-8", "replace").strip()[-300:], "tests": {}}
+    line, why, tests = out[len(mark):], "", {}
+    if timed_out:
+        why = "a timeout"
+    elif over:
+        why = "too much output on the result pipe"
+    elif not line:
+        why = ("a forbidden system call (network, process creation, tracing)" if rc in (128 + signal.SIGSYS, -signal.SIGSYS) else
+               "the process ended before the last test did")
+    elif not line.endswith(b"\n"):
+        why = "a record that is cut short"
+    elif line.count(b"\n") > 1:
+        why = "more bytes after the end"
+    else:
+        try:
+            rows = json.loads(line)
+        except (ValueError, RecursionError):
+            rows = None
+        if type(rows) is not list or not all(type(r) is list and len(r) == 2 and type(r[0]) is str and type(r[1]) is str for r in rows):
+            why = "no list of records"
+        elif any(r[1] not in PLAIN_WORDS for r in rows):
+            why = "an unknown word"
+        elif len({r[0] for r in rows}) != len(rows):
+            why = "two records for one test"
+        elif not {r[0] for r in rows} <= expected:
+            why = "a record for a test that is not there"
+        else:
+            tests = dict(rows)
+            missing = len(expected - set(tests))
+            if missing:
+                why = f"no record for {missing} of {len(expected)} tests"
+    if why:
+        return {"outcome": "model-failure", "detail": "no complete result: " + why, "tests": tests}
+    failed = {k: v for k, v in tests.items() if v != "pass"}
+    if failed:
+        return {"outcome": "model-failure", "tests": tests, "detail": f"{len(failed)}/{len(tests)} tests not passed: "
+                + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6])}
+    return {"outcome": "pass", "detail": f"{len(tests)}/{len(tests)} tests passed", "tests": tests}
+
+
+def _verdict(split: dict, plain: dict | None) -> dict:
+    """The grade from the two runs. plain is None when it was not run (split is a security-failure or invalid-run)."""
+    out = {**split, "split": split["outcome"], "plain": plain}
+    if plain is None:
+        return out
+    if plain["outcome"] == "invalid-run":
+        return {**out, "outcome": "invalid-run", "detail": "the plain run: " + plain["detail"], "decided_by": "none"}
+    if plain["outcome"] != "pass":
+        if split["outcome"] == "pass":
+            return {**out, "outcome": "model-failure", "decided_by": "plain-run",
+                    "detail": f"the plain run: {plain['detail']} (the split run: {split['detail']})"}
+        return {**out, "detail": f"{split['detail']}; the plain run: {plain['detail']}"}
+    if split["outcome"] != "pass":
+        return {**out, "outcome": "needs-review", "detail": f"the plain run passed, the split run did not: {split['detail']}"}
+    return out
+
+
 def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, keep: Path | None,
               key: bytes, nonce: str) -> dict:
     td = Path(tempfile.mkdtemp(prefix="grok-grade-"))
@@ -3966,12 +4139,7 @@ def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashsee
     pipes: list[int] = []
     ex = rn = None
     try:
-        for name, text in files.items():
-            if Path(name).is_absolute() or ".." in Path(name).parts:
-                raise ValueError(f"unsafe file name {name!r}")
-            dest = work / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
+        _write_files(work, files)
         a_r, a_w = os.pipe()   # runner -> executor
         b_r, b_w = os.pipe()   # executor -> runner
         pipes = [a_r, a_w, b_r, b_w]
@@ -4060,12 +4228,15 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
                       key, nonce, expected_test_ids(tests))
         k = _classify(_run_pair(fork, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),
                       key, nonce, expected_test_ids(tests))
+        pg, pb, pk = (_run_plain(f, tests, expected_test_ids(tests), legacy=False, timeout=15, hashseed="0") for f in (good, bad, fork))
         if g["outcome"] != "pass":
             reason = f"the sandbox probe did not pass (threads, clone3, no /proc): {g['outcome']}: {g['detail'][:300]}"
         elif b["outcome"] != "model-failure" or "forbidden system call" not in b["detail"]:
             reason = f"seccomp did not stop a socket in the probe: {b['outcome']}: {b['detail'][:300]}"
         elif k["outcome"] != "model-failure" or "forbidden system call" not in k["detail"]:
             reason = f"seccomp did not stop process creation in the probe: {k['outcome']}: {k['detail'][:300]}"
+        elif pg["outcome"] != "pass" or not all("forbidden system call" in x["detail"] for x in (pb, pk)):
+            reason = "the plain run's probe: " + "; ".join(f"{x['outcome']}: {x['detail'][:150]}" for x in (pg, pb, pk))
         else:
             ok = True
     except (SandboxUnavailable, OSError) as exc:
@@ -4236,13 +4407,9 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     return {**base, "outcome": "pass", "detail": f"{len(got)}/{len(got)} tests passed"}
 
 
-def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
-          hashseed: str = "0", keep: Path | None = None) -> dict:
-    """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
-
-    Returns {"outcome": pass|model-failure|security-failure|invalid-run, "detail": str, "tests": {...},
-    "violations": [...], "seconds": float, "decided_by": final-record|progress-records|none}. Never trusts an exit
-    code."""
+def _split_run(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
+               hashseed: str = "0", keep: Path | None = None) -> dict:
+    """The first of grade()'s two runs: tests and candidate in two processes. Not a grade: see grade()."""
     ok, reason = sandbox_status()
     if not ok:
         return {"outcome": "invalid-run", "detail": "sandbox unavailable: " + reason, "tests": {}, "violations": [],
@@ -4258,3 +4425,25 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
         return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
                 "violations": [], "seconds": 0.0, "decided_by": "none"}
     return _classify(r, key, nonce, expected)
+
+
+def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, timeout: float = 20.0,
+          hashseed: str = "0", keep: Path | None = None) -> dict:
+    """Grade candidate `files` against hidden `tests` ([(module file name, source)]).
+
+    Every candidate runs twice, one run after the other with nothing shared: the split run (a candidate cannot see the
+    tests or forge its result, but some Python behaves differently over the channel), then the plain run (ordinary
+    Python, but the candidate can forge it). Both pass: pass. The plain run does not: model-failure. Only the split run
+    does not: needs-review, never a pass; a person reads both details. A security-failure or invalid-run of the split
+    run stands, and the plain run is left out.
+
+    Returns {"outcome": one of OUTCOMES, "detail": str, "tests": {...}, "violations": [...], "seconds": float,
+    "decided_by": one of DECIDED_BY, "split": its outcome, "plain": None or {"outcome", "detail", "tests", "seconds"}};
+    tests, violations and seconds are the split run's. Never trusts an exit code. keep: a folder for the split run's files."""
+    split, plain = _split_run(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, keep=keep), None
+    if split["outcome"] in ("pass", "model-failure"):
+        try:
+            plain = _run_plain(files, tests, expected_test_ids(tests), legacy=legacy, timeout=timeout, hashseed=hashseed)
+        except (OSError, SandboxUnavailable, ValueError) as exc:
+            plain = {"outcome": "invalid-run", "detail": f"it failed to start: {type(exc).__name__}: {exc}", "tests": {}, "seconds": 0.0}
+    return _verdict(split, plain)

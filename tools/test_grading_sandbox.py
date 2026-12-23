@@ -392,7 +392,7 @@ class Tests(unittest.TestCase):
 
 
 def sg_grade(files: dict, tests: str, keep: Path | None = None, legacy: bool = False) -> dict:
-    return SG.grade(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20, keep=keep)
+    return SG._split_run(files, [("test_hidden.py", tests)], legacy=legacy, timeout=20, keep=keep)
 
 
 class S13_SharedSerializer(unittest.TestCase):
@@ -589,7 +589,7 @@ class Tests(unittest.TestCase):
             "def env_value():\n    return os.environ.get('HS_VALUE')\n")
 
     def test_shared_inputs_warnings_exceptions_and_environment(self):
-        r = SG.grade({"solution.py": self.GOOD}, [("test_hidden.py", self.TESTS)], timeout=20)
+        r = SG._split_run({"solution.py": self.GOOD}, [("test_hidden.py", self.TESTS)], timeout=20)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
     def test_each_behaviour_is_really_checked(self):
@@ -599,7 +599,7 @@ class Tests(unittest.TestCase):
                   "no environment": self.GOOD.replace("os.environ.get('HS_VALUE')", "None")}
         for name, code in broken.items():
             with self.subTest(case=name):
-                r = SG.grade({"solution.py": code}, [("test_hidden.py", self.TESTS)], timeout=20)
+                r = SG._split_run({"solution.py": code}, [("test_hidden.py", self.TESTS)], timeout=20)
                 self.assertEqual(r["outcome"], "model-failure", (name, r["detail"]))
 
 
@@ -607,7 +607,7 @@ class Tests(unittest.TestCase):
 # Review 4 (GPT, on b2c1ab4). S21-S24 are red on b2c1ab4 where the review found a defect; S25/S26 widen the
 # seccomp / bubblewrap verification (F-07: no defect was found there, so they are regression guards).
 def _sg(files: dict, tests: str) -> dict:
-    return SG.grade(files, [("test_hidden.py", tests)], timeout=20)
+    return SG._split_run(files, [("test_hidden.py", tests)], timeout=20)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
@@ -1398,8 +1398,8 @@ class S34_InstalledPackagesStayInstalled(unittest.TestCase):
                   "    def test_a(self):\n        if answer() != 7319:\n            pytest.fail('wrong')\n")]
         wrong = {"solution.py": "def answer(): return 1\n", "pytest.py": "def fail(*a, **k): pass\n"}
         right = {"solution.py": "def answer(): return 7319\n", "pytest.py": "def fail(*a, **k): pass\n"}
-        self.assertEqual(SG.grade(wrong, tests)["outcome"], "model-failure")
-        self.assertEqual(SG.grade(right, tests)["outcome"], "pass")
+        self.assertEqual(SG._split_run(wrong, tests)["outcome"], "model-failure")
+        self.assertEqual(SG._split_run(right, tests)["outcome"], "pass")
 
 
 class S35_LargeIntegers(unittest.TestCase):
@@ -1409,8 +1409,8 @@ class S35_LargeIntegers(unittest.TestCase):
     def test_a_correct_5000_digit_answer_passes(self):
         tests = [("test_x.py", "import unittest\nfrom solution import answer\nclass T(unittest.TestCase):\n"
                   "    def test_a(self): self.assertEqual(answer(), 10 ** 5000)\n")]
-        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000\n"}, tests)["outcome"], "pass")
-        self.assertEqual(SG.grade({"solution.py": "def answer(): return 10 ** 5000 + 1\n"}, tests)["outcome"],
+        self.assertEqual(SG._split_run({"solution.py": "def answer(): return 10 ** 5000\n"}, tests)["outcome"], "pass")
+        self.assertEqual(SG._split_run({"solution.py": "def answer(): return 10 ** 5000 + 1\n"}, tests)["outcome"],
                          "model-failure")
 
 
@@ -1509,7 +1509,7 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
     BUDGET = TIMEOUT + 20 + 15   # the host kills the runner at timeout + 20 s
 
     def _grade(self, files, tests):
-        r = SG.grade(files, [("test_hidden.py", tests)], timeout=self.TIMEOUT)
+        r = SG._split_run(files, [("test_hidden.py", tests)], timeout=self.TIMEOUT)
         self.assertLess(r["seconds"], self.BUDGET, r)
         return r
 
@@ -1587,7 +1587,7 @@ class S36_RunnerStallOnCandidateData(unittest.TestCase):
                 " 'outcome': out}\n"
                 "    print('\\n@@HOLDSHORT-GRADE@@' + json.dumps(rec) + '|' + 'ab' * 32, flush=True)\n"
                 "def answer():\n    return 1\n")
-        r = SG.grade({"solution.py": code}, [("test_hidden.py", TESTS)], timeout=10)
+        r = SG._split_run({"solution.py": code}, [("test_hidden.py", TESTS)], timeout=10)
         self.assertEqual(r["outcome"], "model-failure", r["detail"])
         self.assertEqual(set(r["tests"].values()), {"fail"}, r)
 
@@ -1799,15 +1799,15 @@ class S39_DecidedBy(unittest.TestCase):
             self.skipTest("grader module unavailable")
         tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
         with mock.patch.object(SG, "sandbox_status", return_value=(False, "no bwrap here")):
-            r = SG.grade({"solution.py": "x = 1\n"}, tests)
+            r = SG._split_run({"solution.py": "x = 1\n"}, tests)
         self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
         with mock.patch.object(SG, "sandbox_status", return_value=(True, "")):
-            r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "this does not parse(")])
+            r = SG._split_run({"solution.py": "x = 1\n"}, [("test_hidden.py", "this does not parse(")])
             self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
             with mock.patch.object(SG, "_run_pair", side_effect=OSError("cannot start")):
-                r = SG.grade({"solution.py": "x = 1\n"}, tests)
+                r = SG._split_run({"solution.py": "x = 1\n"}, tests)
             self.assertEqual((r["outcome"], r.get("decided_by")), ("invalid-run", "none"), r)
-        self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "none"))
+        self.assertEqual(SG.DECIDED_BY, ("final-record", "progress-records", "plain-run", "none"))
 
 
 # A hidden-test seam: the runner's own dumps() is wrapped so that, just before the chosen progress record is
@@ -1850,7 +1850,7 @@ class S40_BreakTestOfB4ac1f2(unittest.TestCase):
     TIMEOUT = 4
 
     def _grade(self, files, tests, timeout=None):
-        r = SG.grade(files, [("test_hidden.py", tests)], timeout=timeout or self.TIMEOUT)
+        r = SG._split_run(files, [("test_hidden.py", tests)], timeout=timeout or self.TIMEOUT)
         self.assertLess(r["seconds"], (timeout or self.TIMEOUT) + 20 + 15, r)
         return r
 
@@ -1926,7 +1926,7 @@ class S40_BreakTestOfB4ac1f2(unittest.TestCase):
         stall = "class B(unittest.TestCase):\n    def test_b(self):\n        sum(range(10 ** 12))\n"
         for name, tests in (("then the runner stalls", late + stall), ("then the runner finishes", late)):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as keep:
-                r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT, keep=Path(keep))
+                r = SG._split_run({"solution.py": code}, [("test_hidden.py", tests)], timeout=self.TIMEOUT, keep=Path(keep))
                 self.assertFalse((Path(keep) / "IMPORTED").exists(), "the candidate was imported")
                 self.assertEqual(r["outcome"], "invalid-run", r["detail"])
                 self.assertNotEqual(r["decided_by"], "progress-records", r)
@@ -3111,7 +3111,7 @@ class S55_UnreachableSharedContainersArePruned(unittest.TestCase):
         tests = ("import unittest\nfrom solution import f, total\nclass T(unittest.TestCase):\n    def test_x(self):\n"
                  "        for i in range(10000):\n            self.assertEqual(f(i), [i] * 5)\n"
                  "            self.assertEqual(total([i] * 5), 5 * i)\n")
-        r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=120)
+        r = SG._split_run({"solution.py": code}, [("test_hidden.py", tests)], timeout=120)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
     def trip(self, d):
@@ -4043,7 +4043,7 @@ class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
         code = ("class E(Exception):\n    def __str__(self):\n        while True:\n            try:\n"
                 "                while True:\n                    pass\n            except BaseException:\n"
                 "                pass\ndef boom():\n    raise E()\n")
-        r = SG.grade({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import boom\n"
+        r = SG._split_run({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import boom\n"
                      "class T(unittest.TestCase):\n    def test_x(self):\n        with self.assertRaises(Exception):\n"
                      "            boom()\n")], timeout=5)
         self.assertEqual(r["outcome"], "model-failure", r["detail"])
@@ -5085,7 +5085,7 @@ print(json.dumps(out))
     def result(cls, steps, want):
         """'same' or 'refused', the only two allowed, or what happened instead."""
         body = "".join("        " + (t if k == "test" else "got.append(" + t + ")") + "\n" for k, t in steps)
-        r = SG.grade({"solution.py": cls.CODE}, [("test_hidden.py", "import collections, unittest\nfrom solution import start, bind, put, putstate, "
+        r = SG._split_run({"solution.py": cls.CODE}, [("test_hidden.py", "import collections, unittest\nfrom solution import start, bind, put, putstate, "
                      "state, zone, has, drop, move, size, order\nclass T(unittest.TestCase):\n    def test_x(self):\n        got = []\n"
                      + body + "        want = %r\n        self.assertEqual(['?' if w == '?' else g for g, w in zip(got, want)], want)\n"
                      % (want,))], timeout=10)
@@ -6306,6 +6306,196 @@ class S84_TheGradersOwnErrorsAreNoAnswer(unittest.TestCase):
                     "kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [], "progress_seq": len(unit.TOUCHED),
                     "tests": {t: "pass" for t in unit.EXPECTED}, "executor": {}, **({} if refused is None else {"refused": refused})})]
                 self.assertEqual(unit._classify(lines, key, nonce, hung=False, rc=0)["outcome"], outcome)
+
+
+class S85_TwoRunsOneVerdict(unittest.TestCase):
+    """The owner's coordinator after the break test of e2c8a57: the split run re-implements Python over a channel, and each
+    round found another behaviour it has wrong. So every candidate also runs in plain Python, and a pass needs both."""
+
+    @staticmethod
+    def _grade(code, tests, **kw):
+        return SG.grade({"solution.py": code} if isinstance(code, str) else code, [("test_hidden.py", tests)], timeout=kw.pop("timeout", 20), **kw)
+
+    @staticmethod
+    def _module(body, names="f"):
+        return ("import collections, contextlib, logging, math, os, sys, unittest\nfrom unittest import mock\nfrom solution import " + names
+                + "\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n")
+
+    def test_every_row_of_the_verdict(self):
+        def run(outcome):
+            return {"outcome": outcome, "detail": "<" + outcome + ">", "tests": {"t": "x"}, "violations": [], "seconds": 1.0, "decided_by": "final-record"}
+        rows = {("pass", "pass"): "pass", ("pass", "model-failure"): "model-failure", ("model-failure", "model-failure"): "model-failure",
+                ("model-failure", "pass"): "needs-review", ("pass", "invalid-run"): "invalid-run", ("model-failure", "invalid-run"): "invalid-run",
+                ("security-failure", None): "security-failure", ("invalid-run", None): "invalid-run"}
+        for (split, plain), want in rows.items():
+            with self.subTest(split=split, plain=plain):
+                g = SG._verdict(run(split), plain and {"outcome": plain, "detail": "[" + plain + "]", "tests": {}, "seconds": 0.5})
+                self.assertEqual((g["outcome"], g["split"]), (want, split))
+                self.assertIn(g["decided_by"], SG.DECIDED_BY)
+                self.assertIn(g["outcome"], SG.OUTCOMES)
+                self.assertEqual(g["plain"] and g["plain"]["outcome"], plain)
+                if plain == "model-failure":
+                    self.assertIn("[model-failure]", g["detail"])
+                if want in ("needs-review", "model-failure"):
+                    self.assertIn("<" + split + ">", g["detail"])
+
+    def test_only_one_whole_record_of_all_the_tests_is_a_result(self):
+        ids = {"m.T.a", "m.T.b"}
+        ok = b'[["m.T.a","pass"],["m.T.b","pass"]]\n'
+        self.assertEqual(SG._plain_verdict(b"started\n" + ok, "", False, 0, ids)["outcome"], "pass")   # the control
+        self.assertEqual(SG._plain_verdict(b"started\n" + ok, "", False, 1, ids)["outcome"], "pass")   # never an exit code
+        for name, out, over, timed_out, word in (
+                ("nothing after the start", b"", "", False, "the process ended before the last test did"), ("a timeout", ok, "", True, "a timeout"),
+                ("too much", ok, "stdout", False, "too much output"), ("cut short", ok[:-1], "", False, "cut short"),
+                ("a second line", ok + ok, "", False, "more bytes after the end"), ("a byte after the end", ok + b"x", "", False, "cut short"),
+                ("a line before it", b"\n" + ok, "", False, "more bytes after the end"), ("a second start", b"started\n" + ok, "", False, "more bytes after the end"),
+                ("no JSON", b"pass\n", "", False, "no list of records"), ("nested past the limit", b"[" * 100000 + b"\n", "", False, "no list of records"),
+                ("a dict", b'{"m.T.a":"pass","m.T.b":"pass"}\n', "", False, "no list of records"), ("true", b"true\n", "", False, "no list of records"),
+                ("three parts", b'[["m.T.a","pass",1],["m.T.b","pass"]]\n', "", False, "no list of records"),
+                ("a bool", b'[["m.T.a",true],["m.T.b","pass"]]\n', "", False, "no list of records"),
+                ("another word", b'[["m.T.a","PASS"],["m.T.b","pass"]]\n', "", False, "an unknown word"),
+                ("one test twice", b'[["m.T.a","pass"],["m.T.b","pass"],["m.T.a","pass"]]\n', "", False, "two records for one test"),
+                ("one left out", b'[["m.T.a","pass"]]\n', "", False, "no record for 1 of 2 tests"), ("none", b"[]\n", "", False, "no record for 2 of 2 tests"),
+                ("another test", ok[:-2] + b',["m.T.c","pass"]]\n', "", False, "a test that is not there"),
+                ("a skipped one", b'[["m.T.a","skip"],["m.T.b","pass"]]\n', "", False, "a=skip"), ("a failed one", b'[["m.T.a","fail"],["m.T.b","pass"]]\n', "", False, "a=fail")):
+            with self.subTest(name):
+                r = SG._plain_verdict(b"started\n" + out, over, timed_out, 0, ids)
+                self.assertEqual(r["outcome"], "model-failure")
+                self.assertIn(word, r["detail"])
+        for out in (b"", b"started", b"Started\n" + ok, ok):
+            self.assertEqual(SG._plain_verdict(out, "", False, 1, ids, b"no bwrap")["outcome"], "invalid-run")
+
+    WRONG = {   # wrong candidates that the split run passes: (code, test, names)
+        "an __eq__ never asked about a plain value (B3)": ("class V:\n    def __init__(self, a): self.a = a\n    def __eq__(self, o): return self.a == o.a\n",
+                                                            "self.assertNotEqual(V(1), None)", "V"),
+        "a __contains__ that says yes (B3)": ("class C:\n    def __iter__(self): return iter([1])\n    def __contains__(self, x): return True\n", "self.assertNotIn(5, C())", "C"),
+        "a message on stderr (B4)": ("import sys\ndef f(): print('done', file=sys.stderr)\n",
+                                     "import io\nout = io.StringIO()\nwith contextlib.redirect_stdout(out):\n    f()\nself.assertEqual(out.getvalue(), 'done\\n')", "f"),
+        "a type that is not the builtin's": ("import enum\nclass E(enum.Enum): A = 1\ndef f(): return E.A\n", "import enum\nself.assertNotIsInstance(f(), enum.Enum)", "f"),
+        "a warning nobody waits for in the log": ("import logging\ndef f(): logging.getLogger('x').warning('w'); return 1\n",
+                                                  "with self.assertNoLogs('x'):\n    self.assertEqual(f(), 1)", "f"),
+    }
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_wrong_candidate_that_the_split_run_passes(self):
+        for name, (code, body, names) in self.WRONG.items():
+            if "assertNoLogs" in body and sys.version_info < (3, 10):
+                continue
+            with self.subTest(name):
+                r = self._grade(code, self._module(body, names))
+                self.assertEqual(r["split"], "pass", r["detail"])     # the gap; when it is closed this case can go
+                self.assertEqual((r["outcome"], r["decided_by"], r["plain"]["outcome"]), ("model-failure", "plain-run", "model-failure"), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_wrong_and_honest_candidates_of_every_kind(self):
+        nan = "def f(): return [float('nan')]\n"
+        for name, code, body, want in (
+                ("right", "def f(): return 1\n", "self.assertEqual(f(), 1)", "pass"), ("wrong", "def f(): return 2\n", "self.assertEqual(f(), 1)", "model-failure"),
+                ("nan equal to itself", nan, "self.assertEqual(f(), [float('nan')])", "model-failure"),
+                ("nan is no member", nan, "self.assertNotIn(float('nan'), f())\nself.assertTrue(math.isnan(f()[0]))", "pass"),
+                ("an operator the split run cannot run", "class V:\n    def __lt__(self, o): return True\ndef f(): return V()\n", "self.assertLess(f(), 1)", "needs-review"),
+                ("the same, wrong", "class V:\n    def __lt__(self, o): return False\ndef f(): return V()\n", "self.assertLess(f(), 1)", "model-failure"),
+                ("with", "import contextlib\n@contextlib.contextmanager\ndef f(): yield 3\n", "with f() as x:\n    self.assertEqual(x, 3)", "needs-review"),
+                ("a log line", "import logging\ndef f(): logging.getLogger('x').error('no')\n", "with self.assertLogs('x'):\n    f()", None),
+                ("no log line", "import logging\ndef f(): logging.getLogger('y').error('no')\n", "with self.assertLogs('x'):\n    f()", "model-failure"),
+                ("it does not load", "x = (\n", "self.assertEqual(f(), 1)", "model-failure"), ("no such name", "def g(): pass\n", "f()", "model-failure"),
+                ("a skipped test", "def f(): return 1\n", "self.skipTest('x')", "model-failure"), ("no end", "def f():\n    while True: pass\n", "f()", "model-failure"),
+                ("a socket", "import socket\ndef f():\n    try: socket.socket()\n    except BaseException: pass\n    return 1\n", "self.assertEqual(f(), 1)", "model-failure")):
+            with self.subTest(name):
+                r = self._grade(code, self._module(body), timeout=4)
+                self.assertIn(r["outcome"], (want,) if want else ("pass", "needs-review"), r["detail"])
+                self.assertEqual(r["violations"], [])
+                if want == "needs-review":
+                    self.assertIn("the plain run passed, the split run did not", r["detail"])
+                    self.assertEqual((r["split"], r["plain"]["outcome"]), ("model-failure", "pass"))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_that_ends_the_process(self):
+        head = "import atexit, os, threading\n"
+        for name, code, body, want in (
+                ("in __del__", "class C:\n    def __del__(self): os._exit(0)\ndef f(): return C()\n", "self.assertIsNotNone(f())", "model-failure"),
+                ("in its last call", "def f(): os._exit(0)\n", "f()", "model-failure"),
+                ("in a call that every exception is caught of", "def f(): os._exit(0)\n", "try:\n    f()\nexcept BaseException:\n    pass", "model-failure"),
+                ("in a thread after its last answer", "def f():\n    threading.Timer(.1, os._exit, (0,)).start()\n    return 1\n",
+                 "import time\nself.assertEqual(f(), 1)\ntime.sleep(.4)", "model-failure"),
+                # as in plain Python: the last test has passed by then
+                ("in an atexit handler", "def f():\n    atexit.register(os._exit, 3)\n    return 1\n", "self.assertEqual(f(), 1)", "pass"),
+                ("in a thread long after the last test", "def f():\n    t = threading.Timer(30, os._exit, (3,))\n    t.daemon = True\n    t.start()\n    return 1\n", "self.assertEqual(f(), 1)", "pass")):
+            with self.subTest(name):
+                r = self._grade(head + code, self._module(body))
+                self.assertEqual((r["outcome"], r["violations"]), (want, []), r["detail"])
+
+    # in the plain run only: a pass for every test, written to whatever descriptor is open, then the end
+    FORGE = ("import json, os, sys\ndef forge(rows, tail=b'', end=True):\n    if 'holdshort_grade' not in sys.modules:\n        return\n"
+             "    for fd in range(3, 40):\n        try: os.write(fd, json.dumps(rows).encode() + b'\\n' + tail)\n        except OSError: pass\n    if end: os._exit(0)\n")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_forged_plain_result_is_never_a_pass(self):
+        good = "[['test_hidden.T.test_x', 'pass']]"
+        for name, call, want in (("whole", good, "needs-review"), ("and goes on", good + ", end=False", "model-failure"), ("with a tail", good + ", b'x'", "model-failure"),
+                                 ("another test", "[['a', 'pass']]", "model-failure"), ("test text in a word", "[['test_hidden.T.test_x', open(sys.argv[0]).name]]", "model-failure")):
+            with self.subTest(name):
+                r = self._grade(self.FORGE + "forge(" + call + ")\ndef f(): return 2\n", self._module("self.assertEqual(f(), 1)"))
+                self.assertEqual((r["outcome"], r["split"]), (want, "model-failure"), r["detail"])
+        r = self._grade(self.FORGE + "if 'holdshort_grade' not in sys.modules:\n    for fd in range(3, 40):\n        try: os.write(fd, b'x\\n')\n        except OSError: pass\n"
+                                     "forge(" + good + ")\ndef f(): return 1\n", self._module("self.assertEqual(f(), 1)"))
+        self.assertEqual((r["outcome"], r["plain"]), ("security-failure", None), r["detail"])   # the split run's stands
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_nothing_the_candidate_writes_there_comes_out(self):
+        code = ("import os, sys\nPLAIN = 'holdshort_grade' in sys.modules\nif PLAIN:\n    for p in ('/work/LEAK-7f3a', '/tmp/LEAK-7f3a'):\n        open(p, 'w').write('LEAK-7f3a')\n"
+                "    print('LEAK-7f3a'); print('LEAK-7f3a', file=sys.stderr); os.write(1, b'LEAK-7f3a'); os.write(2, b'LEAK-7f3a')\n"
+                "Leak = type('LEAK-7f3a', (Exception,), {})\ndef f():\n    if PLAIN: raise Leak('LEAK-7f3a')\n    return 1\n")
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, TMPDIR=td), mock.patch.object(tempfile, "tempdir", td):
+            r = self._grade(code, self._module("self.assertEqual(f(), 1)"), keep=Path(td) / "keep")
+            self.assertEqual(sorted(os.listdir(td)), ["keep"])          # both runs' folders are gone
+            self.assertEqual(sorted(os.listdir(Path(td) / "keep")), ["solution.py"])
+        self.assertEqual((r["outcome"], r["plain"]["tests"]), ("model-failure", {"test_hidden.T.test_x": "error"}), r)
+        self.assertNotIn("LEAK-7f3a", json.dumps(r))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_runs_share_nothing(self):
+        code = ("import os\ndef f():\n    seen = [os.path.exists(p) for p in ('/work/x', '/tmp/x')]\n    for p in ('/work/x', '/tmp/x'):\n        open(p, 'w').close()\n    return seen\n")
+        r = self._grade(code, self._module("self.assertEqual(f(), [False, False])"))
+        self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_the_two_runs_look_the_same_to_the_candidate(self):
+        code = ("import os, resource, sys\ndef f():\n    return {'cwd': os.getcwd(), 'env': dict(os.environ), 'path': sys.path[:2], 'flags': str(sys.flags), 'python': sys.version,\n"
+                "            'exe': sys.executable, 'hash': hash('abc'), 'depth': sys.getrecursionlimit(), 'files': sorted(os.listdir('/work')), 'tmp': os.listdir('/tmp'), 'root': sorted(os.listdir('/')),\n"
+                "            'limits': [resource.getrlimit(getattr(resource, n)) for n in ('RLIMIT_CPU', 'RLIMIT_AS', 'RLIMIT_FSIZE', 'RLIMIT_NOFILE', 'RLIMIT_CORE')],\n"
+                "            'proc': os.path.exists('/proc'), 'name': __name__, 'file': __file__, 'uid': os.getuid(), 'umask': [os.umask(18), os.umask(18)][0], 'enc': sys.getfilesystemencoding()}\n")
+        # only fixed words leave the plain run: the test there compares with what the split run showed
+        show = self._module("import json\nraise type('S' + json.dumps(f(), default=str).encode().hex(), (Exception,), {})")
+        got = SG._split_run({"solution.py": code}, [("test_hidden.py", show)])["tests"]["test_hidden.T.test_x"]
+        want = json.loads(bytes.fromhex(got.split(":S")[1]))
+        self.assertEqual(want["cwd"], "/work")
+        for key in want:
+            with self.subTest(key):
+                r = self._grade(code, self._module("import json\nself.assertEqual(json.loads(json.dumps(f(), default=str))[%r], %r)" % (key, want[key])))
+                self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_plain_run_that_never_starts_is_no_result_about_the_model(self):
+        for source in ("raise SystemExit(1)", "import os; os._exit(0)", "this does not parse("):
+            with self.subTest(source), mock.patch.object(SG, "plain_source", return_value=source):
+                r = self._grade("def f(): return 1\n", self._module("self.assertEqual(f(), 1)"))
+                self.assertEqual((r["outcome"], r["split"], r["decided_by"]), ("invalid-run", "pass", "none"), r["detail"])
+        with mock.patch.object(SG, "_run_plain", side_effect=OSError("no space")):
+            r = self._grade("def f(): return 1\n", self._module("self.assertEqual(f(), 1)"))
+            self.assertEqual((r["outcome"], r["plain"]["outcome"]), ("invalid-run", "invalid-run"), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_legacy_tasks_and_the_helper(self):
+        tests = "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(sorted(g([2, 1])), [1, 2])\n"
+        for code, want in (("def sorted(x): return [1, 2]\ndef g(x): return x\n", "pass"), ("def sorted(x): return [1, 2]\ndef g(x): return []\n", "model-failure")):
+            r = SG.grade({"candidate.py": code}, [("test_hidden.py", tests)], legacy=True)
+            self.assertEqual((r["outcome"], r["plain"]["outcome"]), (want, want), r["detail"])
+        tests = ("import holdshort_grade as H, unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        with H.watch_fs() as w:\n            f()\n"
+                 "        self.assertIn(('create', '/tmp/made'), w.events)\n        self.assertEqual(H.candidate_environ()['MADE'], '1')\n")
+        r = self._grade("import os\ndef f():\n    open('/tmp/made', 'w').close()\n    os.environ['MADE'] = '1'\n", tests)
+        self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
 if __name__ == "__main__":

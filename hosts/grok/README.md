@@ -386,13 +386,14 @@ opt-in OpenRouter real mode described below.
     the top level or on any choice (`openrouter.provider_error()` is the
     floor), `finish_reason` `"error"` on any choice, or more than the one
     choice requested is `invalid-run`.
-  - `sandbox_grade.py`: two sandboxed processes. Candidate code runs only in
-    an executor (bubblewrap: no network, no `/proc`, read-only system, a
-    seccomp filter that kills network / process-creation / tracing syscalls,
-    rlimits, process-tree kill) that holds no test, expected value, key or
-    verdict. A separate trusted runner receives the hidden tests over stdin,
-    never imports candidate code, and evaluates every assertion on
-    observations returned over a size-limited, schema-checked JSON channel.
+  - `sandbox_grade.py`: every candidate runs twice (below). The split run is
+    two sandboxed processes. Candidate code runs only in an executor
+    (bubblewrap: no network, no `/proc`, read-only system, a seccomp filter
+    that kills network / process-creation / tracing syscalls, rlimits,
+    process-tree kill) that holds no test, expected value, key or verdict. A
+    separate trusted runner receives the hidden tests over stdin, never imports
+    candidate code, and evaluates every assertion on observations returned over
+    a size-limited, schema-checked JSON channel.
     A value an honest candidate can produce is never a protocol violation: the
     executor sends what the runner would refuse in a form it accepts (such a
     set, mapping or namedtuple as a reference to the candidate's own object),
@@ -405,7 +406,7 @@ opt-in OpenRouter real mode described below.
     members. The candidate's `__hash__` and `__eq__` do not run for keys
     already there. The changes are made in place, and a container that did not
     change is left alone. What cannot be kept exactly is never guessed: the run ends
-    as a value the grader cannot represent (first limit below). When the test
+    as a value the grader cannot represent. When the test
     hashes a candidate's object (stores it, looks it up, deletes it), the
     executor checks that it still has the hash it was first sent with, at the
     next message and once more before the test counts as passed.
@@ -414,100 +415,66 @@ opt-in OpenRouter real mode described below.
     `maxlen` and the default factory included. A task that uses one of these
     four needs its reference solution validated on this version
     (`tools/validate_calibration_tasks.py`).
-    Known limits, and what each does to a grade. "False pass": a wrong
-    candidate can pass; "false fail": an honest one can fail.
-    - A value the grader cannot represent goes as a reference to the
-      candidate's own object when it is new, and ends the run when it is in a
-      container the test already has: false fail. These are: an
-      `OrderedDict` whose order cannot be read, or that must change a key
-      whose hash has changed since it was stored; an `OrderedDict` or
-      `Counter` with attributes of its own; one object twice in a container;
-      more than 32 keys with one hash value; tuples that share tuples until
-      one key has over a million parts, or a value over 16 million.
-    - An object whose hash has changed since it was first sent ends the run
-      when the test then uses it as a key or member, or the candidate stores
-      it in a container the test has (a new container goes as a reference
-      instead): false fail, for example for an honest class whose hash follows
-      its contents. The cure is a "hash" request in the protocol, a follow-up.
-      The hash is checked at the next message, before any candidate code runs;
-      only a candidate's own thread can change it, or change it back, in
-      between, unseen: false pass or false fail.
-    - The executor calls a candidate object's `__hash__` once when it first
-      sends the object, and once more for each message after the test used the
-      object as a key or member. Plain Python calls it at each use instead. An
-      object that hashes by identity is never asked. A `__hash__` that answers
-      differently, or raises, at the second call ends the run; one that raises
-      while the executor receives a container the test changed does not. A
-      candidate's own `tzinfo` is asked when a `datetime` is sent. False pass
-      for a test that expects a change such a call makes (or a warning it
-      gives), false fail for a test that expects none.
-      One that calls a function of the test's during that call can break the
-      order of messages: `security-failure` for honest code.
-    - Once a key's hash has changed, plain Python finds the key only if the
-      lookup happens to pass its slot, which differs from run to run. The
-      grader's table can differ too: false pass or false fail for a test that
-      relies on that luck.
-    - A `NamedTuple` arrives as a plain namedtuple, without methods,
-      properties or special methods of its own: false fail for a test that
-      uses one, false pass when its own `__eq__` is wrong. Handed back to the
-      candidate it is the candidate's own object again; one the test makes
-      from it (`_replace`) is a plain one.
-    - The test's side cannot run an operator (`<`, so `sorted()` and `min()`,
-      `+` and the others), `with obj:`, a slice or `int()`, `float()` and the
-      like on a candidate's object. When the object's class defines the
-      method, as Python finds it, the run ends with that reason: false fail.
-      When it does not, Python's `TypeError` comes, as it should. Nor are a
-      `tzinfo` as an argument, `asyncio.run` of a candidate's coroutine and
-      `from solution import *` supported: false fail. The task validator runs
-      the reference solution through this same grader, so a task that needs
-      one is caught before any model is graded. `with obj:`, slices, `<` and
-      `+` are a follow-up.
-    - Each class of the candidate's has a stand-in class in the test, with the
-      special methods the class had when its first object was sent and the
-      ABCs of `collections.abc`, `contextlib` and `numbers` it belonged to
-      then. A class changed afterwards keeps that form there. `callable()`,
-      `isinstance()` with these ABCs, a builtin data type or exception or the
-      candidate's own classes, `hasattr()` and the class's name are as in
-      plain Python. Not so: `type(x) is C` is False, `type(x)` has none of
-      the class's own attributes or bases, a class that is not an exception
-      is a subclass of none of the test's (`issubclass(C, list)`), plain data
-      and what the test makes are instances of none of the candidate's, and
-      an object is not an instance of any other class (`type` with
-      `inspect.isclass()`, `types.FunctionType`, `enum.Enum`, `io.StringIO`,
-      a dataclass for `dataclasses`): false fail, false pass for a test that
-      expects the negative answer. A `__subclasshook__` of the candidate's
-      runs once more. More than 4,096 classes in one run end it.
-    - A raised exception comes with its `__cause__`, `__context__` and
-      `__suppress_context__`, three deep. Of a longer chain or a cycle the
-      third is an instance of a subclass, and reading past it ends the run:
-      false fail. `bool()`, `len()` and operators of a raised exception do not
-      ask its class: false fail, or false pass for a test that expects a
-      `TypeError`.
-    - An exception the test makes of a candidate's class is made by that class
-      in the candidate's process; the test has a copy that asks it for its
-      attributes, `str()`, `repr()`, `==` and `hash()`. A subclass the test
-      derives from a candidate's exception class with code of its own cannot
-      be made there: using it ends the run (false fail).
-    - A mapping whose keys are a `datetime` with a zone and two others of the
-      same hash ends the run: false fail.
-    - A live iterator of the candidate's over a dict or deque sees what the
-      test changed, but not by which operation: one that depends on CPython's
-      reuse of a freed slot (`popitem()` and a new key) can differ, and one
-      over a deque that was rotated goes on instead of raising: false pass or
-      false fail.
-    - Every message carries every container the test has, so reading one
-      attribute from each of n objects of a list takes n * n: 1,000 take
-      about 8 seconds, 2,000 more than the 20 of a grade: false fail.
-    - A raised `ExceptionGroup` reaches the test as `TypeError`: false fail.
-    - A `datetime` keeps its UTC offset but not its zone's name: false fail
-      for a test of `tzname()`. A candidate's own one is replaced by such a
-      copy when the test changes the list or value it is in or copies the
-      container it is a key of: false fail, and false pass for a test that
-      expects another object.
-    - Callbacks from several candidate threads at once can wait on each other
-      until the deadline: false fail.
-    The grade comes from one HMAC-authenticated final record (a dict of
-    per-test outcomes) written by the runner, never from an exit code. No
+    **Every candidate runs twice, and a pass needs both runs.** This split run
+    re-implements parts of Python over a channel, so some ordinary Python
+    behaves differently in it. After it comes the plain run: candidate and
+    hidden tests in one ordinary Python process, in a sandbox of its own with
+    its own files, `/tmp` and pid namespace, removed afterwards. That run is
+    Python itself, but a hostile candidate can read the tests there and forge
+    its result. The verdict:
+
+    | split run | plain run | grade |
+    |---|---|---|
+    | pass | pass | `pass` |
+    | pass, or not | not passed, or no complete result | `model-failure` |
+    | not passed | pass | `needs-review` |
+    | `security-failure` | left out | `security-failure` |
+    | `invalid-run` | left out | `invalid-run` |
+    | pass, or not | never started | `invalid-run` |
+
+    `needs-review` is never a pass and never counted as one. It says that the
+    two runs disagree: the split run cannot represent something the candidate
+    or the test does, or the candidate forged the plain result. A person reads
+    the detail, which names the split run's reason, and the candidate.
+    A complete plain result is exactly one record for each expected test, in
+    one line after the last test, with only the words `pass`, `fail`, `error`
+    and `skip`. Nothing the candidate prints or raises there leaves the run.
+    The two runs have the same Python, hash seed, limits, system call filter,
+    environment, file layout and module names. They differ in this:
+
+    | | split run | plain run |
+    |---|---|---|
+    | processes | two: candidate, tests | one |
+    | a candidate file named like a module the test imports | the test gets the installed module | the test gets the candidate's file |
+    | what the candidate raises, prints or warns | sent to the test's process | Python's own |
+    | system calls the filter forbids | end the candidate's process; the tests may use them | end the run, also when a test uses one (`asyncio`, `subprocess`) |
+    | exceptions of the grader's own | no `Exception`; a run with one is no pass | none |
+
+    What this leaves:
+    - **Hostile code.** For a candidate that forges the plain result, the grade
+      is exactly as strong as the split run alone: it never sees the tests or
+      an expected value there. Gaps of the split run that such code could use:
+      its `__eq__` is not asked about a plain value of the test's
+      (`assertNotEqual`), nor its `__contains__` when the object can be
+      enumerated (`assertNotIn`); its stderr reaches the test as stdout; an
+      object is an instance of none but the builtin types, the ABCs and the
+      candidate's own classes. A test that relies on one of these alone does
+      not hold off hostile code.
+    - **Honest code that needs a person.** Ordinary Python that the split run
+      does not have: operators, `with`, slices and conversions on a candidate's
+      object; a changed `__hash__`; a chain of causes past the third; a
+      `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
+      `datetime`; more than 32 keys with one hash value. The grade is
+      `needs-review`. `tools/validate_calibration_tasks.py` refuses a task whose
+      reference solution gets it. One exception: a `__hash__` that calls a
+      function of the test's while its object is being sent can end as
+      `security-failure`.
+    - **Time.** Each run has the full limit (20 seconds), so a grade can take
+      twice as long. In the split run every message carries every container
+      the test has: reading one attribute from each of 1,000 objects takes
+      about 9 seconds, 2,000 do not end in time (`needs-review`).
+    The split run's result is one HMAC-authenticated final record (a dict of
+    per-test outcomes) written by the runner, never an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
     `openrouter_calibrate.py` and `openrouter.py`, is pinned in
     `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
