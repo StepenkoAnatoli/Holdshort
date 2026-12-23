@@ -172,7 +172,7 @@ ADOPTED_FROM_CHECKOUT = tuple(n for n in RELATIVE_FROM_CHECKOUT if n != "GIT_CON
 MANAGER_MARKERS = ("credential-manager", "git-credential-manager", "manager")
 STORE_MARKERS = ("credential-store", "store")
 
-TARGET_RE = re.compile(r"^\s*Target:\s*(?:LegacyGeneric:target=)?(.+?)\s*$")
+TARGET_RE = re.compile(r"^\s*Target:\s*(?:LegacyGeneric:target=)?(.+?)\s*$", re.S)
 USER_RE = re.compile(r"^\s*User:\s*(.*?)\s*$")
 HOST_KEY_RE = re.compile(r"^([^\s:#][^:]*):\s*$")
 OAUTH_TOKEN_RE = re.compile(r"^\s*oauth_token:\s*(.*?)\s*$")
@@ -278,10 +278,11 @@ class StoreEntry:
 
 
 def parse_store_listing(text: str) -> list[StoreEntry]:
-    """Target/User pairs from `cmdkey /list` output (names only, never values)."""
+    """Target/User pairs from `cmdkey /list` output (names only, never values). A line ends at a line end alone:
+    str.splitlines() also cuts at U+0085, which an `\u00e0` of code page 850 reads as, and at other characters."""
     entries: list[StoreEntry] = []
     current: StoreEntry | None = None
-    for line in text.splitlines():
+    for line in re.split(r"\r?\n|\r", text):
         m = TARGET_RE.match(line)
         if m:
             if current:

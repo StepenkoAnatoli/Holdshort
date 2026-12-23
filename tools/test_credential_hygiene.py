@@ -4693,6 +4693,14 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("in use for " + (shown if shown.isascii() else "b"), r.stdout)
 
+    def test_c79_a_store_target_ends_at_a_line_end_alone(self):
+        """cmdkey writes in the console's code page: in code page 850 an `\u00e0` is the byte 0x85, U+0085 where the
+        listing is read as Latin-1, and str.splitlines() cut the target there."""
+        for end in ("\r\n", "\n"):
+            listing = f"    Target: git:https://me:Zq7\u00e0rTx@h.example{end}    User: me{end}{end}    Target: b{end}"
+            self.assertEqual([(e.target, e.user) for e in cch.parse_store_listing(cch.decode(listing.encode("cp850")))],
+                             [("git:https://me:Zq7\x85rTx@h.example", "me"), ("b", "")])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
