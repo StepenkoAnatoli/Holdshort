@@ -1615,8 +1615,9 @@ class ChecksRunOnACopy(Base):
                 before = signal.getsignal(sig)
 
                 def copy(src, top):
-                    real(src, top)
+                    got = real(src, top)
                     signal.raise_signal(sig)
+                    return got
                 with mock.patch.object(RC, "_copy", side_effect=copy):
                     rc, calls, out, err, rec = self.fakes()
                 self.assertEqual((rc, calls, rec, self.copies(), err), (128 + sig, 0, None, [], f"stopped by {sig.name}: no outcome\n"))
@@ -1626,7 +1627,7 @@ class ChecksRunOnACopy(Base):
                 self.assertIs(signal.getsignal(sig), before)
         ignored = signal.signal(signal.SIGHUP, signal.SIG_IGN)   # nohup
         try:
-            with mock.patch.object(RC, "_copy", side_effect=lambda src, top: real(src, top) + [signal.raise_signal(signal.SIGHUP)][1:]):
+            with mock.patch.object(RC, "_copy", side_effect=lambda src, top: (real(src, top), signal.raise_signal(signal.SIGHUP))[0]):
                 self.assertEqual(self.fakes()[0], 0)
         finally:
             signal.signal(signal.SIGHUP, ignored)
@@ -1665,11 +1666,13 @@ class ChecksRunOnACopy(Base):
         self.assertIn(f"could not be removed: {self.copies()[0]}. It holds files that a check wrote: do not run git there, delete it", err)
 
     def copy(self, ws=None, before=None):
-        """(_copy()'s list, the folder)."""
+        """(_copy()'s list of what is not there, the folder); no file changed all the time."""
         top = self.dir / f"copied-{len(list(self.dir.glob('copied-*')))}"
         src = os.open(ws or self.ws, os.O_RDONLY)
         try:
-            return RC._copy(src, top), top / "work"
+            left, changed = RC._copy(src, top)
+            self.assertEqual(changed, [])
+            return left, top / "work"
         finally:
             os.close(src)
 
@@ -1751,7 +1754,7 @@ class ChecksRunOnACopy(Base):
         p, rec = self.run_checks(self.brief("python3 c.py"))
         self.assertEqual((rec["evidence"]["checks"][0]["status"], rec["evidence"]["not-in-the-copy"]), ("advisory-pass", ["'s' (a socket)"]))
         self.assertIn("not in the copy: 's' (a socket)\n", p.stdout)
-        with mock.patch.object(RC, "_copy", side_effect=lambda src, top, real=RC._copy: real(src, top) + [f"'{i}' (x)" for i in range(30)]):
+        with mock.patch.object(RC, "_copy", side_effect=lambda src, top, real=RC._copy: (real(src, top)[0] + [f"'{i}' (x)" for i in range(30)], [])):
             rc, calls, out, err, rec = self.fakes()
         self.assertEqual((out.count("not in the copy: '"), len(rec["evidence"]["not-in-the-copy"])), (20, 31))
         self.assertIn("not in the copy: 11 more", out)
@@ -1832,23 +1835,91 @@ class ChecksRunOnACopy(Base):
             t.join()
         self.assertGreater(count[0], 20)
 
-    def test_l5_a_file_that_grows_or_is_cut_short_meanwhile_ends(self):
-        real = os.read
-        for name, change in (("grows", lambda: (self.ws / "f").write_bytes(b"x" * (5 << 20))), ("shrinks", lambda: os.truncate(self.ws / "f", 10))):
-            with self.subTest(name):
-                (self.ws / "f").write_bytes(b"x" * (3 << 20))
+    def test_l5_the_copy_of_a_file_is_the_file_as_it_was_at_one_time(self):
+        # GPT review of 969ef2b: a file that was cut short after the first read had its old size in the copy, with zeros, and
+        # nothing said so
+        real, mb = os.read, 1 << 20
+        f = self.ws / "f"
 
-                def read(fd, n):
-                    out = real(fd, n)
-                    change()
-                    return out
-                with mock.patch.object(RC.os, "read", side_effect=read):
-                    left, work = self.copy()
-                self.assertEqual(left, [])
-                self.assertEqual((work / "f").stat().st_size, 3 << 20 if name == "grows" else 1 << 20)
+        def make(sparse):
+            f.unlink(missing_ok=True)
+            with open(f, "wb") as fh:
+                for i in range(3):   # data at 0, 3 and 6 MB, with holes between or without
+                    fh.write(b"x" * mb)
+                    fh.seek(2 * mb, 1) if sparse else fh.write(b"x" * (2 * mb))
+                fh.truncate(9 * mb)
+
+        def write(at, data):
+            with open(f, "r+b") as fh:
+                fh.seek(at)
+                fh.write(data)
+        changes = {"cut": lambda n: os.truncate(f, 2 * mb - n), "grows": lambda n: write(f.stat().st_size, b"y" * mb), "rewritten, the size stays": lambda n: write(0, bytes([64 + n]) * 9 * mb),
+                   "replaced": lambda n: ((self.ws / "new").write_bytes(b"%d" % n * mb), os.replace(self.ws / "new", f))}
+        for sparse in (False, True):
+            for name, change in changes.items():
+                for always in (False, True):
+                    with self.subTest(name, sparse=sparse, always=always):
+                        make(sparse)
+                        reads, states = [0], []
+
+                        def read(fd, n):
+                            out = real(fd, n)
+                            reads[0] += 1
+                            if always or reads[0] == 1:
+                                change(reads[0])
+                                states.append(f.stat().st_size)
+                            return out
+                        with mock.patch.object(RC.os, "read", side_effect=read):
+                            src = os.open(self.ws, os.O_RDONLY)
+                            top = self.dir / f"c{len(list(self.dir.glob('c*')))}"
+                            left, changed = RC._copy(src, top)
+                            os.close(src)
+                        got = (top / "work" / "f").read_bytes()
+                        self.assertEqual((left, changed), ([], ["'f'"] if always else []))
+                        if not always:
+                            self.assertTrue(got == f.read_bytes(), "not what the file is now")
+                        elif name == "cut":   # as it was read: no zeros up to a size it had
+                            self.assertLessEqual(len(got), 2 * mb)
+                        shutil.rmtree(top)
         with mock.patch.object(RC.os, "read", side_effect=OSError(errno.EIO, "Input/output error")):
             left, work = self.copy()
         self.assertEqual((left, (work / "f").exists()), (["'f' (Input/output error)"], False))
+
+    def test_l7_a_log_that_is_written_all_the_time_is_copied_and_named(self):
+        (self.ws / "log").write_bytes(b"line\n" * 400000)
+        (self.ws / "c.py").write_text("assert open('log').read().startswith('line\\nline\\n')\n")
+        brief, stop = self.brief("python3 c.py"), threading.Event()
+
+        def log():
+            with open(self.ws / "log", "ab", buffering=0) as fh:
+                while not stop.is_set() and fh.tell() < 200 << 20:
+                    fh.write(b"line\n")
+        t = threading.Thread(target=log)
+        t.start()
+        try:
+            p, rec = self.run_checks(brief)
+        finally:
+            stop.set()
+            t.join()
+        self.assertEqual((rec["evidence"]["checks"][0]["status"], rec["evidence"]["not-in-the-copy"], rec["evidence"]["changed-while-copied"]), ("advisory-pass", [], ["'log'"]))
+        self.assertIn("  changed while it was copied, and is there as it was last read: 'log'\n", p.stdout)
+
+    def test_l8_what_fails_before_the_copy_is_said_in_a_line(self):
+        # GPT review of 969ef2b: the state directory, or its disk, can go away after it was made
+        gone, real = OSError(errno.ENOENT, "No such file or directory"), os.open
+
+        def no_workspace(path, *a, **how):
+            if path == "." and "dir_fd" in how and a and a[0] == RC._FOLDER:
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real(path, *a, **how)
+        for what, patch, why in (("the state directory", mock.patch.object(RC.os, "statvfs", side_effect=gone), f"refusing: the state directory {self.state} cannot be used (No such file or directory)"),
+                                 ("the workspace", mock.patch.object(RC.os, "open", side_effect=no_workspace), f"refusing: the workspace {self.ws} cannot be opened (Too many open files)"),
+                                 ("the marker", mock.patch.object(RC._Marker, "exists", side_effect=OSError(errno.ESTALE, "Stale file handle")), "cannot be looked at (Stale file handle)")):
+            with self.subTest(what), patch:
+                rc, calls, out, err, rec = self.fakes()
+                self.assertEqual((rc, calls, rec, len(err.splitlines()), self.copies()), (2, 0, None, 1, []), err)
+                self.assertIn(why, err)
+                self.assertFalse(any(self.qdir.iterdir()))
 
     def test_l6_ten_thousand_files(self):
         for d in range(100):

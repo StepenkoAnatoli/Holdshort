@@ -6876,6 +6876,22 @@ class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
             return out
         self.assertEqual(S91_FaultsOfTheHost.as_an_ordinary_user(self, lambda resource: {}, look), ["", "", "it filled a folder that it had closed to the grader"])
 
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap cannot create namespaces here (the grader fails closed)")
+    def test_a_closed_folder_with_long_names_never_fails_an_honest_candidate(self):
+        # GPT review of 969ef2b, finding 2: the limit stops the split run, and the grade is needs-review when the plain run passes
+        source = ("import os, time\nos.mkdir('/tmp/c')\nfor i in range(8000):\n    os.close(os.open('/tmp/c/' + str(i).zfill(200), os.O_CREAT | os.O_WRONLY))\n"
+                  "os.chmod('/tmp/c', 0o300)\ntime.sleep(1)\ndef f(x):\n    return %s\n")
+        tests = [("test_hidden.py", "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(f(3), 6)\n")]
+
+        def look(resource):
+            out = []
+            for ret in ("2 * x", "2 * x + 1"):
+                g = SG.grade({"solution.py": source % ret}, tests)
+                out.append([g["outcome"], g["split"], g["plain"]["outcome"], "it filled a folder that it had closed to the grader" in g["detail"], g.get("left")])
+            return out
+        self.assertEqual(S91_FaultsOfTheHost.as_an_ordinary_user(self, lambda resource: {}, look),
+                         [["needs-review", "model-failure", "pass", True, None], ["model-failure", "model-failure", "model-failure", True, None]])
+
     def test_no_memory_and_an_error_after_the_end_of_a_removal(self):
         for exc in (MemoryError, StopIteration, ValueError):   # whatever it is: the names were a generator, which an error ends
             with self.subTest(exc=exc), tempfile.TemporaryDirectory() as td:

@@ -587,8 +587,11 @@ opt-in OpenRouter real mode described below.
       other programs write. These limits can be overshot by what is written
       between two looks, and two things are not seen: files that are deleted
       but still open, and what is in folders that the candidate has closed to
-      the grader (one whose own size passes 1 MB stops the run: some 50,000
-      entries with short names, 6,000 with names of 200 characters).
+      the grader. One of these whose own size passes 1 MB stops the split run:
+      some 45,000 entries with short names, 3,400 with names of 200 characters
+      (on ext4).
+      A right candidate that does so is `needs-review`, as the plain run
+      passes; a wrong one is a `model-failure` by the plain run too.
       With less than 512 MB free nothing is graded (`invalid-run`). The
       folders are removed after the run, whatever is in them; one that cannot
       be within 30 seconds is named in the result (`left`) and in the calibration's record
@@ -704,8 +707,16 @@ opt-in OpenRouter real mode described below.
           `git update-index --refresh` or a `git status`.
         - Sockets, devices and what you cannot read are left out. The output
           names them, and the outcome record as `not-in-the-copy`. A file that
-          vanishes meanwhile is skipped. If the copy cannot be written, no
-          check runs, and each is `not-run`.
+          vanishes meanwhile is skipped.
+        - What is promised when something writes the workspace meanwhile: each
+          file in the copy is that file as it was at one time. One that changes
+          while it is copied is copied again, three times at most. If it still
+          changes, as a log that is written all the time does, the copy has it
+          as it was last read, and the output and the record name it
+          (`changed-while-copied`). The tree as a whole is no snapshot: two
+          files can be from different moments, and a file that is made or moved
+          meanwhile can be missing, or there twice, without a word.
+        - If the copy cannot be written, no check runs, and each is `not-run`.
         - The copy is also removed after `^C`, `SIGTERM`, `SIGHUP` and
           `SIGQUIT`. What
           cannot be removed within 30 seconds stays, and its path is printed.

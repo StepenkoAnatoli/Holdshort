@@ -92,6 +92,8 @@ except ImportError:  # no flock (Windows): no bubblewrap there either, so no che
 HERE = Path(__file__).resolve().parent
 VERIFIED_CLEANUP = ("none-left", "verified")  # host_execution: NONE_LEFT, VERIFIED (kernel-confirmed, nothing left)
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
+COPY_TRIES = 3             # copies of a file that changes while it is copied, before the last is kept and named
+COPY_TICK_NS = 20_000_000  # two writes closer than the kernel's clock tick (up to 10 ms) leave the same time on a file
 COPY_ROOM = 512 << 20      # bytes that stay free beside the copy of the workspace, for what the checks write
 NO_SANDBOX = 97            # the child's exit when the sandbox cannot start: reported as NOT RUN, never as a result
 # What a pass is worth (the owner's decision on GPT's F1 for 0bccd46: "Advisory for part C, make it honest"). The check
@@ -366,76 +368,98 @@ def _mode(st: os.stat_result) -> int:
     return mode if st.st_uid == os.getuid() else mode & ~0o6000 | ((mode | mode >> 3) & 7) << 6
 
 
-def _copy_file(name: str, fd: int, into: int) -> str | None:
-    """Copy one regular file. None: it is gone. Else '' or why it could not be read, and then nothing of it is there; an
-    error on the copy's side is raised."""
-    try:   # O_NONBLOCK: a pipe in its place would wait for a writer
-        src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return _CHANGED if exc.errno == errno.ELOOP else exc.strerror
-    try:
-        st = os.fstat(src)
-        if not stat.S_ISREG(st.st_mode):
-            return _CHANGED
-        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=into)
+def _copy_file(name: str, fd: int, into: int) -> tuple[str, str]:
+    """Copy one regular file: ("copied", ""); ("gone", ""); ("left", why it could not be read), and then nothing of it is
+    there; or ("changed", ""): it was another one after each of COPY_TRIES copies, and the last is kept as it was read (a log
+    that a program writes all the time). Else the copy is the file as it was at one time (GPT review of 969ef2b): no mix of
+    two, and no zeros where the file was cut. An error on the copy's side is raised."""
+    for more in range(COPY_TRIES - 1, -1, -1):
+        try:   # O_NONBLOCK: a pipe in its place would wait for a writer
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            return "gone", ""
+        except OSError as exc:
+            return "left", _CHANGED if exc.errno == errno.ELOOP else exc.strerror
         try:
-            at, holes = 0, st.st_blocks * 512 < st.st_size
-            while at < st.st_size:   # not to the end of a file that grows meanwhile
+            st = os.fstat(src)
+            if not stat.S_ISREG(st.st_mode):
+                return "left", _CHANGED
+            if 0 <= time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < COPY_TICK_NS:
+                time.sleep(COPY_TICK_NS / 1e9)
+                st = os.fstat(src)
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=into)
+            try:
                 try:
-                    end = st.st_size
-                    if holes:
-                        try:
-                            at = os.lseek(src, at, os.SEEK_DATA)
-                        except OSError as exc:
-                            if exc.errno == errno.ENXIO:   # only a hole is left
-                                break
-                            holes = False   # this file system cannot tell
-                        else:
-                            end = min(end, os.lseek(src, at, os.SEEK_HOLE))
-                        os.lseek(src, at, os.SEEK_SET)
-                        os.lseek(out, at, os.SEEK_SET)
-                    while at < end:
-                        block = os.read(src, min(end - at, 1 << 20))
-                        if not block:   # cut short meanwhile
-                            break
-                        at += len(block)
-                        view = memoryview(block)
-                        while view:
-                            try:
-                                view = view[os.write(out, view):]
-                            except OSError as exc:
-                                raise _CopyError(exc) from exc
-                    if at < end:
-                        break
+                    size = _copy_data(src, out, st)
+                    now = os.fstat(src)
                 except OSError as exc:
                     os.unlink(name, dir_fd=into)
-                    return exc.strerror
-            if os.fstat(out).st_size < st.st_size and holes:
-                os.ftruncate(out, st.st_size)
-            os.fchmod(out, _mode(st))
-            os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    return "left", exc.strerror
+                same = size == st.st_size and _state(now) == _state(st)
+                if same or not more:
+                    os.ftruncate(out, size if same else max(os.lseek(out, 0, os.SEEK_END), min(size, now.st_size)))
+                    os.fchmod(out, _mode(now))
+                    os.utime(out, ns=(now.st_atime_ns, now.st_mtime_ns))
+                    return "copied" if same else "changed", ""
+            finally:
+                os.close(out)
+            os.unlink(name, dir_fd=into)
         finally:
-            os.close(out)
-        return ""
-    finally:
-        os.close(src)
+            os.close(src)
+
+
+def _state(st: os.stat_result) -> tuple[int, int, int]:
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _copy_data(src: int, out: int, st: os.stat_result) -> int:
+    """Copy what the file has up to the size in st, but no holes, and return how far it went: that size, or less if it was
+    cut short meanwhile. OSError: it cannot be read; _CopyError: the copy cannot be written."""
+    at, holes = 0, st.st_blocks * 512 < st.st_size
+    while at < st.st_size:   # not to the end of a file that grows meanwhile
+        end = st.st_size
+        if holes:
+            try:
+                data = os.lseek(src, at, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:   # only a hole is left
+                    return st.st_size
+                holes = False   # this file system cannot tell
+            else:
+                if data >= end:
+                    return end
+                at, end = data, min(end, os.lseek(src, data, os.SEEK_HOLE))
+            os.lseek(src, at, os.SEEK_SET)
+            os.lseek(out, at, os.SEEK_SET)
+        while at < end:
+            block = os.read(src, min(end - at, 1 << 20))
+            if not block:   # cut short meanwhile
+                return at
+            at += len(block)
+            view = memoryview(block)
+            while view:
+                try:
+                    view = view[os.write(out, view):]
+                except OSError as exc:
+                    raise _CopyError(exc) from exc
+    return at
 
 
 class _CopyError(Exception):
     """The copy cannot be written: no check runs."""
 
 
-def _copy(src: int, top: Path) -> list[str]:
+def _copy(src: int, top: Path) -> tuple[list[str], list[str]]:
     """Copy the workspace open as src to top/work, as it is: links stay links, modes and times are kept, a pipe is made anew.
-    Sockets, devices and what cannot be read are left out; the list returned names them and why. What vanishes meanwhile is
-    skipped, what cannot be written raises. top is private (0700), so the modes in it open nothing to anyone."""
+    Sockets, devices and what cannot be read are left out: the first list returned names them and why. The second names the
+    files that changed all the time (_copy_file). Each file is as it was at one time, not all of them at the same time. What
+    vanishes meanwhile is skipped, what cannot be written raises. top is private (0700), so the modes in it open nothing to anyone."""
     os.mkdir(top, 0o700)
     own = os.stat(top)
     os.mkdir(top / "work", 0o700)
     dst = os.open(top / "work", _FOLDER)
     left: list[str] = []
+    changed: list[str] = []
 
     def leave(parts, why) -> None:
         left.append(f"{ascii('/'.join(parts) or '.')} ({why})")
@@ -459,9 +483,11 @@ def _copy(src: int, top: Path) -> list[str]:
                     if isinstance(it, OSError):
                         leave(path, it.strerror)
                     elif stat.S_ISREG(it.st_mode):
-                        why = _copy_file(name, fd, into)
-                        if why:
+                        what, why = _copy_file(name, fd, into)
+                        if what == "left":
                             leave(path, why)
+                        elif what == "changed":
+                            changed.append(ascii("/".join(path)))
                     elif stat.S_ISDIR(it.st_mode):
                         if (it.st_dev, it.st_ino) == (own.st_dev, own.st_ino):
                             leave(path, "the copy itself, mounted there")
@@ -492,7 +518,7 @@ def _copy(src: int, top: Path) -> list[str]:
                     os.close(fd)
     finally:
         os.close(dst)
-    return left
+    return left, changed
 
 
 def child(argv) -> int:
@@ -875,7 +901,12 @@ def main() -> int:
             except FileNotFoundError:
                 print(f"{ws} is not quarantined")
             return 0
-        if marker.exists():
+        try:
+            quarantined = marker.exists()
+        except OSError as exc:
+            print(f"refusing: the quarantine marker {marker.path} cannot be looked at ({exc.strerror})", file=sys.stderr)
+            return 2
+        if quarantined:
             print(f"refusing: the workspace {ws} is quarantined ({marker.path}): a check's cleanup was never confirmed, so a "
                   f"process from it may still run. Check that nothing from that run still runs, then "
                   f"run this command again with --clear-quarantine.", file=sys.stderr)
@@ -944,12 +975,20 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
     # each log's header names the run id, which judge() requires (GPT on c6aa77d)
     run_id = secrets.token_hex(8)
     if not ready:
-        return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, None, "", f"no sandbox: {why}", [])
+        return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, None, "", f"no sandbox: {why}", [], [])
     # the directory that was locked, by its descriptor, never by reopening a path that may since name another directory
     # (GPT on 81c10aa)
-    src = os.open(".", _FOLDER, dir_fd=lock)
     try:
-        why = _no_room(src, a.state_dir)
+        src = os.open(".", _FOLDER, dir_fd=lock)
+    except OSError as exc:
+        print(f"refusing: the workspace {ws} cannot be opened ({exc.strerror})", file=sys.stderr)
+        return 2
+    try:
+        try:
+            why = _no_room(src, a.state_dir)
+        except OSError as exc:   # the state directory is gone, or its disk
+            print(f"refusing: the state directory {a.state_dir} cannot be used ({exc.strerror})", file=sys.stderr)
+            return 2
         if why:
             print(f"refusing: the checks run on a copy of the workspace {ws}, and it does not fit: {why}", file=sys.stderr)
             return 2
@@ -957,20 +996,21 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
         with _Signals() as signals:
             try:
                 try:
-                    left, identity, cannot, start = [], "", "", time.monotonic()
+                    left, changed, identity, cannot, start = [], [], "", "", time.monotonic()
                     try:
-                        left = _copy(src, top)
+                        left, changed = _copy(src, top)
                         made = os.stat(top / "work")
                         identity = f"{made.st_dev}:{made.st_ino}"  # the child refuses a folder that is not this one
                     except Exception as exc:
                         cannot = "the workspace could not be copied: " + str(exc).encode("ascii", "backslashreplace").decode()
                     else:
                         print(f"the checks run on a copy of the workspace, made in {time.monotonic() - start:.1f} s")
-                    for path in left[:20]:
-                        print(f"  not in the copy: {path}")
-                    if left[20:]:
-                        print(f"  not in the copy: {len(left) - 20} more")
-                    return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, top, identity, cannot, left)
+                    for what, paths in (("not in the copy", left), ("changed while it was copied, and is there as it was last read", changed)):
+                        for path in paths[:20]:
+                            print(f"  {what}: {path}")
+                        if paths[20:]:
+                            print(f"  {what}: {len(paths) - 20} more")
+                    return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, top, identity, cannot, left, changed)
                 finally:
                     signals.ignore()
             finally:   # twice: a signal can arrive as the first of these starts
@@ -984,7 +1024,8 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
 
 
 def _checked(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int, marker: "_Marker", run_id: str,
-             top: Path | None, identity: str, cannot: str, left: list[str]) -> int:
+             top: Path | None, identity: str, cannot: str, left: list[str],
+             changed: list[str]) -> int:
     """Run the checks on the copy, top/work, or none of them if `cannot` says why, and write the outcome."""
     quarantined = None
     checks = []
@@ -1056,7 +1097,7 @@ def _checked(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock:
     if out is not None:
         record = {"task-id": brief.get("taskId"), "outcome": outcome, "verification": verification,
                   "evidence": {"checks": checks, "run-id": run_id, "actual-spend": a.actual_spend,
-                               "files-touched": [], "not-in-the-copy": left,
+                               "files-touched": [], "not-in-the-copy": left, "changed-while-copied": changed,
                                "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence; a pass is "
                                         + EVIDENCE},
                   "original-brief-fingerprint": dec.get("brief-fingerprint"), "owner-profile": dec.get("profile"),
