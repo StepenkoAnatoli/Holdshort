@@ -2223,7 +2223,7 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
                 self.assertEqual((a["label"], len(a["attempts"])), ("smoke-qualified", 3))
                 self.assertIn(b["label"], ("not-qualified", "invalid-run"))
                 self.assertTrue(any("incomplete run" in r for r in b["reasons"]), b["reasons"])
-                self.assertGreaterEqual(len(b["attempts"]), 1)
+                self.assertEqual(len(b["attempts"]), 2 if name == "no space for a reply" else 1)
                 self.assertGreater(self.results["spent-total-usd"], 0)
                 with self.assertRaises(SystemExit) as refused:
                     self.policy(self.dir / self.out)
@@ -2246,11 +2246,23 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
                 last = m[where][-1]
                 self.assertEqual((last["outcome"], last["passed"], last["decided-by"], last["identity-ok"]), ("interrupted", False, None, True))
                 self.assertIn("before this reply was graded", last["detail"])
+                name = last["task"] if where == "attempts" else "repeat_" + last["task"]
+                reply = self.dir / ("g%d" % at) / "replies" / self.A.replace("/", "_") / (name + ".txt")
+                self.assertEqual(hashlib.sha256(reply.read_bytes()).hexdigest(), last["reply-sha256"])
                 self.assertGreater(last["cost-usd"], 0)
                 self.assertEqual({x["outcome"] for x in (m["attempts"] + m["repeats"])[:-1]}, {"pass"} if at > 1 else set())
                 self.assertAlmostEqual(m["cost-usd"], 1.5e-5 * len(self.requests), places=9)   # every paid reply, the last one too
                 with self.assertRaises(SystemExit):
                     self.policy(self.dir / ("g%d" % at))
+
+    def test_a_failed_save_loses_the_reply_or_its_record_and_never_both(self):
+        # break test of 13ffdf1: results.json was written first, so a save that failed took the reply's text with it
+        def no_save(n):
+            if n == 3:   # the second task: results.json cannot be written any more
+                (self.dir / "o" / "results.tmp").mkdir()
+        self.assertIsInstance(self.main("--models", self.A, hook=no_save), OSError)
+        self.assertEqual(len(self.results["models"][self.A]["attempts"]), 1)
+        self.assertEqual(len(list((self.dir / "o" / "replies").rglob("*.txt"))), 2)
 
     def test_a_run_killed_outright_has_every_paid_reply_in_the_results(self):
         # break test of f36e55d: results.json was written after each model only, and SIGKILL cannot be caught

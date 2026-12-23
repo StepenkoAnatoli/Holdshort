@@ -22,6 +22,7 @@ FAKE workspaces only; no network, no model call.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -29,6 +30,9 @@ import json
 import os
 import shlex
 import shutil
+import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -66,6 +70,7 @@ SANDBOX_OK = bool(RC._sandbox().sandbox_status()[0])
 if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:   # CI's grader-sandbox job: fail, never skip
     sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: " + RC._sandbox().sandbox_status()[1])
 
+FAKE_REMOVE = "def _remove(top):\n    import shutil\n    shutil.rmtree(top)\n    return ''\n"   # sandbox_grade.py's, for a fake one
 PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n"
 FAILING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.assertEqual(1 + 1, 3)\n"
 
@@ -483,7 +488,7 @@ class WatchdogExit(Base):
         (fake / "route.py").write_text(self.FAKE_ROUTE.format(rc=watchdog_rc, mode=mode, cleanup=cleanup,
                                                               evidence=RC.EVIDENCE, qdir=str(self.qdir)),
                                        encoding="utf-8")
-        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n" + FAKE_REMOVE, encoding="utf-8")
         brief, out = self.brief("python3 -m unittest discover -s tests"), fake / "outcome.json"
         argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
         sys.argv = ["run_checks.py", "--brief", str(brief), "--state-dir", str(self.state), "--outcome-out", str(out),
@@ -768,7 +773,7 @@ class WatchdogExit(Base):
         fake.mkdir()
         (fake / "route.py").write_text(self.CONCURRENT_ROUTE.format(spans=str(spans), barrier=str(barrier)),
                                        encoding="utf-8")
-        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n" + FAKE_REMOVE, encoding="utf-8")
         brief = self.brief("python3 -m unittest discover -s tests")
         procs = [subprocess.Popen([sys.executable, "-c", self.DRIVER, str(RUN_CHECKS), str(fake), str(barrier), str(n),
                                    str(self.qroot), "--brief", str(brief), "--state-dir", str(self.dir / f"state-{n}")],
@@ -797,15 +802,17 @@ class WatchdogExit(Base):
         # workspace alias switched in between made the checks run in a directory that was not locked
         other = self.dir / "ws-other"
         (other / "tests").mkdir(parents=True)
+        for ws in (self.ws, other):
+            (ws / "which").write_text(ws.name)
         alias = self.dir / "current"
         alias.symlink_to(self.ws)
         seen = self.dir / "cwd.txt"
         fake = self.dir / "fakehost-alias"
         fake.mkdir()
         (fake / "route.py").write_text("import os\ndef supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
-                                       f"    open({str(seen)!r}, 'w').write(os.getcwd())\n    return 0\n",
+                                       f"    open({str(seen)!r}, 'w').write(open('which').read())\n    return 0\n",
                                        encoding="utf-8")
-        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n" + FAKE_REMOVE, encoding="utf-8")
         brief = self.dir / "brief-alias.json"
         brief.write_text(json.dumps({"taskId": "general-task", "workspace": str(alias), "acceptanceChecks": [
             {"command": "python3 -m unittest discover -s tests", "expect": "exit 0"}]}), encoding="utf-8")
@@ -825,7 +832,7 @@ class WatchdogExit(Base):
         finally:
             sys.argv, RC.HERE, RC._lock_workspace = argv, here, real_lock
             os.chdir(cwd)
-        self.assertEqual(Path(seen.read_text()).resolve(), self.ws.resolve())
+        self.assertEqual(seen.read_text(), self.ws.name)
 
 
 class BreakTest1e4bd27(Base):
@@ -847,7 +854,7 @@ class BreakTest1e4bd27(Base):
         fake.mkdir()
         calls = fake / "calls.jsonl"
         (fake / "route.py").write_text(self.PLAIN_ROUTE.format(calls=str(calls), evidence=RC.EVIDENCE), encoding="utf-8")
-        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n", encoding="utf-8")
+        (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n" + FAKE_REMOVE, encoding="utf-8")
         return fake, calls
 
     def main_with(self, fake: Path, *args) -> int:
@@ -1162,7 +1169,7 @@ class BindByIdentity(Base):
                 pass
 
             @staticmethod
-            def run_sandboxed(argv, work, stdin=b"", timeout=20, read_only=()):
+            def run_sandboxed(argv, work, stdin=b"", timeout=20):
                 if swap:  # the workspace path is replaced after the child chose what to bind, before the bind
                     os.rename(self.ws, self.dir / "ws-locked")
                     (self.ws / "tests").mkdir(parents=True)
@@ -1220,9 +1227,10 @@ class FrontEndDeath(Base):
         first = subprocess.Popen(cmd + ["--state-dir", str(self.dir / "s1")], stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
         end = time.monotonic() + 60
-        while not (self.ws / "started").exists() and time.monotonic() < end:
+        started = lambda: list((self.dir / "s1").glob("copy-*/work/started"))
+        while not started() and time.monotonic() < end:
             time.sleep(0.05)
-        self.assertTrue((self.ws / "started").exists())
+        self.assertTrue(started())
         first.send_signal(signal.SIGKILL)
         first.wait()
         second = subprocess.run(cmd + ["--state-dir", str(self.dir / "s2")], capture_output=True, text=True,
@@ -1303,225 +1311,6 @@ class BreakTest77f302e(Base):
         self.assertEqual(c["status"], "advisory-pass", c)
         self.assertIn("yyy\nend\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
 
-    def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.ws, text=True, capture_output=True)
-
-    def test_g1_a_check_cannot_change_the_workspaces_repository(self):
-        self.git("init", "-q")
-        before = (self.ws / ".git" / "config").read_bytes()
-        p, rec, c = self.check("import subprocess\ntry:\n    open('/work/.git/config', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n"
-                               "except OSError as e:\n    print('refused', e.errno)\n"
-                               "print(subprocess.run(['git', 'status', '--short'], capture_output=True, text=True).returncode)\n")
-        self.assertEqual((self.ws / ".git" / "config").read_bytes(), before)
-        self.assertEqual(c["status"], "advisory-pass", c)   # reading it, git status included, still works
-        self.assertIn("refused 30\n0\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
-
-    def test_g2_a_check_that_makes_or_replaces_a_repository_is_failed_with_the_reason(self):
-        mk = "import os\nos.makedirs('%s/objects'); os.makedirs('%s/refs'); open('%s/HEAD', 'w').write('ref: refs/heads/x'); open('%s/config', 'w').write('[core]')\n"
-        for name, script in (("new", mk.replace("%s", ".git")), ("nested", mk.replace("%s", "a/.git")), ("bare", mk.replace("%s", ".")),
-                             ("a file", "open('.git', 'w').write('gitdir: /work/x')\n"), ("a symlink", "import os\nos.symlink('/x', '.git')\n")):
-            with self.subTest(name):
-                self.tearDown()
-                self.setUp()
-                p, rec, c = self.check(script)
-                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
-                self.assertIn("git repository", c["reason"])
-
-    def test_g3_a_symlinked_repository_is_refused_before_the_check_runs(self):
-        os.symlink("/nowhere", self.ws / ".git")
-        p, rec, c = self.check("open('ran', 'w')\n")
-        self.assertEqual((c["status"], p.returncode), ("failed", 1), c)
-        self.assertIn("symlink", c["reason"])
-        self.assertFalse((self.ws / "ran").exists())
-
-    def test_g4_a_workspace_that_is_a_bare_repository_is_refused_before_the_check_runs(self):
-        # GPT review of 2377ad9: its config is a file of the workspace's own, which a check could write unnoticed
-        def bare():
-            self.git("init", "-q", "--bare", ".")
-
-        def linked():   # git takes the objects and refs from where commondir says
-            self.git("init", "-q", "--bare", "x")
-            (self.ws / "HEAD").write_text("ref: refs/heads/x\n")
-            (self.ws / "commondir").write_text("x\n")
-        for make in (bare, linked):
-            with self.subTest(make.__name__):
-                self.tearDown()
-                self.setUp()
-                make()
-                self.assertEqual(self.git("rev-parse", "--git-dir").stdout.strip(), ".")   # git runs what its config names
-                config = self.ws / ("config" if make is bare else "x/config")
-                before = config.read_bytes()
-                p, rec, c = self.check("open('/work/ran', 'w')\nopen('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n" % config.relative_to(self.ws))
-                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
-                self.assertIn("bare git repository", c["reason"])
-                self.assertEqual(((self.ws / "ran").exists(), config.read_bytes()), (False, before))
-        self.tearDown()
-        self.setUp()
-        self.git("init", "-q")   # git takes the .git, not the folder: an ordinary workspace
-        for name in ("objects", "refs"):
-            (self.ws / name).mkdir()
-        (self.ws / "HEAD").write_text("notes")
-        self.assertEqual(self.check("pass\n")[2]["status"], "advisory-pass")
-        self.tearDown()
-        self.setUp()
-        p, rec, c = self.check("open('HEAD', 'w').write('ref: refs/heads/x')\nopen('commondir', 'w').write('x')\n")   # made by the check
-        self.assertEqual(c["status"], "failed", c)
-        self.assertIn("git repository", c["reason"])
-
-    def test_g5_a_repository_elsewhere_in_the_workspace_is_read_only_too(self):
-        def sh(script):
-            p = subprocess.run(["bash", "-ec", "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\n" + script], cwd=self.ws, text=True, capture_output=True)
-            self.assertEqual(p.returncode, 0, p.stderr)
-        tree = "git init -q --bare .bare; cd .bare; K=$(g commit-tree -m m $(git hash-object -t tree -w /dev/null)); git update-ref refs/heads/m $K; git worktree add -q --detach ../wt $K; cd ..; "
-        for name, script, config, want in (
-                ("a .git file", "git init -q --bare .bare; echo 'gitdir: ./.bare' > .git; git --git-dir=.bare config core.bare false", ".bare/config", "advisory-pass"),
-                ("--separate-git-dir", "git init -q --separate-git-dir=meta .", "meta/config", "advisory-pass"),
-                ("commondir", "git init -q --bare x; mkdir .git; echo 'ref: refs/heads/m' > .git/HEAD; echo ../x > .git/commondir", "x/config", "advisory-pass"),
-                ("a worktree's file", tree + "cp wt/.git .git", ".bare/config", "advisory-pass"), ("a worktree below", tree + "true", ".bare/config", "advisory-pass"),
-                ("through a symlink", "git init -q --separate-git-dir=meta .; ln -s meta link; echo 'gitdir: link' > .git", "meta/config", "failed"),
-                ("a bare one in a folder", "mkdir src; git init -q --bare src", "src/config", "advisory-pass"),
-                ("its config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "cfg", "advisory-pass"),
-                ("in the workspace itself", "git init -q --bare .; mkdir sub; echo 'gitdir: ..' > sub/.git", "config", "failed")):
-            with self.subTest(name):
-                self.tearDown()
-                self.setUp()
-                sh(script)
-                before = (self.ws / config).read_bytes()
-                p, rec, c = self.check("try:\n    open('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\nexcept OSError as e:\n    print('refused', e.errno)\n" % config)
-                self.assertEqual(((self.ws / config).read_bytes(), c["status"]), (before, want), c)
-                self.git("status")
-                self.assertFalse((self.ws / "owned").exists())
-        for name, script, why in (("made by the check", "import os\nos.mkdir('meta')\n", "made or replaced a git repository ('meta')"), ("moved away by the check", "import os\nos.rename('a', 'b')\nos.makedirs('a/meta')\n", "made or replaced")):
-            with self.subTest(name):
-                self.tearDown()
-                self.setUp()
-                sh("echo 'gitdir: meta' > .git" if "made" in name else "mkdir a; git init -q --separate-git-dir=a/meta .")
-                p, rec, c = self.check(script)
-                self.assertEqual(c["status"], "failed", c)
-                self.assertIn(why, c["reason"])
-
-    G = "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\nK() { git hash-object -t tree -w /dev/null; }\n"
-
-    def layout(self, script):
-        self.tearDown()
-        self.setUp()
-        p = subprocess.run(["bash", "-ec", self.G + script], cwd=self.ws, text=True, capture_output=True)
-        self.assertEqual(p.returncode, 0, p.stderr)
-
-    def host_runs(self):
-        """Whether git on the host runs what the check has planted, in the workspace or a folder of it. (`touch owned` as a hook or
-        as fsmonitor; the commit is one of an empty index, for the hooks.)"""
-        for where in [self.ws, *(p for p in self.ws.rglob("*") if p.is_dir() and ".git" not in p.relative_to(self.ws).parts)]:
-            for args in (("status",), ("commit", "--allow-empty", "-qm", "x")):
-                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, capture_output=True, timeout=30)
-        return any(p.name == "owned" for p in self.ws.rglob("owned"))
-
-    PLANT = ("import os, shutil\ndef put(p, t, x=False):\n    try:\n        os.makedirs(os.path.dirname(p) or '.', exist_ok=True)\n        with open(p, 'a') as h: h.write(t)\n        x and os.chmod(p, 0o755)\n    except OSError as e: print(e)\n"
-             "CFG = '[core]\\n\\tfsmonitor = touch owned\\n'\nHOOK = '#!/bin/sh\\ntouch owned\\n'\n"
-             "def repo(d, more=''):\n    put(d + '/HEAD', 'ref: refs/heads/m\\n'); put(d + '/objects/x', ''); put(d + '/refs/x', ''); put(d + '/config', '[core]\\n\\trepositoryformatversion = 0\\n' + more + CFG)\n"
-             "BARE = '\\tbare = false\\n\\tworktree = .\\n'\n")
-
-    def test_g6_whatever_a_check_plants_git_on_the_host_does_not_run_it_unsaid(self):
-        # break test of f36e55d: layouts one by one were never all of them. git itself says here what it runs
-        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; git worktree add -q --detach ../wt $C; cd ..; "
-        cases = [   # the layout, what the check does, refused before it runs
-            ("a new repository in a folder", "true", "repo('sub/.git')", False), ("a bare layout in a folder", "true", "repo('src', BARE)", False), ("a deep one", "true", "repo('a/b/c/d', BARE)", False),
-            ("one through commondir", "true", "repo('x', BARE); put('y/HEAD', 'ref: refs/heads/m\\n'); put('y/commondir', '../x\\n')", False),
-            ("the .git file names a folder", "git init -q", "repo('r'); put('sub/.git', 'gitdir: ../r\\n')", False),
-            ("a NUL in it", "true", "repo('sub/.git'); put('t/.git', 'gitdir: a\\0b\\n')", False), ("a pipe beside it", "true", "repo('sub/.git'); os.makedirs('t'); os.mkfifo('t/.git')", False),
-            ("very long", "true", "repo('sub/.git'); put('t/.git', 'gitdir: ' + 'x' * 5000)", False), ("a loop", "true", "repo('sub/.git'); os.symlink('b', 'a'); os.symlink('a', 'b'); put('t/.git', 'gitdir: ../a')", False),
-            ("hooks is a link", "git init -q; rm -r .git/hooks; mkdir gh; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
-            ("a hook is a link", "git init -q; mkdir s; printf '#!/bin/sh\\n' > s/p; chmod +x s/p; ln -s ../../s/p .git/hooks/pre-commit", "put('s/p', 'touch owned\\n')", False),
-            ("config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "put('cfg', CFG)", False),
-            ("a link over a link", "git init -q; rm -r .git/hooks; mkdir a gh; ln -s ../gh a/l; ln -s ../a/l .git/hooks", "os.unlink('a/l'); put('a/l/pre-commit', HOOK, True)", True),
-            ("a link to what is not there", "git init -q; rm -r .git/hooks; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
-            ("core.hooksPath", "git init -q; mkdir .githooks; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
-            ("core.hooksPath, not there yet", "git init -q; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
-            ("core.hooksPath, quoted", "git init -q; mkdir 'a b'; printf '[core] hooksPath = \"a b\" ; x\\n' >> .git/config", "put('a b/pre-commit', HOOK, True)", False),
-            ("an included config", "git init -q; touch inc; git config include.path ../inc", "put('inc', CFG)", False), ("one that it includes", "git init -q; echo '[include] path = b' > a; touch b; git config include.path ../a", "put('b', CFG)", False),
-            ("an includeIf", "git init -q; touch inc; git config 'includeIf.gitdir:**.path' ../inc", "put('inc', CFG)", False),
-            ("a worktree's hooks", tree + "git --git-dir=.bare config core.hooksPath .gh; mkdir wt/.gh", "put('wt/.gh/pre-commit', HOOK, True)", False),
-            ("a worktree of a repository elsewhere", "git init -q ../out; cd ../out; C=$(g commit-tree -m m $(K)); git config core.hooksPath .gh; git worktree add -q --detach ../ws/w $C; mkdir ../ws/w/.gh", "put('w/.gh/pre-commit', HOOK, True)", False),
-            ("the folder of a repository moved", "mkdir a; git init -q --separate-git-dir=a/meta .", "os.rename('a', 'b'); shutil.copytree('b/meta', 'a/meta'); put('a/meta/config', CFG)", False),
-            ("a submodule never fetched", "git init -q; mkdir sub", "repo('sub/.git')", False), ("the .git replaced by a link", "mkdir x; git init -q x", "repo('r'); os.rename('x', 'y'); os.makedirs('x'); os.symlink('../r', 'x/.git')", False),
-        ]
-        for name, script, plant, refused in cases:
-            with self.subTest(name):
-                code = self.PLANT + "try:\n    " + plant.replace("\\\\", "\\") + "\nexcept OSError as e: print(e)\n"
-                self.layout(script)   # the control: planted without a sandbox, git on the host runs it
-                subprocess.run([sys.executable, "-c", code], cwd=self.ws, capture_output=True, check=True)
-                self.assertTrue(self.host_runs(), "a plant that git does not run proves nothing")
-                self.layout(script)
-                p, rec, c = self.check(code)
-                said = c["status"] == "failed" and ("do not run git here" in c.get("reason", "") or refused)
-                self.assertNotEqual(c["status"], "no-log", c)
-                self.assertEqual((said or not self.host_runs()), True, c)
-                self.assertEqual(c["status"] == "failed" and "do not run git" not in c.get("reason", "do not run git"), refused, c)
-
-    def test_g7_honest_workspaces_are_checked_as_before(self):
-        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; for i in $(seq %d); do git worktree add -q --detach ../w$i $C; done; cd .."
-        for name, script in (("none", "true"), ("a repository", "git init -q; echo x > f; git add f; g commit -qm m"), ("a file and folders named as git's", "git init -q; mkdir objects refs; echo x > HEAD"),
-                             ("110 worktrees", tree % 110), ("a submodule", "git init -q s0; cd s0; echo x > f; git add f; g commit -qm m; cd ..; git init -q; git -c protocol.file.allow=always submodule add -q ./s0 sub; rm -rf s0"),
-                             ("hooks linked", "git init -q; mkdir gh; rm -r .git/hooks; ln -s ../gh .git/hooks"), ("hooksPath outside and empty", "git init -q; git config core.hooksPath /nowhere/h; git config --add core.hooksPath ''"),
-                             ("tools in the config", "git init -q; git config difftool.x.path /usr/bin/python3; git config merge.x.driver 'a \\ b'"), ("a .git that is no repository", "mkdir -p a/.git; echo hello > b.git"), ("a link to a folder outside", "ln -s /usr/lib lib; git init -q")):
-            with self.subTest(name):
-                self.layout(script)
-                p, rec, c = self.check("import subprocess\nopen('made', 'w').write('x')\nprint(subprocess.run(['git', 'status', '--short'], capture_output=True).returncode)\n")
-                self.assertEqual(c["status"], "advisory-pass", c)
-                self.assertTrue((self.ws / "made").exists())
-
-    def test_g8_what_cannot_be_read_is_said_and_nothing_raises(self):
-        def scan(make):
-            """_git_entries() of a workspace, as a user that cannot read everything."""
-            r, w = os.pipe()
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    os.chdir("/")
-                    if os.getuid() == 0:
-                        os.setgroups([])
-                        os.setgid(65534)
-                        os.setuid(65534)
-                    ws = Path(tempfile.mkdtemp(dir="/tmp"))
-                    make(ws)
-                    found = RC._git_entries(str(ws))
-                    out = [sorted(p for p, what in found.items() if what[0] == "cannot tell"), RC._git_refusal(found)]
-                    subprocess.run(["chmod", "-R", "u+rwX", str(ws)])
-                    shutil.rmtree(ws)
-                except BaseException as exc:
-                    out = repr(exc)
-                os.write(w, json.dumps(out).encode())
-                os._exit(0)
-            os.close(w)
-            with os.fdopen(r) as fh:
-                out = json.load(fh)
-            os.waitpid(pid, 0)
-            return out
-
-        def tree(path, mode, git=".git"):
-            def make(ws):
-                (ws / "sub" / git).mkdir(parents=True)
-                (ws / "sub" / git / "HEAD").write_text("ref: refs/heads/m\n")
-                (ws / "sub" / git / "commondir").write_text("../c")
-                (ws / "sub" / git / "config").write_text("")
-                os.chmod(ws / path, mode)
-            return make
-        for name, make, want in (("a folder", tree("sub", 0o300), ["sub"]), ("a closed one", tree("sub", 0), ["sub"]), ("a .git", tree("sub/.git", 0o300), ["sub/.git"]), ("a commondir", tree("sub/.git/commondir", 0), ["sub/.git/commondir"]),
-                                 ("a config", tree("sub/.git/config", 0), ["sub/.git/config"])):
-            with self.subTest(name):
-                out = scan(make)
-                self.assertIsInstance(out, list, out)
-                self.assertEqual(out[0], want, out)
-                self.assertIn("it cannot be told what git would run from", out[1])
-        with mock.patch.object(RC.os, "walk", side_effect=RecursionError):   # whatever else happens
-            self.assertEqual(RC._git_entries("."), {".": ("cannot tell", "RecursionError")})
-        for name, script in (("a pipe", "mkfifo .git"), ("a NUL", "printf 'gitdir: a\\0b' > .git")):
-            with self.subTest(name):
-                self.layout(script)
-                p, rec, c = self.check("open('ran', 'w')\n")
-                self.assertEqual((c["status"], (self.ws / "ran").exists()), ("failed", False), c)
-                self.assertIn("make it readable, or move it out of the workspace", c["reason"])
-
     def test_p1_a_prefix_shared_with_the_users_own_files_is_not_shown(self):
         # an interpreter at ~/.local/bin, and one below /tmp
         import sysconfig
@@ -1546,6 +1335,426 @@ class BreakTest77f302e(Base):
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         r = json.loads(p.stdout)
         self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class ChecksRunOnACopy(Base):
+    """A check never writes the workspace: it runs on a copy that is thrown away (break test of 13ffdf1)."""
+    PLAIN_ROUTE = BreakTest1e4bd27.PLAIN_ROUTE
+
+    G = "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\nK() { git hash-object -t tree -w /dev/null; }\n"
+
+    def layout(self, script):
+        self.tearDown()
+        self.setUp()
+        p = subprocess.run(["bash", "-ec", self.G + script], cwd=self.ws, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def host_runs(self):
+        """Whether git on the host runs what the check has planted, in the workspace or a folder of it. (`touch owned` as a hook or
+        as fsmonitor; the commit is one of an empty index, for the hooks.)"""
+        for where in [self.ws, *(p for p in self.ws.rglob("*") if p.is_dir() and ".git" not in p.relative_to(self.ws).parts)]:
+            for args in (("status",), ("commit", "--allow-empty", "-qm", "x")):
+                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, capture_output=True, timeout=30)
+        return any(self.dir.rglob("owned"))
+
+    @staticmethod
+    def tree(top, same_files=True):
+        """All there is in a folder: kind and mode, time, size, content or target; with the inode and the time of the last
+        change of any kind when it has to be the same files, not a copy."""
+        top, out = os.fsencode(top), {}
+        for base, folders, files in os.walk(top):
+            for path in [base, *(os.path.join(base, n) for n in folders + files)]:
+                st = os.lstat(path)
+                what = os.readlink(path) if stat.S_ISLNK(st.st_mode) else hashlib.sha256(Path(os.fsdecode(path)).read_bytes()).digest() if stat.S_ISREG(st.st_mode) else b""
+                out[os.path.relpath(path, top)] = (st.st_mode, st.st_mtime_ns, 0 if stat.S_ISDIR(st.st_mode) else st.st_size, what,
+                                                   (st.st_ino, st.st_ctime_ns, st.st_uid, st.st_gid) if same_files else None)
+        return out
+
+    def copies(self):
+        return sorted(p for p in self.dir.glob("*/copy-*"))
+
+    PLANT = ("import os, shutil\ndef put(p, t, x=False):\n    try:\n        os.makedirs(os.path.dirname(p) or '.', exist_ok=True)\n        with open(p, 'a') as h: h.write(t)\n        x and os.chmod(p, 0o755)\n    except OSError as e: print(e)\n"
+             "CFG = '[core]\\n\\tfsmonitor = touch owned\\n'\nHOOK = '#!/bin/sh\\ntouch owned\\n'\n"
+             "def repo(d, more=''):\n    put(d + '/HEAD', 'ref: refs/heads/m\\n'); put(d + '/objects/x', ''); put(d + '/refs/x', ''); put(d + '/config', '[core]\\n\\trepositoryformatversion = 0\\n' + more + CFG)\n"
+             "BARE = '\\tbare = false\\n\\tworktree = .\\n'\n")
+    # the layout of the workspace, and what the check plants so that git on the host would run it
+    PLANTS = [
+        ("the config itself", "git init -q", "put('.git/config', CFG)"), ("a hook", "git init -q", "put('.git/hooks/pre-commit', HOOK, True)"),
+        ("a new repository in a folder", "true", "repo('sub/.git')"), ("a bare layout in a folder", "true", "repo('src', BARE)"), ("a deep one", "true", "repo('a/b/c/d', BARE)"),
+        ("one through commondir", "true", "repo('x', BARE); put('y/HEAD', 'ref: refs/heads/m\\n'); put('y/commondir', '../x\\n')"),
+        ("the .git file names a folder", "git init -q", "repo('r'); put('sub/.git', 'gitdir: ../r\\n')"),
+        ("a pipe beside it", "true", "repo('sub/.git'); os.makedirs('t'); os.mkfifo('t/.git')"),
+        ("hooks is a link", "git init -q; rm -r .git/hooks; mkdir gh; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)"),
+        ("a hook is a link", "git init -q; mkdir s; printf '#!/bin/sh\\n' > s/p; chmod +x s/p; ln -s ../../s/p .git/hooks/pre-commit", "put('s/p', 'touch owned\\n')"),
+        ("config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "put('cfg', CFG)"),
+        ("a link over a link", "git init -q; rm -r .git/hooks; mkdir a gh; ln -s ../gh a/l; ln -s ../a/l .git/hooks", "os.unlink('a/l'); put('a/l/pre-commit', HOOK, True)"),
+        ("a link to what is not there", "git init -q; rm -r .git/hooks; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)"),
+        ("core.hooksPath", "git init -q; mkdir .githooks; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)"),
+        ("an included config", "git init -q; touch inc; git config include.path ../inc", "put('inc', CFG)"), ("one that it includes", "git init -q; echo '[include] path = b' > a; touch b; git config include.path ../a", "put('b', CFG)"),
+        ("a worktree of a repository elsewhere", "git init -q ../out; cd ../out; C=$(g commit-tree -m m $(K)); git config core.hooksPath .gh; git worktree add -q --detach ../ws/w $C; mkdir ../ws/w/.gh", "put('w/.gh/pre-commit', HOOK, True)"),
+        ("the folder of a repository moved", "mkdir a; git init -q --separate-git-dir=a/meta .", "os.rename('a', 'b'); shutil.copytree('b/meta', 'a/meta'); put('a/meta/config', CFG)"),
+        ("the .git replaced by a link", "mkdir x; git init -q x", "repo('r'); os.rename('x', 'y'); os.makedirs('x'); os.symlink('../r', 'x/.git')"),
+        ("a bare repository as the workspace", "git init -q --bare .; git config core.bare false; git config core.worktree .", "put('config', CFG)"),
+        # break test of 13ffdf1: each of these got past a scan that looked for what git reads
+        ("a parent's core.hooksPath", "mkdir .husky; cd ..; git init -q; git config core.hooksPath ws/.husky", "put('.husky/pre-commit', HOOK, True)"),
+        ("a parent's include.path", "touch inc; cd ..; git init -q; git config include.path ../ws/inc", "put('inc', CFG)"),
+        ("a parent's hook is a link", "printf '#!/bin/sh\\n' > h; chmod +x h; cd ..; git init -q; ln -s ../../ws/h .git/hooks/pre-commit", "put('h', 'touch owned\\n')"),
+        ("a hooksPath outside with a link back", "mkdir h ../o; ln -s ../ws/h ../o/hooks; git init -q; git config core.hooksPath ../o/hooks", "put('h/pre-commit', HOOK, True)"),
+        ("a hard link of the config", "git init -q; ln .git/config cfg", "put('cfg', CFG)"),
+        ("a hard link of a hook", "git init -q; printf '#!/bin/sh\\n' > h; chmod +x h; ln h .git/hooks/pre-commit", "put('h', 'touch owned\\n')"),
+        ("a config with a BOM", "git init -q; mkdir gh; printf '\\357\\273\\277[core]\\n\\thooksPath = gh\\n' > .git/config", "put('gh/pre-commit', HOOK, True)"),
+        ("a quoted value over two lines", "git init -q; mkdir gh; printf '[core]\\n\\thooksPath = \"g\\\\\\nh\"\\n' >> .git/config", "put('gh/pre-commit', HOOK, True)"),
+        ("a .git that git rejects", "mkdir .git", "repo('.', BARE)"),
+    ]
+
+    def test_k1_whatever_a_check_writes_the_workspace_stays_as_it_was(self):
+        # break test of 77f302e, GPT review of 2377ad9, break tests of f36e55d and 13ffdf1: git on the host runs what it finds in
+        # the workspace, and no list of the places it looks in was ever complete. So a check never writes the workspace.
+        for name, script, plant in self.PLANTS:
+            with self.subTest(name):
+                code = self.PLANT + "try:\n    " + plant + "\nexcept OSError as e: print(e)\n"
+                self.layout(script)   # the control: planted without a sandbox, git on the host runs it
+                subprocess.run([sys.executable, "-c", code], cwd=self.ws, capture_output=True, check=True)
+                self.assertTrue(self.host_runs(), "a plant that git does not run proves nothing")
+                self.layout(script)
+                (self.ws / "c.py").write_text(code)
+                brief, before = self.brief("python3 c.py"), self.tree(self.ws)
+                p, rec = self.run_checks(brief)
+                self.assertEqual(rec["evidence"]["checks"][0]["status"], "advisory-pass", rec)
+                self.assertEqual(self.tree(self.ws), before)
+                self.assertEqual(self.copies(), [])
+                self.assertFalse(self.host_runs())
+
+    def test_k2_honest_workspaces_are_checked_and_git_works_in_them(self):
+        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; for i in $(seq %d); do git worktree add -q --detach ../w$i $C; done; cd .."
+        for name, script in (("none", "true"), ("a repository", "git init -q; echo x > f; git add f; g commit -qm m"), ("a file and folders named as git's", "git init -q; mkdir objects refs; echo x > HEAD"),
+                             ("110 worktrees", tree % 110), ("a submodule", "git init -q s0; cd s0; echo x > f; git add f; g commit -qm m; cd ..; git init -q; git -c protocol.file.allow=always submodule add -q ./s0 sub; rm -rf s0"),
+                             ("hooks linked", "git init -q; mkdir gh; rm -r .git/hooks; ln -s ../gh .git/hooks"), ("hooksPath outside and empty", "git init -q; git config core.hooksPath /nowhere/h; git config --add core.hooksPath ''"),
+                             ("tools in the config", "git init -q; git config difftool.x.path /usr/bin/python3; git config merge.x.driver 'a \\ b'"), ("a .git that is no repository", "mkdir -p a/.git; echo hello > b.git"), ("a link to a folder outside", "ln -s /usr/lib lib; git init -q"),
+                             ("a bare repository", "git init -q --bare ."), ("a .git that is a link", "git init -q r; ln -s r/.git .git"), ("hard links", "echo x > a; ln a b; ln a c")):
+            with self.subTest(name):
+                self.layout(script)
+                (self.ws / "c.py").write_text("import subprocess\nopen('made', 'w').write('x')\nprint(subprocess.run(['git', 'status', '--short'], capture_output=True).returncode)\n")
+                brief, before = self.brief("python3 c.py"), self.tree(self.ws)
+                p, rec = self.run_checks(brief)
+                self.assertEqual(rec["evidence"]["checks"][0]["status"], "advisory-pass", rec)
+                self.assertEqual((self.tree(self.ws), self.copies(), rec["evidence"]["not-in-the-copy"]), (before, [], []))
+
+    def test_k3_a_check_can_commit_and_the_next_one_reads_what_it_wrote(self):
+        self.layout("git init -q; echo x > f; git add f; g commit -qm one")
+        (self.ws / "c1.py").write_text("import subprocess\nopen('f', 'a').write('y')\nopen('made', 'w').write('by check 1')\n"
+                                       "subprocess.run(['git', '-c', 'user.name=a', '-c', 'user.email=a@b.invalid', 'commit', '-qam', 'two'], check=True)\n")
+        (self.ws / "c2.py").write_text("import subprocess\nassert open('made').read() == 'by check 1'\n"
+                                       "assert subprocess.run(['git', 'log', '--format=%s'], capture_output=True, text=True, check=True).stdout.split() == ['two', 'one']\n")
+        brief, before = self.brief("python3 c1.py", "python3 c2.py"), self.tree(self.ws)
+        p, rec = self.run_checks(brief)
+        self.assertEqual([c["status"] for c in rec["evidence"]["checks"]], ["advisory-pass"] * 2, rec)
+        self.assertEqual((self.tree(self.ws), self.copies()), (before, []))
+
+    def stopped(self, sig, group):
+        """run_checks.py, stopped while a check that has planted a repository runs: (exit code, stderr). The workspace is as it was."""
+        (self.ws / "c.py").write_text(self.PLANT + "repo('sub/.git')\nopen('/work/started', 'w').close()\nimport time\ntime.sleep(60)\n")
+        cmd = self.cmd("--brief", str(self.brief("python3 c.py")), "--state-dir", str(self.state), "--timeout", "90")
+        before = self.tree(self.ws)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        end = time.monotonic() + 60
+        while not list(self.state.glob("copy-*/work/started")) and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(list(self.state.glob("copy-*/work/started")))
+        (os.killpg if group else os.kill)(p.pid, sig)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(self.tree(self.ws), before)
+        return p.returncode, err
+
+    def test_k4_a_stopped_run_leaves_the_workspace_alone_and_no_copy(self):
+        for sig, group in ((signal.SIGINT, True), (signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGHUP, False)):
+            with self.subTest(sig=sig, group=group):
+                self.tearDown()
+                self.setUp()
+                rc, err = self.stopped(sig, group)
+                self.assertEqual(rc, 128 + sig, err)
+                self.assertIn(f"stopped by {sig.name}: no outcome; a check was running", err)
+                self.assertEqual(self.copies(), [])
+                if not group:   # ^C and the like reach the watchdog too, which says so in its own way
+                    self.assertNotIn("Traceback", err)
+                self.assertEqual(len(list(self.qdir.iterdir())), 1)   # its cleanup was not confirmed
+
+    def test_k5_a_run_that_is_killed_outright_leaves_the_copy_and_not_the_workspace(self):
+        rc, err = self.stopped(signal.SIGKILL, True)
+        self.assertEqual((rc, len(self.copies())), (-signal.SIGKILL, 1))
+        self.assertIn(str(self.copies()[0]), next(self.qdir.iterdir()).read_text())   # where --clear-quarantine names it
+
+    def fakes(self, brief=None, remove=None, extra=()):
+        """main() with a supervisor that only counts: (exit code, its calls, stdout, stderr, the record)."""
+        host = BreakTest1e4bd27.fake_host(self)
+        if remove is not None:
+            (host[0] / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\ndef _remove(top):\n    " + remove + "\n")
+        out, err, record = io.StringIO(), io.StringIO(), host[0] / "outcome.json"
+        argv, here, cwd = sys.argv, RC.HERE, os.getcwd()
+        sys.argv = ["run_checks.py", "--brief", str(brief or self.brief("python3 c.py", "python3 d.py")), "--state-dir", str(self.state),
+                    "--outcome-out", str(record), "--actual-spend", "0", *extra]
+        RC.HERE = host[0]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = RC.main()
+        finally:
+            sys.argv, RC.HERE = argv, here
+            os.chdir(cwd)
+        calls = len(host[1].read_text().splitlines()) if host[1].exists() else 0
+        return rc, calls, out.getvalue(), err.getvalue(), json.loads(record.read_text()) if record.exists() else None
+
+    def test_k6_a_signal_while_copying_or_removing(self):
+        real = RC._copy
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                before = signal.getsignal(sig)
+
+                def copy(src, top):
+                    real(src, top)
+                    signal.raise_signal(sig)
+                with mock.patch.object(RC, "_copy", side_effect=copy):
+                    rc, calls, out, err, rec = self.fakes()
+                self.assertEqual((rc, calls, rec, self.copies(), err), (128 + sig, 0, None, [], f"stopped by {sig.name}: no outcome\n"))
+                self.assertFalse(any(self.qdir.iterdir()))
+                rc, calls, out, err, rec = self.fakes(remove=f"import signal, shutil; signal.raise_signal({int(sig)}); shutil.rmtree(top); return ''")
+                self.assertEqual((rc, calls, self.copies(), err), (0, 2, [], ""))   # it does not cut the removal short
+                self.assertIs(signal.getsignal(sig), before)
+        ignored = signal.signal(signal.SIGHUP, signal.SIG_IGN)   # nohup
+        try:
+            with mock.patch.object(RC, "_copy", side_effect=lambda src, top: real(src, top) + [signal.raise_signal(signal.SIGHUP)][1:]):
+                self.assertEqual(self.fakes()[0], 0)
+        finally:
+            signal.signal(signal.SIGHUP, ignored)
+
+    def test_k7_no_room_is_a_refusal_before_anything_is_written(self):
+        there = os.statvfs(self.dir)
+        for name, change, why in (("bytes", {"f_bavail": (RC.COPY_ROOM - 1) // there.f_frsize}, "MB have to stay free"), ("files", {"f_favail": 3}, "has room for 3")):
+            with self.subTest(name):
+                fake = mock.Mock(**{k: getattr(there, k) for k in dir(there) if k.startswith("f_")}, **{})
+                fake.configure_mock(**change)
+                with mock.patch.object(RC.os, "statvfs", return_value=fake):
+                    rc, calls, out, err, rec = self.fakes()
+                self.assertEqual((rc, calls, rec, list(self.state.iterdir()), list(self.qdir.iterdir())), (2, 0, None, [], []))
+                self.assertIn("the checks run on a copy of the workspace", err)
+                self.assertIn(why, err)
+
+    def test_k8_an_error_while_copying_means_no_check_runs(self):
+        (self.ws / "big").write_bytes(b"x" * (3 << 20))
+        wrote, real = [0], os.write
+
+        def write(fd, data):
+            wrote[0] += 1
+            if wrote[0] > 1:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(fd, data[:1000])
+        with mock.patch.object(RC.os, "write", side_effect=write):
+            rc, calls, out, err, rec = self.fakes()
+        self.assertEqual((rc, calls, self.copies(), list(self.qdir.iterdir())), (1, 0, [], []))
+        self.assertEqual(([c["status"] for c in rec["evidence"]["checks"]], rec["outcome"], rec["verification"]), (["not-run"] * 2, "partial", "unverified"))
+        self.assertEqual(out.count("NOT RUN (the workspace could not be copied: "), 2, out)
+        self.assertIn("No space left on device", out)
+
+    def test_k9_what_could_not_be_removed_is_named(self):
+        rc, calls, out, err, rec = self.fakes(remove="return str(top)")
+        self.assertEqual((rc, calls), (0, 2))
+        self.assertIn(f"could not be removed: {self.copies()[0]}. It holds files that a check wrote: do not run git there, delete it", err)
+
+    def copy(self, ws=None, before=None):
+        """(_copy()'s list, the folder)."""
+        top = self.dir / f"copied-{len(list(self.dir.glob('copied-*')))}"
+        src = os.open(ws or self.ws, os.O_RDONLY)
+        try:
+            return RC._copy(src, top), top / "work"
+        finally:
+            os.close(src)
+
+    def test_l1_the_copy_is_like_the_workspace(self):
+        self.layout("mkdir -p a/b empty shut; echo x > a/b/run.sh; chmod 755 a/b/run.sh; echo y > $'a/ b\nc'; ln -s b a/l; ln -s /nowhere dangling; ln -s . loop; mkfifo -m 640 p; echo z > shut/ro; "
+                    "chmod 440 shut/ro; chmod 555 shut; chmod 1770 empty; touch -d 2001-02-03T04:05:06.123456789 a/b/run.sh a/b shut p .; touch -h -d 2002-02-03 a/l; echo w > $'\\xff\\xfe'")
+        os.chmod(self.ws, 0o750)
+        left, work = self.copy()
+        self.assertEqual((left, self.tree(work, False)), ([], self.tree(self.ws, False)))
+        self.assertEqual(stat.S_IMODE(os.stat(work.parent).st_mode), 0o700)   # the modes inside open nothing to anyone
+        for top in (self.ws, work):
+            os.chmod(top / "shut", 0o755)
+
+    def test_l2_neither_depth_nor_holes_matter(self):
+        with open(self.ws / "sparse", "wb") as fh:
+            fh.write(b"head")
+            fh.seek(3 << 30)
+            fh.write(b"middle")
+            fh.truncate(5 << 30)
+        with open(self.ws / "hole", "wb") as fh:
+            fh.truncate(1 << 30)
+        fd = os.open(self.ws, os.O_RDONLY)
+        for _ in range(1200):   # deeper than a path is long
+            os.mkdir("deeper", dir_fd=fd)
+            below = os.open("deeper", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = below
+        os.close(os.open("bottom", os.O_CREAT, dir_fd=fd))
+        os.close(fd)
+        try:
+            left, work = self.copy()
+            self.assertEqual(left, [])
+            for name in ("hole", "sparse"):
+                a, b = os.stat(self.ws / name), os.stat(work / name)
+                self.assertEqual((a.st_size, a.st_mtime_ns), (b.st_size, b.st_mtime_ns))
+                self.assertLess(b.st_blocks, 1000)
+            with open(work / "sparse", "rb") as fh:
+                self.assertEqual((fh.read(8), fh.seek(3 << 30), fh.read(8)), (b"head\0\0\0\0", 3 << 30, b"middle\0\0"))
+            depth, fd = 0, os.open(work, os.O_RDONLY)
+            while "deeper" in os.listdir(fd):
+                below = os.open("deeper", os.O_RDONLY, dir_fd=fd)
+                os.close(fd)
+                fd, depth = below, depth + 1
+            self.assertEqual((depth, os.listdir(fd)), (1200, ["bottom"]))
+            os.close(fd)
+        finally:
+            for top in (self.ws / "deeper", self.dir / "copied-0"):
+                self.assertEqual(RC._sandbox()._remove(top), "")
+
+    def test_l3_what_cannot_be_copied_is_left_out_and_named(self):
+        def as_a_user():
+            top = Path(tempfile.mkdtemp(dir="/tmp"))
+            try:
+                ws = self.dir = self.ws = top   # copy() puts it beside
+                ws = top / "ws"
+                ws.mkdir()
+                for name in ("open", "closed", "blind"):
+                    (ws / name).mkdir()
+                    (ws / name / "f").write_text(name)
+                (ws / "secret").write_text("x")
+                os.chmod(ws / "secret", 0)
+                os.chmod(ws / "closed", 0o300)
+                os.chmod(ws / "blind", 0o600)   # its names can be read, and nothing else
+                left, work = self.copy(ws)
+                return sorted(left), sorted(os.listdir(work)), (work / "open" / "f").read_text()
+            finally:
+                subprocess.run(["chmod", "-R", "u+rwX", str(top)])
+                shutil.rmtree(top)
+        self.assertEqual(self.as_an_ordinary_user(as_a_user), [["'blind/f' (Permission denied)", "'closed' (a folder: Permission denied)", "'secret' (Permission denied)"],
+                                                               ["blind", "closed", "open"], "open"])
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        os.chdir(self.ws)
+        try:
+            sock.bind("s")   # its path would be too long
+        finally:
+            os.chdir("/")
+        (self.ws / "c.py").write_text("import os; assert not os.path.exists('s')")
+        p, rec = self.run_checks(self.brief("python3 c.py"))
+        self.assertEqual((rec["evidence"]["checks"][0]["status"], rec["evidence"]["not-in-the-copy"]), ("advisory-pass", ["'s' (a socket)"]))
+        self.assertIn("not in the copy: 's' (a socket)\n", p.stdout)
+        with mock.patch.object(RC, "_copy", side_effect=lambda src, top, real=RC._copy: real(src, top) + [f"'{i}' (x)" for i in range(30)]):
+            rc, calls, out, err, rec = self.fakes()
+        self.assertEqual((out.count("not in the copy: '"), len(rec["evidence"]["not-in-the-copy"])), (20, 31))
+        self.assertIn("not in the copy: 11 more", out)
+
+    def as_an_ordinary_user(self, do):
+        """do() in a process of its own, not as root: what it returns, as JSON has it."""
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.chdir("/")
+                if os.getuid() == 0:
+                    os.setgroups([])
+                    os.setgid(65534)
+                    os.setuid(65534)
+                out = do()
+            except BaseException as exc:
+                out = repr(exc)
+            os.write(w, json.dumps(out).encode())
+            os._exit(0)
+        os.close(w)
+        with os.fdopen(r) as fh:
+            out = json.load(fh)
+        os.waitpid(pid, 0)
+        return out
+
+    def test_l4_a_workspace_that_changes_while_it_is_copied(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+        (outside / "f").write_text("not the workspace's")
+
+        def gone(p):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+        def linked(p):
+            gone(p)
+            p.symlink_to(outside if p.name == "d" else outside / "f")
+
+        def pipe(p):
+            gone(p)
+            os.mkfifo(p)
+        for name, change, want in (("d", gone, []), ("d", linked, ["'d' (a folder: it changed while it was copied)"]), ("d", pipe, ["'d' (a folder: it changed while it was copied)"]),
+                                   ("g", gone, []), ("g", linked, ["'g' (it changed while it was copied)"]), ("g", pipe, ["'g' (it changed while it was copied)"])):
+            with self.subTest(name=name, change=change.__name__):
+                self.layout("mkdir d; echo x > d/f; echo x > g; echo y > h")
+                real = RC._entries
+
+                def entries(fd):   # it was seen, and has not been opened yet
+                    for n, st in real(fd):
+                        if n == name:
+                            change(self.ws / n)
+                        yield n, st
+                with mock.patch.object(RC, "_entries", side_effect=entries):
+                    left, work = self.copy()
+                self.assertEqual((left, (work / "h").read_text()), (want, "y\n"))
+                self.assertNotIn("not the workspace's", [p.read_text() for p in work.rglob("*") if p.is_file()])
+        self.layout("mkdir d; for i in $(seq 40); do echo $i > d/$i; done; echo y > h")
+        stop, count = threading.Event(), [0]
+
+        def churn():   # as an editor or python -m compileall beside it does
+            while not stop.is_set():
+                cache = self.ws / "d" / "__pycache__"
+                cache.mkdir()
+                for i in range(20):
+                    (cache / f"{i}.tmp").write_text("x" * 5000)
+                    os.replace(cache / f"{i}.tmp", cache / f"{i}.pyc")
+                shutil.rmtree(cache)
+                count[0] += 1
+        t = threading.Thread(target=churn)
+        t.start()
+        try:
+            for _ in range(200):
+                left, work = self.copy()
+                self.assertEqual((left, len([p for p in (work / "d").iterdir() if p.is_file()]), (work / "h").exists()), ([], 40, True))
+                shutil.rmtree(work.parent)
+        finally:
+            stop.set()
+            t.join()
+        self.assertGreater(count[0], 20)
+
+    def test_l5_a_file_that_grows_or_is_cut_short_meanwhile_ends(self):
+        real = os.read
+        for name, change in (("grows", lambda: (self.ws / "f").write_bytes(b"x" * (5 << 20))), ("shrinks", lambda: os.truncate(self.ws / "f", 10))):
+            with self.subTest(name):
+                (self.ws / "f").write_bytes(b"x" * (3 << 20))
+
+                def read(fd, n):
+                    out = real(fd, n)
+                    change()
+                    return out
+                with mock.patch.object(RC.os, "read", side_effect=read):
+                    left, work = self.copy()
+                self.assertEqual(left, [])
+                self.assertEqual((work / "f").stat().st_size, 3 << 20 if name == "grows" else 1 << 20)
+        with mock.patch.object(RC.os, "read", side_effect=OSError(errno.EIO, "Input/output error")):
+            left, work = self.copy()
+        self.assertEqual((left, (work / "f").exists()), (["'f' (Input/output error)"], False))
+
+    def test_l6_ten_thousand_files(self):
+        for d in range(100):
+            (self.ws / f"d{d}").mkdir()
+            for i in range(100):
+                (self.ws / f"d{d}" / str(i)).write_text("x")
+        start = time.monotonic()
+        left, work = self.copy()
+        self.assertLess(time.monotonic() - start, 30)   # 0.2 s here
+        self.assertEqual((left, sum(len(f) for _, _, f in os.walk(work))), ([], 10000))
 
 
 class StrictSandbox(unittest.TestCase):

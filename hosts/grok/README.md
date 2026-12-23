@@ -386,9 +386,13 @@ opt-in OpenRouter real mode described below.
     ran to its end. `openrouter_run_policy.py` refuses an incomplete run,
     also for a model that had finished in it. `results.json` is also
     written after each paid reply, before that reply is graded, so it holds
-    every one of them even after `SIGKILL` (but for the moment between the
-    ledger's entry and that write): one whose grading was cut off has the
-    outcome `interrupted` and its cost, and the model is not qualified. Raw replies are saved under the run's
+    every one of them even after `SIGKILL`: one whose grading was cut off has the
+    outcome `interrupted` and its cost, and the model is not qualified. One gap is
+    left: a run that `SIGKILL`, `^C` or `SIGTERM` ends between the ledger's
+    entry for a reply and that write. The ledger has that call and its cost,
+    `results.json` does not, and its `spent-total-usd` can be `null` or an
+    older total: the ledger is right. The text of a reply is saved before
+    `results.json`, so a save that fails loses one of the two at most. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later. A reply is never
     graded when the spend ledger would read it as failed: a provider error at
     the top level or on any choice (`openrouter.provider_error()` is the
@@ -490,6 +494,9 @@ opt-in OpenRouter real mode described below.
     `type(r)` first, and do not use `map` with `all`, `any` or `zip`.
 
     What this leaves:
+    - **A file named like a hidden test.** A submitted `test_hidden.py` is not
+      what `import test_hidden` gives anyone, the submission included. By its
+      path (`open`, `runpy.run_path`) the submission can still read its own.
     - **Hostile code.** For a candidate that forges the plain result, the grade
       is exactly as strong as the split run alone: it never sees the tests or
       an expected value there. Gaps of the split run that such code could use:
@@ -645,8 +652,8 @@ opt-in OpenRouter real mode described below.
     hash of `B` (parsed once, then used to apply), and the binding's digest
     that of exactly the bytes read. Otherwise exit 3, nothing applied.
   - `run_checks.py`: runs the brief's `python3` acceptance checks under the
-    watchdog, each inside the grader's bubblewrap sandbox (the workspace is
-    the only path of the host it can write; `/tmp` is in memory, up to 1 GB; no
+    watchdog, each inside the grader's bubblewrap sandbox (a copy of the
+    workspace is the only path of the host it can write; `/tmp` is in memory, up to 1 GB; no
     network, no `/proc`, cleared environment).
     Without a working sandbox no check runs.
     This is the post-run check (gates.md Gate 3 after execution; fixture
@@ -670,32 +677,37 @@ opt-in OpenRouter real mode described below.
         the tests.
       - A check that writes more than 8 MB to stdout or stderr is stopped, and
         `failed` with that reason: the host keeps no more of it.
-      - git runs commands that a repository's config and hooks name, so a
-        check that could write one would have it run on the host, outside the
-        sandbox, at the next `git status`. So all of this in the workspace (at
-        most 200) is mounted read-only, and compared after the check: every
-        `.git`; every other folder that git takes for a repository; the
-        folder that a `.git` file or a `commondir` names; what these reach
-        through a symlink; and what their config names as `core.hooksPath` or
-        `include.path`. A check after which one is new or replaced is
-        `failed`, and the reason says not to run git there before it is
-        removed. It stays where it is: nothing in your workspace is deleted or
-        moved.
-      - What cannot be read, resolved or understood there counts as one of
-        them: before a check the workspace is refused, with the path and what
-        to do, after it the check is `failed`. A workspace that is itself a
-        bare repository, or whose `.git` is a symlink or leads through one
-        that a check could replace, is refused too.
-      - Reading works (`git status`, `git log`); a check that commits or stages
-        in the workspace itself fails, one that uses a repository in a
-        temporary folder does not.
-      - Limit, not covered: files outside git's own folders that git runs for
-        other reasons. These are a program that a config names (a filter, a
-        diff or merge driver, `core.fsmonitor`), a script that a hook calls in the workspace, and a
-        `core.hooksPath` or an alias in your own `~/.gitconfig`. A check can
-        change them, as any workspace file.
-      - Limit: the workspace is your own folder, without a limit on size, so a
-        check can fill that disk, as it could without the sandbox.
+      - **The checks run on a copy, never on your workspace.** Before the first
+        check the workspace is copied into the state directory. All checks of
+        the invocation run on that one copy, so a check sees what the one
+        before it wrote, and the copy is removed at the end. What a check
+        writes is thrown away: a check cannot be used to make files for you.
+        The reason is git: it runs commands that a repository's config and
+        hooks name, so whatever a check wrote in the workspace could run on the
+        host, outside the sandbox, at the next `git status`. In a check git
+        works as usual, commits included.
+        - It needs time and space. On the machine of the tests 100,000 small
+          files took 1.5 s to copy and 0.5 s to remove, 1 GB in one file
+          0.4 s. If the copy and 512 MB do not fit into the state directory's
+          file system, nothing runs (exit 2). What a check writes there has no
+          limit but the disk; the space comes back at the end. Do not put the
+          state directory on a disk in memory, or on one mounted `noexec` if a
+          check starts a script of the workspace directly.
+        - Links stay links and are not followed; modes, times and the holes of
+          sparse files are kept, pipes are made anew. Owners, ACLs and extended
+          attributes are not kept, and hard links become separate files. git's
+          index knows its files by inode, so `git diff-index` and
+          `git diff-files` report all as changed until
+          `git update-index --refresh` or a `git status`.
+        - Sockets, devices and what you cannot read are left out. The output
+          names them, and the outcome record as `not-in-the-copy`. A file that
+          vanishes meanwhile is skipped. If the copy cannot be written, no
+          check runs, and each is `not-run`.
+        - The copy is also removed after `^C`, `SIGTERM` and `SIGHUP`. What
+          cannot be removed within 30 seconds stays, and its path is printed.
+          After `SIGKILL` the copy always stays: `copy-<run id>` in the state
+          directory. It holds files that a check wrote, so do not run git
+          there; delete it.
       - The sandbox sees of the interpreter's prefix only the interpreter, its
         standard library and the shared libraries beside it, so a Python in
         `~/.local/bin` does not show the check `~/.local`.
@@ -761,16 +773,16 @@ opt-in OpenRouter real mode described below.
       descriptor goes to each check's `host_watchdog` (`--hold-fd`) and on
       to its keeper, which keeps it until the check's tree has ended. So if
       `run_checks.py` dies mid-check, the workspace stays locked until the
-      check is gone. The check never gets the descriptor. The checks run in
-      the locked directory itself (`fchdir` on that descriptor). The child
-      checks that its working directory is that directory (device and
-      inode), and bubblewrap binds `/proc/self/cwd`, its own working
+      check is gone. The check never gets the descriptor. The copy is made
+      from the locked directory itself, through that descriptor. The child
+      checks that its working directory is the copy that was made (device
+      and inode), and bubblewrap binds `/proc/self/cwd`, its own working
       directory inherited from the child. bubblewrap reads that link as a
-      path when it starts and mounts the path later, so a workspace
+      path when it starts and mounts the path later, so a folder
       replaced in between would be mounted. A guard therefore runs first
       inside the sandbox, before any workspace code: once the sandbox
       runs, `/work` no longer changes, and the guard checks its device and
-      inode against the locked directory's. Only on a match does it write
+      inode against the copy's. Only on a match does it write
       its start marker (the first line of stderr) and run the check;
       otherwise nothing runs and the check has no evidence (`no-log`).
     - **Quarantine.** A check counts only once `host_watchdog`'s per-run
@@ -801,8 +813,8 @@ opt-in OpenRouter real mode described below.
       marker stays with the reason. A front end that dies mid-check also
       leaves it. While it exists, every invocation on that directory is
       refused (exit 2), and the refusal names the marker. To clear it, a
-      human reads the marker (it records the workspace path, run id, check,
-      command and watchdog state), checks that nothing from that run still
+      human reads the marker (it records the paths of the workspace and of the
+      copy, run id, check, command and watchdog state), checks that nothing from that run still
       runs, then runs
       `run_checks.py --brief B --state-dir S --clear-quarantine`. That
       command takes the workspace lock (so it is refused while any front

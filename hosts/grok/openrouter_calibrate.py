@@ -642,16 +642,14 @@ def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, proto
 def _attempt(model, t, args, prices, label, out_dir, kept=None):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
-    # paid for from here on: in the results before anything else can end the run, and completed below (GPT review of 2377ad9)
+    # paid for from here on: its text and its record are kept before it is graded, and the record is completed below (GPT review
+    # of 2377ad9). The text first: a save that fails loses one of the two at most (break test of 13ffdf1)
     rec = _rec(r, {"task": t["id"], "category": t["category"], "outcome": "interrupted", "passed": False, "left-on-host": None,
                    "detail": "the run ended before this reply was graded", "decided-by": None, "reply-sha256": None})
-    if kept is not None:
-        kept(rec)
     content, malformed = _reply_content(r)
     perr = _provider_error(r)
     text = content if isinstance(content, str) else ""
     reply_path = out_dir / "replies" / model.replace("/", "_") / (label.split(":", 1)[1].replace(":", "_") + ".txt")
-    reply_path.parent.mkdir(parents=True, exist_ok=True)
     # break test of b4ac1f2, B3: a reply holding a lone surrogate (it came as a \ud800 escape in the response JSON)
     # is saved and hashed as it came instead of crashing the run before grading; grade_reply refuses it. Break test
     # of d1e29df, H8: a content that is not a string is saved as its JSON (ASCII) and graded invalid-run below;
@@ -662,7 +660,13 @@ def _attempt(model, t, args, prices, label, out_dir, kept=None):
         raw = json.dumps(saved, sort_keys=True).encode("utf-8", "surrogatepass")
     else:
         raw = text.encode("utf-8", "surrogatepass")
-    reply_path.write_bytes(raw)
+    rec["reply-sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        reply_path.parent.mkdir(parents=True, exist_ok=True)
+        reply_path.write_bytes(raw)
+    finally:
+        if kept is not None:
+            kept(rec)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
     elif perr:
@@ -683,8 +687,7 @@ def _attempt(model, t, args, prices, label, out_dir, kept=None):
     rec.update({"outcome": g["outcome"], "passed": g["outcome"] == "pass",
                 "detail": None if g["outcome"] == "pass" else g["detail"][:400],
                 "left-on-host": g.get("left"),   # a folder that the grader could not remove
-                "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
-                "reply-sha256": hashlib.sha256(raw).hexdigest()})
+                "decided-by": g.get("decided_by")})   # break test of b4ac1f2, B9 (None: not graded)
     return rec
 
 

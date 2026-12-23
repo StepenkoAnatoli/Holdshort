@@ -113,7 +113,6 @@ import sys
 import sysconfig
 import tempfile
 import time
-from collections.abc import Iterable
 from pathlib import Path
 
 MARK = "@@HOLDSHORT-GRADE@@"
@@ -4306,16 +4305,14 @@ def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, ta
 
 
 def run_sandboxed(argv: list[str], work: Path, *, stdin: bytes = b"", timeout: float = 20.0,
-                  hashseed: str = "0", read_only: Iterable[str] = ()) -> dict:
+                  hashseed: str = "0") -> dict:
     """Run argv (after the interpreter path when argv[0] == 'PYTHON') in one sandbox (no /proc, no network).
 
-    Used for acceptance checks of model-written projects (no hidden material involved). read_only: paths in work that it
-    may not change. Returns {rc, stdout, stderr, timed_out, over_limit, seconds}; over_limit names a stream that went
-    over MAX_CHECK_OUTPUT, for which the check was stopped. Raises SandboxUnavailable if bwrap is missing or too old."""
-    mounts = ["--bind", str(work), "/work"]   # the user's own workspace: no limit but the disk's
-    for path in read_only:
-        mounts += ["--ro-bind", str(work / path), "/work/" + path]
-    base = _bwrap_argv(mounts + _tmpfs("/tmp", LIMITS["check_tmp_bytes"]), hashseed)
+    Used for acceptance checks of model-written projects (no hidden material involved). Returns {rc, stdout, stderr,
+    timed_out, over_limit, seconds}; over_limit names a stream that went over MAX_CHECK_OUTPUT, for which the check was
+    stopped. Raises SandboxUnavailable if bwrap is missing or too old."""
+    # work: a copy of the user's workspace (run_checks.py), without a limit but the disk's
+    base = _bwrap_argv(["--bind", str(work), "/work"] + _tmpfs("/tmp", LIMITS["check_tmp_bytes"]), hashseed)
     cmd = base + list(argv[1:]) if argv and argv[0] == "PYTHON" else base[:-1] + list(argv)
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

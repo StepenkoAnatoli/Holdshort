@@ -908,7 +908,8 @@ class Helpers(Base):
             f"try:\n    open({str(escaped)!r}, 'w').write('x')\n    bad.append('write')\nexcept OSError:\n    pass\n"
             "try:\n    socket.create_connection(('1.1.1.1', 53), timeout=3).close()\n    bad.append('net')\n"
             "except OSError:\n    pass\n"
-            "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
+            "open('probe-result.txt', 'w').write(','.join(bad))\n"   # /work is writable
+            "print('reached:', open('probe-result.txt').read() or 'nothing')\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
         bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
         p = subprocess.run([sys.executable, "-c", QDRIVER, str(GROK / "run_checks.py"), str(self.quarantine_root()),
                             "--brief", str(bp), "--state-dir", str(self.dir / "st")],
@@ -917,11 +918,12 @@ class Helpers(Base):
         if sandbox_ok():
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr + "".join(f.read_text() for f in (self.dir / "st").glob("check-1-*.log")))
             self.assertIn("check 1: ADVISORY PASS", p.stdout)
-            self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
+            log = next((self.dir / "st").glob("check-1-*.log")).read_text(encoding="utf-8")
+            self.assertIn("--- stdout\nreached: nothing\n", log)
         else:
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
-            self.assertFalse((self.ws / "probe-result.txt").exists(), "a check ran without the sandbox")
+        self.assertFalse((self.ws / "probe-result.txt").exists(), "a check wrote the workspace, or ran without the sandbox")
 
 
 if __name__ == "__main__":
