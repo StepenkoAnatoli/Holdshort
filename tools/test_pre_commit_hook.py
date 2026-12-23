@@ -1849,6 +1849,28 @@ class FailClosed(HookCase):
                 s.git("worktree", "prune")
                 self.assert_no_leftovers(s)
 
+    def test_a_file_stored_unnormalized_is_named(self):
+        """The coordinator's test of 4a278f3, A2: a file the commit stores otherwise than its .gitattributes would (CRLF
+        where they say eol=lf) refused the commit, and nothing said which. git compares the content only where the
+        file's time does not tell it from the index's, so a commit made as a second ends can pass: tried again."""
+        s = self.scratch()
+        s.write(".gitattributes", "*.txt text eol=lf\n")
+        s.git("add", ".gitattributes")
+        name = os.fsdecode("crlf \u202e.txt".encode("utf-8"))  # as argv takes it, under an ASCII locale too
+        for attempt in range(5):
+            blob = s.git_input(f"{attempt}\r\n", "hash-object", "-w", "--no-filters", "--stdin")
+            s.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+            done = s.through_hook("commit", "-m", "unnormalized")
+            if done.returncode:
+                break
+        output = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 1, output)
+        self.assertIn('\n"crlf \\342\\200\\256.txt"\npre-commit: the gate\'s checkout does not hold every file being '
+                      "committed", "\n" + output)
+        self.assertNotIn("f.txt\n", output, "only the file that differs")
+        self.assertFalse(s.record.exists(), "the gate must not run")
+        self.assert_no_leftovers(s)
+
     @unittest.skipIf(sys.platform == "win32", "a link to python3 on PATH: Windows finds programs otherwise")
     def test_a_python_of_a_relative_path_entry_runs_the_gate(self):
         """The coordinator's test of 4a278f3, A3: python3 was looked up in the working tree's root and run in the

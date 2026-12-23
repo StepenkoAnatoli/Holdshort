@@ -708,8 +708,13 @@ case "$NL$LISTING" in
   *"$NL"[!H]* | *"$NL"H[!\ ]*)
     refuse "the gate's checkout leaves tracked files out (sparse checkout or skipped entries)" ;;
 esac
-wt_git update-index --refresh >/dev/null \
-  || refuse "the gate's checkout does not hold every file being committed"
+# git names those files, with a name's controls quoted (core.quotePath).
+wt_git update-index --refresh >/dev/null || {
+  wt_git -c core.quotePath=true diff-files --name-only >&2
+  refuse "the gate's checkout does not hold every file being committed (git's list is above;" \
+         "a file stored with line ends or an \$Id\$ that .gitattributes changes is put right by" \
+         "\`git add --renormalize\`)"
+}
 [ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; leave 1; }
 
 # The gate's own Python (see the top of this file). The configuration is written
