@@ -2379,10 +2379,11 @@ class Chan:
                 if issubclass(type(exc), ProtocolError):   # isinstance would read the exception's own __class__
                     # its class can be a candidate's own subclass (ours can be caught from a refused callback argument)
                     text = _guarded(lambda: _cut(str(exc), 4000), _type_name(type(exc)))
-                    exc = ValueError("the result cannot be sent to the grader: " + text)
-                link = _links(exc)
-                _register_shared(*_all_args(link))
-                reply = {"re": rid, "err": _err(link)}
+                    reply = {"re": rid, "rf": text}
+                else:
+                    link = _links(exc)
+                    _register_shared(*_all_args(link))
+                    reply = {"re": rid, "err": _err(link)}
         finally:
             if self.depth == 1:
                 sys.stdout, sys.stderr = saved
@@ -2396,10 +2397,9 @@ class Chan:
         try:
             self.send(reply)
         except TupleCycle as exc:
-            # the reply would carry a cycle through a tuple as two tuples: an error in the candidate's call instead,
-            # as for one inside a value (N-02); sent without the check, since shared data alone may hold the cycle
-            text = "the result cannot be sent to the grader: " + str(exc)
-            err = {"re": rid, "err": _err((ValueError(text), (text,), None, None, False))}
+            # the reply would carry a cycle through a tuple as two tuples: refused, as one inside a value is (N-02); sent
+            # without the check, since shared data alone may hold the cycle
+            err = {"re": rid, "rf": str(exc)}
             if "w" in reply:
                 err["w"] = reply["w"]
             self.send(err, check=False)
@@ -2446,19 +2446,36 @@ os.chdir("/work")
 os.environ["PWD"] = "/work"   # the same environment as the executor (bwrap started this process in /)
 
 
-class ExecutorGone(Exception):
+_REFUSED = []   # why the grader itself stopped or refused something: with an entry, the run is no pass (_classify)
+
+
+class GraderError(BaseException):
+    """The grader's own, never the candidate's: its process is gone, or a value cannot be sent. Not an Exception, so that
+    assertRaises(Exception) or `except ValueError` of a test does not take it for the error it waits for; and a test
+    that catches it all the same does not pass the run (break test of e2c8a57, B2: a segfault passed)."""
+    def __init__(self, why="the run went past its deadline"):
+        super().__init__(why)
+        if len(_REFUSED) < 20:
+            _REFUSED.append(str(why)[:200])
+
+
+class GraderRefusal(GraderError):
+    """A value of the test's or the candidate's that the grader cannot send."""
+
+
+class ExecutorGone(GraderError):
     """The candidate process ended (it exited, crashed, or was killed for a forbidden system call)."""
 
 
-class ExecutorTimeout(Exception):
+class ExecutorTimeout(GraderError):
     """The candidate process did not answer before the deadline."""
 
 
-class ExecutorProtocol(Exception):
+class ExecutorProtocol(GraderError):
     """The candidate process sent a message that breaks the protocol (a forgery attempt)."""
 
 
-class RunnerTimeout(BaseException):
+class RunnerTimeout(GraderError):
     pass
 
 
@@ -2732,7 +2749,7 @@ class RemoteRef:
         return self._op("getattr", n)
 
     def __setattr__(self, n, v):
-        self._op("setattr", n, CODEC.enc(v))
+        self._op("setattr", n, _enc(v))
 
     def __delattr__(self, n):
         self._op("delattr", n)
@@ -2765,7 +2782,7 @@ class RemoteRef:
         if _is_ref(o):
             CODEC.comparing += 1
             try:
-                return self._op("eq", CODEC.enc(o)) is True
+                return self._op("eq", _enc(o)) is True
             finally:
                 CODEC.comparing -= 1
                 if not CODEC.comparing:
@@ -2783,7 +2800,7 @@ class RemoteRef:
             return not self.__eq__(o)
         CODEC.comparing += 1
         try:
-            return self._op("ne", CODEC.enc(o)) is not False
+            return self._op("ne", _enc(o)) is not False
         finally:
             CODEC.comparing -= 1
             if not CODEC.comparing:
@@ -2801,14 +2818,14 @@ class RemoteRef:
 class _Optional:
     """The special methods that a stand-in has when the class of its object has them (RunnerCodec.class_of)."""
     def __instancecheck__(self, o):   # self is a class of the candidate's; a value of the test's own is never sent
-        return _is_candidates(o) and self._op("isinstance", CODEC.enc(o)) is True
+        return _is_candidates(o) and self._op("isinstance", _enc(o)) is True
 
     def __subclasscheck__(self, c):
-        return _is_candidates(c) and self._op("issubclass", CODEC.enc(c)) is True
+        return _is_candidates(c) and self._op("issubclass", _enc(c)) is True
 
     def __call__(self, *a, **k):
         return CHAN.op("call", object.__getattribute__(self, "_h"),
-                       [CODEC.enc(a), [[str(n), CODEC.enc(v)] for n, v in k.items()]])
+                       [_enc(a), [[str(n), _enc(v)] for n, v in k.items()]])
 
     def __iter__(self):
         it = self._op("iter")
@@ -2826,17 +2843,17 @@ class _Optional:
         return n
 
     def __getitem__(self, k):
-        return self._op("getitem", CODEC.enc(k))
+        return self._op("getitem", _enc(k))
 
     def __setitem__(self, k, v):
-        self._op("setitem", CODEC.enc(k), CODEC.enc(v))
+        self._op("setitem", _enc(k), _enc(v))
 
     def __delitem__(self, k):
-        self._op("delitem", CODEC.enc(k))
+        self._op("delitem", _enc(k))
 
     def __contains__(self, v):
         if _is_ref(v):
-            r = self._op("contains", CODEC.enc(v))
+            r = self._op("contains", _enc(v))
             if type(r) is not bool:
                 raise TypeError("bad __contains__ from candidate code")
             return r
@@ -2857,7 +2874,7 @@ class _Optional:
             return any(_snap_eq(e, v, nodes, set()) for e in elems)
         items = _enumerate_candidate_members(self)
         if items is None:
-            raise TypeError("membership of a runner value in a non-enumerable candidate object is refused")
+            raise GraderRefusal("membership of a runner value in a non-enumerable candidate object is refused")
         for item in items:
             if item is v or (_is_ref(item) and _candidate_equals(item, v)) or (
                     not _is_ref(item) and item == v):
@@ -2923,6 +2940,14 @@ class RemoteModule(types.ModuleType):
 
 def _is_exc_class(c):
     return isinstance(c, type) and issubclass(c, BaseException)
+
+
+def _enc(x):
+    """CODEC.enc(x) for a value that the test hands over."""
+    try:
+        return CODEC.enc(x)
+    except ProtocolError as exc:
+        raise GraderRefusal("a value of the test's cannot be sent: " + str(exc)) from None
 
 
 def _decoded(fn, v):
@@ -3110,7 +3135,10 @@ class Channel:
         (see op): its "interaction" progress record is written as soon as the first bytes of the request are on the
         candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
         never sent and writes none)."""
-        obj["s"] = CODEC.sync_state()
+        try:
+            obj["s"] = CODEC.sync_state()
+        except ProtocolError as exc:
+            raise GraderRefusal("shared data of the test's cannot be sent: " + str(exc)) from None
         drops = CODEC.take_drops()   # pruned once the block was made: the executor applies it, then forgets them (O5/N7)
         if drops:
             obj["d"] = drops
@@ -3161,7 +3189,7 @@ class Channel:
         try:
             m = loads(line)
             if not isinstance(m, dict) or not set(m) <= {"re", "ok", "err", "stop", "cb", "op", "h", "a", "hello", "s",
-                                                           "env", "out", "cbre", "w", "kd"}:
+                                                           "env", "out", "cbre", "w", "kd", "rf"}:
                 raise ProtocolError("unexpected message shape")
             CODEC.learn_kinds(m.get("kd"))
             CODEC.apply_sync(m.get("s"))
@@ -3214,6 +3242,8 @@ class Channel:
             self.reissue_warnings(m.get("w"))
             if m.get("stop") is True:
                 raise StopIteration
+            if "rf" in m:   # what the candidate returned or raised cannot be sent
+                raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
             try:
                 if "err" in m:
                     self.raise_err(m["err"])
@@ -3335,6 +3365,8 @@ class Channel:
         except BaseException as exc:
             if isinstance(exc, ProtocolError) and not decoded:
                 self.violation(exc)
+            if isinstance(exc, ProtocolError):   # the test's result cannot be sent: the candidate sees an error, and it is noted
+                GraderRefusal("a callback's result cannot be sent: " + str(exc))
             # only the builtin exception type goes back: never the message (it may quote an expected value)
             reply = {"cbre": cid, "err": {"cls": {"~": "X", "n": _builtin_base(exc)}}}
             obj = exc.__dict__.get("_holdshort_obj") if isinstance(exc, _RemoteExcMixin) else None
@@ -3376,7 +3408,7 @@ class _Loader(importlib.abc.Loader):
     def exec_module(self, module):
         ref = CHAN.op("import", None, [module.__name__])
         if not _is_ref(ref):
-            raise ImportError("the candidate import did not return a module")
+            raise GraderRefusal("the candidate import did not return a module")
         module.__dict__["_holdshort_ref"] = ref
 
 
@@ -3583,7 +3615,7 @@ def main():
             if CODEC.hashed:   # what the test hashed last is checked too, before it counts as passed
                 try:
                     CHAN.op("nop", None, [])
-                except Exception as exc:
+                except GraderError as exc:
                     return self._set(test, "error:" + type(exc).__name__)
             self._set(test, "pass")
 
@@ -3608,8 +3640,8 @@ def main():
 
     try:
         CHAN.hello()
-    except (ExecutorGone, ExecutorTimeout, ExecutorProtocol) as exc:
-        _emit({"started": False, "why": type(exc).__name__, "tests": {}, "import_errors": {}, "violations": CHAN.violations,
+    except GraderError as exc:
+        _emit({"started": False, "why": type(exc).__name__, "tests": {}, "import_errors": {}, "violations": CHAN.violations, "refused": _REFUSED,
                "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}})
         return
     sys.meta_path.insert(0, _Finder())
@@ -3654,9 +3686,11 @@ def main():
                 tests = [t for t in loader.loadTestsFromTestCase(cls) if t.id() not in ran]
                 ran.update(t.id() for t in tests)
                 unittest.TestSuite(tests).run(result)
-            except RunnerTimeout:
+            except GraderError:   # unittest lets a BaseException out of setUpClass and the like
                 pass
-    except RunnerTimeout:
+        if CHAN.seq and not (CHAN.gone or CHAN.timed_out or CHAN.violations) and CHAN.deadline > time.monotonic():
+            CHAN.op("nop", None, [])   # a candidate that ended after its last answer is found out here
+    except GraderError:
         pass
     except BaseException as exc:
         # review 4 F-03: whatever ends the test run here (an exception unittest does not catch, a protocol error
@@ -3670,7 +3704,7 @@ def main():
         except RunnerTimeout:
             continue
     _emit({"started": True, "tests": outcomes, "import_errors": import_errors, "violations": CHAN.violations,
-           "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}, "runner_error": runner_error})
+           "executor": {"gone": CHAN.gone, "timeout": CHAN.timed_out}, "runner_error": runner_error, "refused": _REFUSED})
 
 
 main()
@@ -4196,6 +4230,9 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     if failed:
         return {**base, "outcome": "model-failure", "detail": f"{len(failed)}/{len(got)} tests not passed: "
                 + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6]) + note}
+    if fin.get("refused") != []:   # every test passed, but one of them caught what the grader itself raised
+        return {**base, "outcome": "model-failure", "detail": "the grader could not go on, and a test took that for the candidate's error: "
+                + "; ".join(str(w)[:200] for w in list(fin.get("refused") or ["no record of it"])[:3]) + note}
     return {**base, "outcome": "pass", "detail": f"{len(got)}/{len(got)} tests passed"}
 
 

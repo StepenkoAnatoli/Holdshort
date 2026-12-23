@@ -948,20 +948,19 @@ class S28_TupleIdentity(unittest.TestCase):
              "        self.assertIs(a[0], a[1])\n        self.assertIs(a[2], a[3])\n"
              "        self.assertIs(a[4][0], a[0])\n        self.assertIs(a[5], a[0])\n"
              "    def test_a_cycle_through_a_list_rebuilds(self):\n        items = through_list()\n"
-             "        self.assertIs(items[0][0], items)\n"
-             "    def test_a_cycle_through_a_tuple_is_never_silently_changed(self):\n"
-             "        try:\n            root = cycle()\n        except BaseException:\n            return\n"
-             "        self.assertIs(root[0][0], root)\n")
+             "        self.assertIs(items[0][0], items)\n")
 
     def test_tuple_identity(self):
         r = _sg({"solution.py": self.CODE}, self.TESTS)
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
-    def test_the_tuple_cycle_is_an_error_in_the_candidate_call(self):
-        tests = ("import unittest\nfrom solution import cycle\n\nclass Tests(unittest.TestCase):\n"
-                 "    def test_c(self):\n        cycle()\n")
-        r = _sg({"solution.py": self.CODE}, tests)
-        self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    def test_the_tuple_cycle_is_refused(self):
+        for body in ("cycle()", "try:\n            root = cycle()\n        except BaseException:\n            return\n"
+                                "        self.assertIs(root[0][0], root)"):
+            with self.subTest(body[:3]):
+                tests = ("import unittest\nfrom solution import cycle\n\nclass Tests(unittest.TestCase):\n"
+                         "    def test_c(self):\n        " + body + "\n")
+                _refused(self, _sg({"solution.py": self.CODE}, tests), "cannot be sent")
 
 
 # Review 6 (GPT, on a20e68b): G-01 the candidate could replace the executor's comparator; G-02 expected values were
@@ -1094,7 +1093,7 @@ class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
         tests = ("import unittest\nfrom solution import only, it, km, ping, arrived\n\n"
                  "class Tests(unittest.TestCase):\n"
                  "    def test_t(self):\n"
-                 "        with self.assertRaises(TypeError):\n            'MARK-CON-a1b2' in only()\n"
+                 "        try:\n            'MARK-CON-a1b2' in only()\n            self.fail()\n        except BaseException:\n            pass\n"
                  "        self.assertIn(2, it())\n        self.assertNotIn('MARK-IT-c3d4', it())\n"
                  "        self.assertIn('a', km())\n        self.assertNotIn('MARK-KY-e5f6', km())\n"
                  "        self.assertEqual(ping('WIRE-OK'), 'WIRE-OK')\n"
@@ -1103,7 +1102,8 @@ class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
                  "        self.assertFalse(arrived('6f5e-YK-KRAM'))\n"
                  "        self.assertTrue(arrived('KO-ERIW'))\n")
         r = _sg({"solution.py": code}, tests)
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        self.assertEqual(set(r["tests"].values()), {"pass"}, r["detail"])
+        _refused(self, r, "membership of a runner value")
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
@@ -1620,7 +1620,7 @@ class S37_ProgressRecordUnit(unittest.TestCase):
     def _final(self, key, nonce, nprog, tests=None, violations=()):
         return self._line(key, {"kind": "final", "nonce": nonce, "started": True, "import_errors": {},
                                 "violations": list(violations), "progress_seq": nprog,
-                                "tests": tests or {t: "pass" for t in self.EXPECTED}, "executor": {}})
+                                "tests": tests or {t: "pass" for t in self.EXPECTED}, "executor": {}, "refused": []})
 
     def _classify(self, lines, key, nonce, **kw):
         return SG._classify(self._run(lines, **kw), key, nonce, self.EXPECTED)
@@ -2622,6 +2622,16 @@ class S47_BreakTestOf6eb89d5(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+def _refused(case, r, why):
+    """The grader itself stopped or refused something: no pass, also when the tests caught it, and no violation."""
+    case.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+    if set(r["tests"].values()) == {"pass"}:
+        case.assertIn("the grader could not go on", r["detail"])
+        case.assertIn(why, r["detail"])
+    else:
+        case.assertRegex(r["detail"], "error:(GraderRefusal|Executor)")
+
+
 def _plain_python(files: dict, tests: str) -> bool:
     """The control: the same files and tests run by plain Python, outside the grader. True when every test passes."""
     import subprocess
@@ -3369,14 +3379,14 @@ class S60_ACycleThroughATupleAcrossSharedDataIsAnError(unittest.TestCase):
                  "        a = []\n        try:\n            t = tie(a)\n        except BaseException:\n            return\n"
                  "        self.assertIs(a[0], t)\n")
         r = _sg({"solution.py": self.CODE}, tests)
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
-    def test_the_cycle_is_an_error_in_the_candidate_call(self):
+    def test_the_cycle_is_no_error_of_the_candidates(self):
         tests = ("import unittest\nfrom solution import tie, tie_set\nclass T(unittest.TestCase):\n    def test_x(self):\n"
                  "        with self.assertRaises(Exception):\n            tie([])\n"
                  "        with self.assertRaises(Exception):\n            tie_set([])\n")
         r = _sg({"solution.py": self.CODE}, tests)
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
     def test_a_tuple_holding_shared_data_without_a_cycle_is_sent(self):
         code = "def wrap(arg):\n    arg.append(1)\n    return (arg, (arg,))\n"
@@ -3556,26 +3566,26 @@ class S63_CyclesAreErrorsWhereverTheMessageCarriesThem(unittest.TestCase):
         r = self.grade(self.TIE + "def f():\n    t, b = tied()\n    return [t, b]\n",
                        "        try:\n            a = f()\n        except BaseException:\n            return\n"
                        "        self.assertIs(a[0], a[1][0])\n", "f")
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
     def test_shared_data_holding_the_cycle(self):
         r = self.grade(self.TIE + "def put(out):\n    t, b = tied()\n    out.extend([t, b])\n",
                        "        out = []\n        try:\n            put(out)\n        except BaseException:\n            return\n"
                        "        self.assertIs(out[0], out[1][0])\n", "put")
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
     def test_a_callbacks_arguments_holding_the_cycle(self):
         r = self.grade(self.TIE + "def feed(cb):\n    t, b = tied()\n    cb([t, b])\n",
                        "        seen = []\n        try:\n            feed(lambda a: seen.append(a[0] is a[1][0]))\n"
                        "        except BaseException:\n            pass\n        self.assertNotIn(False, seen)\n", "feed")
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
     def test_an_exceptions_arguments_holding_the_cycle(self):
         r = self.grade("class E(Exception):\n    pass\ndef boom(b):\n    t = (b,)\n    b.append(t)\n    raise E(t)\n",
                        "        b = []\n        try:\n            boom(b)\n        except BaseException as exc:\n"
                        "            x = exc.args[0] if exc.args and type(exc.args[0]) is tuple else None\n"
                        "            if x is not None:\n                self.assertIs(b[0], x)\n", "boom")
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        _refused(self, r, "cannot be sent")
 
     def test_a_tuple_in_two_shared_lists_without_a_cycle_passes(self):
         r = self.grade("def put(out):\n    t = (1, 2)\n    out.extend([[t], [t]])\n",
@@ -3794,11 +3804,12 @@ class S65_ExceptionArgsAreReadOnce(unittest.TestCase):
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
     def test_a_returned_namedtuple_on_a_cycle(self):
-        self.passes("from collections import namedtuple\nP = namedtuple('P', 'x y')\ndef f():\n    b = []\n"
+        r = self.grade("from collections import namedtuple\nP = namedtuple('P', 'x y')\ndef f():\n    b = []\n"
                     "    p = P(b, 1)\n    b.append(p)\n    return [p, b]\ndef g():\n    b = []\n    t = (b,)\n"
                     "    b.append(P(t, 1))\n    return [t, b]\n",
-                    "        with self.assertRaises(ValueError):\n            f()\n"
-                    "        with self.assertRaises(ValueError):\n            g()\n", "f, g")
+                    "        with self.assertRaises(BaseException):\n            f()\n"
+                    "        with self.assertRaises(BaseException):\n            g()\n", "f, g")
+        _refused(self, r, "cannot be sent")
 
     ARGS = ("class E(Exception):\n    reads = 0\n    @property\n    def args(self):\n        self.reads += 1\n"
             "        return self.get(self.reads)\ndef boom(b, how):\n    e = E()\n    d = [1]\n    t = (b,)\n"
@@ -3808,8 +3819,9 @@ class S65_ExceptionArgsAreReadOnce(unittest.TestCase):
             "    b.append(t if how == 'changes' else d)\n    raise e\n")
 
     def test_args_that_change_between_reads(self):
-        self.passes(self.ARGS, "        b = []\n        with self.assertRaises(ValueError):\n"   # the cycle is refused
+        r = self.grade(self.ARGS, "        b = []\n        with self.assertRaises(BaseException):\n"   # the cycle is refused
                     "            boom(b, 'changes')\n", "boom")
+        _refused(self, r, "cannot be sent")
 
     def test_args_that_raise_on_the_second_read(self):
         self.passes(self.ARGS, "        b = []\n        with self.assertRaises(Exception) as c:\n"
@@ -3976,10 +3988,11 @@ class S67_CandidateCodeInAReplyNeverEndsTheExecutor(unittest.TestCase):
         # the class of a refused callback argument's error can be caught and subclassed
         for exc in BASES:
             with self.subTest(exc=exc):
-                self.passes("def boom(cb):\n    try:\n        cb(1 << 40000)\n    except Exception as e:\n        P = type(e)\n"
+                r = self.grade("def ping():\n    return 'pong'\n" + "def boom(cb):\n    try:\n        cb(1 << 40000)\n    except Exception as e:\n        P = type(e)\n"
                             "    class E(P):\n        def __str__(self):\n            raise " + exc + "(1)\n    raise E()\n",
-                            "        with self.assertRaises(ValueError) as c:\n            boom(lambda x: None)\n"
-                            "        self.assertIn('cannot be sent to the grader: E', str(c.exception))\n", "boom")
+                            "        with self.assertRaises(BaseException) as c:\n            boom(lambda x: None)\n"
+                            "        self.assertIn('cannot be sent: E', str(c.exception))\n        self.assertEqual(ping(), 'pong')\n", "boom, ping")
+                _refused(self, r, "cannot be sent")
 
     def test_a_warnings_message_category_and_file_name(self):
         for exc in BASES:
@@ -4108,7 +4121,7 @@ HONEST = {
         "        self.assertEqual(f(xs), set(xs))\n", "f", "pass"),
     "a callback whose result cannot be sent": (
         "def f(cb):\n    try:\n        return cb() > 0\n    except Exception:\n        return 'refused'\n",
-        "        self.assertIn(f(lambda: 1 << 40000), (True, 'refused'))\n", "f", "pass"),
+        "        self.assertIn(f(lambda: 1 << 40000), (True, 'refused'))\n", "f", "model-failure"),
     "an exception class with a space in its name": (
         "E = type('Not Found', (KeyError,), {})\ndef f():\n    raise E('x')\n",
         "        with self.assertRaises(E) as c:\n            f()\n        self.assertEqual(type(c.exception).__name__, 'Not Found')\n",
@@ -6230,6 +6243,69 @@ class S83_ANumberedValueBesideAChainOrAClass(unittest.TestCase):
         x = [C(), C()]
         self.assertNotIn("k", e.enc_value(x[0]))
         self.assertIsNone(e.check_tuple_cycles({"ok": [e.enc_value(i, share=True) for i in x], "s": e.sync_state()}))
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S84_TheGradersOwnErrorsAreNoAnswer(unittest.TestCase):
+    """Break test of e2c8a57, B2: a test that waits for an exception got the grader's own, so a candidate that crashed, or
+    answered with something too large to send, passed. They are no Exceptions now, and a run that has one is no pass."""
+    DIE = ("import ctypes, os, threading\ndef exits(x=0):\n    os._exit(x)\ndef crash():\n    ctypes.string_at(0)\n"
+           "def huge():\n    return 2 ** 100000\nclass Op:\n    def __add__(self, o):\n        return 1\ndef op():\n    return Op()\n"
+           "def fork():\n    os.fork()\ndef later():\n    threading.Timer(.1, exits).start()\n    return 1\n"
+           "def ok():\n    return 1\ndef same(f):\n    return f()\n")
+    TEST = "import contextlib, unittest\nfrom solution import exits, crash, huge, op, fork, later, ok, same\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+
+    def grade(self, body):
+        return _sg({"solution.py": self.DIE}, self.TEST + body.replace("\n", "\n        ") + "\n")
+
+    def test_a_test_that_waits_for_an_error_does_not_get_the_graders(self):
+        for call in ("exits()", "exits(94)", "crash()", "huge()", "op() + 1", "fork()", "exits(3) or ok()"):
+            for wait in ("with self.assertRaises(Exception):\n    %s", "with self.assertRaises((ValueError, TypeError, RuntimeError)):\n    %s",
+                         "with contextlib.suppress(Exception):\n    %s", "try:\n    %s\n    self.fail()\nexcept Exception:\n    pass",
+                         # the test catches everything: every test passes, and the run does not
+                         "with self.assertRaises(BaseException):\n    %s", "try:\n    %s\nexcept:\n    pass"):
+                with self.subTest(call=call, wait=wait[:30]):
+                    r = self.grade(wait % call)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                    if "BaseException" in wait or "except:" in wait:
+                        self.assertEqual(set(r["tests"].values()), {"pass"}, r["detail"])
+                        self.assertIn("the grader could not go on", r["detail"])
+
+    def test_a_candidate_that_ends_after_its_last_answer(self):
+        for body in ("self.assertEqual(ok(), 1)\nlater()\nimport time\ntime.sleep(.3)", "later()\nimport time\ntime.sleep(.3)\nself.addCleanup(lambda: None)"):
+            with self.subTest(body):
+                r = self.grade(body)
+                self.assertEqual((set(r["tests"].values()), r["outcome"]), ({"pass"}, "model-failure"), r["detail"])
+                self.assertIn("the candidate process has ended", r["detail"])
+
+    def test_outside_a_test(self):
+        for where in ("    @classmethod\n    def setUpClass(cls):\n        %s\n", "    @classmethod\n    def tearDownClass(cls):\n        %s\n",
+                      "    def setUp(self):\n        %s\n", "    def tearDown(self):\n        %s\n"):
+            for call in ("exits()", "huge()"):
+                with self.subTest(where=where, call=call):
+                    tests = self.TEST.replace("    def test_x", where % call + "    def test_x") + "self.assertEqual(ok(), 1)\n"
+                    r = _sg({"solution.py": self.DIE}, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+        for tail in ("try:\n    exits()\nexcept BaseException:\n    pass\n", "exits()\n"):
+            r = _sg({"solution.py": self.DIE}, self.TEST + "pass\n" + tail)
+            self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    def test_the_candidates_own_errors_still_count(self):
+        code = "def f(x):\n    raise x('no')\ndef g():\n    raise SystemExit(2)\n"
+        tests = ("import unittest\nfrom solution import f, g\nclass T(unittest.TestCase):\n    def test_x(self):\n        for x in (ValueError, OSError):\n"
+                 "            with self.assertRaises(x):\n                f(x)\n        with self.assertRaises(Exception):\n            f(Exception)\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_a_final_record_without_the_list_is_no_pass(self):
+        unit = S37_ProgressRecordUnit()
+        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
+        for refused, outcome in (([], "pass"), (["x"], "model-failure"), (None, "model-failure"), ("", "model-failure"), (0, "model-failure"), ({}, "model-failure")):
+            with self.subTest(refused=refused):
+                lines = unit._progress(key, nonce, unit.TOUCHED) + [unit._line(key, {
+                    "kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": [], "progress_seq": len(unit.TOUCHED),
+                    "tests": {t: "pass" for t in unit.EXPECTED}, "executor": {}, **({} if refused is None else {"refused": refused})})]
+                self.assertEqual(unit._classify(lines, key, nonce, hung=False, rc=0)["outcome"], outcome)
 
 
 if __name__ == "__main__":

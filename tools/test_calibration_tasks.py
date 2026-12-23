@@ -1059,7 +1059,7 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
 
         def final(nprog, tests, violations=(), **extra):
             return line({"kind": "final", "nonce": nonce, "started": True, "import_errors": {}, "violations": list(violations),
-                         "progress_seq": nprog, "tests": tests, "executor": {}, **extra})
+                         "progress_seq": nprog, "tests": tests, "executor": {}, "refused": [], **extra})
 
         def classify(lines, hung=False, rc=0):
             r = {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung, "executor_rc": 0,
