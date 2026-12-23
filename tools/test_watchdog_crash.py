@@ -10411,7 +10411,10 @@ class GroupIdReuse(unittest.TestCase):
         outside row had not asked it). Outside the PID view the stand-in also hides the owner's pid there, so that row
         asks too that /proc is this runner's own PID view (own_pid_view), as each test that reads its pids there does
         (the break test of e40e7c2, H3: with no /proc it failed without a cause, and with another view's it hid
-        another process and passed). Once the owner has ended (killed: this test's own unreaped child), a sweep
+        another process and passed). The owner's second thread, whose /proc/<tid> the outside row's stand-in hides
+        (H12), is asked for there only once that is shown (the fresh tester of 3670367, F1: asked first, it failed
+        the test with another namespace's /proc, or none).
+        Once the owner has ended (killed: this test's own unreaped child), a sweep
         removes them all, and only them: another .pth and a .pth without a lock are left, as they were written; and so
         does a sweep of each row after the first, of a hook claimed by a process that has then ended (the break test of
         3779ba3, H1: only a sweep as it is was asked to remove anything, so a sweep that gave up where /proc could not
@@ -10457,8 +10460,6 @@ class GroupIdReuse(unittest.TestCase):
         try:  # its first line read with a deadline (GPT's seventy-third review, F3: a readline with no bound)
             files = json.loads(ready_line(owner.stdout, LOCK_OWNER_READY, "the hook's owner"))
             self.assertEqual(sorted(files), ["hook", "lock", "part", "pth"], files)
-            self.assertEqual(len(os.listdir(f"/proc/{owner.pid}/task")), 2, "the owner runs no second thread, whose "
-                             "/proc/<tid> the outside row's stand-in must hide (the break test of 3779ba3, H12)")
             written = {kind: f"# the owner's {kind}\n".encode() for kind in files}
 
             def as_written() -> dict:  # each of the owner's files as it is now (None: gone)
@@ -10505,6 +10506,20 @@ class GroupIdReuse(unittest.TestCase):
             for how, prefix in rows:
                 with self.subTest(sweeper=how):
                     ready(how, prefix)
+                    if how == "hidden, outside the PID view":  # the owner's second thread, whose /proc/<tid> this
+                        # row's stand-in must hide (H12), asked only here, once own_pid_view has shown that /proc is
+                        # this runner's own (the fresh tester of 3670367, F1: asked before any row's prerequisite, it
+                        # failed the whole test with another PID namespace's /proc, or none)
+                        try:
+                            tasks = os.listdir(f"/proc/{owner.pid}/task")
+                        except OSError as e:
+                            tasks = None
+                            why = f"/proc does not answer for the owner's threads: {e!r}"
+                            if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                                self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                            self.skipTest(why)
+                        self.assertEqual(len(tasks), 2, "the owner runs no second thread, whose /proc/<tid> this "
+                                         "row's stand-in must hide (the break test of 3779ba3, H12)")
                     # the dead claim's temporary file removed by the first sweep (the first row), nothing else
                     self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
                     self.assertEqual(as_written(), written,
