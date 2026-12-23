@@ -161,14 +161,21 @@ opt-in OpenRouter real mode described below.
     there); it spends nothing.
   - `openrouter_run_policy.py` reads the same spend ledger for the allowance
     (`--spend-ledger` optional, and must be that file when given).
-  - Limits: a direct caller of `openrouter.chat()` that passes another file is
-    not stopped (dispatch and the run-policy generator are the callers here);
-    deleting the per-user ledger together with its `.head` resets it; another OS
-    user has their own ledger. The OpenRouter key's own limit stays the global
-    backstop.
+  - The calibration (`calibrate66.py` / `openrouter_calibrate.py`) spends
+    against the same ledger: `--ledger` defaults to it, and another path or a
+    symlink is refused before the provider check, the output folder, prices or
+    any request.
+  - Every writer is held to it: `openrouter.reserve()` (and so `chat()`) and
+    `settle()` refuse any other path or a symlink before anything is created
+    or sent. Readers (`spent_micro`, `read_ledger`) accept a path.
+  - Limits: deleting the per-user ledger together with its `.head` resets it;
+    another OS user has their own ledger. The OpenRouter key's own limit stays
+    the external backstop.
   - Tests set `openrouter.TEST_STATE_ROOT` in-process (the subprocess cases
-    start `dispatch.py` through a small launcher that sets it), so they never
-    touch the user's state. No flag or environment variable reaches it.
+    start `dispatch.py` or the ledger child through a small launcher that sets
+    it), so they never touch the user's state. No flag or environment variable
+    reaches it, and it only moves the per-user location: the one-ledger check
+    still applies under it.
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
@@ -194,9 +201,27 @@ opt-in OpenRouter real mode described below.
       `system`/`user`/`assistant` messages are accepted.
   - **Spend ledger.** Entries are hash-chained, with a `.head` file. Truncation,
     edits or deletion make every reader fail closed (deleting both the ledger
-    and its head, or rolling both back to an earlier consistent pair, is not
-    detectable by code running as the same user). Each reservation is checked and appended
-    in one transaction under `fcntl.flock`; with no flock, real mode refuses.
+    and its head, which starts a fresh ledger, or rolling both back to an
+    earlier consistent pair, is not detectable by code running as the same
+    user; this is a same-user tampering limit, out of reach of candidate code,
+    which runs only in the sandboxed executor). Each reservation is checked
+    and appended in one transaction under `fcntl.flock`; with no flock, real
+    mode refuses. An unsettled reservation left by an earlier process counts
+    at its worst case; two processes cannot jointly reserve past the stop-at;
+    a settlement above its reservation is recorded at the larger amount (tests
+    `SpendGuard` A-E). Every writer (`chat`, `reserve`, `settle`) refuses any
+    ledger but this user's one `spend_ledger_path()`, or a symlink to it,
+    before anything is created or sent. The ledger is UTF-8 with entries
+    ended by LF only: a reported name holding U+0085, U+2028 or U+2029 is
+    stored raw and read back unchanged.
+  - **Provider-side limit (operator action).** The local ledger is not an
+    external ceiling. Before a paid calibration the operator must set a
+    spending limit on the OpenRouter key in the OpenRouter account; this repo
+    cannot set it and cannot verify account settings beyond what `GET /key`
+    reports. `openrouter_calibrate.py` (through `calibrate66.py`) refuses to
+    start paid requests unless `GET /key` reports a finite positive `limit`
+    and `limit_remaining`; `--allow-no-provider-limit` waives this, and the
+    run records which applied (`provider-limit-check` in `run.json`).
   - **Settlement.**
     - Unsettled reservations count at their worst case.
     - Any HTTP or transport error, and missing or wholly unreadable usage,
@@ -216,6 +241,13 @@ opt-in OpenRouter real mode described below.
       even when a lower `usage.cost` is reported.
       A `total_tokens` that equals neither prompt + completion nor prompt +
       completion + reasoning makes the usage incomplete.
+    - Tokens × price (plus any per-request charge) is computed exactly in
+      integers and rounded up to a whole microdollar.
+    - A settlement is never below what the reply proves, however large (the
+      owner's invariant on #187; the ceiling the F3 line had added is gone
+      since #188's merge with #187's 6060cfb). It stays finite: absurd values
+      prove nothing, and a call is only sent when its worst case fits the
+      stop, which bounds the price. Dollar amounts for display never raise.
     - The recorded spend can therefore pass the stop-at by one call when a
       reply proves more than its worst case; every later reservation is then
       refused.
@@ -334,6 +366,262 @@ opt-in OpenRouter real mode described below.
     neither file is written) are listed as discarded, so the exit code is then
     1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
+  - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
+    `public-smoke` tasks (labels `smoke-qualified` / `needs-review` /
+    `not-qualified` / `invalid-run`; never a kit qualification). A task graded
+    `needs-review` (see `sandbox_grade.py` below) counts as not passed. The
+    label `needs-review` says that the model would qualify only if a person
+    finds those tasks right; `results.json` names them, and no run policy
+    qualifies the model. A real run starts only through
+    `calibrate66.py`, the trusted launcher: it checks
+    `calibration-tasks/PROTOCOL-66.json` against its pinned
+    `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
+    outcome classes, no silent retries), verifies every execution-path file
+    against the protocol's `execution-path-sha256` and runs exactly those
+    verified bytes. It refuses, before any request, a model named twice, an
+    `--out` that already holds a run, and a `--max-tokens` other than the
+    protocol's. `results.json` is written at the start, after each model and
+    on any way out (a spent budget, `^C`, `SIGTERM`, an error; a closed
+    stdout does not end the run), with `complete: true` only when every model
+    ran to its end. `openrouter_run_policy.py` refuses an incomplete run,
+    also for a model that had finished in it. `results.json` is also
+    written after each paid reply, before that reply is graded, so it holds
+    every one of them even after `SIGKILL`: one whose grading was cut off has the
+    outcome `interrupted` and its cost, and the model is not qualified. One gap is
+    left: a run that `SIGKILL`, `^C` or `SIGTERM` ends between the ledger's
+    entry for a reply and that write. The ledger has that call and its cost,
+    `results.json` does not, and its `spent-total-usd` can be `null` or an
+    older total: the ledger is right. The text of a reply is saved before
+    `results.json`, so a save that fails loses one of the two at most. On a
+    full disk both are tried again with the room set aside for
+    `results.json`, and the run ends there. A text is saved whole or not at
+    all, and only then has the record its `reply-sha256`. Raw replies are saved under the run's
+    `--out` directory so they can be re-graded later. A reply is never
+    graded when the spend ledger would read it as failed: a provider error at
+    the top level or on any choice (`openrouter.provider_error()` is the
+    floor), `finish_reason` `"error"` on any choice, or more than the one
+    choice requested is `invalid-run`.
+  - `sandbox_grade.py`: every candidate runs twice (below). The split run is
+    two sandboxed processes. Candidate code runs only in an executor
+    (bubblewrap: no network, no `/proc`, read-only system, a seccomp filter
+    that kills network / process-creation / tracing syscalls, rlimits,
+    process-tree kill) that holds no test, expected value, key or verdict. A
+    separate trusted runner receives the hidden tests over stdin, never imports
+    candidate code, and evaluates every assertion on observations returned over
+    a size-limited, schema-checked JSON channel.
+    A value an honest candidate can produce is never a protocol violation: the
+    executor sends what the runner would refuse in a form it accepts (such a
+    set, mapping or namedtuple as a reference to the candidate's own object),
+    or the program fails (`model-failure`). `candidate_environ()`, the test's
+    view of the candidate's environment, holds at most 512 variables: with
+    more, the first 512 in the environment's own order (inherited ones, then
+    in the order they were set), so the ones set last are missing.
+    When the test changes a container, the executor's copy becomes exactly
+    what plain Python has: the hash stored with each key, the order and the
+    members. The candidate's `__hash__` and `__eq__` do not run for keys
+    already there. The changes are made in place, and a container that did not
+    change is left alone. What cannot be kept exactly is never guessed: the run ends
+    as a value the grader cannot represent. When the test
+    hashes a candidate's object (stores it, looks it up, deletes it), the
+    executor checks that it still has the hash it was first sent with, at the
+    next message and once more before the test counts as passed.
+    A `deque`, `OrderedDict`, `Counter` or `defaultdict` is shared by identity
+    in both directions, as `list`, `dict`, `set` and `bytearray` are: order,
+    `maxlen` and the default factory included. A task that uses one of these
+    four needs its reference solution validated on this version
+    (`tools/validate_calibration_tasks.py`).
+    **Every candidate runs twice, and a pass needs both runs.** This split run
+    re-implements parts of Python over a channel, so some ordinary Python
+    behaves differently in it. After it comes the plain run: candidate and
+    hidden tests in one ordinary Python process, in a sandbox of its own with
+    its own files, `/tmp` and pid namespace. It is `python -m unittest` on the
+    tests as files: unittest's own loader, order, fixtures and runner, with
+    its warning filters, and only the result class is the grader's. That run
+    is Python itself, but a hostile candidate can read the tests there and
+    forge its result. The verdict:
+
+    | split run | plain run | grade |
+    |---|---|---|
+    | pass | pass | `pass` |
+    | pass, or not | not passed, or no complete result | `model-failure` |
+    | not passed | pass | `needs-review` |
+    | `security-failure` | left out | `security-failure` |
+    | `invalid-run` | left out | `invalid-run` |
+    | pass, or not | never started | `invalid-run` |
+
+    `needs-review` is never a pass and never counted as one. It says that the
+    two runs disagree: the split run cannot represent something the candidate
+    or the test does, or the candidate forged the plain result. A person reads
+    the detail, which names the split run's reason, and the candidate.
+    A complete plain result is exactly one record for each expected test, in
+    one line after the last test, with only the words `pass`, `fail`, `error`
+    and `skip`. Nothing the candidate prints or raises there leaves the run.
+    The plain run differs from `python -m unittest` in a terminal in this: a
+    skipped test and an expected failure (`unittest.skip`,
+    `unittest.expectedFailure`) count as not passed, as in the split run;
+    there is no `/proc`, no network and no new process, and the limits hold;
+    the tests are in a folder of their own at the end of the path; and a
+    thread that never ends does not keep the process alive after the last
+    test. Such a candidate passes, where unittest itself says OK and hangs.
+    The two runs have the same Python, hash seed, limits, system call filter,
+    environment, file layout and module names. They differ in this:
+
+    | | split run | plain run |
+    |---|---|---|
+    | processes | two: candidate, tests | one |
+    | a candidate file named like a module the test imports | the test gets the installed module | the test gets the candidate's file |
+    | what the candidate raises, prints or warns | sent to the test's process | Python's own |
+    | system calls the filter forbids | end the candidate's process; the tests may use them | end the run, also when a test uses one (`asyncio`, `subprocess`) |
+    | exceptions of the grader's own | no `Exception`; a run with one is no pass | none |
+
+    **What a pass says, and what it does not.** The grader has to hold against
+    any wrong answer, against an answer that cheats with ordinary Python and
+    knows nothing of this grader, and against faults or noise that an answer
+    causes by accident. A wrong grade of that kind is a bug. Code written
+    against this grader, which reaches into its process (`__main__`, `Chan`,
+    `CODEC`) or forges messages, is made hard, not impossible: a pass is no
+    proof against an attacker. The models that are calibrated never see the
+    grader or the hidden tests before they answer. What forged messages must
+    never do is give an `invalid-run`, crash or hang the grader, or reach
+    anything outside the sandbox.
+
+    **What a hidden test must not leave to the candidate.** A test that asks the
+    candidate's own object to judge itself believes it, in the split run and in
+    plain Python alike, and no grader can tell that from honest code:
+    `r.issuperset(expected)`, `r.startswith(...)`, `len(r)` and then a loop
+    over the items of `r`, `r.ok` on an object with a `__getattr__`. A class of
+    the candidate's whose `__eq__` says yes passes
+    `assertEqual(f(p), Point(4, 2))` when `Point` is the candidate's too. And
+    `all(map(f, xs))` or `zip(map(f, xs), wants)` ends early when `f` raises
+    `StopIteration`. So compare whole plain values with `assertEqual`, check
+    `type(r)` first, and do not use `map` with `all`, `any` or `zip`.
+
+    What this leaves:
+    - **A file named like a hidden test.** A submitted `test_hidden.py` is not
+      what `import test_hidden` gives anyone, the submission included. By its
+      path (`open`, `runpy.run_path`) the submission can still read its own.
+    - **Hostile code.** For a candidate that forges the plain result, the grade
+      is exactly as strong as the split run alone: it never sees the tests or
+      an expected value there. Gaps of the split run that such code could use:
+      its `__eq__` is not asked about a plain value of the test's
+      (`assertNotEqual`), nor its `__contains__` when the object can be
+      enumerated (`assertNotIn`); its stderr reaches the test as stdout; an
+      object is an instance of none but the builtin types, the ABCs and the
+      candidate's own classes. A test that relies on one of these alone does
+      not hold off hostile code. Nor does a loop of the test's own over a
+      container the candidate still holds, with something of the candidate's
+      inside (a call, `iter()`, `next()`, `len()`, an item, an attribute): the
+      candidate can shorten the container meanwhile, as it can in plain Python.
+      Where Python itself asks the candidate something in the middle of a
+      comparison or another operation, such a change makes the run no pass, also
+      when a function of the test's makes it that the candidate calls. (Only
+      containers that the candidate has seen are watched for that.)
+    - **Assertions and mocks.** An assertion of unittest's never uses a method
+      of a candidate's object: `assertSetEqual` would hand it the expected
+      value, and `assertRegex` would believe its `search()`. A candidate gets a
+      mock's calls and child attributes, never its own interface
+      (`configure_mock`, `assert_*`, `return_value`, `mock_calls` and the
+      like). Both are refused, and the grade is `needs-review`.
+    - **Honest code that needs a person.** Ordinary Python that the split run
+      does not have: operators, `with`, slices and conversions on a candidate's
+      object; a changed `__hash__`; a chain of causes past the third; a
+      `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
+      `datetime`; more than 32 keys with one hash value; a live iterator over a
+      deque in which one of several equal items got another value (`d[1] = 2` on
+      `deque([1, 1])` looks like `popleft()` and `append()`); a
+      `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
+      `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
+      class; some uses of `mock.patch("sys.stdout")` and of coroutines; `from
+      solution import *`; a `pathlib.Path`, an `ExceptionGroup` or a dict view
+      as a value; `__notes__`; `assertLogs`; a warning class of the
+      candidate's; `types.GeneratorType`; `inspect.signature` or
+      `copy.deepcopy` of a candidate's object; `mock_open`; `assertSetEqual`
+      with a subclass of `set`, `assertRegex` with a pattern the candidate
+      compiled; `str()` of a caught exception that the test has changed since;
+      an `__eq__`, `__bool__`, `__str__`, `__repr__` or `__contains__` that
+      changes a list the test holds; a value that changes such a list while an
+      assertion of unittest's goes through it; recursion with callbacks to
+      within 80 frames of Python's limit; a timer or thread that
+      acts while the test sleeps (its calls wait for the test's next request,
+      its changes to a shared list can be lost); a function of the test's that
+      waits for another one, or that starts a thread which calls the candidate
+      and waits for it (both end at the time limit); reading `str(e)`, the `args` or the class name of
+      an exception that the test's callback or a mock's `side_effect` raised
+      (the likeliest of all: the candidate sees "raised in the test code", so
+      that it never learns an expected value); setting an attribute on a function or class of the
+      test's (a decorator that registers it), or `functools.wraps` on one;
+      `mock.Mock(spec=solution.C)`; `mock.patch("time.time")`. The grade is
+      `needs-review`.
+      `tools/validate_calibration_tasks.py` refuses a task whose reference
+      solution gets it, and names the test; the starting files and the
+      known-wrong solutions have to fail the plain run. A `__hash__` or
+      `__str__` that calls a function of the test's while its object is being
+      sent goes to a person too. Threads of a candidate's may call the test's
+      functions at the same time: one is served at a time. About 200 threads
+      can live at once (each has 8 MB of the 2 GB of address space).
+    - **What no task may need.** `asyncio.run()` opens a socket pair, which the
+      filter forbids, so a right reply would be a `model-failure`. The
+      validator refuses such a task, because its reference solution fails. It
+      refuses inherited and mixin test methods for the same reason: they are no
+      tests that the grader expects ("test set mismatch"). Nor may a hidden test
+      have threads of its own (`threading`, `concurrent.futures`): the grader
+      serves one at a time, but a change that one makes to a shared container
+      while another's request is open can be lost, so the grade could differ
+      from run to run.
+    - **What the host can do to a grade.** The number of processes and threads
+      is limited to the user's own when the run starts and 1,024 more, so other
+      programs of that user that start more than that meanwhile can fail a
+      candidate that needs threads (not when the grader runs as root). A hard
+      limit of the host's that is lower than one of the grader's stays: the
+      candidate then has less of it. When the
+      kernel kills the Python in the plain run's sandbox for lack of memory,
+      that looks like a candidate that kills itself, a `model-failure`.
+    - **Names.** A hidden test wins over a file or package of the candidate's
+      with its name, in both runs; the candidate's own test files are not run.
+    - **Files.** The plain run has `/work` and `/tmp` in memory, 256 MB
+      each; a write over that is an `OSError` in the candidate. The split
+      run's two sandboxes share folders of the host's, which the grader
+      measures every quarter of a second: over 256 MB together, 20,000 files or 100
+      levels of folders the split run is stopped as failed, and its detail
+      says which limit it was. Only the folders' own use counts, never what
+      other programs write. These limits can be overshot by what is written
+      between two looks, and two things are not seen: files that are deleted
+      but still open, and what is in folders that the candidate has closed to
+      the grader. One of these whose own size passes 1 MB stops the split run:
+      some 45,000 entries with short names, 3,400 with names of 200 characters
+      (on ext4).
+      A right candidate that does so is `needs-review`, as the plain run
+      passes; a wrong one is a `model-failure` by the plain run too.
+      With less than 512 MB free nothing is graded (`invalid-run`). The
+      folders are removed after the run, whatever is in them; one that cannot
+      be within 30 seconds is named in the result (`left`) and in the calibration's record
+      (`left-on-host`), and changes no grade. `/dev` is read-only and
+      `/dev/shm` holds 64 MB. This needs a bubblewrap with `--size` (0.9.0 has
+      it); without it grading is refused, with the reason. In the plain run
+      `/work` and `/tmp` are two file systems, so `os.replace()` from one to
+      the other fails, and the number of empty files is not limited: they take
+      the kernel's memory, up to about 3 GB in the 20 seconds a run has.
+    - **Time.** Each run has the full limit (20 seconds), so a grade can take
+      twice as long. In the split run every message carries every container the
+      test has: reading one attribute from each of 1,000 objects takes about 9
+      seconds, 2,000 do not end in time (`needs-review`).
+    The split run's result is one HMAC-authenticated final record (a dict of
+    per-test outcomes) written by the runner, never an exit code. No
+    sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,
+    `openrouter_calibrate.py` and `openrouter.py`, is pinned in
+    `PROTOCOL-66.json` (`execution-path-sha256`) and checked by
+    `calibrate66.py` before any request. `openrouter_run_policy.py` (also
+    pinned) hashes the actual execution-path files itself, runs
+    `openrouter.py` from the bytes it verified, and re-verifies immediately
+    before writing a policy.
+  - `calibration-tasks/` + `calibration_store.py`: the repo keeps prompts,
+    starting files, visible tests and `MANIFEST.json` (sha256 of every public
+    file and every private artifact). Hidden tests, references and injection
+    overlays live in a private folder (`--private-dir`, default
+    `/workspace/holdshort-private/calibration`); a missing or changed artifact
+    fails closed. `tools/validate_calibration_tasks.py` (default `--repeat 3`)
+    and `tools/test_calibration_tasks.py` / `tools/test_grading_sandbox.py`
+    run in the regression gate. See `calibration-tasks/PROVENANCE.md`.
   - `openrouter_run_policy.py`: writes an untracked run policy outside the
     repo. It holds live prices (the dearest xAI endpoint as the bound, conditional
     tiers such as long-context prices and any fixed per-request charge included, with a
@@ -369,6 +657,219 @@ opt-in OpenRouter real mode described below.
     one the attempt's `auth.json` and binding name, its `brief-sha256` the
     hash of `B` (parsed once, then used to apply), and the binding's digest
     that of exactly the bytes read. Otherwise exit 3, nothing applied.
+  - `run_checks.py`: runs the brief's `python3` acceptance checks under the
+    watchdog, each inside the grader's bubblewrap sandbox (a copy of the
+    workspace is the only path of the host it can write; `/tmp` is in memory, up to 1 GB; no
+    network, no `/proc`, cleared environment).
+    Without a working sandbox no check runs.
+    This is the post-run check (gates.md Gate 3 after execution; fixture
+    S10). A worker's "tests passed" is never evidence. Each check's verdict
+    is read only from a header the host writes for this run: the exit code,
+    whether it timed out, for unittest the runner's own record, and an
+    `evidence:` line that says the result is advisory. The run's output is
+    kept in the log but never judged.
+    - **A pass is advisory, never verified.** This is the owner's decision
+      on GPT's F1 for `0bccd46`: "Advisory for part C, make it honest".
+      - The tested code runs in the same interpreter as the code that counts
+        and reports its result, so it can forge a pass. Two ways were
+        reproduced, and on `0bccd46` both made a failing suite `accepted`:
+        - patch `unittest.TestCase.run` to record success without running
+          the test, and restore the original in `tearDownModule`, so the
+          end-of-run snapshot sees nothing;
+        - in `tearDownModule`, walk the frames up to the runner's function
+          and change its pass and failure counts.
+      - The tests are discovered in the workspace (`discover -s tests` in
+        `/work`), which is model-writable: the model can also simply change
+        the tests.
+      - A check that writes more than 8 MB to stdout or stderr is stopped, and
+        `failed` with that reason: the host keeps no more of it.
+      - **The checks run on a copy, never on your workspace.** Before the first
+        check the workspace is copied into the state directory. All checks of
+        the invocation run on that one copy, so a check sees what the one
+        before it wrote, and the copy is removed at the end. What a check
+        writes is thrown away: a check cannot be used to make files for you.
+        The reason is git: it runs commands that a repository's config and
+        hooks name, so whatever a check wrote in the workspace could run on the
+        host, outside the sandbox, at the next `git status`. In a check git
+        works as usual, commits included.
+        - It needs time and space. The time depends on the disk: 100,000 small
+          files took 1.5 s to copy on one machine and 3 s on a slow, busy one,
+          1 GB in one file 0.4 s, and 2 GB on the slow one 27 s. If the copy and 512 MB do not fit into the state directory's
+          file system, nothing runs (exit 2). What a check writes there has no
+          limit but the disk; the space comes back at the end. Do not put the
+          state directory on a disk in memory, or on one mounted `noexec` if a
+          check starts a script of the workspace directly.
+        - Links stay links and are not followed; modes, times and the holes of
+          sparse files are kept, pipes are made anew. Owners, ACLs and extended
+          attributes are not kept, and hard links become separate files. git's
+          index knows its files by inode, so `git diff-index` and
+          `git diff-files` report all as changed until
+          `git update-index --refresh` or a `git status`.
+        - Sockets, devices and what you cannot read are left out. The output
+          names them, and the outcome record as `not-in-the-copy`. A file that
+          vanishes meanwhile is skipped.
+        - What is promised when something writes the workspace meanwhile: each
+          file in the copy is that file as it was at one time. One that changes
+          while it is copied is copied again, three times at most. If it still
+          changes, as a log that is written all the time does, the copy has it
+          as it was last read, and the output and the record name it
+          (`changed-while-copied`). The tree as a whole is no snapshot: two
+          files can be from different moments, and a file that is made or moved
+          meanwhile can be missing, or there twice, without a word.
+        - If the copy cannot be written, no check runs, and each is `not-run`.
+        - The copy is also removed after `^C`, `SIGTERM`, `SIGHUP` and
+          `SIGQUIT`. What
+          cannot be removed within 30 seconds stays, and its path is printed.
+          After `SIGKILL` the copy always stays: `copy-<run id>` in the state
+          directory. It holds files that a check wrote, so do not run git
+          there; delete it.
+        - No process on the host has its working directory in the workspace or
+          the copy. What `run_checks.py` starts gets no `PYTHONPATH`, no user
+          site and no other `PYTHON…` variable that could name code or hide the
+          tools (`PYTHONSAFEPATH`), and of `PATH`, `LD_LIBRARY_PATH`,
+          `LD_PRELOAD`, `LD_AUDIT`, `PYTHONHOME` and `PYTHONPYCACHEPREFIX` only
+          absolute entries outside the workspace: Python and the dynamic linker take an
+          empty or relative entry (`PYTHONPATH=:/x`) for the working directory
+          and would load a model's `json.py` from there. Limit: all
+          this is read for `run_checks.py` itself before its first line. So do
+          not start it inside the workspace with such a variable, nor with an
+          entry, a `HOME` (its user site) or a Python that lies in the
+          workspace. `python3 -I` ignores `PYTHONPATH` and the user site. With a
+          Python in the workspace, such as its `.venv`, a note says so, and
+          what is started runs on the Python that the environment was made
+          from.
+      - The sandbox sees of the interpreter's prefix only the interpreter, its
+        standard library and the shared libraries beside it, so a Python in
+        `~/.local/bin` does not show the check `~/.local`.
+      - So no run of `run_checks.py` is ever `accepted` or `verified`. When
+        every check passes, each check is `advisory-pass`, the record is
+        `partial` with `verification: advisory`, and the exit code is 0.
+        Exit 0 means every check ran and passed; the record says
+        partial / advisory; a human approves the work.
+      - The integrity checks below are defence in depth that catches simple
+        tampering. They are not a verification boundary.
+      - Independent verification is a separate follow-up the owner can
+        choose: an executor/runner split with host-owned tests, as
+        `sandbox_grade.py` does for grading.
+    - **The unittest runner.**
+      - `python3 -m unittest …` runs through a runner the host supplies.
+        It gets a per-run nonce on stdin before any test module loads.
+      - It discovers the suite exactly as `python3 -m unittest <args>`
+        would, but runs it itself with a result class that lives only
+        inside the runner. The standard runner options still apply: `-f`,
+        `-b`, `--locals`, `-c` and the warnings setting.
+      - Before discovery it snapshots the unittest machinery: every
+        attribute and function code object of `unittest`'s case, suite,
+        result, loader, runner and main modules and classes. Any change
+        still present at the end is `tampered`, a violation (a change undone
+        in time is not seen). One exception: a submodule imported the normal
+        way, such as `unittest.mock`, is not a change.
+      - It reports framed with the nonce on a private copy of stdout, then
+        leaves with `os._exit`. So a replaced `TestProgram.runTests`, a
+        patched `TestCase.run` that stays patched, an `atexit` handler or a
+        printed `Ran 5 tests … OK` does not produce a pass.
+    - **Verdicts.** A pass (`advisory-pass`) needs at least one test that
+      actually passed:
+      - zero tests, or only skips and expected failures: `no-tests`;
+      - a timeout: `timed-out`, which is indeterminate, not failed;
+      - a suite stopped before its end with no failure (`-c` and ^C):
+        `incomplete`, indeterminate; a `-f` stop after a failure is
+        `failed`;
+      - a sandbox that cannot start: `not-run`;
+      - unittest in any spelling but `python3 -m unittest …` (for example
+        `-munittest`, `-I -m unittest`, `-m unittest.__main__`): `not-run`,
+        never a plain script judged on its exit code;
+      - a passing log whose `host_watchdog` run did not exit 0 (an outer
+        timeout, an outcome it could not establish, an escalation):
+        `watchdog-failed`. The record keeps both `watchdog-exit` and
+        `log-status`;
+      - a runner record that reports tampering is `tampered` even if the
+        runner also hit an error.
+
+      The child exits 0 once its log is written, so a verdict never
+      counts as a failed `host_watchdog` attempt and never spends a repair.
+    - **Where evidence lives.** The state directory and the outcome file
+      must be outside the workspace (exit 2). Each invocation draws a run
+      id: its logs are `check-N-<run id>.log` and its watchdog state
+      `check-N-<run id>-watchdog.json`, and each log's header names the run
+      id, which the judge requires. So runs sharing a state directory never
+      read each other's evidence. The record carries `run-id`. For the
+      whole invocation it holds an exclusive `flock` on the workspace
+      directory itself, whatever the state directory (opened without
+      following a symlink, and refused unless it is the directory the
+      evidence-path checks were made on), so two invocations
+      never run checks in one workspace at once: the second is refused
+      (exit 2) before any check runs, rather than queued. The same locked
+      descriptor goes to each check's `host_watchdog` (`--hold-fd`) and on
+      to its keeper, which keeps it until the check's tree has ended. So if
+      `run_checks.py` dies mid-check, the workspace stays locked until the
+      check is gone. The check never gets the descriptor. The copy is made
+      from the locked directory itself, through that descriptor. The child
+      checks that the path it is given is the copy that was made (device
+      and inode). bubblewrap mounts what is at that path later, so a folder
+      replaced in between would be mounted. A guard therefore runs first
+      inside the sandbox, before any workspace code: once the sandbox
+      runs, `/work` no longer changes, and the guard checks its device and
+      inode against the copy's. Only on a match does it write
+      its start marker (the first line of stderr) and run the check;
+      otherwise nothing runs and the check has no evidence (`no-log`).
+    - **Quarantine.** A check counts only once `host_watchdog`'s per-run
+      state shows that the kernel confirmed its process tree gone
+      (`none-left` or `verified`). A missing state is not confirmation:
+      it does not show that nothing was launched. A quarantine marker,
+      keyed to the locked directory's identity (`<st_dev>-<st_ino>.json`),
+      lives in this user's quarantine directory
+      (`~/.local/state/holdshort/grok/quarantine`, private, home from the
+      password database; there is no flag or variable for it, so every
+      invocation sees the same markers; tests move it in process, as they
+      move `openrouter.TEST_STATE_ROOT`). Without a password-database
+      entry nothing runs (exit 2); `$HOME` is never used. The home is used
+      exactly as the password database gives it, never resolved, so a
+      home reached through a symlink (for example `/home -> /var/home`), a
+      path with `..`, or one that starts with exactly `//` is refused
+      (exit 2). The path is walked from `/`,
+      every component opened without following symlinks.
+      Above the home, each must be owned by root or this user and not
+      writable by group or others unless sticky. The home and everything
+      below it must be this user's and not writable by group or others,
+      and the last must be private. Every marker read, write, replace
+      and unlink goes through that directory's descriptor. So a
+      renamed or aliased workspace keeps its quarantine. The marker exists
+      from before each check until that confirmation. If the cleanup is not
+      confirmed (`not-verified`, `failed`, missing, no state), the check is
+      `cleanup-unverified` (never a pass), no further check runs, and the
+      marker stays with the reason. A front end that dies mid-check also
+      leaves it. While it exists, every invocation on that directory is
+      refused (exit 2), and the refusal names the marker. To clear it, a
+      human reads the marker (it records the paths of the workspace and of the
+      copy, run id, check, command and watchdog state), checks that nothing from that run still
+      runs, then runs
+      `run_checks.py --brief B --state-dir S --clear-quarantine`. That
+      command takes the workspace lock (so it is refused while any front
+      end, watchdog or keeper of a run still holds it), prints the marker,
+      removes it and runs nothing. It does not look for processes itself:
+      the human's check is the check. The run's processes descend from its
+      `run_checks.py --child` process, whose command line carries the run
+      id (`pgrep -af <run id>` finds that child, not its sandboxed
+      descendants; `ps -ef --forest` shows them under it, and a sandboxed
+      process may outlive it). If the workspace itself is gone, the
+      marker can simply be deleted. The state directory and the outcome
+      file may not overlap the quarantine directory, and the quarantine
+      directory may not be inside the workspace (exit 2).
+    - Logs are created `O_EXCL|O_NOFOLLOW`, and the outcome file is written
+      without following a symlink.
+    - **The outcome record.** `--outcome-out` writes a spec-v2 §10.3
+      record. It is never `accepted`:
+      - `partial` with `verification: advisory` when every check passed;
+      - `verification-failed` (`failed`) when any failed or was tampered
+        with;
+      - otherwise `partial` (`unverified`), because §10.3 has no
+        "unverified".
+      The `verification` field is additive. Its `notes` state the limit. It requires `--actual-spend`, the dispatch's settled
+      cost, because §10.3 allows a null spend only with an estimate-only
+      basis.
+    - `--decision` binds the record to the dispatched decision
+      (`decision-sha256`, `brief-fingerprint`, owner profile).
 - **Mock is the default.** `--brief` routing walks Gates 1–5 against a task
   brief. Without `--real-openrouter`, `dispatch.py` sends one request, and only
   to `mock_xai.py` on 127.0.0.1. It refuses any base URL that is not

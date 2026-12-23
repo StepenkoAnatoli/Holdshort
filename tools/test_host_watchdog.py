@@ -1487,6 +1487,23 @@ class RepairExitCode(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertFalse(marker.exists())
 
+    def test_opted_in_a_terminal_failure_records_its_cleanup_as_a_repairable_one_does(self):
+        # break test of #188 at bd596b5 (H3): "each attempt in the state file records the cleanup the watchdog found"
+        # (README); the terminal branch added with --repair-exit-code wrote no exit_cleanup, so a reader of the history
+        # (hosts/grok/run_checks.py) saw a verified cleanup as unknown
+        entries = {}
+        for code in (self.CODE, 5):
+            with tempfile.TemporaryDirectory() as td:
+                s = Path(td) / "state.json"
+                r = run_watchdog(s, "t", "--timeout", "30", "--cleanup-on-exit", "--repair-exit-code", str(self.CODE),
+                                 cmd=self.exiting(code))
+                self.assertIn(r.returncode, (1, 2), r.stderr)
+                entries[code] = self.state(s)["history"][-1]
+        self.assertEqual(entries[5]["outcome"], "failed")
+        self.assertIn("exit_cleanup", entries[5], entries[5])
+        self.assertIsNotNone(entries[self.CODE]["exit_cleanup"], entries[self.CODE])
+        self.assertEqual(entries[5]["exit_cleanup"], entries[self.CODE]["exit_cleanup"])
+
     def test_opted_in_success_and_timeout_are_unchanged(self):
         with tempfile.TemporaryDirectory() as td:
             s = Path(td) / "state.json"

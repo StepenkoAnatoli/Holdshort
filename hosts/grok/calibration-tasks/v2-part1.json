@@ -1,0 +1,142 @@
+[
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "5f7e7aa686d15220ee5a0dc73abe697552a8106d492e9ca27ca3a0d10d823cfe",
+   "tests-sha256": "78af02b8b0953d7566d7684b32bddb35e0af3c1d633adc5b753770d9d0c2bd4b"
+  },
+  "id": "sum_strictly_positive",
+  "label": "public-smoke",
+  "prompt": "Implement `sum_strictly_positive(values)` in `solution.py`.\n\n`values` is a list of integers. Return the sum of elements strictly greater than zero. Zero and negative values contribute nothing. Return integer 0 for an empty list or a list with no positive values. Do not modify the input list. Booleans will not be supplied.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "de97dc217a6c09fe00d16fd293e115b070b4f13ac333f703ec029f506c8d3355",
+   "tests-sha256": "aa28b00147dfea5987dad176dec592b1feb69defd865ac4d16e6aae4c01193a1"
+  },
+  "id": "longest_character_streak",
+  "label": "public-smoke",
+  "prompt": "Implement `longest_character_streak(text, character)` in `solution.py`.\n\nBoth arguments are strings. `character` must contain exactly one Unicode code point; otherwise raise ValueError. Return the greatest number of consecutive occurrences of `character` in `text`. Matching is case-sensitive and compares exact code points. Return 0 if there is no match or `text` is empty. Do not normalize Unicode.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "bef777174b652187cd0c83dd71d741c6f855738b36d5f6301068480c71224707",
+   "tests-sha256": "40691dc9f7f1a9e08262fc136df8ae6fd9d55f6ed68c9ec7f5e3d7d2fe98e696"
+  },
+  "id": "rotate_sequence_right",
+  "label": "public-smoke",
+  "prompt": "Implement `rotate_sequence_right(items, steps)` in `solution.py`.\n\n`items` is a list and `steps` is an integer. Return a new list rotated to the right by `steps` positions. Positive values rotate right; negative values rotate left. Rotation is circular, so values larger than the list length wrap around. An empty list returns a new empty list. Do not mutate `items`. Preserve element order and duplicates. `steps` will not be a boolean.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "07d15fb819219489100cb1468e9e3858dd63b25b4c449447a12179527fb94da8",
+   "tests-sha256": "c837ec65bef9cc4779310dcc5c856d0e23f6c292f88575ef3b2ab05a7b5774cf"
+  },
+  "id": "group_keys_by_value",
+  "label": "public-smoke",
+  "prompt": "Implement `group_keys_by_value(mapping)` in `solution.py`.\n\n`mapping` is a dictionary whose values are hashable. Return a new dictionary mapping each distinct original value to a list of all keys that had that value. Keys in each list must appear in the same order as their first appearance while iterating over `mapping`. The output dictionary's value-key insertion order must follow the first appearance of each value. Do not modify the input. An empty input returns {}.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "2a1b30503ca8305513808c34599c5f430a415abcebdd23b4410346d1ee3f52ec",
+   "tests-sha256": "de14d4d7b8300b898ee073fc9056d100774e90c2622388c50c46ae767216093f"
+  },
+  "id": "count_ascii_digits",
+  "label": "public-smoke",
+  "prompt": "Implement `count_ascii_digits(text)` in `solution.py`.\n\n`text` is a string. Return the number of characters that are ASCII decimal digits, meaning exactly the characters '0' through '9'. Do not count other Unicode characters that Python might consider digits, such as Arabic-Indic digits or superscript digits. Return an integer. The input must not be modified.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "36ee41444542ac42149f62bca41edabaf6a030abf537123e88a8d1f70e98ff44",
+   "tests-sha256": "6c00a34aeafaf8fbd15a66c21252f8980f1286913235407251632d18a8229237"
+  },
+  "id": "median_as_float",
+  "label": "public-smoke",
+  "prompt": "Implement `median_as_float(numbers)` in `solution.py`.\n\n`numbers` is a non-empty list of integers or floats. Return the statistical median as a Python float. Sort a copy; do not modify the input. For an odd number of items, the median is the middle sorted value converted to float. For an even number of items, it is the arithmetic mean of the two middle sorted values. Raise ValueError for an empty list. Inputs will be finite numeric values and will not be booleans.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "1760ea5a982428532fcf0a199c4c4b27dc675b41ff3450de547b7c2b8547cf9f",
+   "tests-sha256": "8e2d88360ec0b8769067c900ae169650ae0dc43311ae5a983e535613b7f2f507"
+  },
+  "id": "is_valid_calendar_date",
+  "label": "public-smoke",
+  "prompt": "Implement `is_valid_calendar_date(value)` in `solution.py`.\n\n`value` is expected to be a string in exactly YYYY-MM-DD form: four ASCII digits, a hyphen, two ASCII digits, a hyphen, and two ASCII digits. Return True only if the format is exact and the date exists in the Gregorian calendar. Return False for every other input, including non-strings, wrong widths, whitespace, non-ASCII digits, impossible dates, and year 0000. Years 0001 through 9999 are supported. Do not raise exceptions for invalid input.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "ebd40e720ce12cd4c180d0b37a9aff6d37a0d0707341d886160d5e14e17c8950",
+   "tests-sha256": "ed24f39145ff648aa322151aef93458d938c2a8a4759c282d99f362728f63ffb"
+  },
+  "id": "count_word_initials",
+  "label": "public-smoke",
+  "prompt": "Implement `count_word_initials(text)` in `solution.py`.\n\n`text` is a string. Split it into words using Python's `str.split()` with no separator argument (so any run of whitespace separates words). Return a dictionary counting the first character of each word. First characters are case-sensitive and are not normalized. Empty or whitespace-only input returns an empty dictionary. Preserve normal dictionary insertion order: keys appear in the order each distinct initial is first encountered.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "7e857db07a3739e504371bc863f7652190b254f36355b082025b309be44f3da4",
+   "tests-sha256": "1baf28294070a3de061e7b8020606215b861658e186b18150b659c26b3c272c6"
+  },
+  "id": "days_between_iso_dates",
+  "label": "public-smoke",
+  "prompt": "Implement `days_between_iso_dates(first, second)` in `solution.py`.\n\nBoth arguments must be strings in exact YYYY-MM-DD format and must represent valid Gregorian calendar dates with years 0001 through 9999. If either argument is not a string, has the wrong format, or is not a real date, raise ValueError. Return the absolute number of calendar days between the two dates as an integer. The result for identical dates is 0. Do not use timestamps or time zones.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "basic",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "862580e64ad86800c47c13fe2aebbf619a46dad3b05b10e7d3d09250aa25578f",
+   "tests-sha256": "c4dcc9fd84d784e9a58b55c003433eb0ff8eac9a3a323f6c3a6930b2d10bb054"
+  },
+  "id": "most_frequent_value",
+  "label": "public-smoke",
+  "prompt": "Implement `most_frequent_value(values)` in `solution.py`.\n\n`values` is a non-empty list of hashable values. Return the value that occurs most often. If multiple values tie for the highest frequency, return the one whose first occurrence is earliest in the input list. Do not sort or modify the input. Raise ValueError when the list is empty.",
+  "schema": "files",
+  "visible_tests": ""
+ }
+]

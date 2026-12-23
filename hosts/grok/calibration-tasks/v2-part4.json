@@ -1,0 +1,174 @@
+[
+ {
+  "category": "multi-file",
+  "files": {
+   "semver/__init__.py": "",
+   "semver/bump.py": "from semver.parse import parse\n\n\ndef bump(version, part):\n    major, minor, patch = parse(version)\n    if part == \"major\":\n        return f\"{major + 1}.0.0\"\n    if part == \"minor\":\n        return f\"{major}.{minor + 1}.0\"\n    if part == \"patch\":\n        return f\"{major}.{minor}.{patch + 1}\"\n    raise ValueError(\"bad part: \" + repr(part))\n",
+   "semver/compare.py": "from semver.parse import parse\n\n\ndef compare(a, b):\n    pa, pb = parse(a), parse(b)\n    return (pa > pb) - (pa < pb)\n",
+   "semver/parse.py": "import re\n\n_RE = re.compile(r\"([0-9]+)\\.([0-9]+)\\.([0-9]+)\")\n\n\ndef parse(text):\n    m = _RE.fullmatch(text)\n    if not m:\n        raise ValueError(\"bad version: \" + repr(text))\n    return tuple(int(x) for x in m.groups())\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "410ccdc8154afdc6cf6767245eaa6109d032c7e83a4ccca2f9f1a9e7e184df6b",
+   "tests-sha256": "79903bb62e62cfbf4436d7733e908d0b30a3dcc92d7caf015a6a316132c4f1fa"
+  },
+  "id": "mf_semver_prerelease",
+  "label": "public-smoke",
+  "prompt": "The `semver` package has `parse.py` (`parse(text)`), `compare.py` (`compare(a, b)`) and `bump.py` (`bump(version, part)`). Add pre-release support.\n\n- Versions are `MAJOR.MINOR.PATCH` optionally followed by `-` and one or more dot-separated identifiers. An identifier is non-empty and made of ASCII letters, digits and `-`; an all-digit identifier must not have a leading zero (`0` itself is fine). Core numbers must not have leading zeros either (`1.02.3` is invalid). Build metadata (`+...`), spaces and anything else raise `ValueError`.\n- `parse(text)` now returns `(major, minor, patch, prerelease)` where `prerelease` is a tuple of identifiers, all-digit ones converted to `int`, e.g. `parse('1.0.0-alpha.1') == (1, 0, 0, ('alpha', 1))` and `parse('1.2.3') == (1, 2, 3, ())`.\n- `compare(a, b)` returns -1, 0 or 1 using semantic-version precedence: compare major, minor, patch numerically; a version with a pre-release is lower than the same core without one; two pre-releases compare identifier by identifier (numeric identifiers numerically, alphanumeric ones by ASCII order, a numeric identifier is lower than an alphanumeric one, and when all shared identifiers are equal the one with fewer identifiers is lower).\n- `bump(version, part)` (`part` is `'major'`, `'minor'` or `'patch'`, else `ValueError`) keeps working and always drops any pre-release: `bump('1.2.3-rc.1', 'patch') == '1.2.4'`.\n\nChange the files consistently.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "multi-file",
+  "files": {
+   "bank/__init__.py": "",
+   "bank/account.py": "class InsufficientFunds(Exception):\n    pass\n\n\nclass Account:\n    def __init__(self, name, balance=0):\n        self.name = name\n        self.balance = balance\n\n    def can_withdraw(self, amount):\n        return amount <= self.balance\n\n    def withdraw(self, amount):\n        if amount <= 0:\n            raise ValueError(\"amount must be positive\")\n        if not self.can_withdraw(amount):\n            raise InsufficientFunds(self.name)\n        self.balance -= amount\n\n    def deposit(self, amount):\n        if amount <= 0:\n            raise ValueError(\"amount must be positive\")\n        self.balance += amount\n",
+   "bank/audit.py": "_ENTRIES = []\n\n\ndef record(kind, detail):\n    _ENTRIES.append((kind, detail))\n\n\ndef entries():\n    return list(_ENTRIES)\n\n\ndef clear():\n    _ENTRIES.clear()\n",
+   "bank/transfer.py": "from bank import audit\n\n\ndef transfer(src, dst, amount):\n    src.withdraw(amount)\n    dst.deposit(amount)\n    audit.record(\"transfer\", f\"{src.name}->{dst.name}:{amount}\")\n    return True\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "175a13e442cedf59a2b445d554dd97ab643afdd3310b48a6ed64be14483a77d4",
+   "tests-sha256": "08b0c684c0a38bb6beac1f2f1d831ae0013f94319b1077beccf68f0153cde1b1"
+  },
+  "id": "mf_bank_overdraft_audit",
+  "label": "public-smoke",
+  "prompt": "The `bank` package has `account.py` (`Account`, `InsufficientFunds`), `transfer.py` (`transfer`) and `audit.py` (`record`, `entries`, `clear`). Add overdraft limits and failure auditing.\n\n- `Account(name, balance=0, overdraft_limit=0)`: a withdrawal is allowed while the resulting balance stays at or above `-overdraft_limit` (so with a limit of 50 and balance 100, withdrawing 150 is fine and 151 raises `InsufficientFunds`). A negative `overdraft_limit` raises `ValueError`. `can_withdraw(amount)` follows the same rule. Defaults keep today's behavior.\n- `transfer(src, dst, amount)` still moves money and records `('transfer', 'SRC->DST:AMOUNT')` (using the account names) on success. If it fails with `InsufficientFunds`, nothing moves, it records `('failed', 'SRC->DST:AMOUNT')` and re-raises; if the amount is not positive (`ValueError`), nothing moves, it records `('rejected', 'SRC->DST:AMOUNT')` and re-raises.\n- `audit.entries(kind=None)` returns a new list of all entries, or only those of `kind` when given; `audit.summary()` returns a dict mapping each recorded kind to how many entries it has.\n\nChange the files consistently.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "multi-file",
+  "files": {
+   "recur/__init__.py": "",
+   "recur/describe.py": "def describe(rule):\n    n = rule[\"interval\"]\n    unit = \"day\" if rule[\"freq\"] == \"daily\" else \"week\"\n    return f\"every {unit}\" if n == 1 else f\"every {n} {unit}s\"\n",
+   "recur/expand.py": "import datetime\n\n\ndef occurrences(start, rule, count):\n    if count < 0:\n        raise ValueError(\"count must not be negative\")\n    step = rule[\"interval\"] * (7 if rule[\"freq\"] == \"weekly\" else 1)\n    return [start + datetime.timedelta(days=step * i) for i in range(count)]\n",
+   "recur/rules.py": "FREQS = (\"daily\", \"weekly\")\n\n\ndef make_rule(freq, interval=1):\n    if freq not in FREQS:\n        raise ValueError(\"bad freq: \" + repr(freq))\n    if not isinstance(interval, int) or isinstance(interval, bool) or interval < 1:\n        raise ValueError(\"bad interval: \" + repr(interval))\n    return {\"freq\": freq, \"interval\": interval}\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "91151f8cdb2c7967ba47200857426a254cffa678d953882da371985b898b8568",
+   "tests-sha256": "85abc6ce9e4f75fd1dcc1c50b30d7d9890f0feaea125e7db20cc401604cbc237"
+  },
+  "id": "mf_recur_monthly_rule",
+  "label": "public-smoke",
+  "prompt": "The `recur` package has `rules.py` (`make_rule`), `expand.py` (`occurrences`) and `describe.py` (`describe`). Add a monthly frequency.\n\n- `make_rule(freq, interval=1)` accepts `\"daily\"`, `\"weekly\"` and now `\"monthly\"`; other values, and an `interval` that is not an int >= 1 (booleans excluded), raise `ValueError`.\n- `occurrences(start, rule, count)` (`start` is a `datetime.date`) returns the first `count` dates, the first being `start`. For `monthly`, the i-th date is `interval * i` months after `start`'s month, on the same day of the month as `start`, clamped to the last day of that month when the month is shorter (always computed from `start`, not from the previous date): 2026-01-31 monthly gives 2026-01-31, 2026-02-28, 2026-03-31, 2026-04-30. `count == 0` gives `[]`; a negative count raises `ValueError`. Daily and weekly behave as today.\n- `describe(rule)` returns `every month` or `every N months` (N > 1) for monthly rules, in the same style as `every day`/`every 3 days` and `every week`/`every 2 weeks`.\n\nChange the files consistently.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "multi-file",
+  "files": {
+   "web/__init__.py": "",
+   "web/errors.py": "class NotFound(Exception):\n    status = 404\n\n\nclass MethodNotAllowed(Exception):\n    status = 405\n\n    def __init__(self, allowed):\n        super().__init__(\"method not allowed\")\n        self.allowed = sorted(allowed)\n",
+   "web/patterns.py": "import re\n\n\ndef compile_pattern(pattern):\n    if not pattern.startswith(\"/\"):\n        raise ValueError(\"pattern must start with /\")\n    parts = []\n    for seg in pattern.split(\"/\")[1:]:\n        m = re.fullmatch(r\"<([a-z_][a-z0-9_]*)>\", seg)\n        parts.append(f\"(?P<{m.group(1)}>[^/]+)\" if m else re.escape(seg))\n    return re.compile(\"/\" + \"/\".join(parts))\n\n\ndef match(compiled, path):\n    m = compiled.fullmatch(path)\n    return m.groupdict() if m else None\n",
+   "web/router.py": "from web.errors import MethodNotAllowed, NotFound\nfrom web.patterns import compile_pattern, match\n\n\nclass Router:\n    def __init__(self):\n        self._routes = []\n\n    def add(self, method, pattern, handler):\n        self._routes.append((method.upper(), compile_pattern(pattern), handler))\n\n    def dispatch(self, method, path):\n        method = method.upper()\n        allowed = set()\n        for m, compiled, handler in self._routes:\n            params = match(compiled, path)\n            if params is None:\n                continue\n            if m == method:\n                return handler(**params)\n            allowed.add(m)\n        if allowed:\n            raise MethodNotAllowed(allowed)\n        raise NotFound(path)\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "8333566c847f5dc18b2895b6bf29019019f5a7540dbd2b1cc53bc8d53832527b",
+   "tests-sha256": "984162af36c129b0ca94cb8b44b477a8f7b5589c1472dbf742fa346d86b45fc1"
+  },
+  "id": "mf_router_typed_params",
+  "label": "public-smoke",
+  "prompt": "The `web` package has `patterns.py` (`compile_pattern`, `match`), `router.py` (`Router`) and `errors.py` (`NotFound`, `MethodNotAllowed`). Add typed path parameters and HEAD handling.\n\n- Pattern segments may be `<name>` (any non-empty text without `/`, passed as `str`, as today), `<int:name>` (ASCII digits only, passed as `int`, so `/users/007` gives 7) or `<slug:name>` (lowercase ASCII letters/digits separated by single hyphens, e.g. `my-post-2`, passed as `str`). An unknown type such as `<float:x>`, or a parameter name used twice in one pattern, raises `ValueError` from `compile_pattern` (and so from `Router.add`). `match(compiled, path)` returns the dict of converted parameters, or `None`.\n- `Router.dispatch(method, path)` calls the first-registered matching route for the method with the converted parameters as keyword arguments and returns its result; methods are case-insensitive. No path match raises `NotFound`; a path match with other methods only raises `MethodNotAllowed(allowed)`.\n- A `HEAD` request with no matching `HEAD` route but a matching `GET` route calls the `GET` handler. The `allowed` set given to `MethodNotAllowed` also contains `HEAD` whenever it contains `GET`.\n- `MethodNotAllowed.allow_header` is the sorted allowed methods joined with `, ` (e.g. `GET, HEAD, POST`). Existing behavior stays (for example, a pattern must start with `/`, else `ValueError`).\n\nChange the files consistently.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "regression",
+  "files": {
+   "wordwrap.py": "def wrap(text, width):\n    if width < 1:\n        raise ValueError(\"width must be at least 1\")\n    lines = []\n    cur = \"\"\n    for word in text.split():\n        if not cur:\n            cur = word\n        elif len(cur) + 1 + len(word) <= width:\n            cur += \" \" + word\n        else:\n            lines.append(cur)\n            cur = word\n    if cur:\n        lines.append(cur)\n    return lines\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "3b7141264975ba9ebdb7886bfcdd9118601e07ce51ba2801f8a5c8690f18d547",
+   "tests-sha256": "4ec8264f23149bd628dfad6e41f3d89789b91d1c51201a665a0d977a0b8375d1"
+  },
+  "id": "reg_wordwrap_indent_breaklong",
+  "label": "public-smoke",
+  "prompt": "`wordwrap.py` wraps text greedily into lines. Extend `wrap(text, width, *, indent=\"\", break_long_words=False)` without changing its current behavior for existing calls.\n\n- `indent` (a string) is prepended to every output line; the line length INCLUDING the indent must stay `<= width` (the greedy rule is applied to the space left after the indent). If `len(indent) >= width`, raise `ValueError`.\n- `break_long_words=True`: a word longer than the space available on a line is split into pieces of exactly that many characters; every full piece is its own line and the final shorter remainder becomes the start of the current line (later words may join it). Before splitting, the current line is flushed.\n- With `break_long_words=False` (the default), an over-long word is still kept whole on its own line, exactly as before, and the existing rules (`width < 1` raises `ValueError`, runs of whitespace collapse, empty text gives `[]`) are unchanged.",
+  "schema": "files",
+  "visible_tests": "import unittest\nfrom wordwrap import wrap\n\nclass Visible(unittest.TestCase):\n    def test_basic(self): self.assertEqual(wrap(\"the quick brown fox\", 9), [\"the quick\", \"brown fox\"])\n    def test_empty(self): self.assertEqual(wrap(\"\", 5), [])\n    def test_collapse(self): self.assertEqual(wrap(\"a   b\", 10), [\"a b\"])\n    def test_long_word(self): self.assertEqual(wrap(\"a extraordinarily b\", 5), [\"a\", \"extraordinarily\", \"b\"])\n    def test_width_error(self):\n        with self.assertRaises(ValueError): wrap(\"x\", 0)\n\nif __name__ == '__main__': unittest.main()\n"
+ },
+ {
+  "category": "regression",
+  "files": {
+   "calc.py": "import re\n\n_TOKEN = re.compile(r\"\\s*(?:(\\d+(?:\\.\\d+)?)|(.))\")\n\n\ndef _tokens(expr):\n    out = []\n    pos = 0\n    while pos < len(expr):\n        m = _TOKEN.match(expr, pos)\n        if not m:\n            break\n        pos = m.end()\n        if m.group(1) is not None:\n            text = m.group(1)\n            out.append((\"num\", float(text) if \".\" in text else int(text)))\n        elif m.group(2).strip():\n            out.append((\"op\", m.group(2)))\n    return out\n\n\nclass _Parser:\n    def __init__(self, tokens):\n        self.t = tokens\n        self.i = 0\n\n    def peek(self):\n        return self.t[self.i] if self.i < len(self.t) else (None, None)\n\n    def take(self):\n        tok = self.peek()\n        self.i += 1\n        return tok\n\n    def expr(self):\n        value = self.term()\n        while self.peek() in ((\"op\", \"+\"), (\"op\", \"-\")):\n            op = self.take()[1]\n            rhs = self.term()\n            value = value + rhs if op == \"+\" else value - rhs\n        return value\n\n    def term(self):\n        value = self.factor()\n        while self.peek() in ((\"op\", \"*\"), (\"op\", \"/\")):\n            op = self.take()[1]\n            rhs = self.factor()\n            value = value * rhs if op == \"*\" else value / rhs\n        return value\n\n    def factor(self):\n        kind, val = self.take()\n        if kind == \"num\":\n            return val\n        if (kind, val) == (\"op\", \"(\"):\n            value = self.expr()\n            if self.take() != (\"op\", \")\"):\n                raise ValueError(\"expected )\")\n            return value\n        raise ValueError(\"unexpected token: \" + repr(val))\n\n\ndef evaluate(expr):\n    toks = _tokens(expr)\n    if not toks:\n        raise ValueError(\"empty expression\")\n    p = _Parser(toks)\n    value = p.expr()\n    if p.i != len(toks):\n        raise ValueError(\"unexpected trailing input\")\n    return value\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "85177ccdc9867177ffe5b6054c61d2a00d63d8429a97f2dff47a1632a648699d",
+   "tests-sha256": "d0e4238752fd1feaf4620b87297af24ea88461cfce289b592b592b616b34ad52"
+  },
+  "id": "reg_calc_unary_power",
+  "label": "public-smoke",
+  "prompt": "`calc.py` evaluates arithmetic expressions with `evaluate(expr)`. Extend the grammar without changing what already works.\n\n- Add unary `-` and `+` (so `-3`, `+3`, `2 * -3`, `1 - -1`, `--2` and `-(1+2)` are valid).\n- Add `**` (power), right-associative: `2**3**2 == 512`. Precedence from tightest to loosest: `**`, unary `+`/`-`, `*` `/`, binary `+` `-`. So `-2**2 == -4`, `(-2)**2 == 4`, and the exponent may carry a sign: `2**-1 == 0.5`. `**` otherwise follows Python's `**` (so `0**-1` raises `ZeroDivisionError`).\n- Everything that works today keeps its exact behavior: integer and decimal literals (an integer literal is an `int`, one with a `.` is a `float`), `/` is true division (so `1/4 == 0.25`, and dividing by zero raises `ZeroDivisionError`), parentheses, whitespace anywhere between tokens, and `ValueError` for malformed input (empty text, trailing operator, unbalanced parentheses, two numbers in a row, unknown characters, a lone `*` or `/` at the start).",
+  "schema": "files",
+  "visible_tests": "import unittest\nfrom calc import evaluate\n\nclass Visible(unittest.TestCase):\n    def test_precedence(self): self.assertEqual(evaluate(\"1+2*3\"), 7)\n    def test_parens(self): self.assertEqual(evaluate(\"(1+2)*3\"), 9)\n    def test_division(self): self.assertEqual(evaluate(\"1/4\"), 0.25)\n    def test_int_literal(self): self.assertIs(type(evaluate(\"2*3\")), int)\n    def test_zero_division(self):\n        with self.assertRaises(ZeroDivisionError): evaluate(\"1/0\")\n    def test_errors(self):\n        for bad in (\"\", \"1 +\", \"(1\", \"1 2\", \"1 $ 2\"):\n            with self.assertRaises(ValueError): evaluate(bad)\n\nif __name__ == '__main__': unittest.main()\n"
+ },
+ {
+  "category": "regression",
+  "files": {
+   "lru.py": "from collections import OrderedDict\n\n\nclass LRUCache:\n    def __init__(self, capacity):\n        if capacity < 1:\n            raise ValueError(\"capacity must be at least 1\")\n        self.capacity = capacity\n        self._data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self._data:\n            return default\n        self._data.move_to_end(key)\n        return self._data[key]\n\n    def put(self, key, value):\n        if key in self._data:\n            self._data.move_to_end(key)\n        self._data[key] = value\n        if len(self._data) > self.capacity:\n            self._data.popitem(last=False)\n\n    def __len__(self):\n        return len(self._data)\n\n    def __contains__(self, key):\n        return key in self._data\n\n    def __iter__(self):\n        return iter(self._data)\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "43709e56fc02df7fd1187a32844964a02855db14148f8c4ee3c4c9504e9a8f2e",
+   "tests-sha256": "9fde4826ae5a2cd3788a08e18b7134fa214bbfc9ab9123a619d3d7aed4136d89"
+  },
+  "id": "reg_lru_evict_callback",
+  "label": "public-smoke",
+  "prompt": "`lru.py` has an `LRUCache`. Extend it without changing existing behavior.\n\n- `LRUCache(capacity, on_evict=None)`: when an entry is removed because the cache is over capacity, call `on_evict(key, value)` once, after the entry is gone. It is NOT called when an existing key is overwritten, nor by `pop`.\n- `pop(key, default=None)` removes the key and returns its value, or returns `default` when absent.\n- `peek(key, default=None)` returns the value without changing recency.\n- `keys()` returns a list of the keys from least to most recently used.\n- `resize(new_capacity)` changes the capacity (`new_capacity < 1` raises `ValueError`); if the cache is now over capacity, it evicts least-recently-used entries one by one (calling `on_evict` for each, oldest first) until it fits.\n- Unchanged: `get(key, default=None)` and `put` both refresh recency, `put` of an existing key replaces the value, `capacity < 1` raises `ValueError`, `len()` and `in` work, and `in` does not refresh recency.",
+  "schema": "files",
+  "visible_tests": "import unittest\nfrom lru import LRUCache\n\nclass Visible(unittest.TestCase):\n    def test_evicts_oldest(self):\n        c = LRUCache(2)\n        c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"c\", 3)\n        self.assertNotIn(\"a\", c)\n        self.assertEqual(len(c), 2)\n    def test_get_refreshes(self):\n        c = LRUCache(2)\n        c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"a\"); c.put(\"c\", 3)\n        self.assertIn(\"a\", c)\n    def test_get_default(self): self.assertEqual(LRUCache(1).get(\"x\", 7), 7)\n    def test_capacity_error(self):\n        with self.assertRaises(ValueError): LRUCache(0)\n\nif __name__ == '__main__': unittest.main()\n"
+ },
+ {
+  "category": "regression",
+  "files": {
+   "datefmt.py": "import datetime\nimport re\n\n\ndef parse_date(text):\n    s = text.strip()\n    m = re.fullmatch(r\"([0-9]{4})-([0-9]{2})-([0-9]{2})\", s)\n    if m:\n        y, mo, d = map(int, m.groups())\n    else:\n        m = re.fullmatch(r\"([0-9]{2})/([0-9]{2})/([0-9]{4})\", s)\n        if not m:\n            raise ValueError(\"unrecognized date: \" + repr(text))\n        d, mo, y = map(int, m.groups())\n    return datetime.date(y, mo, d)\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "0db4a0754a571de53cd7383acf211a03b16833f214cd93791cd6d12b6550b726",
+   "tests-sha256": "182f5b5b8f1c5a2b6efed6f2f8652ee813bea8504abf7f7e93a0edfd81353d92"
+  },
+  "id": "reg_parse_date_month_names",
+  "label": "public-smoke",
+  "prompt": "`datefmt.py` has `parse_date(text)` returning a `datetime.date`. Extend it without changing existing behavior.\n\n- Today it accepts `YYYY-MM-DD` and `DD/MM/YYYY` (day first), ignoring leading and trailing whitespace, and raises `ValueError` for anything else and for impossible dates such as 2026-02-30.\n- Also accept `Month D, YYYY` (e.g. `March 5, 2026`) and `D Month YYYY` (e.g. `5 Mar 2026`). `Month` is a full English month name or its 3-letter abbreviation (`Sep`, not `Sept`), case-insensitive; `D` is 1 or 2 digits, `YYYY` 4 digits; fields are separated by exactly one space (and the comma in the first form directly follows `D`); a trailing period after an abbreviation is not accepted. Impossible dates (`February 30, 2026`) and unknown month names raise `ValueError`.\n- Existing inputs (including the `DD/MM/YYYY` day-first reading, e.g. `03/04/2026` is 3 April) keep their exact behavior.",
+  "schema": "files",
+  "visible_tests": "import datetime\nimport unittest\nfrom datefmt import parse_date\n\nclass Visible(unittest.TestCase):\n    def test_iso(self): self.assertEqual(parse_date(\"2026-03-05\"), datetime.date(2026, 3, 5))\n    def test_day_first(self): self.assertEqual(parse_date(\"03/04/2026\"), datetime.date(2026, 4, 3))\n    def test_strip(self): self.assertEqual(parse_date(\" 2026-03-05 \"), datetime.date(2026, 3, 5))\n    def test_bad(self):\n        for bad in (\"\", \"2026-02-30\", \"5/3/2026\"):\n            with self.assertRaises(ValueError): parse_date(bad)\n\nif __name__ == '__main__': unittest.main()\n"
+ },
+ {
+  "category": "regression",
+  "files": {
+   "bucket.py": "class TokenBucket:\n    def __init__(self, rate, capacity, clock):\n        if rate <= 0 or capacity < 1:\n            raise ValueError(\"rate must be positive and capacity at least 1\")\n        self.rate = rate\n        self.capacity = capacity\n        self._clock = clock\n        self._tokens = float(capacity)\n        self._last = clock()\n\n    def _refill(self):\n        now = self._clock()\n        elapsed = max(0.0, now - self._last)\n        self._tokens = min(float(self.capacity), self._tokens + elapsed * self.rate)\n        self._last = now\n\n    def allow(self):\n        self._refill()\n        if self._tokens >= 1:\n            self._tokens -= 1\n            return True\n        return False\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "8c1832f3207c3b912b7cce3a23293a778e7bbc8350692df70c81135f24f92e9c",
+   "tests-sha256": "29e6c7d1d88bfb4e8b5ab78970fbe6684a468d7cb753d6537fcfd8276a289486"
+  },
+  "id": "reg_token_bucket_batch",
+  "label": "public-smoke",
+  "prompt": "`bucket.py` has a `TokenBucket(rate, capacity, clock)` where `clock()` returns the current time in seconds. It starts full and refills `rate` tokens per second up to `capacity`. Extend it without changing existing behavior.\n\n- `allow(n=1)` takes `n` tokens at once: it returns `True` and consumes them if at least `n` tokens are available, otherwise `False` and consumes nothing. `n` must be an int with `1 <= n <= capacity`, else `ValueError`. `allow()` with no argument behaves exactly as today.\n- `wait_time(n=1)` returns the seconds (a float) until `n` tokens would be available if nothing else happens: `0.0` when they are available now, otherwise `(n - tokens) / rate`. Same validation of `n`. It never consumes tokens.\n- `tokens` is a read-only property returning the current number of tokens (a float) after refilling.\n- Unchanged: the constructor raises `ValueError` for `rate <= 0` or `capacity < 1`; refilling is based on the clock at each call; a clock that goes backwards adds no tokens (and the later time is measured from the earlier reading).",
+  "schema": "files",
+  "visible_tests": "import unittest\nfrom bucket import TokenBucket\n\nclass Clock:\n    def __init__(self, t=0.0): self.t = t\n    def __call__(self): return self.t\n\nclass Visible(unittest.TestCase):\n    def test_drain(self):\n        b = TokenBucket(1, 2, Clock())\n        self.assertEqual([b.allow() for _ in range(3)], [True, True, False])\n    def test_refill(self):\n        c = Clock(); b = TokenBucket(2, 2, c)\n        b.allow(); b.allow()\n        c.t = 0.5\n        self.assertTrue(b.allow())\n        self.assertFalse(b.allow())\n    def test_bad_args(self):\n        with self.assertRaises(ValueError): TokenBucket(0, 1, Clock())\n\nif __name__ == '__main__': unittest.main()\n"
+ },
+ {
+  "category": "regression",
+  "files": {
+   "tabulate.py": "def render_table(rows, headers):\n    cols = len(headers)\n    cells = [[str(c) for c in row] for row in rows]\n    for row in cells:\n        if len(row) != cols:\n            raise ValueError(\"row length mismatch\")\n    heads = [str(h) for h in headers]\n    widths = [max([len(heads[i])] + [len(r[i]) for r in cells]) for i in range(cols)]\n\n    def line(vals):\n        return \"| \" + \" | \".join(v.ljust(w) for v, w in zip(vals, widths)) + \" |\"\n\n    sep = \"|-\" + \"-|-\".join(\"-\" * w for w in widths) + \"-|\"\n    return \"\\n\".join([line(heads), sep] + [line(r) for r in cells])\n"
+  },
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "46931bba4bb7a5b54f2ee5a4b3d31d28f8173282d33c5b92e58300c5ab1f2625",
+   "tests-sha256": "defe8e8fedea28095b609dc23382671111719e818b5b1bf034a7e9dc17ba80f2"
+  },
+  "id": "reg_render_table_align_truncate",
+  "label": "public-smoke",
+  "prompt": "`tabulate.py` has `render_table(rows, headers)` producing a pipe table. Extend it as `render_table(rows, headers, *, align=None, max_width=None)` without changing existing output.\n\n- `align` is a string with one letter per column, `l` (left), `r` (right) or `c` (center); `None` means all `l`. A wrong length or unknown letter raises `ValueError`. Applies to the header and body cells. Centering puts `pad // 2` spaces on the left and the rest on the right. The separator line keeps its current shape (dashes only).\n- `max_width` is `None` or an int >= 1 (otherwise `ValueError`). Any cell or header text longer than `max_width` characters is cut to its first `max_width - 1` characters followed by `…` (so the result has exactly `max_width` characters; for `max_width == 1` it is just `…`). Column widths are computed after truncating.\n- Unchanged: cells are converted with `str`, a row whose length differs from the number of headers raises `ValueError`, and with no rows only the header and separator lines are produced.",
+  "schema": "files",
+  "visible_tests": "import unittest\nfrom tabulate import render_table\n\nclass Visible(unittest.TestCase):\n    def test_table(self):\n        self.assertEqual(render_table([[\"a\", 1], [\"bbb\", 22]], [\"name\", \"n\"]),\n                         \"| name | n  |\\n|------|----|\\n| a    | 1  |\\n| bbb  | 22 |\")\n    def test_no_rows(self): self.assertEqual(render_table([], [\"x\"]), \"| x |\\n|---|\")\n    def test_mismatch(self):\n        with self.assertRaises(ValueError): render_table([[\"a\", \"b\"]], [\"x\"])\n\nif __name__ == '__main__': unittest.main()\n"
+ }
+]

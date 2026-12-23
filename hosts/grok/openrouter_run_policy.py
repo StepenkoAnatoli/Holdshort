@@ -20,7 +20,9 @@ The policy carries what the Grok host's gates require (hosts/grok/README.md):
     parameters, the absence of tools and dispatch.py's OUTPUT_CONTRACT, which is what it sends.
   * verifiers (Gate 3): for every verification name of the granted category, the complete permitted
     invocations (whole-suite unittest runs; no filter or extra argument), matching
-    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0).
+    hosts/grok/run_checks.py (python3 commands, run without a shell, pass on exit 0). A completed pass
+    is advisory, not independently verified: the tests run in the same interpreter as the workspace
+    code, which can forge the result, so a human approves the work (run_checks.py, README).
   * economics (Gate 5): the lead-direct profile that every delegation is compared against. The
     operator chooses it: --lead-model, --lead-input-per-mtok, --lead-output-per-mtok and
     --direct-max-tokens are required, with no defaults. A missing or invalid value, or a lead
@@ -42,27 +44,53 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SELF = Path(__file__).resolve()
+# review 8: the bytes this generator consumes are read once and verified against the calibration's pins in
+# build(): openrouter.py is executed from _OR_BYTES (never re-read), and this file's bytes are captured here
+_SELF_BYTES = SELF.read_bytes()
+_OR_BYTES = (HERE / "openrouter.py").read_bytes()
 spec = importlib.util.spec_from_file_location("grok_openrouter", HERE / "openrouter.py")
 OR = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(OR)
+exec(compile(_OR_BYTES, str(HERE / "openrouter.py"), "exec"), OR.__dict__)
 ROOT = HERE.parents[1]
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
 HARNESS = "holdshort-grok-dispatch (hosts/grok/dispatch.py --real-openrouter, OpenRouter chat completions)"
 # Gate 3 contracts: the complete permitted invocations (any extra argument, such as a -k filter, fails Gate 3),
 # as hosts/grok/run_checks.py runs a check: shlex-split, python3 only, no shell, pass on exit 0. Each runs the
-# whole discovered suite.
+# whole discovered suite. A completed pass is advisory, not independently verified (see run_checks.py).
 VERIFIERS = {"unittest": {"argv": [["python3", "-m", "unittest"],
                                    ["python3", "-m", "unittest", "discover"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests"],
                                    ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]],
                           "expect": "exit 0",
                           "note": "hosts/grok/run_checks.py runs python3 commands without a shell; exit 0 passes; "
-                                  "only these whole-suite invocations satisfy unittest"}}
+                                  "only these whole-suite invocations satisfy unittest; a completed pass is advisory, "
+                                  "not independently verified: a human approves the work"}}
 
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_execution_path(pins: dict) -> None:
+    """Review 8: the pinned dicts agreeing with each other is not enough. Hash the actual execution-path files
+    independently and refuse on any mismatch. For the two files this process executes (this file and
+    openrouter.py) the bytes checked are the bytes consumed, and the file on disk must still be those bytes."""
+    consumed = {"openrouter_run_policy.py": _SELF_BYTES, "openrouter.py": _OR_BYTES}
+    bad = []
+    for name in EXECUTION_PATH:
+        try:
+            disk = (HERE / name).read_bytes()
+        except OSError:
+            bad.append(name)
+            continue
+        data = consumed.get(name, disk)
+        if hashlib.sha256(data).hexdigest() != pins.get(name) or data != disk:
+            bad.append(name)
+    if bad:
+        raise SystemExit(f"refusing: {', '.join(bad)} not the file(s) pinned by the calibration's protocol "
+                         "(execution-path-sha256), or changed since verification")
 
 
 def lead_args_problem(args):
@@ -103,6 +131,10 @@ def build(args) -> dict:
     cal = args.calibration
     results = json.loads((cal / "results.json").read_text(encoding="utf-8"))
     protocol = json.loads((cal / "protocol.json").read_text(encoding="utf-8"))
+    # a run cut short (its budget, ^C, an error) keeps its results but qualifies no model, one it finished included
+    # (break test of 77f302e, item 5). Every results.json of the pinned calibration code says so itself
+    if results.get("complete") is not True or "stopped" in results:
+        raise SystemExit("refusing: results.json is of an incomplete run (it does not say complete: true), which qualifies no model")
     if results.get("protocol-sha256") != sha(cal / "protocol.json"):
         raise SystemExit("calibration results do not match protocol.json (hash differs)")
     res_pins = results.get("execution-path-sha256")
@@ -118,10 +150,26 @@ def build(args) -> dict:
         raise SystemExit("refusing: execution-path-sha256 has a missing or empty entry")
     if res_pins != proto_pins:
         raise SystemExit("refusing: results.json and protocol.json execution-path-sha256 differ")
-    if res_pins["openrouter_run_policy.py"] != sha(Path(__file__).resolve()):
-        raise SystemExit("refusing: openrouter_run_policy.py is not the file pinned by the calibration's protocol "
-                         "(execution-path-sha256)")
+    verify_execution_path(res_pins)
     rule = protocol["pass-rule"]
+    # the request settings the calibration used: PROTOCOL-66 keeps them under "request" (temperature with them); an
+    # older protocol kept reasoning in its pass-rule and sent temperature 0 (Codex on ba7a119, P2)
+    # a request block is taken only whole and well formed: a reasoning object, a finite number as temperature, and no
+    # pass-rule.reasoning that contradicts it (break test of 81b2419, K5)
+    request = protocol.get("request")
+    if request is not None:
+        if not isinstance(request, dict) or not isinstance(request.get("reasoning"), dict):
+            raise SystemExit("refusing: protocol.json's request block has no reasoning object")
+        temp = request.get("temperature")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp):
+            raise SystemExit("refusing: protocol.json's request temperature is not a finite number")
+        if "reasoning" in rule and rule["reasoning"] != request["reasoning"]:
+            raise SystemExit("refusing: protocol.json's request.reasoning and pass-rule.reasoning differ")
+        req_params = {"reasoning": request["reasoning"], "temperature": temp}
+    elif isinstance(rule.get("reasoning"), dict):
+        req_params = {"reasoning": rule["reasoning"], "temperature": 0}
+    else:
+        raise SystemExit("refusing: protocol.json names no reasoning setting (request.reasoning or pass-rule.reasoning)")
     finished = datetime.datetime.strptime(results["finished-at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     models = list(results["models"])
     if args.lead_model in models:
@@ -137,7 +185,7 @@ def build(args) -> dict:
             and r.get("reported-models") == [mid] and r.get("identity-ok") is True
         level = "smoke-qualified" if smoke else "not-qualified"
         pid = "openrouter-" + mid.replace("/", "-")
-        params = {"reasoning": rule["reasoning"], "temperature": 0}
+        params = dict(req_params)
         profiles.append({
             "id": pid,
             "provider": "xai",
@@ -163,6 +211,7 @@ def build(args) -> dict:
                 "tokens": r["tokens"],
                 "cost-usd": r["cost-usd"],
                 "qualification-level": level,
+                "calibration-label": r.get("status"),   # needs-review is no qualification either
                 "results-format": "legacy (qualified: true read as smoke-qualified)" if legacy else "status label",
             },
             "tools": [],
@@ -181,6 +230,7 @@ def build(args) -> dict:
                                "source": "operator: --lead-input-per-mtok / --lead-output-per-mtok"}
     spent = OR.spent_usd(args.spend_ledger)
     stop = OR.STOP_AT_USD
+    verify_execution_path(res_pins)   # again, immediately before the policy is produced (TOCTOU, review 8)
     return {
         "host": "grok",
         "FAKE": False,

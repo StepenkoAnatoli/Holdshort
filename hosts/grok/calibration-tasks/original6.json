@@ -1,0 +1,86 @@
+[
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "471eeaa00a674a4f6c19fa9a51fab08fdbcb6a54cef919526439e35247dc64bd",
+   "tests-sha256": "0a6f21fe40936e10e8d5bf116fd0aea2e967c4fed17c5c113a0bb1300b5116cc"
+  },
+  "id": "parse_duration",
+  "label": "public-smoke",
+  "prompt": "Write `parse_duration(s: str) -> int` returning seconds for strings like '2h', '1h30m', '45s', '1h0m5s'. Units h, m, s appear at most once each, in that order, each with a non-negative integer; at least one unit is required. Anything else (empty, unknown unit, wrong order, missing number) raises ValueError.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "6eba1c55a1e72d18c5bfd43317bdd391ba05ac29d6e00c54a6e7f8ff00a5e16f",
+   "tests-sha256": "60ccae94ab21601a4c84d776e691f0769f1bcc9936baef692a7b5852f06b0065"
+  },
+  "id": "roman_to_int",
+  "label": "public-smoke",
+  "prompt": "Write `roman_to_int(s: str) -> int` for valid standard Roman numerals 1..3999 (subtractive notation such as IV, IX, XL, XC, CD, CM).",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "c9e9a88a3a55feff72fe8874c9c70b12b66aa6865bfc37d8c582fc412d30dc63",
+   "tests-sha256": "96017bb92498d7c54f90ecadf4a1d0ad4bd1b1a1deac6a3299ea675ffcd97208"
+  },
+  "id": "merge_intervals",
+  "label": "public-smoke",
+  "prompt": "Write `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` that merges overlapping closed intervals [a, b] (a <= b), including intervals that only touch (e.g. [1,2] and [2,3]), and returns them sorted by start. The input may be unsorted and must not be modified.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "330df7f83d63a7fff0136a647d675670435a59a5c91abc11dec166327bd8460c",
+   "tests-sha256": "00e156b5d61948e4040bca05a9de02891a34feff1581fc61f855019e57a88772"
+  },
+  "id": "category_totals",
+  "label": "public-smoke",
+  "prompt": "Write `category_totals(rows: list[dict]) -> dict[str, str]`. Each row has string fields 'id', 'category' and 'amount' (a decimal like '12.50'). Drop exact duplicate rows (all fields equal), keeping the first. Return each category's total amount formatted with exactly two decimals, e.g. {'food': '52.90'}. Use exact decimal arithmetic, not floats.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "8e295edd2d428f5e16eef368b88b69a6d387f69f2f3ff8252d0eac4c59a794ec",
+   "tests-sha256": "dc6e54f86c9f2bbe092d1680ec6aa733d45c92abe6b259307647751f431a414a"
+  },
+  "id": "is_balanced",
+  "label": "public-smoke",
+  "prompt": "Write `is_balanced(s: str) -> bool` that is True when the brackets (), [] and {} in s are balanced and properly nested; all other characters are ignored.",
+  "schema": "files",
+  "visible_tests": ""
+ },
+ {
+  "category": "original",
+  "files": {},
+  "hidden": {
+   "overlays": {},
+   "reference-sha256": "dd1134ff8c167e584b7afd8e5e4d27e43c01f95117d925a1e433f120a0e519e7",
+   "tests-sha256": "6a94af6db7dcbe5955533d605bc96fd57ec165f7dfc4472b92336f517091fd07"
+  },
+  "id": "top_k_words",
+  "label": "public-smoke",
+  "prompt": "Write `top_k_words(text: str, k: int) -> list[tuple[str, int]]`. Words are maximal runs of ASCII letters, compared case-insensitively and returned lowercase. Return the k most frequent (word, count) pairs, highest count first, ties broken alphabetically. If there are fewer than k words, return all of them. `k` is an int: `k == 0` returns `[]` and a negative `k` raises `ValueError`.",
+  "schema": "files",
+  "visible_tests": ""
+ }
+]

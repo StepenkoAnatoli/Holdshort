@@ -7,7 +7,8 @@ variable inside this process only; it is never printed, logged, written or put i
 Request logs carry a redacted Authorization marker, never the value; HTTP error text is redacted (the key and any
 bearer token) before it is logged, settled or returned.
 
-Money is integer microdollars (1 USD = 1_000_000), computed with Decimal and rounded UP.
+Money is integer microdollars (1 USD = 1_000_000), computed with Decimal (a settlement's tokens x price
+exactly, in integers) and rounded UP.
 A price "per MTok" in USD is numerically microdollars per token.
 
 Spend ledger (JSON lines, hash-chained): every entry carries seq, prev (the previous entry's
@@ -27,16 +28,19 @@ tokens x the bound price (reasoning tokens beyond completion_tokens are added).
 HARD_CAP_USD and STOP_AT_USD are ceilings no policy or argument can raise. They bound every reservation in ONE
 ledger; the recorded spend can still pass them by one call when a reply proves more than its worst case (the
 max_tokens/reasoning risk in the README), and then every later reservation is refused. The ledger functions take a path, so they hold for a user only when every real call uses that user's one
-ledger: hosts/grok/dispatch.py --real-openrouter uses only spend_ledger_path() and refuses any other path or a
-symlink (break test of #187, BT4). A direct caller of chat() must pass spend_ledger_path() too; nothing here can
-stop a caller that passes another file, and the OpenRouter key's own limit stays the global backstop.
+ledger: this user's spend_ledger_path(). chat(), reserve() and settle() refuse any other path or a symlink
+before anything is created or sent (break test of #187, BT4), so every writer (dispatch.py --real-openrouter,
+openrouter_calibrate.py) spends against the same per-user ledger. Readers (spent_micro, read_ledger) accept a path.
+Another OS user has their own ledger, and deleting the ledger with its .head resets it; the OpenRouter key's own
+limit stays the external backstop.
 
 Per-user state directory: state_dir() is <home>/.local/state/holdshort/grok, where <home> is this user's home from
 the password database (pwd), not $HOME or $XDG_STATE_HOME, so a changed environment cannot give the same user a
 second ledger. ensure_state_dir() creates it 0700 and refuses it when it is a symlink, not owned by this user or open
 to group or others. Ledger files are created 0600 and never opened through a symlink; an existing one open to group
 or others is refused. TEST_STATE_ROOT replaces
-<home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it.
+<home>/.local/state for the offline tests; it is a module attribute set in-process, with no flag or variable for it,
+and it only moves the per-user location (the one-ledger check still applies under it).
 """
 from __future__ import annotations
 
@@ -474,7 +478,14 @@ def usd_to_micro(usd) -> int:
 
 
 def micro_to_usd(m: int) -> float:
-    return m / MICRO
+    """Dollars for display; never raises (GPT review of 974a6b3: an amount beyond a float raised OverflowError). Every
+    amount the ledger holds is finite here: a reservation is at most the stop, and a settlement is what a bounded
+    reply proves (counts up to MAX_TOKEN_COUNT at a price whose worst case fitted the stop). Only a worst case refused
+    before it is reserved can be inf, in the refusal's text."""
+    try:
+        return m / MICRO
+    except OverflowError:
+        return math.inf
 
 
 # ---- prompt upper bound -----------------------------------------------------------------------
@@ -641,15 +652,28 @@ def fixed_path_problem(given, canonical: Path, what: str):
 
 
 def spend_ledger_problem(given=None):
-    """(path, None) with this user's one spend ledger (given must be it, or None), else (None, reason)."""
+    """(path, None) with this user's one spend ledger (given must be it, or None), else (None, reason).
+
+    A given path is compared before anything is created, so refusing another path never touches the state."""
     try:
-        led = ensure_state_dir() / SPEND_LEDGER_NAME
+        led = spend_ledger_path()
+        prob = fixed_path_problem(given, led, "spend ledger")
+        if prob:
+            return None, prob
+        ensure_state_dir()
     except LedgerError as exc:
         return None, str(exc)
-    prob = fixed_path_problem(given, led, "spend ledger")
     for f in (led, _head_path(led), led.with_name(led.name + ".lock")):
         prob = prob or own_file_problem(f)
     return (None, prob) if prob else (led, None)
+
+
+def _require_user_ledger(ledger: Path) -> None:
+    """Every write goes to this user's one spend ledger (break test BT4): another path or a symlink is refused
+    before anything is created or sent. TEST_STATE_ROOT moves where that ledger is; it never lifts the check."""
+    _, prob = spend_ledger_problem(ledger)
+    if prob:
+        raise LedgerError(prob)
 
 
 def _read_nofollow(path: Path) -> str | None:
@@ -885,6 +909,7 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, dead
     the lock is not free before deadline_at)."""
     if not _micro(worst_micro, positive=True):
         raise BudgetError("worst case must be a positive integer of microdollars")
+    _require_user_ledger(ledger)
     with locked(ledger, deadline_at):
         entries = _verify(ledger)
         stop, spent = _stop_micro(stop_at_usd), _spent(entries)
@@ -901,6 +926,7 @@ def settle(ledger: Path, call_id: str, cost_micro: int, meta: dict, deadline_at:
     if not _micro(cost_micro):
         # a negative or non-integer settlement would lower the recorded spend and let later calls reserve more
         raise LedgerError("settlement cost must be a non-negative integer of microdollars (never a bool or float)")
+    _require_user_ledger(ledger)
     with locked(ledger, deadline_at):
         entries = _verify(ledger)
         return _append(ledger, entries, {**meta, "entry": "settle", "call-id": call_id, "ts": now_iso(),
@@ -1086,6 +1112,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     worst = worst_case_micro(est, mt, price)
     if time.monotonic() >= deadline_at:  # and again before the log or the budget is looked at (R16-2)
         raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
+    _require_user_ledger(ledger)   # before the request log is opened: a refused ledger creates nothing (BT4)
     protected = ledger_files(ledger)
     # the log is opened and checked before anything is reserved, and both log lines go to this one checked
     # descriptor: a log that cannot be opened refuses with nothing held, and a path swapped or a directory loosened
@@ -1434,8 +1461,9 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
         cost_known = complete and proven == cost
     usage = p.get("usage") if isinstance(p.get("usage"), dict) else {}
     details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
-    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _short(p.get("model")),
-            "provider-reported": _short(p.get("provider")), "generation-id": _short(p.get("id")), "http-status": status,
+    meta = {"kind": kind, "label": label, "model-requested": body["model"], "model-reported": _reported(p.get("model")),
+            "provider-reported": _reported(p.get("provider")), "generation-id": _reported(p.get("id")),
+            "http-status": status,
             "identity-ok": identity_ok, "prompt-tokens": _count(usage.get("prompt_tokens")),
             "completion-tokens": _count(usage.get("completion_tokens")),
             "reasoning-tokens": _count(details.get("reasoning_tokens")),
@@ -1456,7 +1484,8 @@ def _send(body, price, ledger, log_fd, kind, label, timeout, expected_provider, 
     try:  # best effort: a failing log line must not lose the paid reply (break tests of 4addb7d H20 and 5f57d23 H1)
         _write_log(log_fd, {"ts": now_iso(), "call-id": call_id, "response-status": status, "identity-ok": identity_ok,
                             "model-reported": meta["model-reported"], "provider-reported": meta["provider-reported"],
-                            "usage": usage or None, "error": meta["error"]})
+                            "usage": usage or None, "error": meta["error"],
+                            "response-meta": {k: p[k] for k in ("id", "model", "provider", "usage") if k in p}})
     except Exception:
         pass
     return {"status": status, "response": parsed, "error": error, "identity-ok": identity_ok, "settled": settled,
@@ -1668,7 +1697,6 @@ def _log(path: Path, entry: dict, protected: list | None = None) -> None:
 
 MAX_REPLY_DEPTH = 64
 MAX_REPLY_BYTES = 16 * 1024 * 1024
-SHORT_FIELD_CHARS = 256
 
 
 def _depth_over(obj, limit: int) -> bool:
@@ -1876,9 +1904,11 @@ def _billing_evidence(parsed):
     return {k: v for k, v in out.items() if v is not None}
 
 
-def _short(v):
-    """A reply field kept in the ledger only as a short string; anything else is not kept (break test of 5f57d23, H12)."""
-    return v if isinstance(v, str) and len(v) <= SHORT_FIELD_CHARS else None
+def _reported(v):
+    """A reported name (model, provider, generation id) fit for the ledger and the run records: text, its lone
+    surrogates escaped (the ledger is UTF-8), at most 200 characters, so a huge id never bloats the ledger (break
+    test of 5f57d23, H12); None when it is not text. The identity check reads the response's own value."""
+    return v.encode("utf-8", "backslashreplace").decode("utf-8")[:200] if isinstance(v, str) else None
 
 
 def content_of(response: dict | None) -> str:

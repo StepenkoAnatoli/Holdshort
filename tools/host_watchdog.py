@@ -596,6 +596,10 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--cleanup-on-exit", action="store_true",
                     help="after the command exits normally, end what it left running and report what was found and "
                          "verified (ADR-0006; off by default, so background processes it starts keep running)")
+    ap.add_argument("--hold-fd", type=int, action="append", default=[],
+                    help="POSIX: an inherited descriptor (for example one holding a flock) that this process and the "
+                         "command's keeper keep open until the keeper exits, after the command's tree has ended; the "
+                         "command never inherits it")
     ap.add_argument("command", nargs=argparse.REMAINDER, help="command to run after -- (or without --)")
     return ap.parse_args(argv)
 
@@ -610,6 +614,18 @@ def main(argv: list[str] | None = None) -> int:
     if timeout_refused:
         safe_print(f"host_watchdog: FAIL-CLOSED — {timeout_refused}", file=sys.stderr)
         return 3
+    for fd in args.hold_fd:  # before any state or descriptor of this process exists (GPT on 2211eb2)
+        is_open = fd >= 3  # 0-2 are the command's stdin, stdout and stderr, never a held descriptor
+        if is_open:
+            try:
+                os.fstat(fd)
+            except OSError:
+                is_open = False
+        if not is_open:
+            safe_print("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor (3 or above) this process "
+                       "inherited open",
+                       file=sys.stderr)
+            return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):
         safe_print("host_watchdog: FAIL-CLOSED — --allowance must be 0 or 1 (R01/R02/R03)", file=sys.stderr)
         return 3
@@ -701,7 +717,8 @@ def _run_locked(args, cmd: list[str]) -> int:
     # tools/host_execution.py runs the command: a hard deadline, the last TAIL_BYTES of each stream kept, and on
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
-        result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit)
+        hold = {"hold_fds": tuple(args.hold_fd)} if args.hold_fd else {}  # --hold-fd: kept open by the keeper too
+        result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit, **hold)
     except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
         state.pop("in_flight")
         return _escalate(args, state, f"outcome unknown: {e}")
@@ -725,7 +742,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     if result.timed_out:
         tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "timeout",
+        state["history"].append({"ts": time.time(), "outcome": "timeout", "cleanup": result.cleanup,
                                  "elapsed_s": round(elapsed, 2), "log_tail": tail[-1000:]})
         save_state(args.state, state)
         return _escalate(args, state, f"wall-clock timeout: {elapsed:.1f}s >= {args.timeout:g}s — {result.cleanup_summary()}",
@@ -733,7 +750,7 @@ def _run_locked(args, cmd: list[str]) -> int:
 
     if proc.returncode == 0:
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "success",
+        state["history"].append({"ts": time.time(), "outcome": "success", "exit_cleanup": result.exit_cleanup,
                                  "elapsed_s": round(elapsed, 2),
                                  "log_tail": ((proc.stdout or "")[-1000:])})
         save_state(args.state, state)
@@ -747,7 +764,9 @@ def _run_locked(args, cmd: list[str]) -> int:
     if args.repair_exit_code is not None and proc.returncode not in args.repair_exit_code:
         tail = ((proc.stdout or "") + (proc.stderr or ""))[-2000:]
         state["attempts"] += 1
-        state["history"].append({"ts": time.time(), "outcome": "failed", "elapsed_s": round(elapsed, 2),
+        # the cleanup it found, as every other attempt records it (break test of #188 at bd596b5, H3)
+        state["history"].append({"ts": time.time(), "outcome": "failed", "exit_cleanup": result.exit_cleanup,
+                                 "elapsed_s": round(elapsed, 2),
                                  "failing_tests": [s for s in args.failing_tests.split(",") if s],
                                  "diff_hash": args.diff_hash, "error": args.error, "log_tail": tail[-1000:]})
         save_state(args.state, state)
@@ -767,7 +786,7 @@ def _run_locked(args, cmd: list[str]) -> int:
                              calls_limit=args.calls_limit, cash_spent=args.cash_spent,
                              cash_cap=args.cash_cap, human_requested=args.human_requested)
     state["attempts"] += 1
-    state["history"].append({"ts": time.time(), "outcome": "failed",
+    state["history"].append({"ts": time.time(), "outcome": "failed", "exit_cleanup": result.exit_cleanup,
                              "elapsed_s": round(elapsed, 2),
                              "failing_tests": curr["failing_tests"], "diff_hash": curr["diff_hash"],
                              "error": curr["error"],

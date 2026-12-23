@@ -231,6 +231,16 @@ The exit code stays the command's. See
 `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 
+`--hold-fd N` (POSIX) keeps an inherited descriptor open in the watchdog and
+in the command's keeper until the keeper exits, which is after the command's
+tree has ended; the command never inherits it. A caller that passes a
+descriptor holding a `flock` keeps its lock for as long as the command's tree
+lives, even if the caller dies first (the Grok host's `run_checks.py` locks
+its workspace this way). On Windows the descriptor stays with the watchdog.
+A closed descriptor, or one below 3 (stdin, stdout or stderr), fails closed
+(exit `3`) before any state is written. Each attempt in the state file records the cleanup the watchdog
+found: `exit_cleanup` after an exit, `cleanup` after a timeout.
+
 If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
 tree dies with it: on POSIX a keeper process between the supervisor and the
 command kills it (on macOS, a descendant that left the process group survives),
