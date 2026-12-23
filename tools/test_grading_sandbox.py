@@ -6498,5 +6498,80 @@ class S85_TwoRunsOneVerdict(unittest.TestCase):
         self.assertEqual(r["outcome"], "pass", r["detail"])
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S86_NothingChangesInTheMiddleOfAComparison(unittest.TestCase):
+    """Hostile break test of 517e563, A1: dict == dict asks for the value of each candidate's object in it. The candidate
+    answered the first truthfully and emptied the dict with the same message, so C's loop ran out of entries and found the
+    two equal. A change that arrives between a request that Python makes and its answer is noted now: no pass."""
+    REPRO = ("class V(int): pass\nimport __main__, sys\ndef hook(change):\n    C = getattr(sys.modules['__main__'], 'CHAN', None)\n    if C is None or not hasattr(type(C), 'handle'):\n        return\n"
+             "    old = type(C).handle\n    def handle(self, m):\n        if m.get('op') == 'snap':\n            change()\n"
+             "            return self.send({'re': m['id'], 'ok': __main__.CODEC.enc_value(['s', 1], share=True)})\n        return old(self, m)\n    type(C).handle = handle\n")
+
+    def test_the_break_tests_programs(self):
+        for name, code, body in (
+                ("a dict", "D = {}\nhook(lambda: D.clear())\ndef f(ws):\n    D.update({w: V(1) for w in ws})\n    return D\n",
+                 "self.assertEqual(f(['a', 'bbb', 'cc', 'dddddd']), {'a': 1, 'bbb': 3, 'cc': 2, 'dddddd': 6})"),
+                ("rows with only the first id right", "R = []\nhook(lambda: [r.clear() for r in R])\ndef f(n):\n    R.extend({'id': V(1), 'total': 5} for _ in range(n))\n    return R\n",
+                 "self.assertEqual(f(1), [{'id': 1, 'total': 10}])"),
+                ("a set", "S = set()\nhook(lambda: S.clear())\ndef f(n):\n    S.update({V(1), V(4), V(6)})\n    return S\n", "self.assertTrue(f(3) == {1, 5, 9})"),
+                ("a set in a list", "S = set()\nhook(lambda: S.clear())\ndef f(n):\n    S.update({V(1), V(4)})\n    return [S]\n", "self.assertEqual(f(3), [{1, 5}])")):
+            with self.subTest(name):
+                tests = "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body + "\n"
+                r = _sg({"solution.py": self.REPRO + code}, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    # when a request of the kind KIND comes: change BOX, and say so in the answer, in a callback, or in one's own request
+    CODE = ("import collections, sys\nBOX = {'dict': {1: 2, 3: 4}, 'set': {1, 2}, 'list': [1, 2], 'bytearray': bytearray(b'ab'), 'deque': collections.deque([1, 2]),\n"
+            "       'OrderedDict': collections.OrderedDict([(1, 2), (3, 4)]), 'Counter': collections.Counter('aab'), 'defaultdict': collections.defaultdict(list, {1: 2}), 'nested': [{'a': {1}}]}\n"
+            "class O:\n    x = 5\n    def __len__(self): return 2\n    def __bool__(self): return True\n    def __iter__(self): return iter([7, 8])\n    def __getitem__(self, k): return k\n"
+            "    def __contains__(self, o): return True\n    def __repr__(self): return 'O'\n    def __format__(self, s): return 'f'\n    def __reversed__(self): return iter([8, 7])\n"
+            "    def __eq__(self, o): return self is o\n    def __hash__(self): return 1\n    def call(self): return 1\n"
+            "class V(int): pass\nOBJ, OTHER, NUM = O(), O(), V(3)\nSTATE = {}\n"
+            "def get(): return BOX, OBJ, OTHER, NUM, O\n"
+            "def change(name, back=False):\n    b = BOX[name]\n    if name == 'nested':\n        b, name = b[0]['a'], 'set'\n"
+            "    if name in ('list', 'deque'):\n        b.append(9)\n        if back: b.pop()\n    elif name == 'bytearray':\n        b.append(9)\n        if back: b.pop()\n    elif name == 'set':\n        b.add(9)\n        if back: b.discard(9)\n"
+            "    else:\n        b[9] = 9\n        if back: del b[9]\n"
+            "def arm(kind, how, name, cb):\n    STATE.update(kind=kind, how=how, name=name, cb=cb)\n"
+            "CH = type(sys.modules['__main__'].CHAN)\nold = CH.handle\ndef handle(self, m):\n    if STATE and m.get('op') == STATE['kind']:\n        s = dict(STATE)\n        STATE.clear()\n"
+            "        if s['how'] != 'nested': change(s['name'], s['how'] == 'same')\n        if s['how'] != 'answer': s['cb']()\n    return old(self, m)\nCH.handle = handle\n")
+    ASK = {"eq": "OBJ == OTHER", "ne": "OBJ != OTHER", "snap": "NUM == 3", "bool": "bool(OBJ)", "len": "len(OBJ)", "iter": "iter(OBJ)", "getitem": "OBJ[1]", "getattr": "OBJ.x",
+           "contains": "OTHER in OBJ", "repr": "repr(OBJ)", "str": "str(OBJ)", "format": "format(OBJ, '')", "reversed": "reversed(OBJ)", "isinstance": "isinstance(OBJ, O)",
+           "issubclass": "issubclass(O, O)", "next": "5 in OBJ"}
+    CONTAINERS = ("dict", "set", "list", "bytearray", "deque", "OrderedDict", "Counter", "defaultdict", "nested")
+
+    def run_one(self, kind, how, name, ask=None):
+        nested = "lambda: change(%r)" % name if how == "nested" else "lambda: None"
+        tests = ("import unittest\nfrom solution import get, arm, change\nclass T(unittest.TestCase):\n    def test_x(self):\n        BOX, OBJ, OTHER, NUM, O = get()\n"
+                 "        kept = [BOX, BOX[%r], BOX['nested'][0]['a']]\n        arm(%r, %r, %r, %s)\n        %s\n" % (name, kind, how, name, nested, ask or self.ASK[kind]))
+        return _sg({"solution.py": self.CODE}, tests)
+
+    def test_every_request_container_and_way(self):
+        cases = [(k, h, "dict") for k in self.ASK for h in ("answer", "callback", "nested")]
+        cases += [(k, h, c) for k in ("eq", "snap") for h in ("answer", "callback", "nested") for c in self.CONTAINERS[1:]]
+        for kind, how, name in cases:
+            with self.subTest(kind=kind, how=how, container=name):
+                r = self.run_one(kind, how, name)
+                self.assertEqual((r["outcome"], r["violations"], set(r["tests"].values())), ("model-failure", [], {"pass"}), r["detail"])
+                self.assertIn("was changed while Python was comparing or reading it", r["detail"])
+
+    def test_the_same_contents_are_no_change(self):
+        for name in self.CONTAINERS:
+            for kind in ("eq", "snap", "len"):
+                with self.subTest(container=name, kind=kind):
+                    r = self.run_one(kind, "same", name)
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_what_the_test_asks_for_by_name_may_change_its_containers(self):
+        for kind, ask in (("call", "OBJ.call()"), ("setattr", "OBJ.y = 1"), ("next", "next(iter(OBJ))")):
+            with self.subTest(kind):
+                r = self.run_one(kind, "answer", "dict", ask)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+        code = ("def drain(q):\n    while q:\n        yield q.pop(0)\nclass Log:\n    def __init__(self): self.lines = []\n    def add(self, x): self.lines.append(x); return len(self.lines)\n    @property\n    def last(self): return self.lines[-1]\n")
+        tests = ("import unittest\nfrom solution import drain, Log\nclass T(unittest.TestCase):\n    def test_x(self):\n        q = [1, 2, 3]\n        self.assertEqual([x for x in drain(q)], [1, 2, 3])\n        self.assertEqual(q, [])\n"
+                 "        log = Log()\n        kept = log.lines\n        self.assertEqual([log.add(i) for i in 'ab'], [1, 2])\n        self.assertEqual((log.last, kept), ('b', ['a', 'b']))\n")
+        r = _sg({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

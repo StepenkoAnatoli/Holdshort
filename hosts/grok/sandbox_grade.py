@@ -544,6 +544,7 @@ class Codec:
         # not yet in its order. Such a half-changed one is left out of that request, and of its reply; the next request
         # that is not a comparison sends it
         self.comparing, self.left_out = 0, set()
+        self.guarded, self.disturbed = 0, False   # runner: see Channel.op
         # runner: handles of the candidate's objects hashed since the last message, except by the codec itself, whose
         # hash can change (ExecCodec.check_hashed)
         self.hashed = set()
@@ -1122,11 +1123,11 @@ class Codec:
         saved = self.dmemo, self.dsize, self.dcount
         self.dcount = 0                # the expansion limit holds for the whole block, not per entry (O5 (b))
         try:
-            self._apply_entries(state)
+            self._apply_entries(state, new)
         finally:
             self.dmemo, self.dsize, self.dcount = saved
 
-    def _apply_entries(self, state):
+    def _apply_entries(self, state, new):
         for k, v in state.items():
             if int(k) in self.left_out:
                 continue
@@ -1134,45 +1135,49 @@ class Codec:
                 raise ProtocolError("bad value reference")   # on the entry itself: a reference names a value in it
             self.dmemo, self.dsize = {}, {}   # references reach only within this entry (O5 (b))
             obj = self.tracked[int(k)]
-            self._set_contents(obj, v, 0)
+            if self._set_contents(obj, v, 0) and self.guarded and int(k) not in new:
+                self.disturbed = True
 
     def _set_contents(self, obj, v, d):
         """Give a shared container the contents of an entry. It is left untouched when they are exactly the same (order,
         exact types, every number's bits): == ignores a dict's order and the type of a value or member
         (1 == True == 1.0), so that shortcut lost a reordering or a changed type (Codex on b52502d); rebuilding an
-        unchanged one moved a live iterator over it (Codex on 26a9aec)."""
-        t = type(obj)
+        unchanged one moved a live iterator over it (Codex on 26a9aec). Returns whether it was changed."""
+        t, changed = type(obj), False
         if t is set or _sync_is_one_of(t, _SYNC_MAPS):
             # decoded without building it, so nothing hashes a member unless the contents changed (O5 (a))
             raw = self._items(v.get("v"), d) if t is set else self._raw_pairs(v.get("v"), d)
             if t is _co.defaultdict:
                 f = self._dec_factory(v.get("df"), d)
                 if not _sync_same(obj.default_factory, f):
-                    obj.default_factory = f
+                    obj.default_factory, changed = f, True
             if not _sync_same_raw(obj, raw, self._ordered):
                 self._refill(obj, raw)
-            return
+                changed = True
+            return changed
         new = self._b64(v.get("v")) if t is bytearray else self._items(v.get("v"), d)
         maxlen = _new_shared("DQ", v).maxlen if t is _co.deque else None
         if t is _co.deque and maxlen is not None and len(new) > maxlen:
             raise ProtocolError("a deque longer than its limit")
         if t is _co.deque and maxlen != obj.maxlen:
             _co.deque.__init__(obj, new, maxlen)   # the only way to change it, and what the other side did
-        elif not _sync_same_contents(obj, new):
-            if t is not _co.deque:
-                obj[:] = new
-            elif len(obj) == len(new):   # as Python does it: an item given another value leaves an iterator alone (F3)
-                old = list(obj)
-                if _sync_same_contents(old[1:], new[:-1]):    # append() on a full one, or popleft() and append()
-                    obj.popleft()
-                    obj.append(new[-1])
-                    return
+        elif _sync_same_contents(obj, new):
+            return False
+        elif t is not _co.deque:
+            obj[:] = new
+        elif len(obj) == len(new):   # as Python does it: an item given another value leaves an iterator alone (F3)
+            old = list(obj)
+            if _sync_same_contents(old[1:], new[:-1]):    # append() on a full one, or popleft() and append()
+                obj.popleft()
+                obj.append(new[-1])
+            else:
                 for n, (a, b) in enumerate(zip(old, new)):
                     if not _sync_same(a, b):
                         obj[n] = b
-            else:
-                obj.clear()
-                obj.extend(new)
+        else:
+            obj.clear()
+            obj.extend(new)
+        return True
 
     def _items(self, v, d):
         if not isinstance(v, list):
@@ -2949,7 +2954,7 @@ class _Optional:
                 return False
             elems = [p[0] for p in body if type(p) is list and len(p) == 2] if snap[0] == "map" else body
             return any(_snap_eq(e, v, nodes, set()) for e in elems)
-        items = _enumerate_candidate_members(self)
+        items = CHAN.watched(_enumerate_candidate_members, self)
         if items is None:
             raise GraderRefusal("membership of a runner value in a non-enumerable candidate object is refused")
         for item in items:
@@ -3287,7 +3292,29 @@ class Channel:
             self.violation("no hello")
         self.started = True
 
+    # what the test itself asks for by name: a call, next(), a changed item or attribute. A change to one of its containers
+    # that comes with the answer is Python's own behaviour. Every other request can come from inside Python
+    ASKED = frozenset(("call", "next", "setattr", "delattr", "setitem", "delitem", "import", "nop"))
+
     def op(self, op, h, args):
+        """One request to the candidate, and its answer. A request that Python makes for the test, in the middle of its own
+        loop over a container (dict == dict asks for the value of an object in it), must not change what is looped over:
+        a candidate that emptied the dict with its answer was found equal to the expected one (hostile break test of
+        517e563, A1). Such a change, whichever message brings it until the answer is here, is noted, so the run is no
+        pass."""
+        return self._op(op, h, args) if op in self.ASKED else self.watched(self._op, op, h, args)
+
+    def watched(self, fn, *a):
+        CODEC.guarded += 1
+        try:
+            return fn(*a)
+        finally:
+            CODEC.guarded -= 1
+            if CODEC.disturbed:
+                CODEC.disturbed = False
+                GraderRefusal("a container of the test's was changed while Python was comparing or reading it")
+
+    def _op(self, op, h, args):
         # break test of d1e29df, H1: a candidate that nests callbacks through runner callables brings the runner
         # near its recursion limit; a RecursionError inside a protocol violation or a progress record then lost the
         # violation or left the records inconsistent (invalid-run), and one after the request was sent left its
@@ -4401,8 +4428,8 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     if failed:
         return {**base, "outcome": "model-failure", "detail": f"{len(failed)}/{len(got)} tests not passed: "
                 + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6]) + note}
-    if fin.get("refused") != []:   # every test passed, but one of them caught what the grader itself raised
-        return {**base, "outcome": "model-failure", "detail": "the grader could not go on, and a test took that for the candidate's error: "
+    if fin.get("refused") != []:   # every test passed, but the grader itself noted something (GraderError)
+        return {**base, "outcome": "model-failure", "detail": "the grader could not go on, or refused something, so the run is no pass: "
                 + "; ".join(str(w)[:200] for w in list(fin.get("refused") or ["no record of it"])[:3]) + note}
     return {**base, "outcome": "pass", "detail": f"{len(got)}/{len(got)} tests passed"}
 

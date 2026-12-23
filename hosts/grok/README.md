@@ -443,6 +443,8 @@ opt-in OpenRouter real mode described below.
     A complete plain result is exactly one record for each expected test, in
     one line after the last test, with only the words `pass`, `fail`, `error`
     and `skip`. Nothing the candidate prints or raises there leaves the run.
+    A skipped test and an expected failure (`unittest.skip`,
+    `unittest.expectedFailure`) count as not passed in both runs.
     The two runs have the same Python, hash seed, limits, system call filter,
     environment, file layout and module names. They differ in this:
 
@@ -463,12 +465,18 @@ opt-in OpenRouter real mode described below.
       enumerated (`assertNotIn`); its stderr reaches the test as stdout; an
       object is an instance of none but the builtin types, the ABCs and the
       candidate's own classes. A test that relies on one of these alone does
-      not hold off hostile code.
+      not hold off hostile code. Nor does a loop of the test's own over a
+      container the candidate still holds, with a call or `next()` inside: the
+      candidate can shorten the container meanwhile, as it can in plain
+      Python. Where Python itself asks the candidate something in the middle
+      of a comparison or another operation, such a change makes the run no
+      pass.
     - **Honest code that needs a person.** Ordinary Python that the split run
       does not have: operators, `with`, slices and conversions on a candidate's
       object; a changed `__hash__`; a chain of causes past the third; a
       `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
-      `datetime`; more than 32 keys with one hash value. The grade is
+      `datetime`; more than 32 keys with one hash value; a live iterator over
+      a deque in which one of several equal items got another value. The grade is
       `needs-review`. `tools/validate_calibration_tasks.py` refuses a task whose
       reference solution gets it, and names the test; the starting files and
       the known-wrong solutions have to fail the plain run. One exception: a `__hash__` that calls a
