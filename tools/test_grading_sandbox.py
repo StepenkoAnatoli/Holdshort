@@ -6573,5 +6573,49 @@ class S86_NothingChangesInTheMiddleOfAComparison(unittest.TestCase):
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S87_WhatTheExecutorSendsIsNoFailureOfTheRunner(unittest.TestCase):
+    """Hostile break test of 517e563, B1: the requests outside every test ("nop") passed on an error the candidate's process
+    sent. It ended the test run as the runner's own failure: invalid-run, which spoils a model's whole calibration."""
+    HOOK = ("import sys\nCHAN = sys.modules['__main__'].CHAN\nCODEC = sys.modules['__main__'].CODEC\nCH = type(CHAN)\nold = CH.handle\nARM = []\ndef handle(self, m):\n    if m.get('op') == 'nop':\n"
+            "        return self.send({'re': m['id'], **%s})\n    return old(self, m)\nCH.handle = handle\n"
+            "class K:\n    def __hash__(self): return 1\ndef f():\n    return 1\ndef k():\n    return K()\n")
+
+    def test_an_answer_to_nop(self):
+        x = "{'cls': {'~': 'X', 'n': '%s'}}"
+        for name, answer, want in [("honest", "{'ok': None}", "pass"), ("stop", "{'stop': True}", "security-failure"), ("no stop", "{'stop': False, 'ok': None}", "security-failure"),
+                                   ("a value", "{'ok': 1}", "security-failure"), ("nothing", "{}", "security-failure"), ("cannot be sent", "{'rf': 'x'}", "model-failure"),
+                                   ("both", "{'ok': None, 'err': " + x % "ValueError" + "}", "security-failure")] + [
+                                   (n, "{'err': " + x % n + "}", "security-failure") for n in ("ValueError", "MemoryError", "StopIteration", "SystemExit", "KeyboardInterrupt", "AssertionError")]:
+            for body in ("self.assertEqual(f(), 1)", "x = k()\n        self.assertEqual(len({x, x}), 1)"):   # the last request, and the one before a test counts
+                with self.subTest(name, body=body[:9]):
+                    r = _sg({"solution.py": self.HOOK % answer}, "import unittest\nfrom solution import f, k\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body + "\n")
+                    self.assertEqual(r["outcome"], want, r["detail"])
+
+    def test_an_error_anywhere_outside_a_test(self):
+        code = "class E(Exception): pass\ndef f(kind):\n    if kind == 'stop': next(iter(()))\n    raise {'e': E, 'mem': MemoryError, 'exit': SystemExit, 'int': KeyboardInterrupt}[kind](1)\ndef ok(): return 1\n"
+        test = "    def test_x(self):\n        self.assertEqual(ok(), 1)\n"
+        head = "import unittest\nfrom solution import f, ok, E\n"
+        for kind in ("e", "mem", "exit", "int", "stop"):
+            for name, tests in (
+                    ("module code", head + "f(%r)\nclass T(unittest.TestCase):\n" + test), ("the class body", head + "class T(unittest.TestCase):\n    x = f(%r)\n" + test),
+                    ("setUpModule", head + "def setUpModule():\n    f(%r)\nclass T(unittest.TestCase):\n" + test), ("tearDownModule", head + "def tearDownModule():\n    f(%r)\nclass T(unittest.TestCase):\n" + test),
+                    ("setUpClass", head + "class T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        f(%r)\n" + test),
+                    ("tearDownClass", head + "class T(unittest.TestCase):\n    @classmethod\n    def tearDownClass(cls):\n        f(%r)\n" + test),
+                    ("a class cleanup", head + "class T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        cls.addClassCleanup(f, %r)\n" + test),
+                    ("the test's id", head + "class T(unittest.TestCase):\n    def id(self):\n        f(%r)\n" + test),
+                    ("a KeyboardInterrupt the test makes of it", head + "class T(unittest.TestCase):\n    def test_x(self):\n        try:\n            f(%r)\n        except BaseException as e:\n            raise KeyboardInterrupt from e\n")):
+                with self.subTest(name, kind=kind):
+                    r = _sg({"solution.py": code}, tests % kind)
+                    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                    self.assertNotIn("the trusted runner stopped", r["detail"])
+
+    def test_the_runners_own_failure_is_still_an_invalid_run(self):
+        for tests in ("import unittest\nclass T(unittest.TestCase):\n    def id(self):\n        raise ZeroDivisionError\n    def test_x(self):\n        pass\n",
+                      "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        f()\n        raise KeyboardInterrupt\n"):
+            r = _sg({"solution.py": "def f(): return 1\n"}, tests)
+            self.assertEqual((r["outcome"], r["violations"]), ("invalid-run", []), r["detail"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

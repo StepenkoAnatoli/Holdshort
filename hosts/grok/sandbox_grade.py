@@ -3186,6 +3186,7 @@ class Channel:
         self.started = False
         self.touched = False   # an "interaction" progress record was written in this segment (see op)
         self.violations = []
+        self.sent = None   # the last exception that a request ended with (see _op)
         self.thrown = {}   # handle -> an exception that the test raised in a callback (see error)
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
         # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
@@ -3315,6 +3316,15 @@ class Channel:
                 GraderRefusal("a container of the test's was changed while Python was comparing or reading it")
 
     def _op(self, op, h, args):
+        try:
+            return self._request(op, h, args)
+        except GraderError:
+            raise
+        except BaseException as exc:
+            self.sent = exc   # it comes from what the executor sent: never the runner's own failure (main)
+            raise
+
+    def _request(self, op, h, args):
         # break test of d1e29df, H1: a candidate that nests callbacks through runner callables brings the runner
         # near its recursion limit; a RecursionError inside a protocol violation or a progress record then lost the
         # violation or left the records inconsistent (invalid-run), and one after the request was sent left its
@@ -3344,6 +3354,8 @@ class Channel:
             if isinstance(out, str):
                 sys.stdout.write(out)
             self.reissue_warnings(m.get("w"))
+            if op == "nop" and "rf" not in m and ("err" in m or "stop" in m or m.get("ok", 0) is not None):
+                self.violation("a request for nothing has one answer")   # and it is asked outside every test
             if m.get("stop") is True:
                 raise StopIteration
             if "rf" in m:   # what the candidate returned or raised cannot be sent
@@ -3747,7 +3759,16 @@ def main():
         # review 4 F-03: whatever ends the test run here (an exception unittest does not catch, a protocol error
         # outside a test), the final record is still emitted. A candidate protocol violation recorded so far
         # makes it a security-failure; a crash with no violation is invalid-run (runner_error).
-        runner_error = type(exc).__name__
+        # One that a request ended with is the candidate's, wherever the test run met it (break test of 517e563, B1)
+        seen = exc
+        for _ in range(50):
+            if seen is None or seen is CHAN.sent:
+                break
+            seen = seen.__cause__ or seen.__context__
+        if seen is None or CHAN.sent is None:
+            runner_error = type(exc).__name__
+        else:
+            GraderRefusal("an error from the candidate's process ended the test run: " + type(exc).__name__)
     while True:
         try:
             signal.setitimer(signal.ITIMER_REAL, 0, 0)
