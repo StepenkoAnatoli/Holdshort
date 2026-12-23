@@ -6019,13 +6019,13 @@ class T(unittest.TestCase):
         channel = g["Channel"](0, 0, 1)
         x = {"~": "X", "n": "ValueError"}
         ok = {"cls": x, "s": "a", "a": None}
-        for name, e in (("a handle never thrown", {"t": 1}), ("a bool handle", {"t": True}), ("a chain of two", {**ok, "k": [None, None]}),
-                        ("a flag that is no bool", {**ok, "k": [None, None, 1]}), ("cause as a word", {**ok, "k": ["cause", None, True]}),
-                        ("five deep", {**ok, "k": [{**ok, "k": [{**ok, "k": [{**ok, "k": [ok, None, True]}, None, True]}, None, True]}, None, True]})):
+        for name, e in (("a handle never thrown", {"t": 1}), ("a bool handle", {"t": True}), ("a chain of two", {**ok, "ch": [None, None]}),
+                        ("a flag that is no bool", {**ok, "ch": [None, None, 1]}), ("cause as a word", {**ok, "ch": ["cause", None, True]}),
+                        ("five deep", {**ok, "ch": [{**ok, "ch": [{**ok, "ch": [{**ok, "ch": [ok, None, True]}, None, True]}, None, True]}, None, True]})):
             with self.subTest(name):
                 with self.assertRaises(g["ProtocolError"]):
                     channel.error(e)
-        self.assertEqual(channel.error({**ok, "k": [ok, "cause", True]}).__cause__.args, ("a",))   # the control
+        self.assertEqual(channel.error({**ok, "ch": [ok, "cause", True]}).__cause__.args, ("a",))   # the control
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
@@ -6187,15 +6187,49 @@ def get(n):
         r = g["RunnerCodec"]("runner")
         r.learn_kinds({"1": [[], [], [], [0, 8]]})                   # an int and a dict: no class is both
         with self.assertRaises(ProtocolError):
-            r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": 1})
+            r.make_proxy("R", 7, {"ty": "X", "hs": 1, "kn": 1})
         r = g["RunnerCodec"]("runner")
         for k in (1, "1", True, -1):
             with self.subTest(k=k), self.assertRaises(ProtocolError):
-                r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": k})
+                r.make_proxy("R", 7, {"ty": "X", "hs": 1, "kn": k})
         r.learn_kinds({"1": ok})                                     # the control
-        x = r.make_proxy("R", 7, {"ty": "X", "hs": 1, "k": 1})
+        x = r.make_proxy("R", 7, {"ty": "X", "hs": 1, "kn": 1})
         self.assertEqual((callable(x), isinstance(x, dict), type(x).__name__), (True, True, "X"))
 
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S83_ANumberedValueBesideAChainOrAClass(unittest.TestCase):
+    """Break test of e2c8a57, B1: "k" numbers a tuple that a message names twice. An error's chain of causes and an object's class
+    number came under "k" too, so once a tuple holding a list had crossed, any exception with a cause ended the executor,
+    and a class number could stand for a value."""
+    CODE = ("class C: pass\nROW = ([1], {'a': 2})\ndef row():\n    return ROW\ndef fail(kind):\n    try:\n        {}['x']\n    except KeyError as e:\n"
+            "        if kind == 'from': raise ValueError('bad') from e\n        if kind == 'none': raise ValueError('bad') from None\n        raise ValueError('bad', ROW)\n"
+            "SHARED = (1, [2])\ndef twice():\n    return [C(), SHARED, SHARED, C()]\ndef give(f):\n    try:\n        f(ROW)\n    except Exception as e:\n"
+            "        raise ValueError(ROW) from e\ndef objects():\n    a = C()\n    b = [a]\n    a.b = b\n    return ([a, C()], b, (a, b))\n")
+    BODIES = ("row()\nfor k in ('from', 'none', 'implicit'):\n    with self.assertRaises(ValueError) as c:\n        fail(k)\n    self.assertEqual(c.exception.args[0], 'bad')",
+              "row()[0].append(3)\nwith self.assertRaises(ValueError) as c:\n    fail('from')\nself.assertIsInstance(c.exception.__cause__, KeyError)\nself.assertEqual(row()[0], [1, 3])",
+              "x = twice()\nself.assertIs(x[1][1], x[2][1])\nwith self.assertRaises(ValueError):\n    fail('implicit')\nself.assertEqual(twice()[1], (1, [2]))",
+              "def f(r):\n    raise KeyError(1)\nwith self.assertRaises(ValueError) as c:\n    give(f)\nself.assertEqual(c.exception.args[0][1], {'a': 2})",
+              "x = objects()\nself.assertIs(x[1], x[2][1])\nself.assertIs(x[0][0].b, x[1])\nself.assertEqual(len(objects()[0]), 2)")
+
+    def test_honest_code_passes(self):
+        for body in self.BODIES:
+            with self.subTest(body[:30]):
+                tests = ("import unittest\nfrom solution import row, fail, twice, give, objects\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+                         + body.replace("\n", "\n        ") + "\n")
+                self.assertTrue(_plain_python({"solution.py": self.CODE}, tests))
+                r = _sg({"solution.py": self.CODE}, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_the_letter_numbers_values_only(self):
+        e = _exec_codec()["CODEC"]
+
+        class C:
+            pass
+        x = [C(), C()]
+        self.assertNotIn("k", e.enc_value(x[0]))
+        self.assertIsNone(e.check_tuple_cycles({"ok": [e.enc_value(i, share=True) for i in x], "s": e.sync_state()}))
 
 
 if __name__ == "__main__":

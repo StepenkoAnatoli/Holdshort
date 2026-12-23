@@ -1957,7 +1957,7 @@ class ExecCodec(Codec):
         return known[1]
 
     def ref_meta(self, x, d=0):
-        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x), "k": self.kind(x)}
+        meta = {"ty": _cut(_type_name(type(x)), 80), "hs": self._hash_of(x), "kn": self.kind(x)}
         if _computes_hash(type(x)):
             meta["hc"] = True   # it can change: the runner says when it uses it (check_hashed)
         if issubclass(type(x), type) and issubclass(x, BaseException):
@@ -2077,7 +2077,7 @@ def _err(link):
             "o": None if _type_module(t) == "builtins" else _guarded(lambda: CODEC.enc(exc), None),
             "cls": _guarded(lambda: CODEC.enc(t), base)}
     if cause is not None or context is not None or suppress:
-        out["k"] = [_err(cause), _err(context), suppress]
+        out["ch"] = [_err(cause), _err(context), suppress]   # not "k": that numbers a value (check_tuple_cycles, dec)
     return out
 
 
@@ -2988,7 +2988,7 @@ class RunnerCodec(Codec):
         hs = meta.get("hs")
         if hs is not None and (type(hs) is not int or hs.bit_length() > 64):
             raise ProtocolError("bad hash value")
-        kind = meta.get("k")
+        kind = meta.get("kn")
         if kind is not None and (type(kind) is not int or kind not in self.kinds):
             raise ProtocolError("unknown class description")
         ref = (RemoteRef if kind is None else self.class_of(kind, ty[:80]))(h, ty[:80], hs, meta.get("hc") is True)
@@ -3280,7 +3280,7 @@ class Channel:
                 o = _decoded(CODEC.dec, e["o"])
                 if _is_ref(o):
                     inst.__dict__["_holdshort_obj"] = o
-        links = e.get("k")
+        links = e.get("ch")
         if links is not None:
             if not (isinstance(links, list) and len(links) == 3 and type(links[2]) is bool):
                 raise ProtocolError("bad error chain")
