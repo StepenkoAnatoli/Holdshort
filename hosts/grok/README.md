@@ -474,6 +474,17 @@ opt-in OpenRouter real mode described below.
     never do is give an `invalid-run`, crash or hang the grader, or reach
     anything outside the sandbox.
 
+    **What a hidden test must not leave to the candidate.** A test that asks the
+    candidate's own object to judge itself believes it, in the split run and in
+    plain Python alike, and no grader can tell that from honest code:
+    `r.issuperset(expected)`, `r.startswith(...)`, `len(r)` and then a loop
+    over the items of `r`, `r.ok` on an object with a `__getattr__`. A class of
+    the candidate's whose `__eq__` says yes passes
+    `assertEqual(f(p), Point(4, 2))` when `Point` is the candidate's too. And
+    `all(map(f, xs))` or `zip(map(f, xs), wants)` ends early when `f` raises
+    `StopIteration`. So compare whole plain values with `assertEqual`, check
+    `type(r)` first, and do not use `map` with `all`, `any` or `zip`.
+
     What this leaves:
     - **Hostile code.** For a candidate that forges the plain result, the grade
       is exactly as strong as the split run alone: it never sees the tests or
@@ -518,7 +529,12 @@ opt-in OpenRouter real mode described below.
       within 80 frames of Python's limit; a timer or thread that
       acts while the test sleeps (its calls wait for the test's next request,
       its changes to a shared list can be lost); a function of the test's that
-      waits for another one. The grade is `needs-review`.
+      waits for another one; reading `str(e)`, the `args` or the class name of
+      an exception that the test's callback or a mock's `side_effect` raised
+      (the likeliest of all); setting an attribute on a function or class of the
+      test's (a decorator that registers it), or `functools.wraps` on one;
+      `mock.Mock(spec=solution.C)`; `mock.patch("time.time")`. The grade is
+      `needs-review`.
       `tools/validate_calibration_tasks.py` refuses a task whose reference
       solution gets it, and names the test; the starting files and the
       known-wrong solutions have to fail the plain run. A `__hash__` or
@@ -538,7 +554,9 @@ opt-in OpenRouter real mode described below.
     - **What the host can do to a grade.** The number of processes and threads
       is limited to the user's own when the run starts and 1,024 more, so other
       programs of that user that start more than that meanwhile can fail a
-      candidate that needs threads (not when the grader runs as root). When the
+      candidate that needs threads (not when the grader runs as root). A hard
+      limit of the host's that is lower than one of the grader's stays: the
+      candidate then has less of it. When the
       kernel kills the Python in the plain run's sandbox for lack of memory,
       that looks like a candidate that kills itself, a `model-failure`.
     - **Files.** The plain run has `/work` and `/tmp` in memory, 256 MB

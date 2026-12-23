@@ -7165,6 +7165,53 @@ class S91_FaultsOfTheHost(unittest.TestCase):
             self.assertEqual(r["outcome"], "invalid-run")
             self.assertRegex(r["detail"], "it never started: OSError: .*seccomp")
 
+    def as_an_ordinary_user(self, hard, run):
+        """run() in a child of this process, as a user that cannot go above these hard limits. Its result, or the error."""
+        import resource
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.chdir("/")
+                if os.getuid() == 0:
+                    os.setgroups([])
+                    os.setgid(65534)
+                    os.setuid(65534)
+                for name, value in hard(resource).items():
+                    resource.setrlimit(getattr(resource, name), (value, value))
+                out = run(resource)
+            except BaseException as exc:
+                out = "%s: %s" % (type(exc).__name__, exc)
+            os.write(w, json.dumps(out).encode())
+            os._exit(0)
+        os.close(w)
+        with os.fdopen(r) as fh:
+            out = json.load(fh)
+        os.waitpid(pid, 0)
+        return out
+
+    def test_a_lower_hard_limit_of_the_hosts(self):
+        # break test of c306367: RLIMIT_NPROC was set above `ulimit -Hu 1024`, so every grade was an invalid-run
+        low = {"RLIMIT_CPU": 9, "RLIMIT_AS": 1 << 30, "RLIMIT_FSIZE": 1 << 20, "RLIMIT_NOFILE": 100, "RLIMIT_STACK": 4 << 20, "RLIMIT_NPROC": 1000}
+        names = [*low, "RLIMIT_CORE"]
+
+        def limits(resource):
+            SG._limits(5000, 20)()
+            return [resource.getrlimit(getattr(resource, n)) for n in names]
+        for name, value in low.items():
+            with self.subTest(name):
+                got = self.as_an_ordinary_user(lambda resource: {name: value}, limits)
+                self.assertIsInstance(got, list, got)
+                self.assertEqual(got[names.index(name)], [value, value])
+                self.assertEqual(got[-1], [0, 0])
+        self.assertIsInstance(self.as_an_ordinary_user(lambda resource: low, limits), list)
+        for name, hard in (("processes", lambda resource: {"RLIMIT_NPROC": SG._user_procs() + 100}),
+                           ("all of them", lambda resource: {**low, "RLIMIT_CPU": 15, "RLIMIT_FSIZE": 16 << 20, "RLIMIT_NPROC": SG._user_procs() + 100})):
+            with self.subTest("a grade", limit=name):
+                r = self.as_an_ordinary_user(hard, lambda resource: SG.grade({"solution.py": "def f(): return 1\n"}, self.TESTS))
+                self.assertIsInstance(r, dict, r)
+                self.assertEqual(r["outcome"], "pass", r)
+
     def test_a_function_of_the_tests_is_true(self):
         code = "def f(cb=None, xs=()):\n    return (cb(2) if cb else 0) + (1 if xs else 10)\n"
         for body in ("self.assertEqual((f(lambda x: x), f()), (12, 10))", "class Empty:\n            def __len__(self): return 0\n        class Full(Empty):\n            def __len__(self): return 3\n"

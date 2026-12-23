@@ -4182,17 +4182,18 @@ def _bwrap_argv(files: list[str], hashseed: str, chdir: str = "/work") -> list[s
 
 
 def _limits(nproc: int, cpu_s: int):
+    lim, r = LIMITS, resource
+    # a thread's stack is as large as RLIMIT_STACK, and counts towards RLIMIT_AS: a host with 16 MB had half the threads
+    want = ((r.RLIMIT_CPU, cpu_s, cpu_s + 1), (r.RLIMIT_AS, lim["as_bytes"], lim["as_bytes"]), (r.RLIMIT_FSIZE, lim["fsize_bytes"], lim["fsize_bytes"]),
+            (r.RLIMIT_NOFILE, lim["nofile"], lim["nofile"]), (r.RLIMIT_CORE, 0, 0), (r.RLIMIT_STACK, lim["stack_bytes"], r.RLIM_INFINITY),
+            (r.RLIMIT_NPROC, nproc, nproc))
+
     def apply():
-        lim = LIMITS
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
-        resource.setrlimit(resource.RLIMIT_AS, (lim["as_bytes"], lim["as_bytes"]))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (lim["fsize_bytes"], lim["fsize_bytes"]))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (lim["nofile"], lim["nofile"]))
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        # a thread's stack is as large as this limit, and counts towards RLIMIT_AS: a host with 16 MB had half the threads
-        hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-        resource.setrlimit(resource.RLIMIT_STACK, (lim["stack_bytes"] if hard == resource.RLIM_INFINITY else min(lim["stack_bytes"], hard), hard))
-        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
+        for which, soft, hard in want:
+            host = r.getrlimit(which)[1]   # only root may go above it, and an error here made every grade an invalid-run
+            if host != r.RLIM_INFINITY:
+                soft, hard = min(soft, host), host if hard == r.RLIM_INFINITY else min(hard, host)
+            r.setrlimit(which, (soft, hard))
     return apply
 
 
