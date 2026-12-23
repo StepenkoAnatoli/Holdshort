@@ -12,7 +12,8 @@ in-process (the subprocess cases start dispatch.py through LAUNCH); the user's s
   P*. dispatch.py --real-openrouter refusals (default off, URL, FAKE policy, destinations, key,
       one spend and one replay ledger per user, budget, reservation, blocked briefs, replay) and an in-process issue + child send
   Q*. run policy generator (Q6: one spend ledger per user), apply_files and run_checks guards (checks run only inside the bubblewrap sandbox;
-      without one they are NOT RUN, so the positive halves of Q3 / Q5 need bubblewrap)
+      without one they are NOT RUN, so the positive halves of Q3 / Q4 / Q5 need bubblewrap: without it those tests are
+      reported as skipped, with the reason, and with HOLDSHORT_REQUIRE_SANDBOX set they fail)
   SpendGuard: review 8 A-E (outstanding reservation, over-reservation settlement, ledger deletion limit,
       concurrent reservations); ported from #186 1e485e8
 """
@@ -113,11 +114,25 @@ def live_profile_dates(policy: dict, today: datetime.date) -> None:
 _SANDBOX: list = []
 
 
-def sandbox_ok() -> bool:
-    """Whether hosts/grok/sandbox_grade.py's bubblewrap sandbox works here (cached)."""
+def sandbox_status() -> tuple:
+    """hosts/grok/sandbox_grade.py's sandbox_status() (cached): whether its bubblewrap sandbox works here, and why not."""
     if not _SANDBOX:
-        _SANDBOX.append(bool(load("grok_sandbox_t", "sandbox_grade.py").sandbox_status()[0]))
+        _SANDBOX.append(load("grok_sandbox_t", "sandbox_grade.py").sandbox_status())
     return _SANDBOX[0]
+
+
+def sandbox_ok() -> bool:
+    return bool(sandbox_status()[0])
+
+
+def skip_without_sandbox(test, unchecked: str) -> None:
+    """At the end of a test whose sandbox half could not run: a named skip, never a silent pass (it passed on every
+    hosted CI run, which has no bubblewrap). With HOLDSHORT_REQUIRE_SANDBOX (CI's grader-sandbox job) a failure, however
+    the suite is started."""
+    if not sandbox_ok():
+        if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX"):
+            test.fail(f"HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: {sandbox_status()[1]}")
+        test.skipTest(f"bubblewrap sandbox not available: {unchecked}")
 
 
 class Base(unittest.TestCase):
@@ -681,7 +696,7 @@ class Helpers(Base):
                 for n in G.EXECUTION_PATH}
         (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
-        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "complete": True, "finished-at": "2026-12-05T05:00:00Z", "models": {
             "x-ai/a": {"qualified": True, "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
                        "identity-ok": True, "tokens": 10, "cost-usd": 0.01, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},
             "x-ai/b": {"qualified": False, "coding-passed": 3, "coding-total": 6, "reported-models": ["x-ai/b"],
@@ -733,13 +748,14 @@ class Helpers(Base):
                                                "    def test(self): self.assertEqual(add(2, 3), 5)\n"}]))
         loaded = C.load_extra_tasks(tasks)
         self.assertNotIn("reference", loaded[0])
-        if C.SG.sandbox_status()[0]:  # grading is sandboxed; without bubblewrap it fails closed (never passes)
+        if sandbox_ok():  # grading is sandboxed; without bubblewrap it fails closed (never passes)
             self.assertTrue(C.run_prepended_tests("def add(a, b):\n    return a + b", loaded[0]["tests"])[0])
         self.assertFalse(C.run_prepended_tests("def add(a, b):\n    return a - b", loaded[0]["tests"])[0])
         tasks.write_text(json.dumps([{"id": "s", "category": "basic", "prompt": "use api_" + "key = " + "Zq" * 10,
                                       "tests": "x"}]))
         with self.assertRaises(SystemExit):
             C.load_extra_tasks(tasks)
+        skip_without_sandbox(self, "that a right answer is graded as a pass (the rest of this test passed)")
 
     def test_q6_run_policy_reads_only_this_users_one_spend_ledger(self):
         G = load("grok_run_policy_t5", "openrouter_run_policy.py")
@@ -773,7 +789,7 @@ class Helpers(Base):
                 for n in G.EXECUTION_PATH}
         (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
-        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "complete": True, "finished-at": "2026-12-05T05:00:00Z", "models": {
             "x-ai/a": {"status": "smoke-qualified", "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
                        "identity-ok": True, "tokens": 10, "cost-usd": 0.01,
                        "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},
@@ -897,6 +913,7 @@ class Helpers(Base):
             self.assertIn("nothing was left running, verified", p.stderr)
         else:
             self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
+        skip_without_sandbox(self, "that a check runs, without the key (only that it is not run without the sandbox)")
 
     def test_q5_checks_cannot_read_or_write_outside_the_workspace_or_reach_the_network(self):
         # review of PR #186, finding 2: the checks run model-written code; before the fix they ran unsandboxed
@@ -908,7 +925,8 @@ class Helpers(Base):
             f"try:\n    open({str(escaped)!r}, 'w').write('x')\n    bad.append('write')\nexcept OSError:\n    pass\n"
             "try:\n    socket.create_connection(('1.1.1.1', 53), timeout=3).close()\n    bad.append('net')\n"
             "except OSError:\n    pass\n"
-            "open('probe-result.txt', 'w').write(','.join(bad))\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
+            "open('probe-result.txt', 'w').write(','.join(bad))\n"   # /work is writable
+            "print('reached:', open('probe-result.txt').read() or 'nothing')\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
         bp = self.write("b.json", self.brief(acceptanceChecks=[{"command": "python3 probe.py", "expect": "exit 0"}]))
         p = subprocess.run([sys.executable, "-c", QDRIVER, str(GROK / "run_checks.py"), str(self.quarantine_root()),
                             "--brief", str(bp), "--state-dir", str(self.dir / "st")],
@@ -917,12 +935,16 @@ class Helpers(Base):
         if sandbox_ok():
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr + "".join(f.read_text() for f in (self.dir / "st").glob("check-1-*.log")))
             self.assertIn("check 1: ADVISORY PASS", p.stdout)
-            self.assertEqual((self.ws / "probe-result.txt").read_text(encoding="utf-8"), "")  # the workspace is writable
+            log = next((self.dir / "st").glob("check-1-*.log")).read_text(encoding="utf-8")
+            self.assertIn("--- stdout\nreached: nothing\n", log)
         else:
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("check 1: NOT RUN (no sandbox", p.stdout)
-            self.assertFalse((self.ws / "probe-result.txt").exists(), "a check ran without the sandbox")
+        self.assertFalse((self.ws / "probe-result.txt").exists(), "a check wrote the workspace, or ran without the sandbox")
+        skip_without_sandbox(self, "that the sandbox confines a check (only that it is not run without the sandbox)")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # not at import: other suites import this file for its helpers
+    if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not sandbox_ok():  # CI's grader-sandbox job: fail, never skip
+        sys.exit(f"HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: {sandbox_status()[1]}")
     unittest.main(verbosity=2)
