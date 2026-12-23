@@ -2153,8 +2153,10 @@ def hide_from_proc(mode: str, owner: int) -> None:
     as no name, so a sweep that opened /proc through a descriptor of / saw the owner). A descriptor is taken as
     CPython takes one, an object with __index__ included, and a dir_fd of AT_FDCWD (-100) as the working directory
     (the break test of 15e763d, H2: either was read as no name, so the owner was found through it). A descriptor
-    whose name is past PATH_MAX, so that no name of it can be read, is answered as the hidden entry is (the break
-    test of e195b9a, H4: it was read as no name too). Each kind of read
+    whose name is past PATH_MAX, so that no name of it can be read (the break test of e195b9a, H4: it was read as no
+    name), is hidden only where it is of /proc, by its device; and a name relative to one is walked from it by
+    descriptors (walked_at; ChatGPT's review of c1c32136, P2-01: each was answered as the hidden entry, so an
+    ordinary directory there was refused). Each kind of read
     is shown
     answered so before the sweep, os.open's and those relative to a descriptor included, and outside the PID view each
     listing of /proc, by name and by descriptor, shown to leave the owner out and this process in (GPT's eighty-third
@@ -2216,9 +2218,11 @@ def hide_from_proc(mode: str, owner: int) -> None:
     slash, and a relative target holding "[", were not followed; the break test of 15e763d, H4: a descriptor's own
     link, follow_symlinks=0, O_CREAT | O_EXCL and an opener's O_NOFOLLOW were followed, and so refused).
     A walk that reaches a name too long to ask about
-    (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) is answered as the
-    hidden entry is, wherever it would reach (the break test of 15e763d, H3: it was read as written from there, so a
-    short name through a link to a directory that deep reached the owner); one part past NAME_MAX is not, but left
+    (ENAMETOOLONG: past PATH_MAX once its directory's name and its links' targets are joined in) goes on from the
+    last directory it read, by descriptors, to wherever it reaches (the break test of 15e763d, H3: it was read as
+    written from there, so a short name through a link to a directory that deep reached the owner; P2-01: it was then
+    taken for the hidden entry, wherever it reached), and only where that directory cannot be opened is it still
+    taken for the hidden entry, a limit; one part past NAME_MAX is not, but left
     to the call, which the kernel refuses with its own ENAMETOOLONG (the break test of e195b9a, H5).
     The preflight reads through links it makes, which must be answered so: one to /proc (followed, and passed
     through with ".."), one to the hidden entry
@@ -2310,6 +2314,7 @@ def hide_from_proc(mode: str, owner: int) -> None:
         if fd is not None:
             try:
                 tried(os.unlink, f"{past_name}/p", dir_fd=fd)
+                tried(os.unlink, f"{past_name}/f", dir_fd=fd)
                 tried(os.rmdir, past_name, dir_fd=fd)
                 tried(os.unlink, "p", dir_fd=fd)
             finally:
@@ -2343,12 +2348,19 @@ def hide_from_proc(mode: str, owner: int) -> None:
             past = real_open(past_name, by_path, dir_fd=fd)
             try:
                 os.symlink("/proc", "p", dir_fd=past)
+                os.close(os.open("f", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=past))  # a plain file there
             finally:
                 os.close(past)
         finally:
             os.close(fd)
     except OSError as e:
         raise SystemExit(f"hide_from_proc({mode!r}): the preflight's links could not be made in {links}: {e!r}")
+
+    try:  # /proc's own directory (its device and inode), asked before any stand-in: what is of /proc where no name of
+        # it can be read (past PATH_MAX) is told by its device (ChatGPT's review of c1c32136, P2-01)
+        proc_root = (os.stat("/proc").st_dev, os.stat("/proc").st_ino)
+    except OSError:
+        proc_root = None
 
     def described(fd: int) -> str | None:  # the file descriptor FD names, or "" where it names none this process
         # can read, or None where its name is past PATH_MAX (it names one, which cannot be read: H4)
@@ -2384,8 +2396,15 @@ def hide_from_proc(mode: str, owner: int) -> None:
             except OSError as e:  # past PATH_MAX: the hidden entry; else (absent, not readable, one part past
                 # NAME_MAX: H5) the kernel's walk ends here, with its own error, which the real call gives (the break
                 # test of 3779ba3, H11: the walk went on as written, into /proc)
-                if e.errno == errno.ENAMETOOLONG and len(os.fsencode(there)) >= 4096:
-                    return passed | {f"/proc/{owner}"}, there
+                if e.errno == errno.ENAMETOOLONG and len(os.fsencode(there)) >= 4096:  # walked on by descriptors
+                    try:  # from HERE, the last directory read by name (P2-01)
+                        at = real_open(here, by_path)
+                    except OSError:  # HERE not opened: taken for the hidden entry, the limit stated
+                        return passed | {f"/proc/{owner}"}, there
+                    try:
+                        return walked_at(at, [part, *todo], follow, passed, hops)
+                    finally:
+                        os.close(at)
                 return passed, there
             if link and hops < 40:
                 hops += 1
@@ -2398,6 +2417,50 @@ def hide_from_proc(mode: str, owner: int) -> None:
             here = there
         return passed, here
 
+    def walked_at(fd: int, todo: list, follow: bool, passed: set, hops: int) -> tuple:
+        """The rest of a walk, its parts TODO, from the directory FD names, whose name is past PATH_MAX: each part
+        read relative to a descriptor of its directory (the real os.lstat and os.readlink with dir_fd, the real os.open
+        with O_PATH), as the kernel walks it, so that no name past PATH_MAX is asked about. A link's absolute target
+        goes on by name (walked()), and so does /proc's own directory met by descriptor; anything else of /proc met by
+        descriptor alone (its device) is taken for the hidden entry. Nothing else is hidden (ChatGPT's review of
+        c1c32136, P2-01: every walk or descriptor past PATH_MAX was taken for the hidden entry, so an ordinary
+        directory there was refused, which the kernel reaches)."""
+        here = real_open(".", by_path, dir_fd=fd)
+        try:
+            while todo:
+                part = todo.pop(0)
+                if part == ".":
+                    continue
+                try:
+                    st = real_lstat(part, dir_fd=here)
+                    link = (bool(todo) or follow) and stat.S_ISLNK(st.st_mode)
+                    target = readlink(part, dir_fd=here) if link else ""
+                except OSError:  # the kernel's walk ends here, with its own error (H11)
+                    return passed, ""
+                if link and hops < 40:
+                    hops += 1
+                    rest = [*(piece for piece in target.split("/") if piece), *todo]
+                    if target.startswith("/"):
+                        more, end = walked("/" + "/".join(rest), follow)
+                        return passed | more, end
+                    todo[:] = rest
+                    continue
+                if proc_root and (st.st_dev, st.st_ino) == proc_root:  # /proc's own directory: on by name
+                    more, end = walked("/proc/" + "/".join(todo), follow)
+                    return passed | more, end
+                if proc_root and st.st_dev == proc_root[0]:
+                    return passed | {f"/proc/{owner}"}, ""
+                if not todo:
+                    return passed, ""
+                if not stat.S_ISDIR(st.st_mode):  # not a directory, with more to walk: the kernel's ENOTDIR (H11)
+                    return passed, ""
+                below = real_open(part, by_path, dir_fd=here)
+                os.close(here)
+                here = below
+            return passed, ""
+        finally:
+            os.close(here)
+
     def absolute(path: object, listing: bool, dir_fd: object = None, follow: bool = True) -> tuple:
         """Each name PATH reaches (as the real call converts it: a str or bytes, a descriptor, or None for a listing
         of the working directory), from DIR_FD (None, or a descriptor), walked (walked(): //proc and /proc/../proc
@@ -2406,15 +2469,20 @@ def hide_from_proc(mode: str, owner: int) -> None:
             path = "." if listing else ""
         if isinstance(path, int):  # a descriptor given as the path (listdir(fd), scandir(fd), stat(fd)): its file
             name = described(path)
-            if name is None:  # past PATH_MAX: the hidden entry (H4)
-                return {f"/proc/{owner}"}, ""
+            if name is None:  # past PATH_MAX: hidden only if it is of /proc, by its device (P2-01)
+                try:
+                    of_proc = proc_root is not None and os.fstat(path).st_dev == proc_root[0]
+                except OSError:  # not open: the real call refuses it, as it would
+                    of_proc = False
+                return ({f"/proc/{owner}"} if of_proc else set()), ""
             return (walked(name, False)[0] if name.startswith("/") else set()), name  # its file itself, a link too
         name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
         if name and not name.startswith("/"):  # a relative path: from DIR_FD's file where given, else (or for
             # AT_FDCWD) the working directory, each asked only then; where that file cannot be read, no name
             base = described(dir_fd) if isinstance(dir_fd, int) and dir_fd != at_cwd else os.getcwd()
-            if base is None:  # past PATH_MAX: the hidden entry (H4)
-                return {f"/proc/{owner}"}, ""
+            if base is None:  # past PATH_MAX: walked from that descriptor, by descriptors (P2-01)
+                return walked_at(dir_fd, [part for part in name.split("/") if part], follow or name.endswith("/"),
+                                 set(), 0)
             name = os.path.join(base, name) if base else ""
         if not name:
             return set(), ""
@@ -2766,6 +2834,12 @@ def hide_from_proc(mode: str, owner: int) -> None:
         raise SystemExit(f"hide_from_proc({mode!r}): a directory for the reads relative to a descriptor could not be "
                          f"opened: {e!r}")
 
+    def listed_by(fd):  # os.listdir given FD, which it then closes
+        try:
+            return os.listdir(fd)
+        finally:
+            os.close(fd)
+
     def relative(read):  # READ given a descriptor of /
         read(root)
 
@@ -2861,8 +2935,6 @@ def hide_from_proc(mode: str, owner: int) -> None:
                  lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd)),
                  # from a descriptor whose name is past PATH_MAX (the break test of e195b9a, H4)
                  lambda: at_deep(lambda fd: os.stat(f"p/{entry}", dir_fd=fd), past=True),
-                 # and that descriptor given as the path (the break test of 3779ba3, H7: one read as no name passed)
-                 lambda: at_deep(lambda fd: os.stat(fd), past=True), lambda: at_deep(os.listdir, past=True),
                  opened_by_descriptor]
     if refused:
         reads_of.append(lambda: os.stat(to_proc))  # the link followed: to /proc itself
@@ -2895,6 +2967,14 @@ def hide_from_proc(mode: str, owner: int) -> None:
     try:  # one read relative to a descriptor outside /proc, and the links to /proc and to the entry read as links:
         # none refused
         os.stat(os.path.basename(exe), dir_fd=exe_dir)
+        # an ordinary directory past PATH_MAX, by its descriptor, a plain file in it relative to that descriptor, and
+        # by a name past PATH_MAX: found, as the real call finds them (ChatGPT's review of c1c32136, P2-01: each was
+        # taken for the hidden entry, there being no name of it to read)
+        at_deep(lambda fd: os.stat(fd), past=True)
+        at_deep(lambda fd: listed_by(real_open(past_name, directory, dir_fd=fd)))  # read: not O_PATH, which
+        # no listing takes
+        at_deep(lambda fd: os.stat("f", dir_fd=fd), past=True)
+        at_deep(lambda fd: os.stat(f"{past_name}/f", dir_fd=fd))
         try:  # one part past NAME_MAX, no /proc: the kernel's own ENAMETOOLONG (the break test of e195b9a, H5)
             os.stat(os.path.join(links, "n" * 300))
         except OSError as e:
@@ -3259,12 +3339,14 @@ def hide_from_proc(mode: str, owner: int) -> None:
         if (before & after) - shown != (before & after) & {str(owner)}:
             raise SystemExit(f"hide_from_proc({mode!r}): /proc's listing left out {sorted((before & after) - shown)}, "
                              "not the owner's entry alone")
-        if any(hidden(name) for name in (f"/proc/{owner}0", f"/proc/{owner}0/stat", f"/proc/{owner}x")):
-            raise SystemExit(f"hide_from_proc({mode!r}): a pid that begins with the owner's ({owner}) is hidden")
-        try:  # each of the owner's threads absent too, by its /proc/<tid> (H12)
+        try:  # the owner's threads, as they are now (H12)
             tids = [tid for tid in real_listdir(f"/proc/{owner}/task") if tid != str(owner)]
         except OSError:  # the owner has ended (a sweep once it has: the lock-owner test's last rows)
             tids = []
+        near = next(f"{owner}{digit}" for digit in "0123456789" if f"{owner}{digit}" not in tids)  # not a thread of
+        # the owner's, which may be one (owner 123, thread 1230: ChatGPT's review of c1c32136, P2-03)
+        if any(hidden(name) for name in (f"/proc/{near}", f"/proc/{near}/stat", f"/proc/{owner}x")):
+            raise SystemExit(f"hide_from_proc({mode!r}): a pid that begins with the owner's ({owner}) is hidden")
         for tid in tids:
             try:
                 os.stat(f"/proc/{tid}/status")
@@ -10503,9 +10585,18 @@ class GroupIdReuse(unittest.TestCase):
                         # system whose names are shorter (eCryptfs: 143) is an identified refusal, not a sweeper that
                         # fails (the break test of 3779ba3, H5: its fixture could not be made, and both rows failed)
                         most = os.pathconf(self.dir, "PC_NAME_MAX")
-                    except (OSError, ValueError):  # not said: the fixture is made, and says what refused it
+                    except (OSError, ValueError):  # not said: a name of 200 bytes tried instead (the low-cost GPT's
+                        # review of c1c32136: one refused there failed the row without a cause)
                         most = None
-                    if most is not None and most < 200:
+                        try:
+                            (self.dir / ("n" * 200)).mkdir()
+                            (self.dir / ("n" * 200)).rmdir()
+                        except OSError as e:
+                            if e.errno != errno.ENAMETOOLONG:
+                                raise
+                            most = "fewer than 200"
+                    if most is not None and (isinstance(most, str) or 0 <= most < 200):  # -1: no limit stated
+                        # (ChatGPT's review of c1c32136, P2-02: it was taken for a limit under 200; the rows skipped)
                         why = f"names in {self.dir} are of at most {most} bytes; the stand-in's fixture makes 200"
                         if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
                             self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
@@ -10793,6 +10884,55 @@ class GroupIdReuse(unittest.TestCase):
                               if (str(t), why) not in namespace_row
                               and not (strict and "HOLDSHORT_REQUIRE_PIDNS=1, but " in why)]  # strict: only an
                     self.assertEqual(others, [], "another row failed")  # identified unmet prerequisite may fail
+
+    @unittest.skipUnless(LINUX, "the recording hook records on Linux")
+    def test_the_outside_stand_in_takes_a_thread_of_the_owner_with_its_digits_for_the_owner(self):
+        """ChatGPT's review of c1c32136, P2-03: outside the PID view, the stand-in's preflight asked that /proc/<owner>0
+        be not hidden, as a pid that only begins with the owner's digits; but a thread of the owner's can have that tid
+        (owner 123, thread 1230), which is the owner's own and hidden, so a right stand-in was refused. Here, in a PID
+        namespace of its own, the owner's second thread is given the tid <owner>0 (ns_last_pid, written by the owner
+        before it starts the thread), and the stand-in is made outside the PID view for that owner: it must take that
+        thread for the owner's, and be made."""
+        import shutil as _shutil
+        prefix = ("unshare", "-rpf", "--mount-proc", "--kill-child")
+        if not _shutil.which("unshare"):
+            self.no_pid_namespace("unshare is missing")
+        self.need_namespace(prefix[:3], self.no_pid_namespace)
+        owner_code = ("import os, sys, threading\n"
+                      "try:\n"
+                      "    with open('/proc/sys/kernel/ns_last_pid', 'w') as f:  # the next tid: <owner>0\n"
+                      "        f.write(str(os.getpid() * 10 - 1))\n"
+                      "except OSError as e:\n"
+                      "    print('NO_LAST_PID', os.strerror(e.errno), flush=True)\n"
+                      "    sys.exit(0)\n"
+                      "thread = threading.Thread(target=sys.stdin.read, daemon=True)\n"
+                      "thread.start()\n"
+                      "print(thread.native_id, flush=True)\n"
+                      "thread.join()\n")
+        maker = ("import importlib.util, json, os, subprocess, sys\n"
+                 "sys.path.insert(0, sys.argv[1])\n"
+                 "spec = importlib.util.spec_from_file_location('holdshort_hooks', sys.argv[2])\n"
+                 "m = importlib.util.module_from_spec(spec)\n"
+                 "spec.loader.exec_module(m)\n"
+                 "owner = subprocess.Popen([sys.executable, '-c', sys.argv[3]], stdin=subprocess.PIPE, "
+                 "stdout=subprocess.PIPE, text=True)\n"
+                 "said = owner.stdout.readline().split()\n"
+                 "print(json.dumps([owner.pid, said]), flush=True)\n"
+                 "if said and said[0] != 'NO_LAST_PID':\n"
+                 "    m.hide_from_proc('hidden, outside the PID view', owner.pid)\n"
+                 "    print('made', flush=True)\n"
+                 "owner.stdin.close()  # its end (os.kill of its pid is the stand-in's ESRCH now)\n"
+                 "owner.wait(timeout=30)\n")
+        done = run_bounded([*prefix, sys.executable, "-c", maker, str(ROOT / "tools"), str(Path(__file__).resolve()),
+                            owner_code], capture_output=True, text=True, timeout=60, check=False,
+                           env={**os.environ, "TMPDIR": str(self.dir)})
+        lines = done.stdout.splitlines()
+        self.assertTrue(lines, ("the namespace said nothing", done.returncode, done.stderr))
+        pid, said = json.loads(lines[0])
+        if said[:1] == ["NO_LAST_PID"]:
+            self.no_pid_namespace(f"the next pid cannot be chosen there: {' '.join(said[1:])}")
+        self.assertEqual(said, [f"{pid}0"], f"the owner's thread was not given the tid {pid}0: {said}")
+        self.assertEqual((done.returncode, lines[1:]), (0, ["made"]), done.stderr)
 
     @unittest.skipIf(WINDOWS, "the stand-in's pipe is polled as it is elsewhere than on Windows")
     def test_run_bounded_names_a_pipe_whose_close_was_refused(self):
