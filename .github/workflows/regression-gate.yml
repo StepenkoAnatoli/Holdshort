@@ -364,6 +364,52 @@ jobs:
           HOLDSHORT_REQUIRE_SECCOMP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_watchdog_crash.py
 
+  # The newest Pythons this repository supports (requires-python is 3.10 or later), which no other job runs: the
+  # other jobs run 3.12, and gate-older-toolchain 3.10. allow-prereleases takes a version's newest pre-release while it
+  # has no final release (on 2026-12-22, 3.15 resolved to the final 3.15.2). On 3.15 the
+  # crash suite runs once more with PYTHON_LAZY_IMPORTS=all, the opt-in that defers each top-level import to the first
+  # use of the name it binds: the suite's child programs check what happens at set points of their run, and a deferred
+  # import once moved into those windows (tools/test_watchdog_crash.py, SETTLE_IMPORTS). Not every process there defers
+  # its imports: those started with -E or -I (the keeper, B3's reaper, the probes) do not read the variable, and REUSE
+  # and CLEANUP_PROBE turn lazy imports off before their own imports. The watchdog the other tests start, and the
+  # host_execution it imports, keep them deferred. The pid namespace and seccomp tests are told to fail rather than
+  # skip, as in watchdog-containment. Not a required context.
+  newer-python:
+    name: newer-python (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Allow unprivileged user namespaces, for the pid namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Full regression gate
+        env:
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/run_regression.py
+      - name: A killed or doubled supervisor (ADR-0005), strict
+        if: ${{ !cancelled() }}
+        env:
+          HOLDSHORT_REQUIRE_PIDNS: "1"
+          HOLDSHORT_REQUIRE_SECCOMP: "1"
+        run: python tools/test_watchdog_crash.py
+      - name: The same with PYTHON_LAZY_IMPORTS=all in the environment
+        if: ${{ !cancelled() && matrix.python == '3.15' }}
+        env:
+          HOLDSHORT_REQUIRE_PIDNS: "1"
+          HOLDSHORT_REQUIRE_SECCOMP: "1"
+          PYTHON_LAZY_IMPORTS: all
+        run: python -c "import sys; assert sys.get_lazy_imports() == 'all', sys.get_lazy_imports()" && python tools/test_watchdog_crash.py
+
   strict-canary:
     name: strict-canary
     runs-on: ubuntu-24.04
