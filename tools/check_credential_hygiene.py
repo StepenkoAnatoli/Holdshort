@@ -145,6 +145,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote_to_bytes
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
@@ -958,6 +959,7 @@ class CredentialFileEntry:
     host: str
     user: str
     host_shown: bool = True
+    port: str = ""
 
     @property
     def subject(self) -> str:
@@ -968,6 +970,10 @@ class CredentialFileEntry:
     def shown_host(self) -> str:
         return self.host if self.host_shown else "a host (not shown: it may be a part of the password)"
 
+    @property
+    def url(self) -> str:
+        return f"https://{self.host}" + (f":{self.port}" if self.port not in ("", "443") else "")
+
 
 @dataclass(frozen=True)
 class MalformedCredentialLine:
@@ -977,9 +983,11 @@ class MalformedCredentialLine:
 
 def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[MalformedCredentialLine]]:
     """Parse git's store-file format. Only host and username are returned: the
-    password part of the URL is never retained. git takes the first `@` for the end of the password (credential.c),
-    so one the password holds unencoded puts the rest of it in the host: a second `@` before the path is a malformed
-    line, and one after a `/` may be the path's or the password's, so that entry's host is not shown."""
+    password part of the URL is never retained. As git reads a line (credential.c): the password ends at the first
+    `@`, the host at a `/`, `?` or `#`, and it is percent-decoded before its port is split off (git writes
+    `git.example.com%3a8443`, `%5b%3a%3a1%5d`). An `@` the password holds unencoded puts the rest of it in the host: a
+    second `@` in the host is a malformed line, and one after it may be the path's or the password's, so that entry's
+    host is not shown."""
     good: list[CredentialFileEntry] = []
     bad: list[MalformedCredentialLine] = []
     for n, raw in enumerate(text.splitlines(), 1):
@@ -991,12 +999,15 @@ def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[M
             continue
         scheme, _, rest = line.partition("://")
         userinfo, _, hostpart = rest.partition("@")
-        authority, _, path = hostpart.partition("/")
+        authority = re.split("[/?#]", hostpart, maxsplit=1)[0]
         if "@" in authority:
             bad.append(MalformedCredentialLine(n, "it has more than one `@` before its path, so git reads a wrong "
                                                   "host: write an `@` in the user name or the password as %40"))
             continue
-        host = authority[:authority.find("]") + 1] if authority.startswith("[") else authority.split(":", 1)[0]
+        decoded = decode(unquote_to_bytes(authority))
+        end = decoded.find("]") + 1 if decoded.startswith("[") else 0
+        host, _, port = decoded[end:].partition(":")
+        host = decoded[:end] + host
         if not host or not scheme:
             bad.append(MalformedCredentialLine(n, "missing scheme or host"))
             continue
@@ -1005,7 +1016,7 @@ def parse_credentials_file(text: str) -> tuple[list[CredentialFileEntry], list[M
                                                   "may need to be percent-encoded, or a line end is missing"))
             continue
         user = userinfo.split(":", 1)[0]
-        good.append(CredentialFileEntry(n, host, user, "@" not in path))
+        good.append(CredentialFileEntry(n, host, user, "@" not in hostpart, port))
     return good, bad
 
 
@@ -1162,7 +1173,7 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
                             "at rest by the operator's choice) — the OS store would be safer")
 
     for entry in cred_entries:
-        chain = chain_for(f"https://{entry.host}")
+        chain = chain_for(entry.url)
         if "store" not in [helper_kind(h) for h in chain]:
             findings.append(Finding(
                 "stale-plaintext-credential", f"store-file:{entry.subject}",

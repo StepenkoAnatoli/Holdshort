@@ -4659,6 +4659,40 @@ class CredentialHygiene(unittest.TestCase):
             self.assertNotIn(FAKE_PAT, cch.shown_url(key))
             self.assertNotIn(password, cch.shown_url(key))
 
+    def test_c78_the_entries_git_itself_writes_are_read_as_git_reads_them(self):
+        """The coordinator's test of 760af888: credential-store percent-encodes the host it writes (`%3a8443`, `%5b`,
+        `%c3%bc`), and each such entry was refused as `no host name`. Here git writes every entry and reads it back.
+        A helper configured for the host without its port is not the one git asks for the host with it."""
+        hosts = {"git.example.com:8443": "git.example.com", "[2001:db8::1]:8443": "[2001:db8::1]", "[::1]": "[::1]",
+                 "b\u00fccher.example": "b\u00fccher.example", "my_host": "my_host", "github.com": "github.com"}
+        cases = [("https", h, shown) for h, shown in hosts.items()] + [("smtp", "smtp.example.com:587",
+                                                                        "smtp.example.com")]
+        for protocol, host, shown in cases:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                home = tmp / "userhome"
+                home.mkdir()
+                store = home / ".git-credentials"
+                # the empty one drops the system's helper: Apple's Git has osxkeychain, Git for Windows its manager
+                config = f'[credential]\n\thelper =\n\thelper = store --file={store.as_posix()}\n'
+                if ":8443" in host:
+                    config += f'[credential "https://{shown}"]\n\thelper =\n'
+                env = {**env_for(tmp, home_dir=home, gitconfig_path=gitconfig(tmp, config)), "GIT_TERMINAL_PROMPT": "0",
+                       "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+                asked = f"protocol={protocol}\nhost={host}\n"
+                for what, said in (("approve", "username=me@x\npassword=p w/@:%\u00e9\n"), ("fill", "")):
+                    r = subprocess.run(["git", "credential", what], input=f"{asked}{said}\n".encode(), env=env,
+                                       capture_output=True, timeout=60, cwd=tmp)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(b"username=me@x", r.stdout, "precondition: git reads its entry back")
+                good, bad = cch.parse_credentials_file(store.read_text(encoding="utf-8"))
+                self.assertEqual(([(e.host, e.port) for e in good], bad), ([(shown, host[len(shown) + 1:])], []))
+                lst = tmp / "listing.txt"
+                lst.write_text("", encoding="utf-8")
+                r = run_cli(tmp, env, "--store-listing", str(lst), "--gh-config-dir", str(tmp / "no-gh"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("in use for " + (shown if shown.isascii() else "b"), r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
