@@ -4603,7 +4603,19 @@ class CredentialHygiene(unittest.TestCase):
             "a target's password without a scheme": ("", "", (f"git:me:{password}@github.com",), "store", 1,
                                                      "stale-git-credential: git:***@github.com"),
             "a token in a target's query": ("", "", (f"git:https://h.example/x?private_token={password}",), "store", 1,
-                                            "stale-git-credential: git:https://h.example/x?private_token=***"),
+                                            "stale-git-credential: git:https://h.example/x?***"),
+            "a query with an @": ("", "", ("git:https://h.example/x?token=Zq7rTx@9wVb2",), "store", 1,
+                                  "no OS-store helper reads this entry for https://*** "),
+            "a query whose value holds a ;": ("", "", ("git:https://h.example/x?token=a;Zq7rTx",), "store", 1,
+                                              "stale-git-credential: git:https://h.example/x?***"),
+            "a token in a target's fragment": ("", "", (f"git:https://h.example/x#access_token={password}",), "store",
+                                               1, "stale-git-credential: git:https://h.example/x#***"),
+            "a field with a [": ("", "", (f"git:https://h.example/x?auth[token]={password}",), "store", 1,
+                                 "stale-git-credential: git:https://h.example/x?***"),
+            "a :// in a password without a scheme": ("", "", ("git:me:Zq7rTx://9wVb2@h.example",), "store", 1,
+                                                     "no OS-store helper reads this entry for ***@h.example "),
+            "a gh target cut in a secret": ("", "github.com:\n    user: me\n", ("gh:h?token=a:Zq7rTx",), "store", 1,
+                                            "gh's hosts.yml has no entry for h?***"),
             "a token as a gh account": ("", "", (f"gh:github.com:{FAKE_PAT}",), "store", 1,
                                         "orphaned-gh-keyring-token: gh:github.com:***"),
             "control: a scope in a target's path": ("", "", ("git:https://github.com/@scope/pkg",), "store", 1,
@@ -4880,12 +4892,16 @@ class CredentialHygiene(unittest.TestCase):
 
         def password() -> str:
             return some(letters + string.digits, 1, 1) + some(b64 + "@/: ?#%&=+!$'()*,;[]~\u00e0", 8, 30) + "x"
+        fields = ("token=", "access_token=", "x-%61uth-key=", "auth[token]=", "a=b/", "a:", "")
         creds = (lambda p, t: f"https://me:{p}@github.com", lambda p, t: f"https://{t}@github.com",
                  lambda p, t: f"https://me:x@{t}", lambda p, t: f"https://me:x@{t}.example.com:8443/a",
                  lambda p, t: f"https:me:{p}@github.com", lambda p, t: f"{p}")
         targets = (lambda p, t: f"git:https://me:{p}@h.example", lambda p, t: f"git:me:{p}@h.example",
                    lambda p, t: f"git:https://{t}@h.example", lambda p, t: f"git:https://h.example/{t}",
                    lambda p, t: f"git:https://me@h.example/a?private_token={t}&b=c", lambda p, t: f"gh:github.com:{t}",
+                   lambda p, t: f"git:https://h.example/a{rng.choice('?#')}{rng.choice(fields)}{p}",
+                   lambda p, t: f"git:https://me@h.example/a{rng.choice('?#;&')}{rng.choice(fields[:3])}{p}@{t}",
+                   lambda p, t: f"git:me:{p}://{t}@h.example", lambda p, t: f"gh:h?token={p}:{t}",
                    lambda p, t: f"gh:{t}:me", lambda p, t: f"https://me:{p}@h.example", lambda p, t: f"other {t}")
         hosts = (lambda p, t: f"github.com:\n    oauth_token: {p}",
                  lambda p, t: f"github.com:\n    user: me\noauth_token: {p}",
@@ -4937,14 +4953,25 @@ class CredentialHygiene(unittest.TestCase):
                           ("git:https://me@example.com@dev.azure.com", None),
                           (f"git:https://{uuid}@dev.azure.com", None),
                           ("git:https://me@github.com/@scope/pkg", None), ("git:git@github.com:me/a", None),
-                          ("git:https://h.example/x?a=b", None), ("gh:github.com:TheRealAnatoliStepenko", None),
+                          ("git:https://h.example/x?a=b", "git:https://h.example/x?***"),
+                          ("gh:github.com:TheRealAnatoliStepenko", None),
                           ("store-file:internationalbusinessmachines.ghe.com", None), ("store-file:line-3", None),
                           ("store-file:s" + "k-bratislava-gitlab-server01", None), ("store-file:[2001", None),
                           ("store-file:%5b%3a%3a1%5d%3a8443", None), ('hosts.yml:"my_host-1"', None),
                           ("plaintext-file:a key@home?.txt", None), ("commit:hosts-token:github.com", None),
                           ("git:https://me:a@b/c d@h.example/x", "git:https://***@h.example/x"),
                           (f"git:me:{password}://a@h.example", "git:***@h.example"),
-                          ("git:https://h.example/x?sig=Zq7rTx&a=b", "git:https://h.example/x?sig=***&a=b"),
+                          ("git:https://h.example/x;sig=Zq7rTx&a=b", "git:https://h.example/x;***"),
+                          ("git:https://h.example/R&D/a;b=c", None),
+                          ("git:https://me:a?b@h.example", "git:https://***"),
+                          ("git:me:a#b@h.example", "git:***"), ("gh:h.example:me:Zq7rTx@x", "gh:h.example:***@x"),
+                          ("gh:h?token=a#Zq:7rTx", "gh:h?***"),
+                          ("git:git://me@h.example/a", None), ("legit://me@h.example/a", None),
+                          ("url.git://me@h.example/.insteadof", None), ("store-file:h%3aZq7rTx", "store-file:***"),
+                          ("git:https://h.example/x?***Zq7rTx", "git:https://h.example/x?***"),
+                          ("other?token=a;Zq7rTx://h.example", "other?***"),
+                          ("other a?token=Zq@7rTx", "***"),
+                          ("store-file:h.example?a", "store-file:***"), ("store-file:h.example#a", "store-file:***"),
                           (f"git:https://h.example/{FAKE_PAT}", "git:https://h.example/***"),
                           (f"plaintext-file:{FAKE_PAT}.txt", "plaintext-file:***.txt"),
                           (f"git:https://gh%70_{FAKE_PAT[4:]}@github.com", "git:https://***@github.com"),
@@ -4966,6 +4993,16 @@ class CredentialHygiene(unittest.TestCase):
         self.assertEqual(cch.printed(f"a new message: {FAKE_PAT} at /var/{uuid}: git:https://me:{password}@h.example"),
                          f"a new message: *** at /var/{uuid}: git:https://***@h.example")
         self.assertEqual(cch.printed(f"a new message: gh%70_{FAKE_PAT[4:]}"), "a new message: ***")
+        # nor does a message lose the words around a URL, or a note its link
+        for said in ('delete it (`cmdkey /delete:"git:https://h.example/x?***"`)', "for https://***: (none)",
+                     "for https://me@h.example:8443/a/b.git \u2014 effective chain"):
+            self.assertEqual(cch.printed(said), said)
+        self.assertEqual(cch.printed("for git:me:Zq7rTx://9wVb2@h: https://h/x?t=Zq7rTx@9wVb2; https://h/#Zq7rTx"),
+                         "for git:***@h: https://*** https://h/#***")
+        link = "triaged: https://h.example/a/pull/3?tab=files#issue-1  and git:https://me@h.example"
+        self.assertEqual(cch.noted(link), link)
+        self.assertEqual(cch.noted("a https://h/#access_token=Zq7rTx b https://h/?t=Zq7rTx@9wVb2"),
+                         "a https://h/#*** b https://***")
         # a secret is hidden wherever in a long name it is known for one
         for n in (1, 41, 65, 201, 5000):
             for text, want in ((f"?{'a' * n}token=Zq7rTx", f"?{'a' * n}token=***"),
@@ -4979,7 +5016,8 @@ class CredentialHygiene(unittest.TestCase):
                                ("h" + "f_eyJ" + "aB" * (n + 9) + "_cD", "***")):
                 with self.subTest(text[:12], n=n):
                     self.assertEqual(cch.printed(text), want)
-                    self.assertEqual(cch.shown_key(f"git:https://h.example/{text}"), f"git:https://h.example/{want}")
+                    self.assertEqual(cch.shown_key(f"git:https://h.example/{text}"),
+                                     f"git:https://h.example/{'?***' if text[0] == '?' else want}")
         # a long name is read in linear time: a pattern that looks ahead to its end took over 10 s for these
         began = time.monotonic()
         for part in ("s" + "k-", "s" + "k-a-", "://", "token", "h" + "f_", "n" + "pm_", "%70", "a.", "/a", "?", "?a=b",

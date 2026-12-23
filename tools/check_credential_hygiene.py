@@ -225,17 +225,49 @@ def _tokens(text: str) -> list[tuple[int, int]]:
     return [m.span() for found in (keys, *(form.finditer(text) for form in KNOWN_TOKENS)) for m in found]
 
 
+def _secret_fields(text: str) -> list[tuple[int, int, int]]:
+    """The fields of `text` with a secret's name (`?token=`): where each begins, and where its value does and ends."""
+    fields: list[tuple[int, int, int]] = []
+    end = 0
+    for m in A_FIELD.finditer(text):
+        if m.end() > end and A_SECRET_NAME.search(f"{m[1]} {unquote(m[1])}"):
+            end = re.compile(r"[^&;#\s]*").match(text, m.end()).end()
+            fields.append((m.start(), m.end(), end))
+    return fields
+
+
+def _cut(text: str, start: int, url: bool) -> str:
+    """`text`, one value whose user, host or name begins at `start`, with `***` for all that may be a secret from
+    there on, save a token: what stands before the last `@` and is no plain account name, and the rest from the first
+    secret field on, or in a `url` from its first `?` or `#`, whatever follows it: the URL of a credential or a remote
+    needs none. An `@` after one of these may end a password that holds it, or stand in a field's value: then no part
+    can be told from a secret, and nothing from `start` on shows."""
+    cut = min((at for at, _, _ in _secret_fields(text)), default=len(text))
+    if url:
+        mark = re.compile("[?#]").search(text, start, cut)
+        cut = mark.start() if mark else cut
+    if "@" in text[cut:]:
+        return text[:min(start, cut)] + HIDDEN
+    # what is hidden already stays as it is, with what closes the word in a message (`?***")`)
+    done = re.compile(r"(?:.(?:\*{3}[\"'`),.;:]*)?)?", re.S).fullmatch(text, cut)
+    return _no_password(text[:cut], start) + (text[cut:] if done else text[cut] + HIDDEN)
+
+
+def _no_url_secret(text: str) -> str:
+    """_cut() for a `text` that names a URL, or a `git:` target."""
+    end = text.find("://") + len("://") if "://" in text else len(text)
+    # `git:me:PASSWORD@host`: a `://` further on is the password's
+    no_scheme = re.search(r"git:(?!//|[A-Za-z][\w+.-]*://)", text[:end])
+    return _cut(text, no_scheme.end() if no_scheme else end, True)
+
+
 def _no_token(text: str) -> str:
     """`text` with `***` for each token, for each run that holds one once it is percent-decoded (`gh%70_...`), as git
     decodes a URL's parts, and for the value of each field with a secret's name (`?token=`). Each is looked for in
     `text` as it came: what hides one does not keep another from being seen."""
     spans = _tokens(text)
     spans += [m.span() for m in re.finditer(r"[\w.%-]+", text) if "%" in m[0] and _tokens(unquote(m[0]))]
-    end = 0
-    for m in A_FIELD.finditer(text):
-        if m.end() > end and A_SECRET_NAME.search(f"{m[1]} {unquote(m[1])}"):
-            end = re.compile(r"[^&;#\s]*").match(text, m.end()).end()
-            spans += [(m.end(), end)] if end > m.end() else []
+    spans += [(start, end) for _, start, end in _secret_fields(text) if end > start]
     kept, at = "", 0
     for start, end in sorted(spans):
         if start >= at:
@@ -245,24 +277,27 @@ def _no_token(text: str) -> str:
 
 
 def shown(text: str) -> str:
-    """`text`, one value from outside (a store target, a host, a config key), with `***` for a password or a token it
-    holds: what stands before a URL's last `@`, or that of `git:me:PASSWORD@host`, and is no plain account name (an
-    unencoded `/`, `@` or space in a password does not end it); the value of a URL's `?token=`; a known token
-    anywhere. A password that stands where a name does, alone, cannot be told from one, and shows."""
-    # `git:me:PASSWORD@host`: a `://` further on is the password's
-    if "://" in text and not re.match(r"git:(?![A-Za-z][\w+.-]*://)", text):
-        text = _no_password(text, text.index("://") + len("://"))
-    elif not text.startswith("gh:"):
-        text = _no_password(text, len("git:") if text.startswith("git:") else 0)
-    return _no_token(text)
+    """`text`, one whole value from outside (a store target, a host, a config key), with `***` for a password or a
+    token it holds: in a URL, what stands before the last `@` and is no plain account name, and all from the
+    first `?` or `#` on; elsewhere the same, and all from a field such as `?token=` on (_cut()); a known token
+    anywhere. A password that stands where a name does, alone, cannot be told from one, and shows. Never call it with
+    a part of a value: what tells a secret may stand in the part that is cut off."""
+    if "://" in text or text.startswith("git:"):
+        return _no_token(_no_url_secret(text))
+    return _no_token(_cut(text, re.match("(?:gh:(?:[^:]*:)?)?", text).end(), False))
 
 
 def printed(line: str) -> str:
     """A line as this check prints it, each through here (_say()): what a message that forgot shown() still holds of a
     URL's password or of a known token is hidden. No name is."""
-    def word(m: re.Match) -> str:
-        return _no_password(m[0], m[0].index("://") + len("://")) if "://" in m[0] else m[0]
-    return _no_token(re.sub(r"\S+", word, line))
+    return _no_token(re.sub(r"\S+", lambda m: _no_url_secret(m[0]) if "://" in m[0] else m[0], line))
+
+
+def noted(note: str) -> str:
+    """The operator's own note for the baseline: as printed() has it, but a link to `...?tab=files` or `...#issue-1`,
+    with no `@` and no secret's name in it, stays whole."""
+    return " ".join(printed(word) if "@" in word or A_SECRET_NAME.search(unquote(word)) else _no_token(word)
+                    for word in note.split(" "))
 
 
 def a_host(text: str) -> bool:
@@ -274,9 +309,9 @@ def shown_key(key: str) -> str:
     """A finding's subject, or a baseline's key, as it may be shown: as it is, unless it holds a secret."""
     kind, _, name = key.partition(":")
     if kind == "store-file":
-        host = host_and_port(re.split("[?#]", name, maxsplit=1)[0])[0]
+        host, port = host_and_port(name)
         known = a_host(host) or re.fullmatch(r"\[[0-9A-Fa-f]*", host)      # `[2001`: the key of a literal IPv6 host
-        return key if known and shown(name) == name else f"{kind}:{HIDDEN}"
+        return key if known and re.fullmatch(r"\d*", port) and shown(name) == name else f"{kind}:{HIDDEN}"
     if kind == "hosts.yml":
         return key if a_host(name.strip("\"'")) else f"{kind}:{HIDDEN}"
     if kind == "plaintext-file" or key.startswith("commit:"):
@@ -1239,9 +1274,10 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
             rest = target[len("gh:"):]
             host, _, user = rest.partition(":")
             user = user.strip()
+            its_host, _, its_user = shown(target)[len("gh:"):].partition(":")
             if host not in hosts:
                 where = ("no hosts.yml at all (no persisted gh session)" if hosts == {}
-                         else f"gh's hosts.yml has no entry for {shown(host)}")
+                         else f"gh's hosts.yml has no entry for {its_host}")
                 findings.append(Finding(
                     "orphaned-gh-keyring-token", target,
                     f"{where}: a live credential no gh session manages — `gh auth status` "
@@ -1250,9 +1286,9 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
             elif user and hosts[host].users and user not in hosts[host].users:
                 findings.append(Finding(
                     "stale-gh-keyring-token", target,
-                    f"token for account '{shown(user)}', which hosts.yml does not list for {shown(host)} "
+                    f"token for account '{its_user.strip()}', which hosts.yml does not list for {its_host} "
                     f"(configured: {', '.join(sorted(map(shown_account, hosts[host].users))) or 'none'})",
-                    f'cmdkey /delete:"{shown(target)}"  (or `gh auth logout --hostname {shown(host)}`)'))
+                    f'cmdkey /delete:"{shown(target)}"  (or `gh auth logout --hostname {its_host}`)'))
         elif target.startswith("git:"):
             url = target[len("git:"):]
             chain = chain_for(url)
@@ -1261,7 +1297,7 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
                 helpers = ", ".join(map(shown_helper, chain)) if chain else "(none)"
                 findings.append(Finding(
                     "stale-git-credential", target,
-                    f"no OS-store helper reads this entry for {shown(url)} — effective chain: "
+                    f"no OS-store helper reads this entry for {shown(target)[len('git:'):]} — effective chain: "
                     f"{helpers}",
                     f'cmdkey /delete:"{shown(target)}"  (' + ("with the target as `cmdkey /list` names it; "
                                                               if shown(target) != target else "")
@@ -1861,10 +1897,10 @@ def save_baseline(path: Path, entries: dict[str, str], note: str) -> None:
                  "git credentials). Keyed by store target / finding subject — never a secret "
                  "value. Remove an entry once the store entry is deleted (or adopted); add "
                  "new ones only after triage: --update-baseline --note \"...\""),
-        "entries": {k: printed(entries[k]) for k in sorted(entries)},
+        "entries": {k: noted(entries[k]) for k in sorted(entries)},
     }
     if note:
-        doc["last_update_note"] = printed(note)
+        doc["last_update_note"] = noted(note)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
     _replace_atomically(path, lambda fh: fh.write(text))
