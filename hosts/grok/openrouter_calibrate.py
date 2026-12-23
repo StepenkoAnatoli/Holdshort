@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small real smoke calibration of OpenRouter x-ai models on the 66 public-smoke tasks.
 
-Its outcome is labelled "smoke-qualified", "not-qualified" or "invalid-run", never a full qualification:
+Its outcome is labelled "smoke-qualified", "needs-review", "not-qualified" or "invalid-run", never a full qualification:
 the 66 tasks have been public in git history (commit 44576c0), so they can only smoke-test a model.
 Future qualification tasks must be new and private (a held-out pool).
 
@@ -20,7 +20,7 @@ refuses before any request. Every
 call goes through hosts/grok/openrouter.py (this user's one spend ledger, the one dispatch.py --real-openrouter
 uses; stop-at; redacted request log). There are no
 retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
-its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
+its class (pass / model-failure / needs-review / security-failure / invalid-run). Raw replies are saved under
 OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
 
 The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
@@ -40,6 +40,7 @@ import math
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -246,7 +247,7 @@ GRADE_TIMEOUT_S = 20
 
 
 def grade_files(files: dict, tests: dict, legacy: bool = False, hashseed: str = "0") -> dict:
-    """Grade in the sandbox (sandbox_grade.grade): {"outcome": pass|model-failure|security-failure|invalid-run, ...}."""
+    """Grade in the sandbox (sandbox_grade.grade): {"outcome": one of OUTCOMES, ...}."""
     return SG.grade(files, list(tests.items()), legacy=legacy, timeout=GRADE_TIMEOUT_S, hashseed=hashseed)
 
 
@@ -281,7 +282,7 @@ def unwritable(files: dict) -> str:
 def grade_reply(t: dict, text: str) -> dict:
     """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
 
-    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run. A reply refused
+    Returns the grader's dict; `outcome` is one of OUTCOMES. A reply refused
     before grading is a model-failure decided by no record (decided_by "none")."""
     def fail(why):
         return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
@@ -441,8 +442,8 @@ def _rec(r, extra: dict) -> dict:
 # ----------------------------------------------------------------------------- 66-task public-smoke protocol
 CS = _load("grok_calibration_store", "calibration_store.py")
 PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
-OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
-LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
+OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
+LABELS = ("smoke-qualified", "needs-review", "not-qualified", "invalid-run")
 # The whole paid-run execution path is part of the pre-registered protocol (review 4 F-06; review 3 F-07 pinned
 # only the grader): PROTOCOL-66.json pins these files ("execution-path-sha256"). The trusted launcher
 # calibrate66.py verifies them and runs exactly the verified bytes; main() refuses a real run started any other way.
@@ -550,6 +551,20 @@ def load_tasks(task_dir: Path | None = None, private_dir: Path | None = None) ->
 
 def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict,
                budget_exhausted: bool = False) -> dict:
+    """The pre-registered 66-task rule (_rule66), where only a pass is a pass. A model that fails it, and would hold it if
+    each of its needs-review tasks were a pass, is labelled needs-review: a person has to read those tasks. That is no
+    qualification, and an invalid run, a security failure or an incomplete run comes before it."""
+    out = _rule66(attempts, repeats, probe, protocol, budget_exhausted)
+    out["needs-review"] = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "needs-review"})
+    if out["label"] == "not-qualified" and out["needs-review"]:
+        a, r = ([{**x, "outcome": "pass"} if x.get("outcome") == "needs-review" else x for x in xs] for xs in (attempts, repeats))
+        if _rule66(a, r, probe, protocol, budget_exhausted)["label"] == "smoke-qualified":
+            out["label"] = "needs-review"
+            out["reasons"].insert(0, f"qualified only if a person finds these tasks right: {out['needs-review']}")
+    return out
+
+
+def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict, budget_exhausted: bool) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
     Label precedence: any invalid attempt or headroom probe (provider/HTTP error, missing response, grading crash,
@@ -568,7 +583,8 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
     complete = [t["id"] for t in order if t["id"] in by_task] == [t["id"] for t in order] and len(attempts) == len(order)
     panel = protocol["repeat-panel"]["tasks"]
     rep = {r["task"]: r for r in repeats}
-    complete = complete and all(t in rep for t in panel) and probe is not None
+    complete = (complete and all(t in rep for t in panel) and probe is not None
+                and not any(x.get("outcome") == "interrupted" for x in attempts + repeats))   # paid for and not graded
     all_recs = attempts + repeats + ([probe] if probe else [])
     identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
     wrong_identity = any(x.get("identity-ok") is not True for x in all_recs)   # a response reported another identity
@@ -623,9 +639,14 @@ def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, pr
             "identity-ok": identity_ok, "complete": complete, "reasons": reasons}
 
 
-def _attempt(model, t, args, prices, label, out_dir):
+def _attempt(model, t, args, prices, label, out_dir, kept=None):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
+    # paid for from here on: in the results before anything else can end the run, and completed below (GPT review of 2377ad9)
+    rec = _rec(r, {"task": t["id"], "category": t["category"], "outcome": "interrupted", "passed": False, "left-on-host": None,
+                   "detail": "the run ended before this reply was graded", "decided-by": None, "reply-sha256": None})
+    if kept is not None:
+        kept(rec)
     content, malformed = _reply_content(r)
     perr = _provider_error(r)
     text = content if isinstance(content, str) else ""
@@ -659,10 +680,12 @@ def _attempt(model, t, args, prices, label, out_dir):
             g = grade_reply(t, text)
         except Exception as exc:  # a grader crash is never a model result
             g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
-    return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
-                    "detail": None if g["outcome"] == "pass" else g["detail"][:400],
-                    "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
-                    "reply-sha256": hashlib.sha256(raw).hexdigest()})
+    rec.update({"outcome": g["outcome"], "passed": g["outcome"] == "pass",
+                "detail": None if g["outcome"] == "pass" else g["detail"][:400],
+                "left-on-host": g.get("left"),   # a folder that the grader could not remove
+                "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
+                "reply-sha256": hashlib.sha256(raw).hexdigest()})
+    return rec
 
 
 def _usable_usd(v) -> bool:
@@ -688,6 +711,60 @@ def provider_limit_problem(key_status) -> str | None:
     if not isinstance(s, dict) or not _usable_usd(s.get("limit")) or not _usable_usd(s.get("limit_remaining")):
         return "GET /key does not report a usable spending limit on the OpenRouter key"
     return None
+
+
+RUN_FILES = ("results.json", "run.json", "protocol.json", "prices.json", "replies")   # what a run writes in --out
+
+
+def _say(text: str) -> None:
+    """Progress on stdout. A closed stdout (`... | head`) never ends a run that has been paid for."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+class _Results:
+    """results.json, written whole (a new file renamed over it) at the start, after each paid reply and on any way out, so
+    paid calls are never without a record (break test of 77f302e, item 5: ^C, a full disk or a closed stdout left
+    none). "complete" is true only once every model has been run to its end: openrouter_run_policy.py takes no other.
+    Room for it is set aside at the start, so that a disk the run has filled still takes it."""
+
+    def __init__(self, out: Path, ledger: Path, doc: dict, room: int):
+        self.path, self.spare, self.ledger, self.doc = out / "results.json", out / "results.room", ledger, doc
+        self.spare.write_bytes(b"\0" * room)
+        doc["complete"] = False
+        self.save()
+
+    def save(self) -> bytes:
+        self.doc["saved-at"] = OR.now_iso()
+        try:
+            self.doc["spent-total-usd"] = OR.spent_usd(self.ledger)
+        except Exception:   # a ledger that cannot be read may be what ends the run: the results are still kept
+            self.doc["spent-total-usd"] = None   # not the total of an earlier save: it is not known now
+        raw = json.dumps(self.doc, indent=2, sort_keys=True).encode()
+        tmp = self.path.with_suffix(".tmp")
+        for attempt in (0, 1):
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                break
+            except OSError:
+                if attempt or not self.spare.exists():
+                    raise
+                self.spare.unlink()
+        os.replace(tmp, self.path)
+        return raw
+
+    def finish(self, complete: bool) -> bytes:
+        self.doc["complete"] = complete
+        if complete:
+            self.doc["finished-at"] = OR.now_iso()
+        raw = self.save()
+        self.spare.unlink(missing_ok=True)
+        return raw
 
 
 def main(argv=None, launch: dict | None = None) -> int:
@@ -726,7 +803,17 @@ def main(argv=None, launch: dict | None = None) -> int:
             raise SystemExit(f"--{k.replace('_', '-')} is required for a real run")
     if not (isinstance(args.budget_usd, (int, float)) and math.isfinite(args.budget_usd) and args.budget_usd > 0):
         raise SystemExit("refusing a real run: --budget-usd must be a finite number greater than 0")
+    twice = sorted({m for m in args.models if args.models.count(m) > 1})
+    if twice:   # results are kept per model: the second run of one replaced the first (break test of 77f302e, item 2)
+        raise SystemExit(f"refusing a real run: --models names {', '.join(twice)} more than once; one run gives a model one "
+                         "result")
+    held = [n for n in RUN_FILES if os.path.lexists(args.out / n)]
+    if held:   # never written over: a not-qualified result became smoke-qualified (item 3)
+        raise SystemExit(f"refusing a real run: --out {args.out} already holds a run ({', '.join(held)}); give a new folder")
     protocol, proto_sha = load_protocol(args.protocol, launch.get("protocol-sha256"))
+    if args.max_tokens != protocol["request"]["max-tokens"]:   # (item 4)
+        raise SystemExit(f"refusing a real run: --max-tokens {args.max_tokens} is not the protocol's "
+                         f"{protocol['request']['max-tokens']}; no option changes what the protocol pins")
     grader_sha = check_grader(protocol, launch["sources"])   # before the task store, the sandbox probe and any request
     tasks = {t["id"]: t for t in load_tasks(args.task_dir, args.private_dir)}
     man_sha = hashlib.sha256(((args.task_dir or CS.TASK_DIR) / "MANIFEST.json").read_bytes()).hexdigest()
@@ -757,7 +844,11 @@ def main(argv=None, launch: dict | None = None) -> int:
     if check_grader(protocol, launch["sources"]) != grader_sha:  # unchanged since the first check (re-read before requests)
         raise SystemExit("refusing a real run: the execution-path files changed during start-up")
     prices = OR.live_prices(args.models)
-    (args.out / "prices.json").write_text(json.dumps(prices, indent=2), encoding="utf-8")
+    try:
+        with open(args.out / "prices.json", "x", encoding="utf-8") as fh:   # x: another run may have started here since
+            fh.write(json.dumps(prices, indent=2))
+    except FileExistsError:
+        raise SystemExit(f"refusing a real run: --out {args.out} already holds a run (prices.json); give a new folder")
     probe_prompt, probe_want = headroom_probe()
     sha = lambda t: hashlib.sha256(t.encode()).hexdigest()
     run_doc = {"protocol-sha256": proto_sha, "task-manifest-sha256": man_sha, "execution-path-sha256": grader_sha,
@@ -771,45 +862,64 @@ def main(argv=None, launch: dict | None = None) -> int:
     (args.out / "protocol.json").write_bytes(Path(args.protocol).read_bytes())  # read by openrouter_run_policy.py
     run_bytes = json.dumps(run_doc, indent=2, sort_keys=True).encode()
     (args.out / "run.json").write_bytes(run_bytes)
-    print(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
-          f"stop-at ${args.stop_at:.2f}", flush=True)
+    _say(f"protocol sha256 {proto_sha} (pinned); run.json sha256 {hashlib.sha256(run_bytes).hexdigest()}; "
+         f"stop-at ${args.stop_at:.2f}")
     results = {"protocol-sha256": proto_sha, "execution-path-sha256": grader_sha,
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
-    for model in args.models:
-        attempts, repeats, probe, exhausted = [], [], None, False
-        try:
-            # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
-            # cannot spend the budget it needs
-            r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
-            probe = _probe_record(r, probe_want)
-            for t in protocol["task-order"]:
-                rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
-                attempts.append(rec)
-                print(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
-            for tid in protocol["repeat-panel"]["tasks"]:
-                rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
-                repeats.append(rec)
-                print(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}", flush=True)
-        except OR.BudgetError as exc:
-            print(f"STOP: {exc}")
-            results["stopped"] = str(exc)
-            exhausted = True
-        c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
-        all_recs = attempts + repeats + ([probe] if probe else [])
-        results["models"][model] = {**c, "status": c["label"], "headroom": probe,
-                                    "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
-                                    "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
-                                    "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
-                                    "attempts": attempts, "repeats": repeats}
-        print(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
-              f" => {c['label']} {c['reasons']}", flush=True)
-        if exhausted:
-            break
-    results["finished-at"] = OR.now_iso()
-    results["spent-total-usd"] = OR.spent_usd(args.ledger)
-    raw = json.dumps(results, indent=2, sort_keys=True).encode()
-    (args.out / "results.json").write_bytes(raw)
-    print(f"results.json sha256 {hashlib.sha256(raw).hexdigest()}; ledger total ${results['spent-total-usd']:.6f}")
+    kept = _Results(args.out, args.ledger, results, len(args.models) << 20)
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+    try:
+        before = signal.signal(signal.SIGTERM, stop)
+    except ValueError:   # not the main thread
+        before = None
+    try:
+        for model in args.models:
+            attempts, repeats, probe, exhausted = [], [], None, False
+
+            def note(into=None, rec=None):   # results.json with what this model has: after every paid reply, before it is graded
+                if into is not None:
+                    into.append(rec)
+                c = classify66(attempts, repeats, probe, protocol, budget_exhausted=exhausted)
+                all_recs = attempts + repeats + ([probe] if probe else [])
+                results["models"][model] = {
+                    **c, "status": c["label"], "headroom": probe,
+                    "reported-models": sorted({str(x.get("model-reported")) for x in all_recs}),
+                    "cost-usd": round(sum(x["cost-usd"] for x in all_recs), 8),
+                    "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in all_recs),
+                    "attempts": attempts, "repeats": repeats}
+                kept.save()
+                return c
+            try:
+                # review 6 G-03: the mandatory headroom probe runs FIRST, before any task attempt, so the panel
+                # cannot spend the budget it needs
+                r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
+                probe = _probe_record(r, probe_want)
+                note()
+                for t in protocol["task-order"]:
+                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out, lambda rec: note(attempts, rec))
+                    _say(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+                for tid in protocol["repeat-panel"]["tasks"]:
+                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out, lambda rec: note(repeats, rec))
+                    _say(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
+            except OR.BudgetError as exc:
+                _say(f"STOP: {exc}")
+                results["stopped"] = str(exc)
+                exhausted = True
+            finally:   # whatever ends the run, what this model has so far is kept; cut short, it is "incomplete run"
+                c = note()
+            _say(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']}"
+                 f" => {c['label']} {c['reasons']}")
+            if exhausted:
+                break
+        raw = kept.finish(complete="stopped" not in results)
+    finally:
+        if before is not None:
+            signal.signal(signal.SIGTERM, before)
+    spent = results["spent-total-usd"]
+    _say(f"results.json sha256 {hashlib.sha256(raw).hexdigest()}; ledger total "
+         + ("unknown (the ledger cannot be read)" if spent is None else f"${spent:.6f}"))
     return 0 if "stopped" not in results else 2
 
 

@@ -6,9 +6,19 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 
 ## After the split of PR #186 (read this first)
 
+**No result in this folder comes from the current grader or protocol.** Protocol version 10 runs every candidate twice and has the outcome `needs-review`; everything here is older:
+
+| evidence | graded by |
+|---|---|
+| `run-1/`, `run-2/` | the unsandboxed grader from before PROTOCOL-66 existed |
+| `validation/`, `regrade/regrade.json` | #186's first sandboxed grader (`regrade.json` names no commit; it was committed at `b21dd89`, before `b7dfe04`), each candidate run once |
+| `validation-grader-v3/` to `-v8/` | #186's two-process graders (`b7dfe04` to `1e485e8`), each candidate run once |
+
+So a "pass" here is not a pass of version 10, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
+
 PR #186 was split into three stacked PRs: dispatch and spend ledger (#187), the sandboxed grader and calibration (#188), and this evidence pack. The code and these files arrived in the split as file snapshots of #186's head `b68667e`, not as #186's commits. So the commit hashes in the tables below name commits on #186's branch (`feat/grok-openrouter-real-dispatch`), and they do not appear in `main`'s history. The early ones on that branch (`44576c0` to `c6b8ba4`) committed the hidden tests and reference solutions in plain text, and this repository is public. That is why the 66 tasks are labelled public-smoke.
 
-The split then changed the graded path several times, so `PROTOCOL-66.json` in #188 is now **version 9**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py` on #188's head. No run has used version 7, 8 or 9. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
+The split then changed the graded path several times, so `PROTOCOL-66.json` in #188 is now **version 10**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py` on #188's head. No run has used version 7, 8, 9 or 10. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
 - **Version 7** (`c1c990fa…`, supersedes #186's version 6 `54dd362e…`). Four findings in #188's review, each with a red-first test:
   - **Legacy tasks** (the 20 gpt20 tasks): a candidate could define `sorted`, `len` or `ValueError` and replace the builtins the hidden test calls, so a wrong answer graded pass. Builtin names are no longer copied into the test's namespace.
   - **Hash flooding:** a forged reply whose set members all share one hash value stalled the runner into `invalid-run`. It is now a `security-failure`.
@@ -18,11 +28,12 @@ The split then changed the graded path several times, so `PROTOCOL-66.json` in #
   - a redirect is never followed, so the key stays on openrouter.ai;
   - `http.client.HTTPException` settles at the worst case;
   - BT4: real mode keeps one spend ledger and one replay ledger per OS user, so the $4.50 stop-at cannot be split across ledger files.
-- **Version 9** (F3): a trusted runner stalled by candidate data no longer turns a failing answer into `invalid-run`. The rule is still being refined after an external review: an authenticated candidate-interaction record decides. The exact text is in `outcome-classes`.
-- **#186's review 8** (`4ed0e81`, `1e485e8`, `df21638` on #186's branch; rows below) is being ported into #188, with its code changes under the split's version 9, not #186's "v7".
+- **Version 9** (F3): a trusted runner stalled by candidate data no longer turns a failing answer into `invalid-run`: an authenticated candidate-interaction record decides. The exact text is in `outcome-classes`.
+- **Version 10:** every candidate also runs in plain Python, and a pass needs both runs. A candidate that passes only the plain run is `needs-review`: never a pass, and never a qualification. A run says whether it is `complete`, and `openrouter_run_policy.py` refuses one that does not say so. That includes both `calibration-results.json` files here, which were written before the field existed.
+- **#186's review 8** (`4ed0e81`, `1e485e8`, `df21638` on #186's branch; rows below) was ported into #188, with its code changes under the split's version 9, not #186's "v7".
 - The membership fix (the operand of `in` never reaches candidate code) is #186's own review 7, carried into #188 unchanged.
 
-Not yet re-run on the split's grader: the validator over the 66 private tasks (`python3 tools/validate_calibration_tasks.py --private-dir <private folder> --repeat 3`). `validation-grader-v7/` ran on #186's grader at `a6cea41`, and `validation-grader-v8/` on #186's grader at `1e485e8`. Neither ran on #188's grader. Before any paid run, the validator must show every reference passing and every overlay failing under #188's final protocol version.
+Not yet re-run on the split's grader: the validator over the 66 private tasks (`python3 tools/validate_calibration_tasks.py --private-dir <private folder> --repeat 3`). `validation-grader-v7/` ran on #186's grader at `a6cea41`, and `validation-grader-v8/` on #186's grader at `1e485e8`. Neither ran on #188's grader. Before any paid run, the validator must show every reference passing (both runs; `needs-review` is refused) and every overlay failing under #188's final protocol version.
 
 ## Commits
 
@@ -71,16 +82,19 @@ Not yet re-run on the split's grader: the validator over the 66 private tasks (`
 
 Those calibration labels came from the old, unsandboxed grader with hidden tests in git. They are **not** smoke-qualified under PROTOCOL-66, and the replies were not saved, so they cannot be re-graded (see `regrade/`). No model has been qualified under the new protocol; no paid run was made for these fixes.
 
-What this folder cannot prove, because its raw files were never committed: the key-usage numbers (`key-before.json` and `key-after.json` are not here), the per-call times in the spend tables (`calibration-results.json` records none, apart from the finish times), the response-content sha256 values (`response-content.txt` is not here), the decision sha256 values (binding hashes over a brief and policy that are not here), and which commit a grader or AlwaysEqual-probe run used where its file records none. Run 1's billed $0.13590855 is $0.0000003 below the sum of the `usage.cost` values OpenRouter reported ($0.13590885); without the key snapshots that gap cannot be explained.
+What this folder cannot prove, because its raw files were never committed: the key-usage numbers (`key-before.json` and `key-after.json` are not here), the per-call times in the spend tables (`calibration-results.json` records none, apart from the finish times), the response-content sha256 values (`response-content.txt` is not here), the decision sha256 values (binding hashes over a brief and policy that are not here), and which commit a grader or AlwaysEqual-probe run used where its file records none. Run 1's billed $0.13590855 is exactly the sum of the costs OpenRouter reported for its 15 calls.
+
+In the regression gate, `tools/check_grok_evidence.py` compares with the committed raw files: the paid-run table above, the index's file names, numbers and test results, the spend, key-usage and re-grade tables, and the calibration logs' numbers. It does not check the rest of the text; its output lists what it leaves out.
 
 ## Index
 
 | path | contents |
 |---|---|
-| `private-manifest-summary.json` | Private folder path, artifact counts, MANIFEST.json and PROTOCOL-66.json sha256, as recorded at #186: protocol v7 and the execution-path hashes of that time (HEAD's PROTOCOL-66.json is v9, with other hashes) |
+| `private-manifest-summary.json` | Private folder path, artifact counts, MANIFEST.json and PROTOCOL-66.json sha256, as recorded at #186: protocol v7 and the execution-path hashes of that time (the PROTOCOL-66.json in this repository is a later version, with other hashes) |
 | `regrade/README.md` | Re-grade summary of saved outputs with the new sandbox grader |
 | `regrade/regrade.json` | Re-grade raw results |
 | `reviews/b68667e-sandbox-review.txt` | External (GPT) review 8 of b68667e (two parts concatenated); checked line by line against the private folder, nothing redacted; findings addressed in 4ed0e81 and 1e485e8 |
+| `reviews/321ed56-sandbox-review.txt` | External (GPT) review 7 of 321ed56; checked line by line against the private folder, nothing redacted; the membership finding addressed in f61e691, the run-policy pins and finite budget in a6cea41 |
 | `reviews/a20e68b-sandbox-review.txt` | External (GPT) review 6 of a20e68b; checked against the private folder, nothing redacted; findings G-01..G-04 addressed in 8831ca1 and 945c00a |
 | `reviews/fe8a7f6-sandbox-review.txt` | External (GPT) review 5 of fe8a7f6 (two parts; line-number prefixes and a 'continue?' marker removed); checked line by line against the private folder, nothing redacted; findings N-01..N-03 addressed in 559c77e and 46e2e5f |
 | `reviews/b2c1ab4-sandbox-review.txt` | External (GPT) review 4 of b2c1ab4 (grader, IPC, environment, validator, pinning); checked line by line against the private folder, nothing redacted; findings F-01..F-07 addressed in f5f79f5..6976dc0 |
@@ -107,7 +121,7 @@ What this folder cannot prove, because its raw files were never committed: the k
 | `run-2/calibration.log` | Calibration run log |
 | `run-2/decision-txn-report.json` | Dispatch decision block for the real task |
 | `run-2/dispatch-txn.txt` | Real-task dispatch output |
-| `run-2/guard-fake-missing.txt` | Guard check: fake/missing model |
+| `run-2/guard-fake-missing.txt` | Guard check: a policy whose `"FAKE": false` flag is missing or a string: `route.py` still decides, real dispatch refuses |
 | `run-2/hashes.txt` | sha256 of protocol, results, decision and response content |
 | `run-2/key-usage.md` | Key usage before/after (numbers only) |
 | `run-2/model-written-report.txt` | Report written by the model in the real task |
@@ -121,9 +135,9 @@ What this folder cannot prove, because its raw files were never committed: the k
 | `validation/ci-simulation-no-private-no-sandbox-test_calibration_tasks.txt` | CI simulation without the private dir or sandbox (skips + fail-closed tests) |
 | `validation/ci-simulation-no-sandbox-test_grading_sandbox.txt` | CI simulation of the sandbox tests with the sandbox disabled |
 | `validation/green-1-attack-outcome-classes.txt` | Outcome class of each attack (pass / model-failure / security-failure / invalid-run) |
-| `validation/green-1-test_grading_sandbox.txt` | GREEN: same tests against the new grader |
+| `validation/green-1-test_grading_sandbox.txt` | GREEN: the 20 tests of `red-1-old-grader-attack-tests.txt` and one more (S06, test constants through the subclass registry) against the new grader |
 | `validation/green-2-3-6-test_calibration_tasks.txt` | GREEN: tools/test_calibration_tasks.py (33 tests) |
-| `validation/red-1-old-grader-attack-tests.txt` | RED: new sandbox attack tests against the old grader (16 failures) |
+| `validation/red-1-old-grader-attack-tests.txt` | RED: 20 new sandbox attack tests against the old grader (16 failures) |
 | `validation/red-2-3-6-old-store-validator-runner.txt` | RED: new store / validator / protocol tests against 3990656 |
 | `validation/red-green-4-5-overlays-and-spec-gaps.txt` | Overlay outcomes under old vs new hidden tests; old vs new references; original6 assertion counts (names only) |
 | `validation/run_regression-final.txt` | Full pre-commit regression gate output for b4e101c (all PASS) |
@@ -142,23 +156,26 @@ What this folder cannot prove, because its raw files were never committed: the k
 | `validation-grader-v4/green-test_grading_sandbox.txt`, `green-test_calibration_tasks.txt` | 46 and 44 tests OK |
 | `validation-grader-v4/regrade-txn-report.json` | The two saved txn-report answers re-graded: both pass |
 | `validation-grader-v5/red-N01-N02-S27-S28-on-fe8a7f6.txt`, `red-N03-on-fe8a7f6.txt` | RED on fe8a7f6: nested-equality attacks (S27), tuple identity (S28) and negative settlements |
-| `validation-grader-v5/always-equal-probe-flat-46e2e5f.json`, `always-equal-probe-nested-46e2e5f.json` | Universal AlwaysEqual candidate and a nested variant (container subclasses holding AlwaysEqual elements, keys, values) over all 66 tasks: 0/66 each (the nested variant also scored 0/66 on fe8a7f6, so those tasks never exposed the defect; S27 is the red proof) |
+| `validation-grader-v5/always-equal-probe-*.json` | Universal AlwaysEqual candidate and a nested variant (container subclasses holding AlwaysEqual elements, keys, values) over all 66 tasks: 0/66 each on 46e2e5f (the nested variant also scored 0/66 on fe8a7f6, so those tasks never exposed the defect; S27 is the red proof) |
 | `validation-grader-v5/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json` | 66 references pass x3; 38 overlays all fail (46e2e5f) |
+| `validation-grader-v5/green-N01-N02-test_grading_sandbox-before-gate.txt` | GREEN: test_grading_sandbox, 52 tests, on the working tree before the gate |
 | `validation-grader-v5/green-test_*.txt` | test_grading_sandbox 52, test_calibration_tasks 44, test_grok_openrouter 20: all OK, 0 skipped (the live seccomp / process tests ran) |
 | `validation-grader-v5/regrade-txn-report.json` | The two saved txn-report answers re-graded: both pass |
 | `validation-grader-v6/red-G01-G02-S27-S29-on-a20e68b.txt`, `red-G03-G04-T11-T12-on-8831ca1.txt` | RED: comparator replacement, metaclass / frame inspection, expected operands on the channel (a20e68b); probe order and run-policy pin (8831ca1) |
 | `validation-grader-v6/always-equal-probe-*.json` | Flat and nested AlwaysEqual candidates over all 66 tasks: 0/66 each (945c00a) |
-| `validation-grader-v6/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json`, `green-test_*.txt`, `regrade-txn-report.json` | 66 references pass x3, 38 overlays fail; 57 + 47 + 20 tests OK, 0 skipped; txn-report answers pass |
+| `validation-grader-v6/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json`, `green-test_*.txt`, `regrade-txn-report.json` | 66 references pass x3, 38 overlays fail; 57 + 47 + 20 tests OK, 0 skipped; txn-report answers pass (945c00a) |
 | `validation-grader-v7/red-S30-S31-T13-on-321ed56.txt`, `red-T13-on-321ed56.txt` | RED on 321ed56: GPT's `__contains__` reproducer and the membership channel-marker test (S30); run-policy exact pins and non-finite budget (T13). S31 (untrusted snapshots) already held on 321ed56 |
 | `validation-grader-v7/always-equal-probe-*.json` | Flat and nested AlwaysEqual candidates over all 66 tasks: 0/66 each (a6cea41) |
-| `validation-grader-v7/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json`, `green-test_*.txt`, `regrade-txn-report.json` | 66 references pass x3, 38 overlays fail; 62 + 50 + 20 tests OK, 0 skipped; txn-report answers pass |
+| `validation-grader-v7/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json`, `green-test_*.txt`, `regrade-txn-report.json` | 66 references pass x3, 38 overlays fail; 62 + 50 + 20 tests OK, 0 skipped; txn-report answers pass (a6cea41) |
 | `validation-grader-v8/red-S32-on-b68667e.txt`, `red-T14-SpendGuard-on-b68667e.txt` | RED on b68667e: str / bytes / bytearray subclass membership (S32, 2 failures); run-policy actual-file hashing, TOCTOU and provider-limit check (T14). SpendGuard A, B, D, E already held on b68667e (tests only); C is new code |
 | `validation-grader-v8/always-equal-probe-*.json` | Flat and nested AlwaysEqual candidates over all 66 tasks: 0/66 each (1e485e8) |
 | `validation-grader-v8/validate_calibration_tasks-repeat3.txt`, `refs-and-overlays-summary.json`, `green-test_*.txt`, `regrade-txn-report.json` | 66 references pass x3, 38 overlays fail; 64 + 54 + 24 tests OK, 0 skipped; txn-report answers pass (1e485e8) |
 
-## Grader (b7dfe04 onward) and its limits
+## #186's grader (b7dfe04 to 1e485e8) and its limits
 
-Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. From 6976dc0 the whole paid-run path (`openrouter_calibrate.py`, `openrouter.py`, `sandbox_grade.py`, `calibration_store.py`) is pinned in PROTOCOL-66 (`execution-path-sha256`, including `openrouter_run_policy.py`; v7 was #186's version, HEAD has v9); a real run starts only through `hosts/grok/calibrate66.py`, which holds the protocol sha256 and executes the bytes it verified. The launcher is the trust root and cannot pin itself.
+This section describes the grader that produced `validation-grader-v3/` to `-v8/`, not the current one. #188 has changed it since: every candidate runs twice, containers are shared by identity and more. The current grader and its limits are in `hosts/grok/README.md` (`sandbox_grade.py`).
+
+Two processes in separate bubblewrap sandboxes. The **executor** is the only process that runs candidate code: no network, no `/proc`, read-only system, a seccomp filter (installed before the candidate is imported) that kills it on network sockets, fork/exec, non-thread clone, ptrace, process_vm_*, mount/namespace calls, bpf and io_uring, plus rlimits. It holds no hidden test, expected value, key or verdict. The **trusted runner** gets the hidden tests on stdin, never imports candidate code (candidate modules are proxies) and evaluates every assertion on observations returned over a size-limited, schema-checked tagged-JSON channel. The grade is one HMAC-authenticated final record from the runner (a dict of per-test outcomes); the HMAC is defence in depth, since the trust comes from the record being written by a process that runs no candidate code. From 6976dc0 the whole paid-run path (`openrouter_calibrate.py`, `openrouter.py`, `sandbox_grade.py`, `calibration_store.py`) is pinned in PROTOCOL-66 (`execution-path-sha256`, including `openrouter_run_policy.py`; v7 was #186's version; the split's later versions are listed at the top); a real run starts only through `hosts/grok/calibrate66.py`, which holds the protocol sha256 and executes the bytes it verified. The launcher is the trust root and cannot pin itself.
 
 Remaining limits (stated, not fixed):
 - Test **inputs** (call arguments, item keys, values set with mock.patch on candidate objects, files a test writes to `/work` or `/tmp`) enter the executor by design; expected values used only in assertions do not.
@@ -169,5 +186,5 @@ Remaining limits (stated, not fixed):
 - `calibrate66.py` is the trust root. The headroom probe runs first (945c00a). The run-policy writer requires exact equality of the execution-path hash dicts (a6cea41). A paid run requires a finite `budget_usd > 0` before any request (a6cea41). From 1e485e8 the run-policy writer hashes the actual execution-path files itself (and, for `openrouter_run_policy.py` and `openrouter.py`, the bytes it executes) and re-verifies them immediately before writing. The validator's AST policy is a lint, not a security boundary.
 - Provider-side limit is an operator action: the operator must set a credit limit on the OpenRouter key. From 1e485e8 a paid run refuses unless the key endpoint reports a finite positive `limit` and `limit_remaining` (or `--allow-no-provider-limit` is given); this checks what the endpoint reports, it does not set a limit, and no limit is claimed to be set on any account.
 - The local spend ledger (hash-chained, with a `.head` file) protects against accidents and concurrent processes, not against the same OS user: deleting both the ledger and its head starts a fresh ledger (SpendGuard D documents this).
-- Without bubblewrap or seccomp (e.g. CI) every grade is invalid-run; the sandbox tests skip and only the fail-closed tests run.
+- Without bubblewrap or seccomp every grade is invalid-run; the sandbox tests skip and only the fail-closed tests run. That was so on all of CI then; #188 has since added the `grader-sandbox` job, where a missing sandbox fails.
 - The 66 tasks are public-smoke: prompts are public and frontier models hit the ceiling; a held-out pool is still needed. The gpt20 adversarial set has no overlays.

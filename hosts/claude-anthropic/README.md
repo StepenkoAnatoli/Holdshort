@@ -4,9 +4,11 @@ This lets the Grok host's routing and dispatch path (`hosts/grok/brief_route.py`
 task to a Claude model directly at `https://api.anthropic.com`. It follows the owner's routing decision of
 2026-12-06: Claude goes through Anthropic's API, and Grok and every other model stay on OpenRouter.
 
-**Status (honest):** tested offline only, against a loopback mock of the Messages API. No paid call has been made:
-real mode for Claude is unproven live. It is ported onto #188's dispatcher (`hosts/grok/dispatch.py` real mode:
-deadline and recheck, outcome classes, settlement, evidence and record bundle), offline tests only.
+**Status (honest):** real mode for Claude is unproven live. It is ported onto #188's dispatcher
+(`hosts/grok/dispatch.py` real mode: deadline and recheck, outcome classes, settlement, evidence and record bundle)
+and tested offline only, against a loopback mock of the Messages API. The only paid calls so far are three one-word
+`smoke` calls (Haiku, Sonnet and Opus 5.5, 2026-12-06, $0.000275 together, the owner's explicit go). They used this
+transport as it was at `ceb5d2e`, before the port, and did not go through `dispatch.py`.
 
 A real Claude send is refused today, for two reasons:
 
@@ -56,7 +58,7 @@ Every paid run needs the owner's explicit go, each time.
     content blocks (A6, C8c).
   - `dispatch.py` folds its instructions into that one user message for a Claude profile (C7b).
   - A reply reporting a nonzero or non-integer `cache_read_input_tokens`, `cache_creation_input_tokens` or `cache_creation`
-    is refused by the adapter. It is settled at the worst case and is not a success (A3, C7d).
+    is refused by the adapter. It is settled at no less than the worst case and is not a success (A3, C7d).
 - **Thinking.** No `thinking` field is sent. Opus 5.5 thinks adaptively by default. Thinking is billed as output
   inside `output_tokens`, which the adapter refuses above `max_tokens`, so the worst case
   (`max_tokens` × output price) covers it (A4). Thinking tokens above output tokens are refused.
@@ -65,14 +67,21 @@ Every paid run needs the owner's explicit go, each time.
     output, × 1.25, at the policy price. That price must not be below the pinned rate.
   - **Settlement.** Anthropic reports no cost, so a call settles at its tokens × the pinned rate. Haiku's
     long-context tier applies when the reported input passes 100,000 tokens.
-  - **Unknown usage.** A refusal, a transport or HTTP error, or prompt tokens above the bound settle at no less than
+  - **Unknown usage.** A refusal, a transport or HTTP error, prompt tokens above the bound, or none at all (A21) settle at no less than
     the worst case (A1, A5), and a reply the adapter refuses (another model, cache usage) at no less than what its
-    readable usage proves either (A10; counts above 10^12 prove nothing).
+    readable usage proves either (A10; counts above 10^12 prove nothing). Cache writes count as the higher of
+    `cache_creation_input_tokens` and the sum of the parts in `cache_creation` (A10h).
+  - **Limit.** A refused reply that reports server-tool use (such as `web_search_requests`) books no per-request fee,
+    because no such price is pinned. This transport sends no tools.
 - **Strict replies.** The body is decoded strictly before the adapter reads it: a member named twice anywhere
   (`usage` or a field in it, `stop_reason`, `content`, `model`, `id`), NaN, Infinity or a number too large to be
   finite (`1e400`) refuses the reply. It is not kept, never a success, and settles at the larger of the worst case
   and what any copy of its usage proves, read member by member as `openrouter.py` reads evidence (A10e, A10f, A10g).
   `openrouter.py` itself (pinned) still reads `1e400` as an infinity: a follow-up, not changed here.
+- **Sent once.** A connection that breaks after the request went out is never retried: the call may have been billed, so
+  it books the worst case (A14). The stop-at holds with several processes at once (A15). Two calls at once in one
+  process take turns; one that cannot start before its deadline sends nothing (A18).
+- **One host.** No redirect is followed and no proxy setting is read, so the key goes to `api.anthropic.com` only (A17).
 - **Named causes.** A reply the adapter refuses says why: "model reported X, requested Y" or "cache usage reported:
   N cache-read / M cache-write tokens" (A10c, C7h, C7d). It stays unresolved.
 - **Price file.** A missing, unreadable or malformed `tools/prices-2.json`, or one without the model's rates, refuses
@@ -115,11 +124,13 @@ Every paid run needs the owner's explicit go, each time.
   `"x-api-key": "[REDACTED]"`, and the mock records only a sha256 (A1, A1b). The parent's preflight check uses a
   placeholder, never the key.
   - A reply that echoes it is scrubbed on its decoded values, so a key spelled with JSON escapes is still the key,
-    and case-insensitively. Model output and the request lose only the whole key.
-  - Every diagnostic taken from a reply is scrubbed before it is cut: the reported model, the id, counts, the
-    error, the cause, the rejection's error type and the kept response headers. It loses every piece of the key 8
-    or more characters long, in any case. So no such piece reaches the ledger, the request log, the record or the
-    report, even when the key straddles a cut (A13).
+    and case-insensitively. Model output (the reply's `content`) and the request lose only the whole key.
+  - Everything else taken from a reply is scrubbed before it is cut: the reported model, the id, the `stop_reason`,
+    counts, `usage` and any other member (names as well as values), the error, the cause, the rejection's error type
+    and the kept response headers. It loses every piece of the key 8 or more characters long, in any case. So, model
+    output apart, no such piece reaches the ledger, the request log, the record or the report, even when the key
+    straddles a cut (A13). Anthropic's own fixed words (`REPLY_WORDS`, such as `end_turn`) stay as they are.
+  - The `stop_reason` in the ledger, the log and the record's own field is bounded to 200 characters (A13b).
   - A piece of the key shorter than 8 characters can remain. A fragment of the key in model output, short of the
     whole key, stays as written.
 - **Pinned prices.** `tools/prices-2.json` is pinned by sha256 (`PRICES_SHA256`), and the billing qualification
@@ -168,12 +179,19 @@ not edited. A Claude smoke calibration would be registered as follows:
      Claude runner and run-policy generator.
 
    It keeps the same `task-manifest-sha256` (the same 66 public-smoke tasks), the same grader and pin, and the same
-   outcome classes, repeat panel, thresholds and no-silent-retry rule.
+   outcome classes, labels, repeat panel, thresholds and no-silent-retry rule. As of version 10 that includes:
+   - every candidate runs twice, and a pass needs both runs;
+   - the outcome and label `needs-review`: never a pass, never a qualification; a person reads those tasks;
+   - before any run, the validator passes on the private tasks in both runs.
 2. **A Claude runner and launcher.** `openrouter_calibrate.py` and `openrouter_run_policy.py` are pinned and
    xAI-specific, so a Claude run needs:
-   - `calibrate_claude.py`, calling `claude_anthropic.chat`;
+   - `calibrate_claude.py`, calling `claude_anthropic.chat`. Like `openrouter_calibrate.py`, it writes `results.json`
+     from the start, sets `complete: true` only when every model ran to its end, and records a spend total it cannot
+     read as `null`, never as 0 or an earlier total;
    - `calibrate66_claude.py`, which pins the new protocol by sha256 and runs only verified bytes;
-   - a run-policy generator writing `provider: "anthropic"` profiles at the pinned prices.
+   - a run-policy generator writing `provider: "anthropic"` profiles at the pinned prices. Like
+     `openrouter_run_policy.py`, it refuses a run that does not say `complete: true`, and only `smoke-qualified`
+     (never `needs-review`) puts a category in `qualified-for`.
 
    These belong in their own PR, with the protocol file.
 3. **Data flow.** Only the public-smoke prompts and starting files go to Anthropic. Hidden tests, references and
@@ -198,8 +216,13 @@ not edited. A Claude smoke calibration would be registered as follows:
   case at the pinned price. It is offline and needs no key. `claude_anthropic.py smoke ...` makes **one paid call**
   with the same request, and needs the owner's go. It refuses in these cases:
   - a `--ledger` other than this user's Anthropic ledger, or a request log inside the repository;
-  - `--approved-worst-case-usd` below the computed worst case;
+  - `--approved-worst-case-usd` below the computed worst case, or it or `--stop-at` not a positive finite number;
   - an unqualified billing record (the adapter refuses it).
+
+  It exits 0 only for a whole assistant message with text, 4 for a reply cut at `max_tokens`, and 5 for any other
+  reply. Exit 5 is also a spend ledger that cannot be read after the call: the result and cost are printed all the
+  same, with `ledger-after-micro` as `unreadable` (A19, A20). A whole reply without any text is no success here, while
+  `dispatch.py` calls it completed, as it does an empty OpenRouter reply: a follow-up for both providers.
 - `mock_anthropic.py`: a loopback-only Messages API mock for tests. It records requests and keeps only a sha256 of
   `x-api-key`.
 

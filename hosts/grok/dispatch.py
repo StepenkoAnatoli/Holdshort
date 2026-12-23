@@ -1772,6 +1772,13 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
     price = prices.get(model) if isinstance(prices, dict) else None
     if profile is None or not isinstance(price, dict):
         return None, None, "no profile or price for the decided model"
+    if claude and profile.get("request-params", {}) != {}:
+        # never dropped without a word (early break test of 2c62ef46): the call has one shape, and carries none of them
+        params = profile["request-params"]
+        named = (", ".join(repr(k[:40]) for k in sorted(map(str, params))[:8]) if isinstance(params, dict)
+                 else f"not an object but {type(params).__name__}")
+        return None, None, (f"request-params of the Claude profile: {named}; a Claude call carries model, one user message "
+                            "and max_tokens only, so none can be sent")
     prob = OR.snapshot_problem(prices, model)
     if prob:
         return None, None, prob
@@ -2699,7 +2706,7 @@ def _console_safe() -> None:
 
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
-                                             "--real-openrouter, to OpenRouter.")
+                                             "--real-openrouter, to OpenRouter or Anthropic's API.")
     add = ap.add_argument
     add("--brief", type=Path, required=True)
     add("--policy", type=Path, required=True)
@@ -3370,7 +3377,7 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
         elif claude and r.get("status") == 200 and r.get("identity-ok") is True and finish == "refusal":
             print("the model refused the task (stop_reason refusal): not a success")
         elif r.get("status") == 200 and r.get("identity-ok") is True and finish != success_finish:
-            print(shown(f"stop_reason {finish!r} is not 'end_turn' (or the reply is not an Anthropic message of text "
+            print(shown(f"stop_reason {repr(finish)[:200]} is not 'end_turn' (or the reply is not an Anthropic message of text "
                         "blocks)" if claude else
                         f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:

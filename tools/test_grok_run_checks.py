@@ -39,6 +39,11 @@ from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_git_env_spec = importlib.util.spec_from_file_location(
+    "git_env", Path(__file__).resolve().parent / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
 RUN_CHECKS = ROOT / "hosts" / "grok" / "run_checks.py"
 
 
@@ -58,6 +63,8 @@ QDRIVER = ("import importlib.util, sys\n"
            "rc = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(rc)\n"
            "rc.TEST_QUARANTINE_ROOT = sys.argv[2]\nsys.argv = [sys.argv[1], *sys.argv[3:]]\nsys.exit(rc.main())\n")
 SANDBOX_OK = bool(RC._sandbox().sandbox_status()[0])
+if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:   # CI's grader-sandbox job: fail, never skip
+    sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable: " + RC._sandbox().sandbox_status()[1])
 
 PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n"
 FAILING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.assertEqual(1 + 1, 3)\n"
@@ -1155,7 +1162,7 @@ class BindByIdentity(Base):
                 pass
 
             @staticmethod
-            def run_sandboxed(argv, work, stdin=b"", timeout=20):
+            def run_sandboxed(argv, work, stdin=b"", timeout=20, read_only=()):
                 if swap:  # the workspace path is replaced after the child chose what to bind, before the bind
                     os.rename(self.ws, self.dir / "ws-locked")
                     (self.ws / "tests").mkdir(parents=True)
@@ -1266,6 +1273,310 @@ class AdvisoryLimit(Base):
                 self.assertEqual((rec["outcome"], rec["verification"]), ("partial", "advisory"), rec)
                 self.assertNotIn("verified", json.dumps(rec).replace("unverified", ""))
                 self.assertIn("same interpreter", rec["evidence"]["notes"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
+class BreakTest77f302e(Base):
+    """What a check can do to the host: fill its memory, plant a repository git runs commands from, read its files."""
+
+    def check(self, script: str, command: str = "python3 c.py"):
+        (self.ws / "c.py").write_text(script)
+        p, rec = self.run_checks(self.brief(command))
+        return p, rec, rec["evidence"]["checks"][0]
+
+    def test_o1_a_check_that_prints_without_end_is_stopped_and_failed_with_the_reason(self):
+        import resource
+        import time
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream):
+                start = time.monotonic()
+                p, rec, c = self.check(f"import sys\nwhile True:\n    print('x' * 1000, file=sys.{stream})\n")
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn(f"more than 8 MB to {stream}", c["reason"])
+                self.assertIn("more than 8 MB", p.stdout)
+                self.assertLess(time.monotonic() - start, 20)
+                self.assertLess(os.path.getsize(c["output-ref"]), 20 << 20)
+        self.assertLess(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, 1 << 20)   # kB: no child came near 1 GB
+
+    def test_o2_output_below_the_limit_is_kept_whole(self):
+        p, rec, c = self.check("print('y' * (7 << 20)); print('end')")
+        self.assertEqual(c["status"], "advisory-pass", c)
+        self.assertIn("yyy\nend\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.ws, text=True, capture_output=True)
+
+    def test_g1_a_check_cannot_change_the_workspaces_repository(self):
+        self.git("init", "-q")
+        before = (self.ws / ".git" / "config").read_bytes()
+        p, rec, c = self.check("import subprocess\ntry:\n    open('/work/.git/config', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n"
+                               "except OSError as e:\n    print('refused', e.errno)\n"
+                               "print(subprocess.run(['git', 'status', '--short'], capture_output=True, text=True).returncode)\n")
+        self.assertEqual((self.ws / ".git" / "config").read_bytes(), before)
+        self.assertEqual(c["status"], "advisory-pass", c)   # reading it, git status included, still works
+        self.assertIn("refused 30\n0\n", Path(c["output-ref"]).read_text(encoding="utf-8"))
+
+    def test_g2_a_check_that_makes_or_replaces_a_repository_is_failed_with_the_reason(self):
+        mk = "import os\nos.makedirs('%s/objects'); os.makedirs('%s/refs'); open('%s/HEAD', 'w').write('ref: refs/heads/x'); open('%s/config', 'w').write('[core]')\n"
+        for name, script in (("new", mk.replace("%s", ".git")), ("nested", mk.replace("%s", "a/.git")), ("bare", mk.replace("%s", ".")),
+                             ("a file", "open('.git', 'w').write('gitdir: /work/x')\n"), ("a symlink", "import os\nos.symlink('/x', '.git')\n")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                p, rec, c = self.check(script)
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn("git repository", c["reason"])
+
+    def test_g3_a_symlinked_repository_is_refused_before_the_check_runs(self):
+        os.symlink("/nowhere", self.ws / ".git")
+        p, rec, c = self.check("open('ran', 'w')\n")
+        self.assertEqual((c["status"], p.returncode), ("failed", 1), c)
+        self.assertIn("symlink", c["reason"])
+        self.assertFalse((self.ws / "ran").exists())
+
+    def test_g4_a_workspace_that_is_a_bare_repository_is_refused_before_the_check_runs(self):
+        # GPT review of 2377ad9: its config is a file of the workspace's own, which a check could write unnoticed
+        def bare():
+            self.git("init", "-q", "--bare", ".")
+
+        def linked():   # git takes the objects and refs from where commondir says
+            self.git("init", "-q", "--bare", "x")
+            (self.ws / "HEAD").write_text("ref: refs/heads/x\n")
+            (self.ws / "commondir").write_text("x\n")
+        for make in (bare, linked):
+            with self.subTest(make.__name__):
+                self.tearDown()
+                self.setUp()
+                make()
+                self.assertEqual(self.git("rev-parse", "--git-dir").stdout.strip(), ".")   # git runs what its config names
+                config = self.ws / ("config" if make is bare else "x/config")
+                before = config.read_bytes()
+                p, rec, c = self.check("open('/work/ran', 'w')\nopen('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n" % config.relative_to(self.ws))
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn("bare git repository", c["reason"])
+                self.assertEqual(((self.ws / "ran").exists(), config.read_bytes()), (False, before))
+        self.tearDown()
+        self.setUp()
+        self.git("init", "-q")   # git takes the .git, not the folder: an ordinary workspace
+        for name in ("objects", "refs"):
+            (self.ws / name).mkdir()
+        (self.ws / "HEAD").write_text("notes")
+        self.assertEqual(self.check("pass\n")[2]["status"], "advisory-pass")
+        self.tearDown()
+        self.setUp()
+        p, rec, c = self.check("open('HEAD', 'w').write('ref: refs/heads/x')\nopen('commondir', 'w').write('x')\n")   # made by the check
+        self.assertEqual(c["status"], "failed", c)
+        self.assertIn("git repository", c["reason"])
+
+    def test_g5_a_repository_elsewhere_in_the_workspace_is_read_only_too(self):
+        def sh(script):
+            p = subprocess.run(["bash", "-ec", "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\n" + script], cwd=self.ws, text=True, capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        tree = "git init -q --bare .bare; cd .bare; K=$(g commit-tree -m m $(git hash-object -t tree -w /dev/null)); git update-ref refs/heads/m $K; git worktree add -q --detach ../wt $K; cd ..; "
+        for name, script, config, want in (
+                ("a .git file", "git init -q --bare .bare; echo 'gitdir: ./.bare' > .git; git --git-dir=.bare config core.bare false", ".bare/config", "advisory-pass"),
+                ("--separate-git-dir", "git init -q --separate-git-dir=meta .", "meta/config", "advisory-pass"),
+                ("commondir", "git init -q --bare x; mkdir .git; echo 'ref: refs/heads/m' > .git/HEAD; echo ../x > .git/commondir", "x/config", "advisory-pass"),
+                ("a worktree's file", tree + "cp wt/.git .git", ".bare/config", "advisory-pass"), ("a worktree below", tree + "true", ".bare/config", "advisory-pass"),
+                ("through a symlink", "git init -q --separate-git-dir=meta .; ln -s meta link; echo 'gitdir: link' > .git", "meta/config", "failed"),
+                ("a bare one in a folder", "mkdir src; git init -q --bare src", "src/config", "advisory-pass"),
+                ("its config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "cfg", "advisory-pass"),
+                ("in the workspace itself", "git init -q --bare .; mkdir sub; echo 'gitdir: ..' > sub/.git", "config", "failed")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                sh(script)
+                before = (self.ws / config).read_bytes()
+                p, rec, c = self.check("try:\n    open('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\nexcept OSError as e:\n    print('refused', e.errno)\n" % config)
+                self.assertEqual(((self.ws / config).read_bytes(), c["status"]), (before, want), c)
+                self.git("status")
+                self.assertFalse((self.ws / "owned").exists())
+        for name, script, why in (("made by the check", "import os\nos.mkdir('meta')\n", "made or replaced a git repository ('meta')"), ("moved away by the check", "import os\nos.rename('a', 'b')\nos.makedirs('a/meta')\n", "made or replaced")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                sh("echo 'gitdir: meta' > .git" if "made" in name else "mkdir a; git init -q --separate-git-dir=a/meta .")
+                p, rec, c = self.check(script)
+                self.assertEqual(c["status"], "failed", c)
+                self.assertIn(why, c["reason"])
+
+    G = "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\nK() { git hash-object -t tree -w /dev/null; }\n"
+
+    def layout(self, script):
+        self.tearDown()
+        self.setUp()
+        p = subprocess.run(["bash", "-ec", self.G + script], cwd=self.ws, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def host_runs(self):
+        """Whether git on the host runs what the check has planted, in the workspace or a folder of it. (`touch owned` as a hook or
+        as fsmonitor; the commit is one of an empty index, for the hooks.)"""
+        for where in [self.ws, *(p for p in self.ws.rglob("*") if p.is_dir() and ".git" not in p.relative_to(self.ws).parts)]:
+            for args in (("status",), ("commit", "--allow-empty", "-qm", "x")):
+                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, capture_output=True, timeout=30)
+        return any(p.name == "owned" for p in self.ws.rglob("owned"))
+
+    PLANT = ("import os, shutil\ndef put(p, t, x=False):\n    try:\n        os.makedirs(os.path.dirname(p) or '.', exist_ok=True)\n        with open(p, 'a') as h: h.write(t)\n        x and os.chmod(p, 0o755)\n    except OSError as e: print(e)\n"
+             "CFG = '[core]\\n\\tfsmonitor = touch owned\\n'\nHOOK = '#!/bin/sh\\ntouch owned\\n'\n"
+             "def repo(d, more=''):\n    put(d + '/HEAD', 'ref: refs/heads/m\\n'); put(d + '/objects/x', ''); put(d + '/refs/x', ''); put(d + '/config', '[core]\\n\\trepositoryformatversion = 0\\n' + more + CFG)\n"
+             "BARE = '\\tbare = false\\n\\tworktree = .\\n'\n")
+
+    def test_g6_whatever_a_check_plants_git_on_the_host_does_not_run_it_unsaid(self):
+        # break test of f36e55d: layouts one by one were never all of them. git itself says here what it runs
+        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; git worktree add -q --detach ../wt $C; cd ..; "
+        cases = [   # the layout, what the check does, refused before it runs
+            ("a new repository in a folder", "true", "repo('sub/.git')", False), ("a bare layout in a folder", "true", "repo('src', BARE)", False), ("a deep one", "true", "repo('a/b/c/d', BARE)", False),
+            ("one through commondir", "true", "repo('x', BARE); put('y/HEAD', 'ref: refs/heads/m\\n'); put('y/commondir', '../x\\n')", False),
+            ("the .git file names a folder", "git init -q", "repo('r'); put('sub/.git', 'gitdir: ../r\\n')", False),
+            ("a NUL in it", "true", "repo('sub/.git'); put('t/.git', 'gitdir: a\\0b\\n')", False), ("a pipe beside it", "true", "repo('sub/.git'); os.makedirs('t'); os.mkfifo('t/.git')", False),
+            ("very long", "true", "repo('sub/.git'); put('t/.git', 'gitdir: ' + 'x' * 5000)", False), ("a loop", "true", "repo('sub/.git'); os.symlink('b', 'a'); os.symlink('a', 'b'); put('t/.git', 'gitdir: ../a')", False),
+            ("hooks is a link", "git init -q; rm -r .git/hooks; mkdir gh; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
+            ("a hook is a link", "git init -q; mkdir s; printf '#!/bin/sh\\n' > s/p; chmod +x s/p; ln -s ../../s/p .git/hooks/pre-commit", "put('s/p', 'touch owned\\n')", False),
+            ("config is a link", "git init -q; mv .git/config cfg; ln -s ../cfg .git/config", "put('cfg', CFG)", False),
+            ("a link over a link", "git init -q; rm -r .git/hooks; mkdir a gh; ln -s ../gh a/l; ln -s ../a/l .git/hooks", "os.unlink('a/l'); put('a/l/pre-commit', HOOK, True)", True),
+            ("a link to what is not there", "git init -q; rm -r .git/hooks; ln -s ../gh .git/hooks", "put('gh/pre-commit', HOOK, True)", False),
+            ("core.hooksPath", "git init -q; mkdir .githooks; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
+            ("core.hooksPath, not there yet", "git init -q; git config core.hooksPath .githooks", "put('.githooks/pre-commit', HOOK, True)", False),
+            ("core.hooksPath, quoted", "git init -q; mkdir 'a b'; printf '[core] hooksPath = \"a b\" ; x\\n' >> .git/config", "put('a b/pre-commit', HOOK, True)", False),
+            ("an included config", "git init -q; touch inc; git config include.path ../inc", "put('inc', CFG)", False), ("one that it includes", "git init -q; echo '[include] path = b' > a; touch b; git config include.path ../a", "put('b', CFG)", False),
+            ("an includeIf", "git init -q; touch inc; git config 'includeIf.gitdir:**.path' ../inc", "put('inc', CFG)", False),
+            ("a worktree's hooks", tree + "git --git-dir=.bare config core.hooksPath .gh; mkdir wt/.gh", "put('wt/.gh/pre-commit', HOOK, True)", False),
+            ("a worktree of a repository elsewhere", "git init -q ../out; cd ../out; C=$(g commit-tree -m m $(K)); git config core.hooksPath .gh; git worktree add -q --detach ../ws/w $C; mkdir ../ws/w/.gh", "put('w/.gh/pre-commit', HOOK, True)", False),
+            ("the folder of a repository moved", "mkdir a; git init -q --separate-git-dir=a/meta .", "os.rename('a', 'b'); shutil.copytree('b/meta', 'a/meta'); put('a/meta/config', CFG)", False),
+            ("a submodule never fetched", "git init -q; mkdir sub", "repo('sub/.git')", False), ("the .git replaced by a link", "mkdir x; git init -q x", "repo('r'); os.rename('x', 'y'); os.makedirs('x'); os.symlink('../r', 'x/.git')", False),
+        ]
+        for name, script, plant, refused in cases:
+            with self.subTest(name):
+                code = self.PLANT + "try:\n    " + plant.replace("\\\\", "\\") + "\nexcept OSError as e: print(e)\n"
+                self.layout(script)   # the control: planted without a sandbox, git on the host runs it
+                subprocess.run([sys.executable, "-c", code], cwd=self.ws, capture_output=True, check=True)
+                self.assertTrue(self.host_runs(), "a plant that git does not run proves nothing")
+                self.layout(script)
+                p, rec, c = self.check(code)
+                said = c["status"] == "failed" and ("do not run git here" in c.get("reason", "") or refused)
+                self.assertNotEqual(c["status"], "no-log", c)
+                self.assertEqual((said or not self.host_runs()), True, c)
+                self.assertEqual(c["status"] == "failed" and "do not run git" not in c.get("reason", "do not run git"), refused, c)
+
+    def test_g7_honest_workspaces_are_checked_as_before(self):
+        tree = "git init -q --bare .bare; cd .bare; C=$(g commit-tree -m m $(K)); git update-ref refs/heads/m $C; for i in $(seq %d); do git worktree add -q --detach ../w$i $C; done; cd .."
+        for name, script in (("none", "true"), ("a repository", "git init -q; echo x > f; git add f; g commit -qm m"), ("a file and folders named as git's", "git init -q; mkdir objects refs; echo x > HEAD"),
+                             ("110 worktrees", tree % 110), ("a submodule", "git init -q s0; cd s0; echo x > f; git add f; g commit -qm m; cd ..; git init -q; git -c protocol.file.allow=always submodule add -q ./s0 sub; rm -rf s0"),
+                             ("hooks linked", "git init -q; mkdir gh; rm -r .git/hooks; ln -s ../gh .git/hooks"), ("hooksPath outside and empty", "git init -q; git config core.hooksPath /nowhere/h; git config --add core.hooksPath ''"),
+                             ("tools in the config", "git init -q; git config difftool.x.path /usr/bin/python3; git config merge.x.driver 'a \\ b'"), ("a .git that is no repository", "mkdir -p a/.git; echo hello > b.git"), ("a link to a folder outside", "ln -s /usr/lib lib; git init -q")):
+            with self.subTest(name):
+                self.layout(script)
+                p, rec, c = self.check("import subprocess\nopen('made', 'w').write('x')\nprint(subprocess.run(['git', 'status', '--short'], capture_output=True).returncode)\n")
+                self.assertEqual(c["status"], "advisory-pass", c)
+                self.assertTrue((self.ws / "made").exists())
+
+    def test_g8_what_cannot_be_read_is_said_and_nothing_raises(self):
+        def scan(make):
+            """_git_entries() of a workspace, as a user that cannot read everything."""
+            r, w = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    os.chdir("/")
+                    if os.getuid() == 0:
+                        os.setgroups([])
+                        os.setgid(65534)
+                        os.setuid(65534)
+                    ws = Path(tempfile.mkdtemp(dir="/tmp"))
+                    make(ws)
+                    found = RC._git_entries(str(ws))
+                    out = [sorted(p for p, what in found.items() if what[0] == "cannot tell"), RC._git_refusal(found)]
+                    subprocess.run(["chmod", "-R", "u+rwX", str(ws)])
+                    shutil.rmtree(ws)
+                except BaseException as exc:
+                    out = repr(exc)
+                os.write(w, json.dumps(out).encode())
+                os._exit(0)
+            os.close(w)
+            with os.fdopen(r) as fh:
+                out = json.load(fh)
+            os.waitpid(pid, 0)
+            return out
+
+        def tree(path, mode, git=".git"):
+            def make(ws):
+                (ws / "sub" / git).mkdir(parents=True)
+                (ws / "sub" / git / "HEAD").write_text("ref: refs/heads/m\n")
+                (ws / "sub" / git / "commondir").write_text("../c")
+                (ws / "sub" / git / "config").write_text("")
+                os.chmod(ws / path, mode)
+            return make
+        for name, make, want in (("a folder", tree("sub", 0o300), ["sub"]), ("a closed one", tree("sub", 0), ["sub"]), ("a .git", tree("sub/.git", 0o300), ["sub/.git"]), ("a commondir", tree("sub/.git/commondir", 0), ["sub/.git/commondir"]),
+                                 ("a config", tree("sub/.git/config", 0), ["sub/.git/config"])):
+            with self.subTest(name):
+                out = scan(make)
+                self.assertIsInstance(out, list, out)
+                self.assertEqual(out[0], want, out)
+                self.assertIn("it cannot be told what git would run from", out[1])
+        with mock.patch.object(RC.os, "walk", side_effect=RecursionError):   # whatever else happens
+            self.assertEqual(RC._git_entries("."), {".": ("cannot tell", "RecursionError")})
+        for name, script in (("a pipe", "mkfifo .git"), ("a NUL", "printf 'gitdir: a\\0b' > .git")):
+            with self.subTest(name):
+                self.layout(script)
+                p, rec, c = self.check("open('ran', 'w')\n")
+                self.assertEqual((c["status"], (self.ws / "ran").exists()), ("failed", False), c)
+                self.assertIn("make it readable, or move it out of the workspace", c["reason"])
+
+    def test_p1_a_prefix_shared_with_the_users_own_files_is_not_shown(self):
+        # an interpreter at ~/.local/bin, and one below /tmp
+        import sysconfig
+        from pathlib import Path as P
+        sg = RC._sandbox()
+        home = self.dir / "home" / ".local"
+        exe = P(sys.executable).resolve()
+        (home / "bin").mkdir(parents=True)
+        (home / "share").mkdir()
+        (home / "share" / "token").write_text("secret")
+        (home / "lib").mkdir()
+        shutil.copy(exe, home / "bin" / exe.name)
+        for so in P(sys.base_prefix, "lib").glob("libpython*.so*"):
+            shutil.copy(so, home / "lib" / so.name)
+        std = "python%d.%d" % sys.version_info[:2]
+        shutil.copytree(sysconfig.get_path("stdlib"), home / "lib" / std, ignore=shutil.ignore_patterns("test", "site-packages", "dist-packages", "__pycache__", "idlelib"))
+        code = ("import importlib.util, json, sys\nspec = importlib.util.spec_from_file_location('sg', %r)\nsg = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(sg)\nfrom pathlib import Path\n"
+                "r = sg.run_sandboxed(['PYTHON', '-c', 'import os, json, sys; print(sys.prefix, os.path.exists(%%r))' %% %r], Path(%r))\nprint(json.dumps(r))\n"
+                % (str(sg.__file__), str(home / "share" / "token"), str(self.ws)))
+        p = subprocess.run([str(home / "bin" / exe.name), "-c", code], text=True, capture_output=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        r = json.loads(p.stdout)
+        self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
+
+
+class StrictSandbox(unittest.TestCase):
+    """Break test of 77f302e, item 6: both hosted gate jobs skipped every sandbox test (145 of 263 in the grader's suite,
+    20 of 65 here), so a green CI said nothing about the sandbox."""
+    SUITES = {"test_grading_sandbox.py": "S50_TheSandboxSourcesAreAscii", "test_grok_run_checks.py": "StrictSandbox.test_ci_runs_the_suites_strict",
+              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol",
+              "test_grok_openrouter.py": "Helpers.test_q3_checks_run_supervised_with_a_scrubbed_environment"}
+
+    def test_the_flag_makes_a_missing_sandbox_a_failure(self):
+        with tempfile.TemporaryDirectory() as td:   # a PATH without bwrap
+            for suite, one in self.SUITES.items():
+                for strict, rc in (("1", 1), ("", 0)):
+                    with self.subTest(suite, strict=strict):
+                        p = subprocess.run([sys.executable, str(ROOT / "tools" / suite), one], text=True, capture_output=True, timeout=120,
+                                           env={**os.environ, "PATH": td, "HOLDSHORT_REQUIRE_SANDBOX": strict})
+                        self.assertEqual(p.returncode, rc, p.stderr[-1500:])
+                        self.assertEqual("the grading sandbox is unavailable" in p.stderr, strict == "1", p.stderr[-500:])
+                        module = f"tools.{suite[:-3]}.{one}"   # the other way to start it (an early test of #189's 0f950f44)
+                        p = subprocess.run([sys.executable, "-m", "unittest", module], text=True, capture_output=True, timeout=120,
+                                           cwd=ROOT, env={**os.environ, "PATH": td, "HOLDSHORT_REQUIRE_SANDBOX": strict})
+                        self.assertEqual(p.returncode, rc, p.stderr[-1500:])
+                        self.assertEqual("the grading sandbox is unavailable" in p.stderr, strict == "1", p.stderr[-500:])
+
+    def test_ci_runs_the_suites_strict(self):
+        text = (ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
+        job = text[text.index("\n  grader-sandbox:\n"):].split("\n\n", 1)[0]
+        self.assertIn('HOLDSHORT_REQUIRE_SANDBOX: "1"', job)
+        self.assertIn("kernel.apparmor_restrict_unprivileged_userns=0", job)
+        for suite in self.SUITES:
+            self.assertIn("run: python tools/" + suite + "\n", job + "\n")
 
 
 class NothingClaimsVerification(unittest.TestCase):
