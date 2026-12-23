@@ -146,6 +146,8 @@ A refusal stops the rebase, but `git rebase --continue` then keeps that commit a
 with its old message, ungated. A step that stopped for a conflict is committed by
 `git rebase --continue` ungated too, with the step's own message (for a `reword`, the
 new one, which git asks for then).
+In a sparse checkout that leaves out `.githooks`, git finds no hook and commits without the
+gate.
 The hook runs the gate in a temporary worktree checked out from that content, so
 untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
 progress are left as they are. Content staged while the gate runs refuses the
