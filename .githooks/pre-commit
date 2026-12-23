@@ -721,11 +721,13 @@ wt_git update-index --refresh >/dev/null || {
 # here, not by venv, whose text holds the directory's path: it cannot write one
 # that is not UTF-8. $PY is run where it was looked up, the working tree's root,
 # as a relative entry of PATH may hold it; -I keeps that directory, and the
-# caller's variables, from what it imports.
+# caller's variables, from what it imports, and -S keeps the caller's site code
+# (a .pth file, a sitecustomize) from running there: it could write into the
+# checkout, or put another venv in this one's place.
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONPLATLIBDIR \
       PYTHONEXECUTABLE PYTHONCASEOK PYTHONPYCACHEPREFIX __PYVENV_LAUNCHER__ \
   || refuse "cannot clear Python's variables"
-"$PY" -I -c '
+"$PY" -I -S -c '
 import os, sys, venv
 made = venv.EnvBuilder(symlinks=os.name != "nt")
 context = made.ensure_directories(sys.argv[1])

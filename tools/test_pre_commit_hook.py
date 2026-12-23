@@ -1617,6 +1617,21 @@ class WhatTheGateSees(HookCase):
         self.assert_gate_saw_commit(s)
         self.assert_no_leftovers(s)
 
+    def callers_venv(self, s: Scratch) -> tuple[str, Path]:
+        """A virtual environment whose python3 the hook finds first on PATH: its Python, and its site-packages."""
+        env_dir = s.root / "env"
+        venv.EnvBuilder(symlinks=os.name != "nt").create(env_dir)
+        bin_dir = env_dir / ("Scripts" if os.name == "nt" else "bin")
+        if os.name == "nt":  # which makes no python3
+            shutil.copy2(bin_dir / "python.exe", bin_dir / "python3.exe")
+        python = str(bin_dir / ("python3.exe" if os.name == "nt" else "python3"))
+        # Debian's Python names directories a virtual environment does not have, too.
+        packages = subprocess.run([python, "-c", "import os, site; print(next(p for p in "
+                                   "site.getsitepackages() if os.path.isdir(p)))"],
+                                  capture_output=True, encoding="utf-8", check=True, env=s.env).stdout
+        s.env["PATH"] = f"{bin_dir}{os.pathsep}{s.env['PATH']}"
+        return python, Path(packages.strip())
+
     def test_the_gate_imports_no_module_from_the_users_checkout(self):
         """The coordinator's test of 4a278f3, A1: where the caller's Python can import from the checkout (PYTHONPATH,
         or `pip install -e .` in a virtual environment), a module the commit lacks was found there, untracked, and the
@@ -1635,17 +1650,8 @@ class WhatTheGateSees(HookCase):
                 s.git("add", "-A")
                 s.git("commit", "-q", "--no-verify", "-m", "a gate that imports")
                 if setup == "installed editable":
-                    env_dir = s.root / "env"
-                    venv.EnvBuilder(symlinks=os.name != "nt").create(env_dir)
-                    bin_dir = env_dir / ("Scripts" if os.name == "nt" else "bin")
-                    python = str(next(p for p in (bin_dir / "python3", bin_dir / "python.exe") if p.exists()))
-                    # Debian's Python names directories a virtual environment does not have, too.
-                    packages = subprocess.run([python, "-c", "import os, site; print(next(p for p in "
-                                               "site.getsitepackages() if os.path.isdir(p)))"],
-                                              capture_output=True, encoding="utf-8", check=True, env=s.env).stdout
-                    (Path(packages.strip()) / "editable.pth").write_text(f"{s.repo}\n{s.repo / 'tools'}\n",
-                                                                         encoding="utf-8")
-                    s.env["PATH"] = f"{bin_dir}{os.pathsep}{s.env['PATH']}"
+                    python, packages = self.callers_venv(s)
+                    (packages / "editable.pth").write_text(f"{s.repo}\n{s.repo / 'tools'}\n", encoding="utf-8")
                 else:
                     python = sys.executable
                     s.env["PYTHONPATH"] = str(s.repo if setup == "PYTHONPATH the checkout" else s.repo / "tools")
@@ -1671,6 +1677,36 @@ class WhatTheGateSees(HookCase):
                 packages = re.findall(r"packages from (.*)", output)
                 self.assertEqual([p for p in packages if "holdshort-pre-commit." not in p], [], "no one else's packages")
                 self.assertEqual(len(packages), runs, output)
+                self.assert_no_leftovers(s)
+
+    def test_making_the_gates_python_runs_none_of_the_callers_site_code(self):
+        """The coordinator's test of 62ff5349: the caller's Python makes the gate's in the user's checkout, and ran its
+        site code there first (what a .pth file imports). It could write into the checkout, and a finder it put
+        first gave the hook another `venv`, which refused the commit."""
+        writes = "open('written-by-site', 'w').close()\n"
+        breaks = ("import sys\nclass Finder:\n    def find_spec(name, path=None, target=None):\n"
+                  "        if name == 'venv':\n            raise ImportError('not this venv')\n"
+                  "sys.meta_path.insert(0, Finder)\n")
+        for what, code in (("writes a file", writes), ("offers a broken venv", breaks)):
+            with self.subTest(site_code=what):
+                s = self.scratch()
+                python, packages = self.callers_venv(s)
+                (packages / "site_code.py").write_text(code, encoding="utf-8")
+                (packages / "site_code.pth").write_text("import site_code\n", encoding="utf-8")
+                ran = subprocess.run([python, "-I", "-c", "import venv"], cwd=s.root, env=s.env, capture_output=True)
+                self.assertEqual((ran.returncode != 0, (s.root / "written-by-site").exists()),
+                                 (code is breaks, code is writes), f"precondition: the site code runs {ran}")
+                s.write("f.txt", "1\n2-site\n3\n")
+                s.git("add", "f.txt")
+
+                def files() -> dict:
+                    return {p.relative_to(s.repo).as_posix(): p.read_bytes() for p in s.repo.rglob("*")
+                            if p.is_file() and ".git" not in p.relative_to(s.repo).parts}
+                before = files()
+                done = s.through_hook("commit", "-m", "site code")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(files(), before, "the user's checkout is as it was")
+                self.assert_gate_saw_commit(s)
                 self.assert_no_leftovers(s)
 
     def test_a_checkout_path_may_end_in_a_newline_or_a_carriage_return(self):
