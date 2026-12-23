@@ -212,6 +212,8 @@ class T3_ValidatorRules(unittest.TestCase):
     def test_ast_scanner_details(self):
         self.assertEqual(V.banned_uses("import json\nfrom collections import Counter\n"), [])
         self.assertEqual(V.banned_uses("import time as t\nt.sleep(1)\n"), ["calls time.sleep()", "imports time"])
+        for src in ("from concurrent.futures import ThreadPoolExecutor\n", "import concurrent.futures as f\n", "from concurrent import futures\n"):
+            self.assertEqual(V.banned_uses(src), ["imports concurrent"], src)
         self.assertEqual(V.banned_uses("from random import choice\nchoice([1])\n"), ["calls random.choice()", "imports random"])
         self.assertEqual(V.count_assertions("self.assertTrue(x)\nassert y\nself.fail('z')\nfoo.assert_called()\n"), 4)
 

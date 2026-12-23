@@ -55,6 +55,7 @@ CATEGORIES = ("original", "basic", "debugging", "edge-cases", "adversarial", "mu
 SCHEMAS = ("files", "legacy")
 BANNED_MODULES = {"random", "time", "socket", "urllib", "http", "requests", "uuid", "subprocess", "secrets", "ctypes",
                   "ftplib", "smtplib", "asyncio", "threading", "multiprocessing",
+                  "concurrent",   # as threading: a change that one thread makes to a shared container can be lost (sandbox_grade.py)
                   # F-04 (review 3): dynamic import / code loading / process control
                   "builtins", "importlib", "imp", "runpy", "code", "codeop", "pty", "pickle", "marshal", "shelve",
                   "gc", "inspect", "signal", "telnetlib", "xmlrpc", "socketserver", "_thread", "pkgutil", "zipimport"}

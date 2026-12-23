@@ -119,7 +119,8 @@ from pathlib import Path
 MARK = "@@HOLDSHORT-GRADE@@"
 OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
 DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")   # what decided a grade
-LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
+LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256,
+          "nproc_extra": 1024,   # above the user's processes now: others may start some meanwhile, and the filter forbids new ones
           "runner_cpu_s": 60,
           # what may be written: a candidate's /work and /tmp together (in memory in the plain run, see _tmpfs; on the host's
           # disk in the split run, see _over), what has to be free there first, /dev/shm, and a check's /tmp (run_checks.py)
@@ -1463,6 +1464,12 @@ IN_FD, OUT_FD, BPF = int(sys.argv[1]), int(sys.argv[2]), bytes.fromhex(sys.argv[
 
 def _seccomp(prog):
     libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        # M_ARENA_MAX: glibc sets 64 MB of address space aside for each thread, and 35 threads of an honest candidate
+        # reached the limit of 2 GB. Not by the environment, which the candidate and its tests can read
+        libc.mallopt(-8, 2)
+    except AttributeError:
+        pass
 
     class Fprog(ctypes.Structure):
         _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
@@ -2198,6 +2205,14 @@ class _Open:
     running = False   # a request whose candidate code runs now
 
 
+NO_CODE = ("snap", "nop")   # requests that run no code of the candidate's: nobody may call back meanwhile
+_HEADROOM = 80   # frames that must be free for a callback: enough for ordinary values
+
+
+def _deep(n):
+    return n if n <= 0 else _deep(n - 1)
+
+
 class Chan:
     """The executor's end. Threads of the candidate's can call the test's functions at the same time, but the runner is one
     thread: it answers the message that came last. So what is open is a stack, and only its top may speak. A callback
@@ -2312,20 +2327,30 @@ class Chan:
         if self.owner == _thread_id():   # a __hash__ or __str__ of the candidate's that runs while a message is made
             self.refused = "a function of the test's was called while an object was being sent"
             raise RuntimeError(self.refused)
+        _deep(_HEADROOM)   # a candidate that recurses too deep gets its RecursionError here, before anything is sent
         below = self.take()
         self.open.append(_Open())
         try:
-            return self._cb(op, h, args())
+            return self._cb(op, h, args)
         finally:
             self.open.pop()
             self.go(below)
 
+    def _whole(self, fn, *a):
+        """fn(*a), a part of an exchange with the runner. Left half done, the next message would answer the wrong one, and an
+        honest program was a security-failure (break test of the fixes for f7ac9e3): so without stack or memory it ends here."""
+        try:
+            return fn(*a)
+        except (RecursionError, MemoryError):
+            os._exit(1)
+
     def _cb(self, op, h, args):
+        args = self._whole(args)
         self.seq += 1
         cid = self.seq
-        self.send({"cb": cid, "op": op, "h": h, "a": args})   # a TupleCycle reaches the candidate's call
+        self._whole(self.send, {"cb": cid, "op": op, "h": h, "a": args})   # a TupleCycle reaches the candidate's call
         while True:
-            m = self.recv()
+            m = self._whole(self.recv)
             if "op" in m and "id" in m:
                 try:
                     self.handle(m)
@@ -2440,11 +2465,17 @@ class Chan:
                     a = [CODEC.dec(m["a"][0]), {str(k): CODEC.dec(v) for k, v in m["a"][1]}]
                 else:
                     a = [CODEC.dec(x) for x in m.get("a", [])]
-                self.go(top)
-                try:
-                    res = self.perform(op, obj, a)
-                finally:
-                    self.take(top)   # after every callback that another thread has open
+                if op in NO_CODE:
+                    try:
+                        res = self.perform(op, obj, a)
+                    except BaseException as exc:   # no memory, or no stack left
+                        raise ProtocolError(_type_name(type(exc)))
+                else:
+                    self.go(top)
+                    try:
+                        res = self.perform(op, obj, a)
+                    finally:
+                        self.take(top)   # after every callback that another thread has open
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
                 reply = {"re": rid, "ok": CODEC.enc_value(res, share=True)}   # a returned container is shared (O5)
@@ -2535,7 +2566,7 @@ RUNNER = r'''
 import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith(("/work/", "/tmp"))]
 import builtins, ctypes, hashlib, hmac, importlib, importlib.abc, importlib.machinery, os, select, signal, struct
-import time, types, unittest, warnings
+import threading, time, types, unittest, warnings
 from unittest import mock
 
 WARNING_NAMES = frozenset(n for n, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, Warning))
@@ -2556,6 +2587,10 @@ os.open("/dev/null", os.O_RDONLY)
 OUT_FD = os.dup(1)
 os.dup2(2, 1)
 W_FD, R_FD = int(sys.argv[1]), int(sys.argv[2])
+try:
+    ctypes.CDLL(None).mallopt(-8, 2)   # as in the executor: a test can have threads too
+except AttributeError:
+    pass
 MAC = hmac.new(bytes.fromhex(MSG.pop("key")), digestmod=hashlib.sha256)
 NONCE = MSG["nonce"]
 os.chdir("/work")
@@ -2692,6 +2727,28 @@ class _RemoteExcMixin:
     def __hash__(self):
         obj = self.__dict__.get("_holdshort_obj")
         return object.__hash__(self) if obj is None else hash(obj)
+
+
+_ONE = threading.RLock()
+
+
+def _alone(fn):
+    """fn for one thread of the test's at a time: a request has its answer before another one is made. (The messages of two
+    threads interleaved, and an honest candidate was a security-failure.)"""
+    def one(*a, **k):
+        with _ONE:
+            return fn(*a, **k)
+    one.__name__ = fn.__name__
+    return one
+
+
+def _by_unittest(attribute=True):
+    """Whether what is asked of a candidate's object now is asked for by an assertion of unittest's. For an attribute, only a
+    stand-in that passes it on is looked through: what the grader looks up for itself is its own."""
+    f = sys._getframe(2)
+    while f is not None and f.f_globals is globals() and (not attribute or f.f_code.co_name == "__getattr__"):
+        f = f.f_back
+    return f is not None and f.f_globals.get("__name__") == "unittest.case"
 
 
 _SCALARS = (type(None), bool, int, float, complex, str, bytes, _dec.Decimal, _fr.Fraction,
@@ -2862,8 +2919,13 @@ class RemoteRef:
     def __getattr__(self, n):
         if CODEC.quiet and n[:2] == "__":   # Python looks for a special method while a message is read
             raise AttributeError(n)
+        if n[:2] != "__" and _by_unittest():
+            # assertSetEqual calls first.difference(second): the object got the expected value from it, took it for its own
+            # and passed, without knowing anything of the grader (hostile break test of f7ac9e3, A2)
+            raise GraderRefusal(f"an assertion of unittest's uses .{n[:40]}() of a candidate's object")
         return self._op("getattr", n)
 
+    @_alone
     def __setattr__(self, n, v):
         self._op("setattr", n, _enc(v))
 
@@ -2892,6 +2954,7 @@ class RemoteRef:
     def _same(self, o):
         return _is_ref(o) and object.__getattribute__(o, "_h") == object.__getattribute__(self, "_h")
 
+    @_alone
     def __eq__(self, o):
         if CODEC.quiet:
             return self._same(o)
@@ -2911,6 +2974,7 @@ class RemoteRef:
             if not CODEC.comparing:
                 CODEC.left_out.clear()
 
+    @_alone
     def __ne__(self, o):
         if not _is_ref(o) or CODEC.quiet:
             return not self.__eq__(o)
@@ -2925,7 +2989,8 @@ class RemoteRef:
     def __hash__(self):
         hv = object.__getattribute__(self, "_hs")
         if not CODEC.quiet and object.__getattribute__(self, "_hc"):
-            CODEC.hashed.add(object.__getattribute__(self, "_h"))
+            with _ONE:
+                CODEC.hashed.add(object.__getattribute__(self, "_h"))
         if hv is None:
             raise TypeError(f"unhashable type: '{object.__getattribute__(self, '_ty')}'")
         return hv
@@ -2933,12 +2998,15 @@ class RemoteRef:
 
 class _Optional:
     """The special methods that a stand-in has when the class of its object has them (RunnerCodec.class_of)."""
+    @_alone
     def __instancecheck__(self, o):   # self is a class of the candidate's; a value of the test's own is never sent
         return _is_candidates(o) and self._op("isinstance", _enc(o)) is True
 
+    @_alone
     def __subclasscheck__(self, c):
         return _is_candidates(c) and self._op("issubclass", _enc(c)) is True
 
+    @_alone
     def __call__(self, *a, **k):
         return CHAN.op("call", object.__getattribute__(self, "_h"),
                        [_enc(a), [[str(n), _enc(v)] for n, v in k.items()]])
@@ -2958,15 +3026,19 @@ class _Optional:
             raise TypeError("bad __len__ from candidate code")
         return n
 
+    @_alone
     def __getitem__(self, k):
         return self._op("getitem", _enc(k))
 
+    @_alone
     def __setitem__(self, k, v):
         self._op("setitem", _enc(k), _enc(v))
 
+    @_alone
     def __delitem__(self, k):
         self._op("delitem", _enc(k))
 
+    @_alone
     def __contains__(self, v):
         if _is_ref(v):
             r = self._op("contains", _enc(v))
@@ -3163,6 +3235,29 @@ class RunnerCodec(Codec):
     def ref_meta(self, x, d=0):
         return {"nh": True} if type(x).__hash__ is None else {}   # the candidate's proxy is unhashable too
 
+    def contents(self):
+        """What every shared container holds now, by id. Nothing of the candidate's is asked."""
+        out = {}
+        self.quiet += 1
+        try:
+            for tid in list(self.tracked):
+                x = self.tracked[tid]
+                try:
+                    out[tid] = [bytes(x)] if type(x) is bytearray else list(x) if not _sync_is_one_of(type(x), _SYNC_MAPS) else [
+                        i for pair in _map_items(x) for i in pair]
+                    if type(x) is set:
+                        out[tid].sort(key=id)
+                except ProtocolError:   # an OrderedDict that is half changed
+                    pass
+        finally:
+            self.quiet -= 1
+        return out
+
+    def differs(self, before):
+        now = self.contents()
+        return any(tid in now and not (len(now[tid]) == len(old) and all(_sync_same(a, b) for a, b in zip(now[tid], old)))
+                   for tid, old in before.items())
+
     def _is_proxy(self, x):
         # the test's own objects, handed back in a set: any __hash__ is theirs, and the candidate cannot make more
         h = self.own_id.get(id(x))
@@ -3185,6 +3280,16 @@ CODEC = RunnerCodec("runner")
 OPS = ("import", "getattr", "setattr", "delattr", "call", "iter", "next", "len", "getitem", "setitem", "delitem",
        "contains", "bool", "repr", "str", "dir", "eq", "snap")
 CB_OPS = ("call", "iter", "next", "getattr", "len", "bool")
+# What the honest executor can answer to each request; anything else is a violation. {"stop": true} in answer to "snap" ended a
+# map() inside all(), which passed (hostile break test of f7ac9e3, A4). Where the candidate's code runs it can raise anything,
+# StopIteration too, as in plain Python. "rf" is never a pass
+_ANY = ("ok", "err", "stop", "rf")
+ANSWERS = {"snap": ("ok", "rf"), "nop": ("ok", "rf"), "operator": (), "cut": (), "unsupported": ()}
+RESULTS = {**dict.fromkeys(("eq", "ne", "bool", "contains", "isinstance", "issubclass"), bool), "len": int, "snap": list, "dir": list,
+           **dict.fromkeys(("setattr", "delattr", "setitem", "delitem", "nop"), type(None))}
+NO_CODE = ("snap", "nop")   # they run no code of the candidate's: no callback can come before the answer
+# the mock's own interface: with it the candidate could change what the test asserts later (the same break test, A3)
+MOCK_NAMES = frozenset(n for c in (mock.MagicMock, mock.AsyncMock) for n in dir(c()) if n[0] != "_")
 
 
 def _builtin_base(exc):
@@ -3330,18 +3435,23 @@ class Channel:
             self.violation("no hello")
         self.started = True
 
-    # what the test itself asks for by name: a call, next(), a changed item or attribute. A change to one of its containers
+    # what the test itself asks for by name: a call, iter(), next(), len(), an item or an attribute. A change to one of its containers
     # that comes with the answer is Python's own behaviour. Every other request can come from inside Python
-    ASKED = frozenset(("call", "next", "setattr", "delattr", "setitem", "delitem", "import", "nop"))
+    ASKED = frozenset(("call", "next", "len", "getattr", "getitem", "iter", "setattr", "delattr", "setitem", "delitem",
+                       "import", "nop"))
 
     def op(self, op, h, args):
         """One request to the candidate, and its answer. A request that Python makes for the test, in the middle of its own
         loop over a container (dict == dict asks for the value of an object in it), must not change what is looped over:
         a candidate that emptied the dict with its answer was found equal to the expected one (hostile break test of
-        517e563, A1). Such a change, whichever message brings it until the answer is here, is noted, so the run is no
-        pass."""
-        return self._op(op, h, args) if op in self.ASKED else self.watched(self._op, op, h, args)
+        517e563, A1). Such a change, whichever message brings it until the answer is here, or a function of the test's that
+        is called back, is noted, so the run is no pass."""
+        with _ONE:
+            # assertCountEqual(got, data) makes a list of one after the other: a candidate whose __iter__ emptied data passed
+            named = op in self.ASKED and not (op in ("iter", "next", "len", "getitem") and _by_unittest(False))
+            return self._op(op, h, args) if named else self.watched(self._op, op, h, args)
 
+    @_alone
     def watched(self, fn, *a):
         CODEC.guarded += 1
         try:
@@ -3383,26 +3493,30 @@ class Channel:
         while True:
             m = self.recv()
             if "cb" in m:
+                if op in NO_CODE:
+                    self.violation("a callback while no code of the candidate's runs")
                 self.callback(m)
                 continue
             if m.get("re") != rid:
                 self.violation("unexpected message")
+            kinds = [k for k in _ANY if k in m]
+            if len(kinds) != 1 or kinds[0] not in ANSWERS.get(op, _ANY) or m.get("stop", True) is not True:
+                self.violation(f"not an answer to {op}")
             out = m.get("out")
             if isinstance(out, str):
                 sys.stdout.write(out)
             self.reissue_warnings(m.get("w"))
-            if op == "nop" and "rf" not in m and ("err" in m or "stop" in m or m.get("ok", 0) is not None):
-                self.violation("a request for nothing has one answer")   # and it is asked outside every test
-            if m.get("stop") is True:
+            if "stop" in m:
                 raise StopIteration
             if "rf" in m:   # what the candidate returned or raised cannot be sent
                 raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
             try:
                 if "err" in m:
                     self.raise_err(m["err"])
-                if "ok" not in m:
-                    raise ProtocolError("reply without a result")
-                return _decoded(CODEC.dec_value, m["ok"])
+                res = _decoded(CODEC.dec_value, m["ok"])
+                if op in RESULTS and type(res) is not RESULTS[op] or op == "len" and res < 0:
+                    raise ProtocolError(f"not an answer to {op}")
+                return res
             except ProtocolError as exc:
                 self.violation(exc)
 
@@ -3482,7 +3596,7 @@ class Channel:
         if type(cid) is not int or op not in CB_OPS or type(h) is not int or h not in CODEC.own or not isinstance(a, list):
             self.violation("bad callback request")
         obj = CODEC.own[h]
-        decoded = False
+        decoded, before = False, CODEC.contents() if CODEC.guarded else {}
         try:
             if op == "call":
                 if len(a) != 2 or not isinstance(a[1], list):
@@ -3508,6 +3622,8 @@ class Channel:
                 n = a[0] if a else None
                 if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
                     raise AttributeError(n[:40] if isinstance(n, str) else "?")   # GPT review of 324b5de: no str()
+                if n in MOCK_NAMES and issubclass(type(obj), mock.NonCallableMock):
+                    raise GraderRefusal(f"the candidate used .{n} of a mock of the test's")
                 res = getattr(obj, n)
             elif op == "bool":
                 res = bool(obj)
@@ -3533,6 +3649,8 @@ class Channel:
                 # send: raised here that would be a violation)
                 reply["err"]["t"] = CODEC.export(exc)
                 self.thrown[reply["err"]["t"]] = exc
+        if before and CODEC.differs(before):
+            CODEC.disturbed = True
         self.send(reply)
 
 
@@ -4772,7 +4890,8 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     failed = {k: v for k, v in got.items() if v != "pass"}
     if failed:
         return {**base, "outcome": "model-failure", "detail": f"{len(failed)}/{len(got)} tests not passed: "
-                + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6]) + note}
+                + ", ".join(f"{k.split('.')[-1]}={v}" for k, v in sorted(failed.items())[:6]) + note
+                + "".join(f"; the grader refused: {str(w)[:150]}" for w in list(fin.get("refused") or [])[:1])}
     if fin.get("refused") != []:   # every test passed, but the grader itself noted something (GraderError)
         return {**base, "outcome": "model-failure", "detail": "the grader could not go on, or refused something, so the run is no pass: "
                 + "; ".join(str(w)[:200] for w in list(fin.get("refused") or ["no record of it"])[:3]) + note}

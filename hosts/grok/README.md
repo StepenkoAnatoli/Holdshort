@@ -463,6 +463,17 @@ opt-in OpenRouter real mode described below.
     | system calls the filter forbids | end the candidate's process; the tests may use them | end the run, also when a test uses one (`asyncio`, `subprocess`) |
     | exceptions of the grader's own | no `Exception`; a run with one is no pass | none |
 
+    **What a pass says, and what it does not.** The grader has to hold against
+    any wrong answer, against an answer that cheats with ordinary Python and
+    knows nothing of this grader, and against faults or noise that an answer
+    causes by accident. A wrong grade of that kind is a bug. Code written
+    against this grader, which reaches into its process (`__main__`, `Chan`,
+    `CODEC`) or forges messages, is made hard, not impossible: a pass is no
+    proof against an attacker. The models that are calibrated never see the
+    grader or the hidden tests before they answer. What forged messages must
+    never do is give an `invalid-run`, crash or hang the grader, or reach
+    anything outside the sandbox.
+
     What this leaves:
     - **Hostile code.** For a candidate that forges the plain result, the grade
       is exactly as strong as the split run alone: it never sees the tests or
@@ -473,10 +484,19 @@ opt-in OpenRouter real mode described below.
       object is an instance of none but the builtin types, the ABCs and the
       candidate's own classes. A test that relies on one of these alone does
       not hold off hostile code. Nor does a loop of the test's own over a
-      container the candidate still holds, with a call or `next()` inside: the
+      container the candidate still holds, with something of the candidate's
+      inside (a call, `iter()`, `next()`, `len()`, an item, an attribute): the
       candidate can shorten the container meanwhile, as it can in plain Python.
       Where Python itself asks the candidate something in the middle of a
-      comparison or another operation, such a change makes the run no pass.
+      comparison or another operation, such a change makes the run no pass, also
+      when a function of the test's makes it that the candidate calls. (Only
+      containers that the candidate has seen are watched for that.)
+    - **Assertions and mocks.** An assertion of unittest's never uses a method
+      of a candidate's object: `assertSetEqual` would hand it the expected
+      value, and `assertRegex` would believe its `search()`. A candidate gets a
+      mock's calls and child attributes, never its own interface
+      (`configure_mock`, `assert_*`, `return_value`, `mock_calls` and the
+      like). Both are refused, and the grade is `needs-review`.
     - **Honest code that needs a person.** Ordinary Python that the split run
       does not have: operators, `with`, slices and conversions on a candidate's
       object; a changed `__hash__`; a chain of causes past the third; a
@@ -486,16 +506,41 @@ opt-in OpenRouter real mode described below.
       `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
       `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
       class; some uses of `mock.patch("sys.stdout")` and of coroutines; `from
-      solution import *`. The grade is `needs-review`.
+      solution import *`; a `pathlib.Path`, an `ExceptionGroup` or a dict view
+      as a value; `__notes__`; `assertLogs`; a warning class of the
+      candidate's; `types.GeneratorType`; `inspect.signature` or
+      `copy.deepcopy` of a candidate's object; `mock_open`; `assertSetEqual`
+      with a subclass of `set`, `assertRegex` with a pattern the candidate
+      compiled; `str()` of a caught exception that the test has changed since;
+      an `__eq__`, `__bool__`, `__str__`, `__repr__` or `__contains__` that
+      changes a list the test holds; a value that changes such a list while an
+      assertion of unittest's goes through it; recursion with callbacks to
+      within 80 frames of Python's limit; a timer or thread that
+      acts while the test sleeps (its calls wait for the test's next request,
+      its changes to a shared list can be lost); a function of the test's that
+      waits for another one. The grade is `needs-review`.
       `tools/validate_calibration_tasks.py` refuses a task whose reference
       solution gets it, and names the test; the starting files and the
       known-wrong solutions have to fail the plain run. A `__hash__` or
       `__str__` that calls a function of the test's while its object is being
       sent goes to a person too. Threads of a candidate's may call the test's
-      functions at the same time: one is served at a time.
+      functions at the same time: one is served at a time. About 200 threads
+      can live at once (each has 8 MB of the 2 GB of address space).
     - **What no task may need.** `asyncio.run()` opens a socket pair, which the
       filter forbids, so a right reply would be a `model-failure`. The
-      validator refuses such a task, because its reference solution fails.
+      validator refuses such a task, because its reference solution fails. It
+      refuses inherited and mixin test methods for the same reason: they are no
+      tests that the grader expects ("test set mismatch"). Nor may a hidden test
+      have threads of its own (`threading`, `concurrent.futures`): the grader
+      serves one at a time, but a change that one makes to a shared container
+      while another's request is open can be lost, so the grade could differ
+      from run to run.
+    - **What the host can do to a grade.** The number of processes and threads
+      is limited to the user's own when the run starts and 1,024 more, so other
+      programs of that user that start more than that meanwhile can fail a
+      candidate that needs threads (not when the grader runs as root). When the
+      kernel kills the Python in the plain run's sandbox for lack of memory,
+      that looks like a candidate that kills itself, a `model-failure`.
     - **Files.** The plain run has `/work` and `/tmp` in memory, 256 MB
       each; a write over that is an `OSError` in the candidate. The split
       run's two sandboxes share folders of the host's, which the grader
@@ -510,7 +555,10 @@ opt-in OpenRouter real mode described below.
       be is named in the result (`left`) and in the calibration's record
       (`left-on-host`), and changes no grade. `/dev` is read-only and
       `/dev/shm` holds 64 MB. This needs a bubblewrap with `--size` (0.9.0 has
-      it); without it grading is refused, with the reason.
+      it); without it grading is refused, with the reason. In the plain run
+      `/work` and `/tmp` are two file systems, so `os.replace()` from one to
+      the other fails, and the number of empty files is not limited: they take
+      the kernel's memory, up to about 3 GB in the 20 seconds a run has.
     - **Time.** Each run has the full limit (20 seconds), so a grade can take
       twice as long. In the split run every message carries every container the
       test has: reading one attribute from each of 1,000 objects takes about 9
