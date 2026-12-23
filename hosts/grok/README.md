@@ -209,11 +209,12 @@ opt-in real mode described below.
   - **Checks.** `--real` is an alias of `--real-openrouter`. The first check takes the base URL of the provider the
     `--decision` file claims (read up to `brief_route.DECISION_MAX_BYTES`, plain `json.loads`; OpenRouter's for any
     claimed provider but `anthropic`; with no readable string claim, either base URL), and a given `--spend-ledger`
-    must be one of the two ledgers above; a refusal there is worded for that provider, so a Grok decision gets #188's texts ("real
-    mode accepts only the base URL https://openrouter.ai/api/v1", and `fixed_path_problem()`'s "real mode keeps one
-    spend ledger per user, at ..."). The claim only words those refusals: once the decision is verified, the base
-    URL, destinations, key, spend ledger and request log are checked again for the provider it is bound to. For a
-    Grok decision every refusal keeps #188's text; what moved is when the destination, key, spend-ledger and
+    must be one of the two ledgers above; a refusal there is worded for that provider, so a Grok decision gets
+    #188's texts ("real mode accepts only the base URL https://openrouter.ai/api/v1", and `fixed_path_problem()`'s
+    "real mode keeps one spend ledger per user, at ..."). The claim chooses which base URL the first check asks for
+    and how those refusals are worded, so a false one can only refuse earlier: once the decision is verified, the
+    base URL, destinations, key, spend ledger and request log are checked again for the provider it is bound to. For
+    a Grok decision every refusal keeps #188's text; what moved is when the destination, key, spend-ledger and
     request-log checks run (after the decision is verified), still before any price fetch, reservation, file write,
     authorization or process (tested: `CheckOrder` in `tools/test_claude_anthropic.py`).
   - **Ledgers.** One spend ledger per user and account (the owner's decision: separate caps per account, no joint

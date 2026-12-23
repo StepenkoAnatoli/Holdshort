@@ -718,7 +718,7 @@ REPLY_WORDS = frozenset((
     "end_turn", "max_tokens", "refusal", "tool_use", "pause_turn", "input_tokens", "output_tokens",
     "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation", "ephemeral_5m_input_tokens",
     "ephemeral_1h_input_tokens", "server_tool_use", "output_tokens_details", "thinking_tokens", "inference_geo",
-    "service_tier", "speed", "standard", "global"))
+    "service_tier", "speed", "standard", "global", "error", "text", "thinking", "redacted_thinking"))
 
 
 def _scrub_meta(obj, key: str, limit: int | None = None):
@@ -730,11 +730,40 @@ def _scrub_meta(obj, key: str, limit: int | None = None):
 def _scrub_reply(doc, key: str, model: str):
     """A kept reply fit for a file: its content (model output) without the whole key (_scrub), every other member, name
     or value, without any piece of it (review of df02b82e: a stop_reason, a name inside usage or an unknown member lost
-    only the whole key). The model is the requested one (the adapter checked it), so it is kept as it is."""
+    only the whole key). The model is the requested one (the adapter checked it), so it is kept as it is. Nothing about
+    the call is decided from the result: _send() reads the reply as it came."""
     if not isinstance(doc, dict):
         return _scrub(doc, key)
-    return {_scrub_meta(k, key): _scrub(v, key) if k == "content" else v if k == "model" and v == model
-            else _scrub_meta(v, key) for k, v in doc.items()}
+    out, given = {}, {}
+    for k, v in doc.items():
+        _put(out, given, _scrub_meta(k, key), _scrub_content(v, key) if k == "content" else v if k == "model" and v == model
+             else _scrub_meta(v, key))
+    return out
+
+
+def _put(out: dict, given: dict, name, value) -> None:
+    """out[name] = value, under "name (2)", "name (3)"... when the scrub made two names equal: no member is lost (GPT
+    review of 69e6a613, P2). A name in REPLY_WORDS is never renamed: no scrubbed or cut name equals one. given holds the
+    last number tried for each name of this object, so a reply full of equal names takes no longer than any other."""
+    free = name
+    while free in out:
+        given[name] = given.get(name, 1) + 1
+        free = f"{name} ({given[name]})"
+    out[free] = value
+
+
+def _scrub_content(content, key: str):
+    """Model output without the whole key, also where only its text blocks together give the key: dispatch.py and
+    content_of() join them. Then the first text block holds the joined text and the others are empty."""
+    out = _scrub(content, key)
+    texts = [b for b in out if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+             ] if isinstance(out, list) else []
+    joined = "".join(b["text"] for b in texts)
+    if _scrub(joined, key) != joined:
+        for b in texts:
+            b["text"] = ""
+        texts[0]["text"] = _scrub(joined, key)
+    return out
 
 
 def _shown_stop(v, key: str):
@@ -754,6 +783,7 @@ def _map_strings(obj, leaf):
     stack = [(obj, root)]
     while stack:
         src, dst = stack.pop()
+        given = {}
         for k, v in (src.items() if isinstance(src, dict) else enumerate(src)):
             if isinstance(v, (dict, list)):
                 nv = {} if isinstance(v, dict) else []
@@ -761,7 +791,7 @@ def _map_strings(obj, leaf):
             else:
                 nv = leaf(v)
             if isinstance(dst, dict):
-                dst[leaf(k)] = nv
+                _put(dst, given, leaf(k), nv)
             else:
                 dst.append(nv)
     return root
@@ -806,11 +836,12 @@ def _scrub_text(text, key: str, limit: int | None = None):
 
 
 def _header_name(name: str, key: str) -> str:
-    """A kept response header's name: the fixed prefix _Capture keeps it by as it is, the rest scrubbed."""
-    prefix = "anthropic-ratelimit"
-    if name.startswith(prefix):
-        return prefix + _scrub_text(name[len(prefix):], key)
-    return name if name == "request-id" else _scrub_text(name, key)
+    """A kept response header's name, scrubbed as a whole when it holds a piece of the key (GPT review of 69e6a613, P1: the
+    fixed start that _Capture keeps it by was left out of the scrub, so a piece that began in it stayed). A piece wholly
+    inside that start is Anthropic's own word, as REPLY_WORDS are."""
+    fixed = "anthropic-ratelimit"
+    past = name[len(fixed) - KEY_WINDOW + 1:] if name.startswith(fixed) else name  # every piece that is not wholly inside
+    return name if name == "request-id" or _scrub_text(past, key) == past else _scrub_text(name, key)
 
 
 def _exc_full(exc) -> str:
@@ -829,7 +860,7 @@ def _release(ledger, call_id, kind, label, why, deadline_at: float, worst: int, 
     CLEANUP_MARGIN_S past the call's deadline; otherwise what stays charged, for the refusal to report."""
     try:
         settle(ledger, call_id, 0, {"kind": kind, "label": label,
-                                    "cost-source": f"not sent ({OR._diag(_scrub_text(why, _key() or ''))})"},
+                                    "cost-source": OR._diag(_scrub_text(f"not sent ({why})", _key() or ""))},
                deadline_at=deadline_at + CLEANUP_MARGIN_S, beside=beside)
         return ""
     except Exception as exc:  # noqa: BLE001 - any failure leaves the reservation charged; say so, never hide it
@@ -1056,11 +1087,15 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
                 raise ValueError(f"reply nested deeper than {OR.MAX_REPLY_DEPTH} levels")
         except (ValueError, RecursionError) as exc:
             doc, error = None, f"reply cannot be kept ({type(exc).__name__}: {exc})"
-    doc = _scrub_reply(doc, key, model)
+    # the reply as it came: success, stop reason, identity, usage and cost are read from it, and only what is stored or
+    # shown is scrubbed (GPT review of 69e6a613, P2)
+    reply = doc
+    doc = _scrub_reply(reply, key, model)
     error = OR._diag(_scrub_text(error, key)) if error is not None else None  # scrubbed whole, then cut
-    usage = doc.get("usage") if isinstance(doc, dict) else None
+    usage = reply.get("usage") if isinstance(reply, dict) else None
     usage_shown = _scrub_meta(usage, key, 200)  # for the log and the record's own field: names and strings bounded
-    stop = _shown_stop(doc.get("stop_reason"), key) if isinstance(doc, dict) else None
+    raw_stop = reply.get("stop_reason") if isinstance(reply, dict) else None
+    stop = _shown_stop(raw_stop, key)
     status = seen.get("http-status")
     # the reply as it arrived, when the adapter did not keep it: evidence of cost and of what answered, never a reply
     ok_status = type(status) is int and 200 <= status < 300  # its body was read as a reply's, not as an error's
@@ -1068,9 +1103,10 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
     rejection = capture.rejection if capture is not None and not call_expired else None
     if isinstance(rejection, dict) and isinstance(rejection.get("error-type"), str):  # provider-derived text too
         rejection = dict(rejection, **{"error-type": _scrub_text(rejection["error-type"], key)})
-    seen = {"http-status": seen.get("http-status"),
-            "headers": {_header_name(k, key): _scrub_text(v, key) if isinstance(v, str) else v
-                        for k, v in (seen.get("headers") or {}).items()} if seen.get("headers") is not None else None}
+    headers, given = None if seen.get("headers") is None else {}, {}
+    for k, v in (seen.get("headers") or {}).items():
+        _put(headers, given, _header_name(k, key), _scrub_text(v, key) if isinstance(v, str) else v)
+    seen = {"http-status": seen.get("http-status"), "headers": headers}
     cause = _refusal_cause(raw, model, key) if doc is None and ok_status else None
     if cause:  # the coordinator's ruling: a refused reply's reason says what it reported, so a person knows what to do
         error = OR._diag(_scrub_text(f"{error} ({cause})" if error else cause, key))
@@ -1097,7 +1133,7 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
         if violation is None and pt > est:
             violation = f"input tokens {pt} above the prompt upper bound {est} the reservation assumed"
             cost, source = max(cost, worst), "contract violation: no less than the worst case"
-        elif violation is None and (pt == 0 or ot == 0 and _holds_output(doc.get("content"))):
+        elif violation is None and (pt == 0 or ot == 0 and _holds_output(reply.get("content"))):
             # a prompt was sent and this came back, so the usage is not this call's: unknown, as if it were missing
             violation = ("the reply reports no input tokens for the prompt that was sent (usage unknown)" if pt == 0 else
                          "the reply reports no output tokens for the content it holds (usage unknown)")
@@ -1108,10 +1144,11 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
     contract_ok = doc is not None and violation is None
     # owner's decision (2026-12-06): a reply cut at max_tokens is not a success; its true cost is settled all the same
     incomplete = ("stop_reason max_tokens: the reply was cut at the max_tokens limit (incomplete)"
-                  if contract_ok and stop == "max_tokens" else None)
-    shown = doc if isinstance(doc, dict) else raw if isinstance(raw, dict) else {}
+                  if contract_ok and raw_stop == "max_tokens" else None)
+    shown = reply if isinstance(reply, dict) else raw if isinstance(raw, dict) else {}
     meta = {"kind": kind, "label": label, "model-requested": model, "provider-requested": PROVIDER,
-            "model-reported": OR._reported(_scrub_text(shown.get("model"), key)),  # scrubbed whole, then cut
+            # the requested model as it is (dispatch.py compares it), any other scrubbed whole, then cut
+            "model-reported": model if shown.get("model") == model else OR._reported(_scrub_text(shown.get("model"), key)),
             "generation-id": OR._reported(_scrub_text(shown.get("id"), key)),
             "stop-reason": stop, "identity-ok": doc is not None,
             "contract-ok": contract_ok, "contract-violation": violation, "incomplete": incomplete,
@@ -1147,7 +1184,7 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
             "completion-tokens": meta["completion-tokens"], "reasoning-tokens": thinking,
             "http-status": meta["http-status"], "response-headers": meta["response-headers"],
             "usage": usage_shown}
-    r["ok"] = success(r)
+    r["ok"] = success({**r, "response": reply, "stop-reason": raw_stop})
     return r
 
 

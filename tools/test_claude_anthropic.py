@@ -33,8 +33,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1070,6 +1072,83 @@ class ClaudeTransport(Base):
             found = [w for w in windows if w in low]
             self.assertEqual(found[:3], [], f"{len(found)} {width}-character pieces of the key in {name}")
 
+    def keyed(self, key, body=None, headers=None):
+        """chat() with this key, answered by `body` with these response headers: (result, every file and the record)."""
+        for f in [*self.CA.ledger_files(self.ledger), self.log]:
+            f.unlink(missing_ok=True)
+        payload = json.dumps(body if body is not None else M.reply()).encode()
+
+        class Reply(io.BytesIO):
+            status = 200
+
+            def __init__(self):
+                super().__init__(payload)
+                self.headers = headers or {}
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return Reply()
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": key}), mock.patch.object(self.CA, "OPENER_FACTORY", Opener):
+            r = self.chat_at("http://127.0.0.1:9", "keyed")  # never connected: Opener answers
+        return r, {"ledger": self.ledger.read_text(), "request log": self.log.read_text(), "record": json.dumps(r)}
+
+    def test_a23_a_text_that_is_put_together_is_scrubbed_as_a_whole(self):
+        # GPT review of 69e6a613, P1: the fixed start of a header's name was left out of the scrub, so a piece of the key
+        # that began in it stayed. The same for a key that the text blocks of a reply give only together
+        for start, shown in (("ratelimit-weekly-left", "anthropic-[REDACTED]"), ("limit-weekly", "anthropic-rate[REDACTED]-left"),
+                             ("t-weekly-left", "anthropic-ratelimi[REDACTED]")):
+            key = "test-dummy_" + start + "_" + self.LONG_KEY[16:]
+            r, files = self.keyed(key, headers={"anthropic-ratelimit-weekly-left": "9", "request-id": "req_1"})
+            self.assert_no_key_window(key, files)
+            self.assertEqual(r["response-headers"], {shown: "9", "request-id": "req_1"})
+        r, files = self.keyed(self.LONG_KEY, headers={"anthropic-ratelimit-tokens-remaining": "9"})
+        self.assertEqual(r["response-headers"], {"anthropic-ratelimit-tokens-remaining": "9"})
+        key, D = self.LONG_KEY, T.load("grok_dispatch_ca_a23", "dispatch.py")
+        for parts in ((key[:50], key[50:]), ("a" + key[:7], *key[7:-1], key[-1] + "z"), (key, key[:9], key[9:].upper())):
+            thinking = {"type": "thinking", "thinking": "t", "signature": "s"}
+            r, files = self.keyed(key, {**M.reply(), "content": [thinking, *({"type": "text", "text": t} for t in parts)]})
+            text = D.anthropic_view(r["response"])[1]
+            self.assertEqual(text, re.sub(re.escape(key), "[REDACTED]", "".join(parts), flags=re.I))
+            self.assertEqual((self.CA.content_of(r["response"]), r["response"]["content"][0], r["ok"]), (text, thinking, True))
+
+    def test_a24_the_scrub_loses_no_member_and_changes_no_decision(self):
+        # GPT review of 69e6a613, P2: two names that are equal after the scrub overwrote each other, and success, stop
+        # reason and cost were read from the scrubbed reply
+        key, D = self.LONG_KEY, T.load("grok_dispatch_ca_a24", "dispatch.py")
+        dec = {"decision-sha256": "e" * 64, "task-id": "general-task", "profile-provider": "anthropic", "profile-model": SONNET}
+        same = {key[:20]: 1, key[30:50]: {key[2:12]: 2, key[60:75]: 3, "[REDACTED]": 4}, "[REDACTED]": 5, "[REDACTED] (2)": 6}
+
+        def leaves(x):
+            return [n for v in x.values() for n in (leaves(v) if isinstance(v, dict) else [v])]
+        r, files = self.keyed(key, {**M.reply(), **same, "more": same}, headers={f"anthropic-ratelimit-{key[:20]}": "1", f"anthropic-ratelimit-{key[30:50]}": "2"})
+        self.assert_no_key_window(key, files)
+        self.assertEqual(sorted(leaves({k: v for k, v in r["response"].items() if k not in M.reply()})), sorted([*range(1, 7)] * 2))
+        self.assertEqual(sorted(r["response-headers"].values()), ["1", "2"])
+        self.assertEqual((r["ok"], r["cost-known"], D.classify_real(r, dec)[0]), (True, True, "completed"))
+        piece = key[16:56].lower()  # in 30,000 ways of upper and lower case: all one name after the scrub
+        at = [i for i, c in enumerate(piece) if c.isalpha()][:15]
+        many = {"".join(c.upper() if i in at and n >> at.index(i) & 1 else c for i, c in enumerate(piece)): n for n in range(30_000)}
+        self.assertEqual(len(many), 30_000)
+        t0 = time.monotonic()
+        r, _ = self.keyed(key, {**M.reply(), "many": many})
+        self.assertLess(time.monotonic() - t0, 10)  # nothing between the paid call and its settlement grows with the square
+        self.assertEqual((len(r["response"]["many"]), sum(r["response"]["many"].values())), (len(many), sum(many.values())))
+        plain, _ = self.keyed(ADUMMY)
+        read = ("id", "type", "role", "model", "content", "stop_reason", "usage", "error", "message", "assistant", "end_turn",
+                "input_tokens", "output_tokens", "text", "cache_creation_input_tokens", "cache_read_input_tokens", SONNET)
+        for word in read:  # a key that holds a name or a value that a decision reads, and members that collide beside it
+            for over, want in (({}, (True, "completed")), ({"error": {"type": "x"}}, (False, None)),
+                               ({"stop_reason": "max_tokens"}, (False, "length"))):
+                with self.subTest(word=word, over=over):
+                    r, _ = self.keyed(f"test-dummy-{word}-{key[16:]}", {**M.reply(), **same, **over})
+                    self.assertEqual((r["ok"], D.classify_real(r, dec)[0]), want)
+                    self.assertEqual([r[k] for k in ("cost-micro", "cost-known", "prompt-tokens", "completion-tokens", "identity-ok")],
+                                     [plain[k] for k in ("cost-micro", "cost-known", "prompt-tokens", "completion-tokens", "identity-ok")])
+                    self.assertEqual({k: r["response"].get(k) for k in ("type", "role", "content", "usage")},
+                                     {k: M.reply()[k] for k in ("type", "role", "content", "usage")})
+        r, _ = self.keyed("error", {**M.reply(), "error": {"type": "x"}})  # shorter than any piece: the whole key is a member's name
+        self.assertEqual((r["ok"], D.classify_real(r, dec)[0]), (False, None))
+
     def test_a13b_a_long_or_odd_stop_reason_is_bounded_and_never_a_success(self):
         for stop, shown in (("tool_use", "tool_use"), (None, None), ("s" * 5000, "s" * 200), (["end_turn"], "['end_turn']"),
                             (["x" * 5000], "['" + "x" * 198), (7, "7")):
@@ -2077,6 +2156,10 @@ class ClaudeOutcomes(Base):
         unsettled = dict(self.rec, settled=False)
         self.assertEqual(D.classify_real(unsettled, dec)[0::4], ("unsettled", "-"))
         self.assertEqual(D.classify_real(self.with_stop("max_tokens", unsettled), dec)[0::4], ("length", "-"))
+        for stop in ("end_turn", "max_tokens", "refusal"):  # settled, and an error beside a whole reply: chat() writes no such record
+            with self.subTest(error=stop):
+                got = D.classify_real(dict(self.with_stop(stop), error="something"), dec)
+                self.assertEqual((got[0], got[1]), (None, "a settled reply whose record notes an error"))
         for resp in ({**self.rec["response"], "error": {"type": "api_error"}},
                      {**self.rec["response"], "type": "error"}, {**self.rec["response"], "role": "user"},
                      {**self.rec["response"], "content": "text"},
@@ -2465,6 +2548,18 @@ class ClaudeRealDispatchRefusals(Base):
         big = self.dir / "too-big.json"
         big.write_bytes(json.dumps({"profile-provider": "anthropic", "pad": "x" * br.DECISION_MAX_BYTES}).encode())
         self.assertIsNone(D._claimed_provider(SimpleNamespace(decision=big)))
+
+    def test_c8i_a_dispatch_refused_before_its_decision_is_verified_leaves_only_188s_empty_folder(self):
+        # GPT review of 69e6a613: as in #188 (whose tests P4 and P6 rely on it) the private grok/ folder is made before the
+        # decision is read; no file, and nothing of Anthropic's
+        false = self.write("false.json", {"profile-provider": "anthropic", "route": "delegate"})
+        for change, extra, want in (({"FAKE": True}, (), '"FAKE": false exactly'),
+                                    ({}, ("--decision", str(false)), "decision hash does not match")):
+            with self.subTest(want):
+                self.assert_refused(self.run_dispatch({**self.claude_only(), **change}, extra=extra), want)
+                self.assertEqual([p.relative_to(self.state_root).as_posix() for p in sorted(self.state_root.rglob("*"))],
+                                 ["holdshort", "holdshort/grok"])
+                self.assertEqual((self.state_root / "holdshort" / "grok").stat().st_mode & 0o777, 0o700)
 
     def test_c8b_the_unqualified_tracked_record_refuses_before_the_decision_is_used(self):
         self.assert_refused(self.run_dispatch(self.claude_only()),

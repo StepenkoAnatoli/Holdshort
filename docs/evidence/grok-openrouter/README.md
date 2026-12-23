@@ -84,7 +84,7 @@ Those calibration labels came from the old, unsandboxed grader with hidden tests
 
 What this folder cannot prove, because its raw files were never committed: the key-usage numbers (`key-before.json` and `key-after.json` are not here), the per-call times in the spend tables (`calibration-results.json` records none, apart from the finish times), the response-content sha256 values (`response-content.txt` is not here), the decision sha256 values (binding hashes over a brief and policy that are not here), and which commit a grader or AlwaysEqual-probe run used where its file records none. Run 1's billed $0.13590855 is exactly the sum of the costs OpenRouter reported for its 15 calls.
 
-In the regression gate, `tools/check_grok_evidence.py` compares with the committed raw files: the paid-run table above, the index's file names, numbers and test results, the spend, key-usage and re-grade tables, and the calibration logs' numbers. It does not check the rest of the text; its output lists what it leaves out.
+In the regression gate, `tools/check_grok_evidence.py` compares with the committed raw files: the paid-run table above, the index's file names, numbers and test results, the spend, key-usage and re-grade tables, and the calibration, dispatch, acceptance, validator and test logs, by whole lines. One sha256 over all raw files shows that none has changed since; it does not show that they were right. The rest of the text is not checked; the output lists what is left out.
 
 ## Index
 

@@ -511,13 +511,13 @@ def bound_provider(dec) -> object:
 
 
 def _claimed_provider(args):
-    """The provider the --decision file claims, read before it is verified, only to word the first refusals (base URL,
-    spend ledger) as #188 worded them for a Grok decision, or None when it gives no claim. Not a second parser: a regular
-    file read without blocking, up to brief_route.DECISION_MAX_BYTES (the largest decision decide() writes), and plain
-    json.loads; a decision without the field is #188's (bound_provider()). Anything that does not give a plain string
-    provider (a FIFO, a file too large, unreadable or not a JSON object, a provider that is not a string) is None, and
-    the first check then accepts either base URL: the decision's provider is checked again once it is verified
-    (real_provider_problem), so a claim can only change a refusal's wording."""
+    """The provider the --decision file claims, read before it is verified, or None when it gives no claim. It says which
+    base URL the first check asks for, and words that refusal and the spend ledger's as #188 did for a Grok decision.
+    Not a second parser: a regular file read without blocking, up to brief_route.DECISION_MAX_BYTES (the largest
+    decision decide() writes), and plain json.loads; a decision without the field is #188's (bound_provider()).
+    Anything that does not give a plain string provider (a FIFO, a file too large, unreadable or not a JSON object, a
+    provider that is not a string) is None, and the first check then accepts either base URL: the decision's provider is
+    checked again once it is verified (real_provider_problem), so a false claim can bring a refusal forward and change its wording, and allows nothing."""
     path = getattr(args, "decision", None)
     if path is None:
         return None
@@ -2491,6 +2491,8 @@ def _classify_anthropic(r: dict, dec: dict):
         return "unverified", "a complete reply from another model", "200", rid, "-"
     if not bookkeeping_ok(r):
         cost = "-"
+    if r.get("settled") is True and r.get("error"):  # chat() notes an error beside a whole reply only when settling failed
+        return None, "a settled reply whose record notes an error", "-", "-", "-"
     cls = ANTHROPIC_STOPS[stop]
     if cls == "content_filtered":
         return cls, "a complete reply the model refused (stop_reason refusal; final)", "200", rid, cost

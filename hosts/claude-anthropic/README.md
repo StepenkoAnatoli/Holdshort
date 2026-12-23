@@ -127,9 +127,12 @@ Every paid run needs the owner's explicit go, each time.
     and case-insensitively. Model output (the reply's `content`) and the request lose only the whole key.
   - Everything else taken from a reply is scrubbed before it is cut: the reported model, the id, the `stop_reason`,
     counts, `usage` and any other member (names as well as values), the error, the cause, the rejection's error type
-    and the kept response headers. It loses every piece of the key 8 or more characters long, in any case. So, model
-    output apart, no such piece reaches the ledger, the request log, the record or the report, even when the key
-    straddles a cut (A13). Anthropic's own fixed words (`REPLY_WORDS`, such as `end_turn`) stay as they are.
+    and the kept response headers. It loses every piece of the key 8 or more characters long, in any case. So, but for
+    model output and the text of our own request in the log, no such piece reaches the ledger, the request log, the
+    record or the report, even when the key straddles a cut (A13) or a text is put together from parts (A23).
+    Anthropic's own fixed words (`REPLY_WORDS`, such as `end_turn`, and `anthropic-ratelimit`) stay as they are.
+  - The scrub decides nothing and loses nothing: success, stop reason, identity, usage and cost are read from the reply
+    as it came, and members whose names become equal are kept as `name`, `name (2)`... (A24).
   - The `stop_reason` in the ledger, the log and the record's own field is bounded to 200 characters (A13b).
   - A piece of the key shorter than 8 characters can remain. A fragment of the key in model output, short of the
     whole key, stays as written.
