@@ -676,6 +676,7 @@ def _attempt(model, t, args, prices, label, out_dir):
             g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
     return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
                     "detail": None if g["outcome"] == "pass" else g["detail"][:400],
+                    "left-on-host": g.get("left"),   # a folder that the grader could not remove
                     "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
                     "reply-sha256": hashlib.sha256(raw).hexdigest()})
 

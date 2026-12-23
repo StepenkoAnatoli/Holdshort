@@ -423,9 +423,11 @@ opt-in OpenRouter real mode described below.
     re-implements parts of Python over a channel, so some ordinary Python
     behaves differently in it. After it comes the plain run: candidate and
     hidden tests in one ordinary Python process, in a sandbox of its own with
-    its own files, `/tmp` and pid namespace. That run is
-    Python itself, but a hostile candidate can read the tests there and forge
-    its result. The verdict:
+    its own files, `/tmp` and pid namespace. It is `python -m unittest` on the
+    tests as files: unittest's own loader, order, fixtures and runner, with
+    its warning filters, and only the result class is the grader's. That run
+    is Python itself, but a hostile candidate can read the tests there and
+    forge its result. The verdict:
 
     | split run | plain run | grade |
     |---|---|---|
@@ -443,8 +445,13 @@ opt-in OpenRouter real mode described below.
     A complete plain result is exactly one record for each expected test, in
     one line after the last test, with only the words `pass`, `fail`, `error`
     and `skip`. Nothing the candidate prints or raises there leaves the run.
-    A skipped test and an expected failure (`unittest.skip`,
-    `unittest.expectedFailure`) count as not passed in both runs.
+    The plain run differs from `python -m unittest` in a terminal in this: a
+    skipped test and an expected failure (`unittest.skip`,
+    `unittest.expectedFailure`) count as not passed, as in the split run;
+    there is no `/proc`, no network and no new process, and the limits hold;
+    the tests are in a folder of their own at the end of the path; and a
+    thread that never ends does not keep the process alive after the last
+    test. Such a candidate passes, where unittest itself says OK and hangs.
     The two runs have the same Python, hash seed, limits, system call filter,
     environment, file layout and module names. They differ in this:
 
@@ -467,34 +474,47 @@ opt-in OpenRouter real mode described below.
       candidate's own classes. A test that relies on one of these alone does
       not hold off hostile code. Nor does a loop of the test's own over a
       container the candidate still holds, with a call or `next()` inside: the
-      candidate can shorten the container meanwhile, as it can in plain
-      Python. Where Python itself asks the candidate something in the middle
-      of a comparison or another operation, such a change makes the run no
-      pass.
+      candidate can shorten the container meanwhile, as it can in plain Python.
+      Where Python itself asks the candidate something in the middle of a
+      comparison or another operation, such a change makes the run no pass.
     - **Honest code that needs a person.** Ordinary Python that the split run
       does not have: operators, `with`, slices and conversions on a candidate's
       object; a changed `__hash__`; a chain of causes past the third; a
       `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
-      `datetime`; more than 32 keys with one hash value; a live iterator over
-      a deque in which one of several equal items got another value. The grade is
-      `needs-review`. `tools/validate_calibration_tasks.py` refuses a task whose
-      reference solution gets it, and names the test; the starting files and
-      the known-wrong solutions have to fail the plain run. One exception: a `__hash__` that calls a
-      function of the test's while its object is being sent can end as
-      `security-failure`.
-    - **Files.** Nothing of a candidate's is on the host's disk. `/work` and
-      `/tmp` are in memory, 256 MB together, and end with the sandbox; a write
-      over that is an `OSError` in the candidate, so usually a
-      `model-failure`. The split run's two sandboxes share them through a third
-      one around both, which runs no candidate code. This needs a bubblewrap
-      with `--size` (0.9.0 has it), user namespaces that nest, and a `/proc`
-      that can be mounted in one; without them grading is refused
-      (`invalid-run`, with the reason). The number of files is not limited,
-      only their size.
+      `datetime`; more than 32 keys with one hash value; a live iterator over a
+      deque in which one of several equal items got another value; a
+      `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
+      `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
+      class; some uses of `mock.patch("sys.stdout")` and of coroutines; `from
+      solution import *`. The grade is `needs-review`.
+      `tools/validate_calibration_tasks.py` refuses a task whose reference
+      solution gets it, and names the test; the starting files and the
+      known-wrong solutions have to fail the plain run. A `__hash__` or
+      `__str__` that calls a function of the test's while its object is being
+      sent goes to a person too. Threads of a candidate's may call the test's
+      functions at the same time: one is served at a time.
+    - **What no task may need.** `asyncio.run()` opens a socket pair, which the
+      filter forbids, so a right reply would be a `model-failure`. The
+      validator refuses such a task, because its reference solution fails.
+    - **Files.** The plain run has `/work` and `/tmp` in memory, 256 MB
+      each; a write over that is an `OSError` in the candidate. The split
+      run's two sandboxes share folders of the host's, which the grader
+      measures every quarter of a second: over 256 MB together, 20,000 files or 100
+      levels of folders the split run is stopped as failed, and its detail
+      says which limit it was. Only the folders' own use counts, never what
+      other programs write. These limits can be overshot by what is written
+      between two looks, and two things are not seen: files that are deleted
+      but still open, and folders that the candidate has closed to the grader.
+      With less than 512 MB free nothing is graded (`invalid-run`). The
+      folders are removed after the run, whatever is in them; one that cannot
+      be is named in the result (`left`) and in the calibration's record
+      (`left-on-host`), and changes no grade. `/dev` is read-only and
+      `/dev/shm` holds 64 MB. This needs a bubblewrap with `--size` (0.9.0 has
+      it); without it grading is refused, with the reason.
     - **Time.** Each run has the full limit (20 seconds), so a grade can take
-      twice as long. In the split run every message carries every container
-      the test has: reading one attribute from each of 1,000 objects takes
-      about 9 seconds, 2,000 do not end in time (`needs-review`).
+      twice as long. In the split run every message carries every container the
+      test has: reading one attribute from each of 1,000 objects takes about 9
+      seconds, 2,000 do not end in time (`needs-review`).
     The split run's result is one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,

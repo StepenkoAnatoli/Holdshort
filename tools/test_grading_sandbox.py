@@ -2711,14 +2711,15 @@ class S48_ExecutorContainersAreShared(unittest.TestCase):
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_callback_while_the_result_is_encoded_never_rolls_the_state_back(self):
         # the result is encoded after the sync block; if that runs candidate code which calls back (a message with a
-        # newer state), the reply's block is encoded again: without that, the reply undid the append below
+        # newer state), the reply undid the append below. Such a call is refused now (S90), and the append is still there
         code = ("class O:\n    def __init__(self, d, cb):\n        self.d, self.cb = d, cb\n"
                 "    def __hash__(self):\n        self.d.append(1)\n        self.cb()\n        return 0\n"
                 "def make(d, cb):\n    return O(d, cb)\n")
         tests = ("import unittest\nfrom solution import make\nclass T(unittest.TestCase):\n    def test_no_rollback(self):\n"
-                 "        d = []\n        make(d, lambda: None)\n        self.assertEqual(d, [1])\n")
+                 "        d = []\n        try:\n            make(d, lambda: None)\n        except BaseException:\n            pass\n        self.assertEqual(d, [1])\n")
         r = _sg({"solution.py": code}, tests)
-        self.assertEqual(r["outcome"], "pass", r["detail"])
+        self.assertEqual(set(r["tests"].values()), {"pass"}, r["detail"])
+        _refused(self, r, "was called while an object was being sent")
 
     # codec-level, so CI without bubblewrap covers the protocol too
     def trip(self, d, g=None):
@@ -4253,7 +4254,7 @@ class S69_TheRunnerIsAsStrictAsBefore(unittest.TestCase):
                            ("a keyword", "[{'~': 'T', 'v': []}, [[5, 1]]]"), ("a keyword's value", "[{'~': 'T', 'v': []}, [['k', {'~': 'dec', 'v': 'x'}]]]")):
             with self.subTest(name):
                 code = ("import sys\ndef f(cb):\n    m = sys.modules['__main__']\n    h = object.__getattribute__(cb, '_h')\n"
-                        "    m.CHAN.cb('call', h, " + args + ")\n")
+                        "    m.CHAN.cb('call', h, lambda: " + args + ")\n")
                 r = _sg({"solution.py": code}, S68_AnHonestValueIsNeverAViolation.module(
                     "        try:\n            f(lambda *a, **k: None)\n        except Exception:\n            pass\n", "f"))
                 self.assertEqual(r["outcome"], "security-failure", r["detail"])
@@ -6165,14 +6166,14 @@ def get(n):
         self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
     def test_a_message_sent_while_a_class_is_described(self):
-        # describing Late runs Hook's __subclasshook__, which calls the test back with an object of another class
+        # describing Late runs Hook's __subclasshook__, which calls the test back: refused, as any such call is (S90)
         code = ("import collections.abc as A\nCB = []\nclass Hook(A.Sized):\n    @classmethod\n    def __subclasshook__(cls, c):\n"
                 "        if CB:\n            CB[0](Other())\n        return NotImplemented\nclass Other:\n    def __call__(self): return 1\n"
                 "class Late: pass\ndef late(f):\n    CB[:] = [f]\n    return Late()\n")
         r = _sg({"solution.py": code}, "import unittest\nfrom solution import late\nclass T(unittest.TestCase):\n    def test_x(self):\n"
-                                       "        got = []\n        self.assertFalse(callable(late(got.append)))\n"
-                                       "        self.assertTrue(got and all(callable(x) for x in got))\n")
-        self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+                                       "        got = []\n        self.assertFalse(callable(late(got.append)))\n        self.assertEqual(got, [])\n")
+        self.assertEqual(set(r["tests"].values()), {"pass"}, r["detail"])
+        _refused(self, r, "was called while an object was being sent")
 
     def test_the_number_of_classes_is_capped(self):
         code = "def mk(i):\n    return type('C', (), {'x': i})()\n"
@@ -6528,8 +6529,8 @@ class S86_NothingChangesInTheMiddleOfAComparison(unittest.TestCase):
             "    if name in ('list', 'deque'):\n        b.append(9)\n        if back: b.pop()\n    elif name == 'bytearray':\n        b.append(9)\n        if back: b.pop()\n    elif name == 'set':\n        b.add(9)\n        if back: b.discard(9)\n"
             "    else:\n        b[9] = 9\n        if back: del b[9]\n"
             "def arm(kind, how, name, cb):\n    STATE.update(kind=kind, how=how, name=name, cb=cb)\n"
-            "CH = type(sys.modules['__main__'].CHAN)\nold = CH.handle\ndef handle(self, m):\n    if STATE and m.get('op') == STATE['kind']:\n        s = dict(STATE)\n        STATE.clear()\n"
-            "        if s['how'] != 'nested': change(s['name'], s['how'] == 'same')\n        if s['how'] != 'answer': s['cb']()\n    return old(self, m)\nCH.handle = handle\n")
+            "CH = type(sys.modules['__main__'].CHAN)\nold = CH.perform\ndef perform(self, op, obj, a):\n    if STATE and op == STATE['kind']:\n        s = dict(STATE)\n        STATE.clear()\n"
+            "        if s['how'] != 'nested': change(s['name'], s['how'] == 'same')\n        if s['how'] != 'answer': s['cb']()\n    return old(self, op, obj, a)\nCH.perform = perform\n")
     ASK = {"eq": "OBJ == OTHER", "ne": "OBJ != OTHER", "snap": "NUM == 3", "bool": "bool(OBJ)", "len": "len(OBJ)", "iter": "iter(OBJ)", "getitem": "OBJ[1]", "getattr": "OBJ.x",
            "contains": "OTHER in OBJ", "repr": "repr(OBJ)", "str": "str(OBJ)", "format": "format(OBJ, '')", "reversed": "reversed(OBJ)", "isinstance": "isinstance(OBJ, O)",
            "issubclass": "issubclass(O, O)", "next": "5 in OBJ"}
@@ -6613,63 +6614,283 @@ class S87_WhatTheExecutorSendsIsNoFailureOfTheRunner(unittest.TestCase):
             self.assertEqual((r["outcome"], r["violations"]), ("invalid-run", []), r["detail"])
 
 
-class S88_NothingOfTheCandidatesIsOnTheHost(unittest.TestCase):
+class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
     """Hostile break test of 517e563, B2, B3, D1 and D2: /work and /tmp were a folder on the host's disk, without a limit. A
     tree 1,200 deep made its removal raise, so the attempt was invalid-run and the folder stayed; one candidate could
-    fill the disk for the next; and /dev took half the host's memory. They are in memory now, limited, and end with
-    the sandbox."""
+    fill the disk for the next; and /dev took half the host's memory."""
     CODE = ("import errno, os\nLEFT = {}\ndef fill(where, step=8 << 20):\n    n = 0\n    try:\n        for i in range(100):\n            with open('%s/x%d' % (where, i), 'wb') as f:\n                for _ in range(3):\n"
             "                    f.write(b'x' * step)\n                    f.flush()\n                    n += step\n    except OSError as e:\n        return n, errno.errorcode[e.errno]\n    return n, ''\n"
             "def deep(n):\n    for _ in range(n):\n        os.mkdir('d')\n        os.chdir('d')\n    os.chdir('/work')\n    os.mkdir('/tmp/closed')\n    open('/tmp/closed/x', 'w').close()\n    os.chmod('/tmp/closed', 0)\n    return 1\n"
             "def write(p):\n    try:\n        open(p, 'w').write('x')\n        return ''\n    except OSError as e:\n        return errno.errorcode[e.errno]\ndef ok():\n    return 1\n"
+            "def many(n):\n    for i in range(n): open('/tmp/m%d' % i, 'w').close()\n    return 1\n"
             "def no_care():\n    with open('/work/big', 'wb') as f:\n        pass\n    for i in range(100):\n        with open('/work/b%d' % i, 'wb') as f:\n            f.write(b'x' * (30 << 20))\n    return 1\n")
 
-    def both(self, body, want="pass"):
-        tests = "import os, unittest\nfrom solution import fill, deep, write, ok, no_care\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n"
-        import tempfile
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, TMPDIR=td), mock.patch.object(tempfile, "tempdir", td):
+    def both(self, body, want="pass", split=None, plain=None):
+        tests = "import os, time, unittest\nfrom solution import fill, deep, write, ok, no_care, many\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "\n"
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(tempfile, "tempdir", td):
             r = SG.grade({"solution.py": self.CODE}, [("test_hidden.py", tests)])
             self.assertEqual(os.listdir(td), [])
-        self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), (want,) * 3, r)
+        self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), (want, split or want, plain or want), r)
+        self.assertNotIn("left", r)
         return r
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_a_tree_that_cannot_be_removed(self):
-        self.both("self.assertEqual(deep(1200), 1)")
-        self.both("self.assertEqual(deep(1200), 2)", "model-failure")
+    def test_a_tree_that_was_never_removed(self):
+        self.both("self.assertEqual(deep(90), 1)")
+        self.both("self.assertEqual(deep(90), 2)", "model-failure")
+        # deeper than a candidate may go, and still removed
+        r = self.both("self.assertEqual(deep(1200), 1)", "needs-review", "model-failure", "pass")
+        self.assertIn("folders more than 100 deep", r["detail"])
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_what_a_candidate_can_write_is_limited(self):
-        for where in ("/work", "/tmp", "/dev/shm"):
-            limit = SG.LIMITS["shm_bytes" if "shm" in where else "files_bytes"]
-            with self.subTest(where):
-                self.both("n, why = fill(%r)\nself.assertEqual(why, 'ENOSPC')\nself.assertLessEqual(n, %d)\nself.assertGreater(n, 40 << 20)" % (where, limit))
-        r = self.both("self.assertEqual(no_care(), 1)", "model-failure")   # an error like any other
-        self.assertIn("error:OSError", r["detail"])
+        with mock.patch.dict(SG.LIMITS, files_bytes=64 << 20, files=500, shm_bytes=16 << 20):
+            for where in ("/work", "/tmp"):   # memory says no at once, on the disk the run is stopped
+                r = self.both("n, why = fill(%r, 1 << 20)\ntime.sleep(1)\nself.assertEqual(why, 'ENOSPC')\nself.assertLess(n, 65 << 20)" % where, "needs-review", "model-failure", "pass")
+                self.assertIn("the candidate was stopped: it wrote more than 64 MB", r["detail"])
+            r = self.both("n, why = fill('/work', 1 << 20)\nself.assertEqual(why, '')", "model-failure")
+            self.assertIn("it wrote more than 64 MB", r["detail"])
+            self.both("n, why = fill('/dev/shm', 1 << 20)\nself.assertEqual((n, why), (16 << 20, 'ENOSPC'))")
+            r = self.both("self.assertEqual(many(600), 1)\ntime.sleep(1)", "needs-review", "model-failure", "pass")
+            self.assertIn("it made more than 500 files", r["detail"])
+            self.both("self.assertEqual(many(400), 1)\ntime.sleep(1)")
         self.both("self.assertEqual(ok(), 1)")
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_what_is_read_only(self):
-        self.both("for p in ('/dev/x', '/x', '/usr/x', '/etc/x', '/box/x', '/proc/x'):\n    self.assertIn(write(p), ('EROFS', 'ENOENT', 'EACCES', 'EPERM'))\nself.assertEqual(write('/dev/null'), '')\n"
-                  "self.assertEqual([os.path.exists(p) for p in ('/box', '/proc')], [False, False])")
+        self.both("for p in ('/dev/x', '/x', '/usr/x', '/etc/x', '/tests/x', '/proc/x'):\n    self.assertIn(write(p), ('EROFS', 'ENOENT', 'EACCES', 'EPERM') if p != '/tests/x' else ('EROFS', ''))\nself.assertEqual(write('/dev/null'), '')\n"
+                  "self.assertFalse(os.path.exists('/proc'))")
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_the_candidate_cannot_reach_the_other_sandboxes(self):
-        # its own pid namespace: it can signal only itself. The runner and the outer sandbox go on and say so
+    def test_the_candidate_cannot_reach_the_other_sandbox(self):
+        # its own pid namespace: it can signal only itself. The runner goes on and says so
         code = "import os\ndef f():\n    for p in [-1, *range(1, 200)]:\n        try: p == os.getpid() or os.kill(p, 9)\n        except OSError: pass\n    return 1\ndef pids():\n    return os.getpid() < 10 and os.getppid() < 10\n"
-        for body, want in (("self.assertTrue(pids())", "pass"), ("self.assertEqual(f(), 1)", "pass"), ("import os\n        self.assertTrue(pids())\n        self.assertEqual(f(), 2)", "model-failure")):
+        for body, want in (("self.assertTrue(pids())", "pass"), ("self.assertEqual(f(), 1)", "pass"), ("self.assertEqual(f(), 2)", "model-failure")):
             r = _sg({"solution.py": code}, "import unittest\nfrom solution import f, pids\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body + "\n")
-            self.assertIn(r["decided_by"], ("final-record",), r["detail"])
-            self.assertEqual((r["outcome"], r["violations"]), (want, []), r["detail"])
+            self.assertEqual((r["outcome"], r["violations"], r["decided_by"]), (want, [], "final-record"), r["detail"])
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_check_has_the_workspace_and_a_limited_tmp(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(SG.LIMITS, check_tmp_bytes=8 << 20):
             code = self.CODE + "print(fill('/tmp', 1 << 20), write('/dev/x'), write('/work/kept'))\n"
             r = SG.run_sandboxed(["PYTHON", "-c", code], Path(td))
             self.assertEqual((r["stdout"].strip(), r["rc"]), ("(8388608, 'ENOSPC') EROFS", 0), r)
             self.assertEqual(os.listdir(td), ["kept"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_full_disk_is_no_result(self):
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        with mock.patch.object(SG.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(10 ** 10, 10 ** 10, 300 << 20)):
+            r = SG.grade({"solution.py": "x = 1\n"}, tests)
+        self.assertEqual((r["outcome"], r["plain"]), ("invalid-run", None))
+        self.assertIn("only 300 MB are free", r["detail"])
+
+    def test_a_tree_that_changes_while_it_is_measured(self):
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            top, stop, faults = Path(td, "t"), threading.Event(), []
+            (top / "a").mkdir(parents=True)
+
+            def churn(n):
+                here = top / ("c%d" % n)
+                while not stop.is_set():
+                    try:
+                        (here / "x" / "y").mkdir(parents=True)
+                        for i in range(5):
+                            (here / "x" / ("f%d" % i)).write_text("x")
+                        os.rename(here / "x", top / "a" / ("m%d" % n))
+                        shutil.rmtree(top / "a" / ("m%d" % n))
+                        shutil.rmtree(here)
+                    except OSError as exc:
+                        faults.append(exc)
+            threads = [threading.Thread(target=churn, args=(n,)) for n in range(4)]
+            for t in threads:
+                t.start()
+            fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+            try:
+                end = time.monotonic() + 3
+                while time.monotonic() < end:
+                    self.assertEqual(SG._over(top), "")
+            finally:
+                stop.set()
+                for t in threads:
+                    t.join()
+            self.assertEqual(faults, [])
+            self.assertLessEqual(len(os.listdir("/proc/self/fd")) if fds else 0, fds + 4)   # none is left open
+
+    def test_what_is_gone_between_the_listing_and_the_look(self):
+        real_open, real_scandir = os.open, os.scandir
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td, "t")
+            for d in ("a", "b", "c"):
+                (top / d / "in").mkdir(parents=True)
+                (top / d / "in" / "f").write_bytes(b"x" * 100000)
+            calls = []
+
+            def gone_open(p, *a, **k):
+                if k.get("dir_fd") is not None and p == "a":
+                    raise FileNotFoundError(2, "gone")
+                return real_open(p, *a, **k)
+
+            def gone_list(p):
+                calls.append(p)
+                if len(calls) == 3:   # opened, and gone before it is listed
+                    raise FileNotFoundError(2, "gone")
+                return real_scandir(p)
+            before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+            with mock.patch.object(SG.os, "open", gone_open), mock.patch.object(SG.os, "scandir", gone_list):
+                self.assertEqual(SG._over(top), "")
+                calls.clear()
+                with mock.patch.dict(SG.LIMITS, files_bytes=150000):   # one of the three is still seen
+                    self.assertEqual(SG._over(top), "")
+                calls[:] = [0] * 9
+                with mock.patch.dict(SG.LIMITS, files_bytes=50000):
+                    self.assertIn("it wrote more than", SG._over(top))
+            self.assertEqual(len(os.listdir("/proc/self/fd")) if before else 0, before)
+            # a second name of a file is no second file on the disk
+            for i in range(50):
+                os.link(top / "a" / "in" / "f", top / ("l%d" % i))
+            with mock.patch.dict(SG.LIMITS, files_bytes=1000000):
+                self.assertEqual(SG._over(top), "")
+
+    def test_very_many_files_take_no_longer_to_measure(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td, "t")
+            top.mkdir()
+            for i in range(100000):
+                os.close(os.open(top / ("e%d" % i), os.O_CREAT | os.O_WRONLY))
+            t0 = time.monotonic()
+            self.assertEqual(SG._over(top), "it made more than 20000 files")
+            self.assertLess(time.monotonic() - t0, 2)   # it stops at the limit: about 0.05 s here
+            self.assertEqual(SG._remove(top), "")
+            self.assertEqual(os.listdir(td), [])
+
+    def trees(self, top):
+        """What a candidate can leave: deep, long names, closed folders, links to a folder outside, odd names, a pipe."""
+        (top / "work").mkdir(parents=True)
+        outside = top.parent / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x")
+        here = os.getcwd()
+        try:
+            os.chdir(top / "work")
+            for _ in range(1500):
+                os.mkdir("d" * 100)
+                os.chdir("d" * 100)
+        finally:
+            os.chdir(here)
+        w = top / "work"
+        os.symlink(outside, w / "link")
+        os.symlink("/nowhere", w / "broken")
+        os.mkfifo(w / "pipe")
+        for n in (b"\xff\xfe", b".1-" + top.name.encode(), b"new\nline", b"-rf"):
+            os.mkdir(os.fsencode(w) + b"/" + n)
+        for i in range(300):
+            (w / ("f%d" % i)).write_text("")
+        (w / "closed" / "in").mkdir(parents=True)
+        (w / "closed" / "in" / "x").write_text("")
+        os.chmod(w / "closed" / "in", 0)
+        os.chmod(w / "closed", 0)
+        os.chmod(w, 0)
+        return outside
+
+    def test_a_folder_is_removed_whatever_is_in_it(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        used = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 60
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td, "grok-grade-x")
+            outside = self.trees(top)
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, used + 12), hard))   # two are enough
+                self.assertEqual(SG._remove(top), "")
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            self.assertEqual((sorted(os.listdir(td)), os.listdir(outside)), (["outside"], ["keep"]))
+            with mock.patch.dict(SG.LIMITS, remove_s=0):
+                self.assertEqual(SG._remove(top), str(top))    # not there: said, not raised
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_stopped_run_still_writes_for_a_moment(self):
+        # 12 of 25 such runs left their folder: the last writes came after bubblewrap's end, behind the removal
+        code = ("import itertools, os, threading\ndef w(k):\n    for i in itertools.count():\n        try:\n            d = '/work/%d_%d' % (k, i)\n"
+                "            os.mkdir(d); open(d + '/x', 'w').close(); os.mkdir(d + '/y')\n        except OSError: pass\n"
+                "def f():\n    ts = [threading.Thread(target=w, args=(k,)) for k in range(16)]\n    for t in ts: t.start()\n    ts[0].join()\n")
+        tests = [("test_hidden.py", "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(f(), 1)\n")]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(tempfile, "tempdir", td), mock.patch.dict(SG.LIMITS, files=2000):
+            for _ in range(8):
+                r = SG._split_run({"solution.py": code}, tests, legacy=False, timeout=5, hashseed="0")
+                self.assertEqual((r["outcome"], r.get("left")), ("model-failure", None), r)
+                self.assertIn("more than 2000 files", r["detail"])
+            self.assertEqual(os.listdir(td), [])
+
+    def test_a_folder_swapped_for_a_link_while_it_is_removed(self):
+        # a chmod that follows the link would reach a file of the host's
+        with tempfile.TemporaryDirectory() as td:
+            top, outside, swapped = Path(td, "t"), Path(td, "outside"), []
+            (top / "a").mkdir(parents=True)
+            outside.mkdir()
+            os.chmod(outside, 0o755)
+
+            def swapping(real):
+                def f(path, *a, **k):
+                    if str(path) == "a" and not swapped:
+                        swapped.append(1)
+                        os.rename(top / "a", top / "b")
+                        os.symlink(outside, top / "a")
+                    return real(path, *a, **k)
+                return f
+            with mock.patch.object(SG.os, "chmod", swapping(os.chmod)), mock.patch.object(SG.os, "open", swapping(os.open)):
+                self.assertEqual(SG._remove(top), "")
+            self.assertEqual((swapped, oct(outside.stat().st_mode & 0o777), os.listdir(td)), ([1], "0o755", ["outside"]))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_a_candidate_prints_is_not_what_it_writes(self):
+        code = "def f():\n    with open('/work/d', 'wb') as h: h.write(b'x' * (6 << 20))\n    print('y' * (6 << 20), flush=True)\n    return 1\n"
+        tests = [("test_hidden.py", "import time, unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(f(), 1)\n        time.sleep(.6)\n")]
+        with mock.patch.dict(SG.LIMITS, files_bytes=8 << 20):
+            r = SG.grade({"solution.py": code}, tests)
+        self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_folder_of_a_run_that_never_started_is_named_too(self):
+        tests = [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")]
+        with mock.patch.object(SG, "_split_in", side_effect=OSError("no")), mock.patch.object(SG, "_remove", side_effect=lambda td: os.rmdir(td) or str(td)):
+            r = SG.grade({"solution.py": ""}, tests)
+        self.assertEqual((r["outcome"], "grok-grade-" in r.get("left", "")), ("invalid-run", True), r)
+
+    def test_a_removal_that_something_writes_behind(self):
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td, "t")
+            (top / "work" / "d").mkdir(parents=True)
+            real, late = os.rmdir, [1, 2, 3]
+
+            def rmdir(path, *a, **k):
+                if len(late) == 3:
+                    time.sleep(.6)   # a first pass longer than the time for the others
+                if late:
+                    n = late.pop()
+                    os.mkdir(top / ("late%d" % n))
+                    (top / ("late%d" % n) / "x").write_text("x")
+                return real(path, *a, **k)
+            with mock.patch.object(SG.os, "rmdir", rmdir), mock.patch.dict(SG.LIMITS, remove_s=0.5):
+                self.assertEqual(SG._remove(top), "")
+            self.assertEqual((os.listdir(td), late), ([], []))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_folder_that_stays_is_named_and_changes_no_grade(self):
+        real = os.rmdir
+
+        def rmdir(path, *a, **k):
+            if str(path).startswith("."):
+                raise PermissionError(1, "no")
+            return real(path, *a, **k)
+        for code, want in (("def ok(): return 1\n", "pass"), ("def ok(): return 2\n", "model-failure")):
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(tempfile, "tempdir", td):
+                with mock.patch.object(SG.os, "rmdir", rmdir), mock.patch.dict(SG.LIMITS, remove_s=0.2):
+                    r = SG.grade({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import ok\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(ok(), 1)\n")])
+                self.assertEqual(r["outcome"], want, r)
+                self.assertEqual([r["left"]], [os.path.join(td, n) for n in os.listdir(td)])
 
     def test_a_bubblewrap_without_a_size_limit_is_refused(self):
         help_text = subprocess.CompletedProcess([], 0, "    --tmpfs DEST   Mount new tmpfs on DEST\n", "")
@@ -6693,6 +6914,257 @@ class S88_NothingOfTheCandidatesIsOnTheHost(unittest.TestCase):
                 r = SG.grade(files, tests)
                 self.assertEqual(r["outcome"], "invalid-run", r["detail"])
                 self.assertIn("grading failed to start", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S89_ThePlainRunIsUnittest(unittest.TestCase):
+    """Break test of 517e563, findings 2, 3, 6 and 7: both runs used a loader and a loop of the grader's own, so both were wrong
+    in the same way and nothing showed it: no warning filter, classes in the order of the file, tearDownModule after every
+    class, load_tests ignored, and modules loaded that a file of the candidate's could no longer replace. Here
+    `python -m unittest` in a fresh process says what is right."""
+    HEAD = "import unittest, warnings\nfrom solution import *\n"
+    ONE = HEAD + "class T(unittest.TestCase):\n    def test_x(self):\n        "
+    CACHE = "_cache = {}\ndef size(): return len(_cache)\ndef look(k): return _cache.setdefault(k, k)\n"
+    WARNS = "import warnings\ndef old(cat=DeprecationWarning):\n    warnings.warn('old', cat, stacklevel=2)\n    return 1\ndef quiet(): return 1\n"
+    TWO = "class TestA(unittest.TestCase):\n    def test_a(self): %s\nclass TestB(unittest.TestCase):\n    def test_b(self): %s\n"
+
+    @staticmethod
+    def programs():
+        S = S89_ThePlainRunIsUnittest
+        one, two = S.ONE, S.TWO
+        catch = one + "with warnings.catch_warnings(record=True) as w:\n            %s\n        self.assertEqual(len(w), %d)\n"
+        folder = ("import os, shutil, tempfile\nD = None\ndef setUpModule():\n    global D\n    D = tempfile.mkdtemp()\ndef tearDownModule():\n    shutil.rmtree(D)\n")
+        write = "def put(d, n):\n    with open(d + '/' + n, 'w') as f: f.write(n)\n    return open(d + '/' + n).read()\n"
+        out = {
+            "a deprecated call is seen": (S.WARNS, catch % ("old()", 0)), "and expected": (S.WARNS, catch % ("old()", 1)), "none is given": (S.WARNS, catch % ("quiet()", 1)),
+            "a pending one too": (S.WARNS, catch % ("old(PendingDeprecationWarning)", 1)), "a place warns once": (S.WARNS, catch % ("[old() for _ in range(3)]", 1)),
+            "a resource warning": (S.WARNS, catch % ("old(ResourceWarning)", 0)), "assertWarns": (S.WARNS, one + "with self.assertWarns(DeprecationWarning): old()\n"),
+            "classes share a module's folder": (write, folder + S.HEAD + two % ("self.assertEqual(put(D, 'a'), 'a')", "self.assertEqual(put(D, 'b'), 'b')")),
+            "state left for the next class": (S.CACHE, S.HEAD + "def tearDownModule(): _cache.clear() if '_cache' in globals() else __import__('solution')._cache.clear()\n"
+                                              + two % ("self.assertEqual(look(1), 1)", "self.assertEqual(size(), 0)")),
+            "classes by name, not by place": (S.CACHE, S.HEAD + "class TestStart(unittest.TestCase):\n    def test_a(self): self.assertEqual(size(), 0)\n"
+                                              "class TestLookup(unittest.TestCase):\n    def test_b(self): self.assertEqual(look(1), 1)\n"),
+            "the same the other way round": (S.CACHE, S.HEAD + "class TestStart(unittest.TestCase):\n    def test_a(self): self.assertEqual(size(), 1)\n"
+                                             "class TestLookup(unittest.TestCase):\n    def test_b(self): self.assertEqual(look(1), 1)\n"),
+            "load_tests sets the order": (S.CACHE, S.HEAD + two % ("self.assertEqual(size(), 1)", "self.assertEqual(look(1), 1)")
+                                          + "def load_tests(loader, tests, pattern):\n    return unittest.TestSuite(loader.loadTestsFromTestCase(c) for c in (TestB, TestA))\n"),
+            "load_tests raises": (S.CACHE, S.HEAD + two % ("pass", "pass") + "def load_tests(loader, tests, pattern):\n    raise ValueError\n"),
+            "setUpModule raises": (S.CACHE, "def setUpModule(): raise ValueError\n" + S.HEAD + two % ("pass", "pass")), "tearDownModule raises": (S.CACHE, "def tearDownModule(): raise ValueError\n" + S.HEAD + two % ("pass", "pass")),
+            "tearDownClass raises": (S.CACHE, S.HEAD + "class T(unittest.TestCase):\n    @classmethod\n    def tearDownClass(cls): raise ValueError\n    def test_x(self): pass\n"),
+            "a cleanup raises": (S.CACHE, one + "self.addCleanup(size, 1)\n"), "a subtest fails": (S.CACHE, one + "for i in (0, 1):\n            with self.subTest(i): self.assertEqual(size(), i)\n"),
+            "a class bound to two names": (S.CACHE, S.HEAD + "class A(unittest.TestCase):\n    def test_x(self): self.assertEqual(size() + len(look('b')), 1)\nB = A\n"),
+            "two classes of one name": (S.CACHE, S.HEAD + "class T(unittest.TestCase):\n    def test_x(self): self.assertEqual(size(), 0)\nU = T\nclass T(unittest.TestCase):\n    def test_x(self): self.assertEqual(size(), 0)\n"),
+            "SystemExit in a test": ("import sys\ndef f(): sys.exit(0)\n", one + "f()\n"), "KeyboardInterrupt in a test": ("def f(): raise KeyboardInterrupt\n", one + "f()\n"),
+            "a process that ends well": ("import os\ndef f(): os._exit(0)\n", one + "f()\n        self.fail()\n"), "it prints a lot": ("def f():\n    for i in range(99): print('x' * 99)\n    return 1\n", one + "self.assertEqual(f(), 1)\n"),
+            "a program of its own": ("def f(): return 1\nif __name__ == '__main__': raise SystemExit(3)\n", one + "self.assertEqual(f(), 1)\n"), "input at the end of a file": ("def f():\n    try: return input()\n    except EOFError: return 'end'\n", one + "self.assertEqual(f(), 'end')\n"),
+            "a daemon thread goes on": ("import threading, time\ndef f():\n    threading.Thread(target=time.sleep, args=(60,), daemon=True).start()\n    return 1\n", one + "self.assertEqual(f(), 1)\n"),
+            "a dead class of the candidate's": ("import unittest\nclass Mine(unittest.TestCase):\n    def test_mine(self): self.fail()\n", one + "pass\n"),
+        }
+        for name in ("json", "copy", "struct", "logging", "string", "ctypes", "marshal", "random", "types", "helpers", "textwrap", "queue", "calendar", "shlex", "fnmatch", "signal"):
+            out["a file named " + name + ".py"] = ({"solution.py": "import %s\ndef f(): return %s.VALUE\n" % (name, name), name + ".py": "VALUE = 7\n"}, one + "self.assertEqual(f(), 7)\n")
+        return {k: ({"solution.py": c} if isinstance(c, str) else c, t) for k, (c, t) in out.items()}
+
+    @staticmethod
+    def reference(files, tests):
+        with tempfile.TemporaryDirectory() as td:
+            work, place = Path(td, "work"), Path(td, "tests")
+            work.mkdir()
+            place.mkdir()
+            for n, text in files.items():
+                (work / n).write_text(text, encoding="utf-8")
+            (place / "test_hidden.py").write_text(tests, encoding="utf-8")
+            # what python -m unittest does, with the tests in a folder of their own at the end of the path
+            code = "import sys; sys.path.insert(0, %r); sys.path.append(%r); sys.argv = ['python3 -m unittest', 'test_hidden']; import runpy; runpy.run_module('unittest', run_name='__main__')"
+            p = subprocess.run([sys.executable, "-s", "-B", "-c", code % (str(work), str(place))], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            return p.returncode == 0 and "\nOK" in p.stderr, p.stderr
+
+    def test_as_python_m_unittest_says(self):
+        said = []
+        for name, (files, tests) in self.programs().items():
+            with self.subTest(name):
+                right, text = self.reference(files, tests)
+                said.append(right)
+                r = SG.grade(files, [("test_hidden.py", tests)])
+                self.assertEqual(r["plain"]["outcome"], "pass" if right else "model-failure", (r["plain"], text[-600:]))
+                self.assertIn(r["outcome"], ("pass", "needs-review") if right else ("model-failure",), r["detail"])
+        self.assertGreater(min(said.count(True), said.count(False)), 10, said)   # the list has both kinds
+
+    def test_the_split_run_agrees_where_it_can(self):
+        for name in ("a deprecated call is seen", "and expected", "none is given", "a place warns once", "classes share a module's folder", "classes by name, not by place", "the same the other way round",
+                     "load_tests sets the order", "load_tests raises", "setUpModule raises", "tearDownModule raises", "tearDownClass raises", "a file named json.py", "a file named logging.py"):
+            files, tests = self.programs()[name]
+            tests = tests.replace("from solution import *", "import solution\nfrom solution import " + ", ".join(
+                n for n in ("old", "quiet", "put", "size", "look", "f") if "def %s(" % n in files["solution.py"]))
+            with self.subTest(name):
+                r = _sg(files, tests)
+                self.assertEqual(r["outcome"] == "pass", self.reference(files, tests)[0], r["detail"])
+
+    def test_what_unittest_counts_as_success_and_the_grader_does_not(self):
+        for name, tests in (("skip", self.ONE + "self.skipTest('x')\n"), ("expected failure", self.HEAD + "class T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_x(self): self.fail()\n")):
+            with self.subTest(name):
+                self.assertTrue(self.reference({"solution.py": self.CACHE}, tests)[0])
+                r = SG.grade({"solution.py": self.CACHE}, [("test_hidden.py", tests)])
+                self.assertEqual((r["outcome"], r["plain"]["outcome"]), ("model-failure", "model-failure"), r["detail"])
+
+    def test_two_test_files_and_a_legacy_module(self):
+        tests = [("test_hidden.py", self.HEAD + "class T(unittest.TestCase):\n    def test_a(self): self.assertEqual(size(), 0)\n"),
+                 ("test_visible.py", self.HEAD + "class T(unittest.TestCase):\n    def test_b(self): self.assertEqual((size(), look(1), size()), (0, 1, 1))\n")]
+        tests = [(n, t.replace("import *", "import size, look")) for n, t in tests]
+        self.assertEqual(SG.grade({"solution.py": self.CACHE}, tests)["outcome"], "pass")
+        r = SG.grade({"solution.py": self.CACHE}, tests[::-1])
+        self.assertEqual((r["split"], r["plain"]["tests"]), ("model-failure", {"test_hidden.T.test_a": "fail", "test_visible.T.test_b": "pass"}), r)
+        legacy = "\"\"\"doc\"\"\"\nfrom __future__ import annotations\nimport unittest\nclass T(unittest.TestCase):\n    def test_x(self): self.assertEqual((sorted([2, 1]), g(1)), ([1, 2], 1))\n"
+        r = SG.grade({"candidate.py": "def sorted(x): return x\ndef g(x): return x\n"}, [("test_hidden.py", legacy)], legacy=True)
+        self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S90_ThreadsOfTheCandidates(unittest.TestCase):
+    """Break test of 517e563, finding 1: threads of an honest candidate that called the test's functions at the same time wrote
+    over one another's messages, and the grade was a security-failure, nearly always. One thread at a time has the pipe now,
+    in the order in which the requests nest."""
+    CODE = r"""
+from concurrent.futures import ThreadPoolExecutor
+import threading
+def pmap(fn, xs, n=2):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(lambda x: fn([x]), xs))
+def nested(fn, xs): return pmap(lambda r: sum(pmap(fn, [r[0], r[0] + 1])), xs)
+def sq(x): return x * x
+def fire(cb, n):
+    ts = [threading.Thread(target=cb, args=(i,)) for i in range(n)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+def late(cb):
+    threading.Thread(target=cb, args=(1,)).start(); return 5
+class Bus:
+    def __init__(s): s.h=[]; s.lock=threading.Lock(); s.log=[]
+    def on(s,f): s.h.append(f)
+    def emit(s,x):
+        def go(f):
+            v=f(x)
+            with s.lock: s.log.append(v)
+        fire2=[threading.Thread(target=go,args=(f,)) for f in s.h]; [t.start() for t in fire2]; [t.join() for t in fire2]; return sorted(s.log)
+"""
+    BODIES = (("pmap 2x4","self.assertEqual(pmap(lambda r: r[0]+1, range(4)), [1,2,3,4])"),("pmap 8x40","self.assertEqual(pmap(lambda r: r[0]+1, range(40), 8), list(range(1,41)))"),
+              ("nested","self.assertEqual(nested(lambda r: r[0]*2, range(3)), [2,6,10])"),("callbacks that call back","self.assertEqual(pmap(lambda r: sq(r[0]), range(9), 3), [i*i for i in range(9)])"),
+              ("callback uses threads","self.assertEqual(pmap(lambda r: pmap(lambda q: q[0], [r[0]])[0], range(6), 3), list(range(6)))"),
+              ("fire","got=[]\n        fire(got.append, 20)\n        self.assertEqual(sorted(got), list(range(20)))"),("bus","b=Bus()\n        for i in range(5): b.on(lambda x,i=i: x+i)\n        self.assertEqual(b.emit(1), [1,2,3,4,5])"),
+              ("errors","def f(r):\n            if r[0]==3: raise KeyError(3)\n            return r[0]\n        with self.assertRaises(KeyError): pmap(f, range(6), 3)"),("late","got=[]\n        self.assertEqual(late(got.append), 5)"))
+    MODULE = "import unittest\nfrom solution import pmap, nested, sq, fire, late, Bus\nclass T(unittest.TestCase):\n    def test_x(self):\n        "
+
+    def test_honest_threads_pass_every_time(self):
+        for name, body in self.BODIES:
+            for n in range(3):
+                with self.subTest(name, n=n):
+                    r = _sg({"solution.py": self.CODE}, self.MODULE + body + "\n")
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    def test_wrong_ones_fail(self):
+        for body in ("self.assertEqual(pmap(lambda r: r[0], range(4)), [1, 2, 3, 4])", "got = []\n        fire(got.append, 5)\n        self.assertEqual(len(got), 4)"):
+            r = _sg({"solution.py": self.CODE}, self.MODULE + body + "\n")
+            self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+
+    def test_a_callback_while_an_object_is_sent_is_refused(self):
+        # its __hash__ calls the test's function: it was a security-failure, a stated limit, because two messages nested
+        code = ("CB = []\nclass K:\n    def __hash__(self):\n        if CB: CB[0]([1])\n        return 1\n    def __eq__(self, o): return True\ndef late(f):\n    CB[:] = [f]\n    return [K(), [2]]\n"
+                "class Q:\n    def __hash__(self):\n        try: CB and CB[0]([1])\n        except Exception: pass\n        return 1\n    def __eq__(self, o): return True\ndef quiet(f):\n    CB[:] = [f]\n    return [Q(), [2]]\n")
+        for name in ("late", "quiet"):
+            tests = "import unittest\nfrom solution import " + name + "\nclass T(unittest.TestCase):\n    def test_x(self):\n        got = []\n        self.assertEqual(len(" + name + "(got.append)), 2)\n"
+            r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)])
+            self.assertEqual((r["outcome"], r["violations"]), ("needs-review", []), r["detail"])
+            self.assertIn("was called while an object was being sent", r["detail"] + str(r["tests"]))
+
+    def test_a_thread_that_calls_after_its_answer(self):
+        # it waits for the next request, and never comes between a message and its answer
+        code = ("import threading, time\ndef start(cb, n):\n    def go():\n        for i in range(n):\n            time.sleep(.002)\n            cb(i)\n    threading.Thread(target=go, daemon=True).start()\n"
+                "def ask(x): return [x]\n")
+        tests = ("import unittest\nfrom solution import start, ask\nclass T(unittest.TestCase):\n    def test_x(self):\n        got = []\n        start(got.append, 50)\n"
+                 "        for i in range(200):\n            self.assertEqual(ask(i), [i])\n        self.assertEqual(got, list(range(len(got))))\n")
+        for _ in range(3):
+            r = _sg({"solution.py": code}, tests)
+            self.assertEqual(r["violations"], [], r["detail"])
+            self.assertEqual(r["outcome"], "pass", r["detail"])
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S91_FaultsOfTheHost(unittest.TestCase):
+    """Break test of 517e563, finding 4 and the small ones: what the host did to a run is no result about the model."""
+    TESTS = [("test_hidden.py", "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(f(), 1)\n")]
+    SLOW = {"solution.py": "import time\ndef f():\n    time.sleep(8)\n    return 1\n"}
+
+    @staticmethod
+    def children(pid):
+        """[(pid, parent, name)] of all its descendants, as the host sees them."""
+        rows = [l.split(None, 2) for l in subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True).stdout.splitlines()]
+        out, seen = [], {pid}
+        while True:
+            new = [(int(a), int(b), c) for a, b, c in rows if int(b) in seen and int(a) not in seen]
+            if not new:
+                return out
+            out += new
+            seen |= {a for a, _, _ in new}
+
+    def killing(self, which, run):
+        import threading
+        real, done, started = subprocess.Popen, [], []
+
+        def popen(cmd, *a, **k):
+            p = real(cmd, *a, **k)
+            started.append(p.pid)
+
+            def kill():
+                end = time.monotonic() + 15
+                while time.monotonic() < end and not any(c.startswith("python") for _, _, c in self.children(p.pid)):
+                    time.sleep(.05)
+                time.sleep(.7)
+                os.kill(p.pid, signal.SIGKILL)
+                done.append(1)
+            if cmd[0] == "bwrap" and len(started) - 1 == which:
+                threading.Thread(target=kill).start()
+            return p
+        with mock.patch.object(SG.subprocess, "Popen", popen), mock.patch.object(SG, "_user_procs", return_value=100):
+            r = run()
+        self.assertEqual(len(done), 1)
+        return r
+
+    def test_a_run_killed_from_outside_is_no_result(self):
+        SG.sandbox_status()
+        r = self.killing(0, lambda: SG._run_plain(self.SLOW, self.TESTS, {"test_hidden.T.test_x"}, legacy=False, timeout=20, hashseed="0"))
+        self.assertEqual((r["outcome"], r["detail"]), ("invalid-run", "it was killed from outside (signal 9)"))
+        for which, word in ((0, "the sandbox of the executor"), (1, "the sandbox of the runner")):
+            with self.subTest(which):
+                r = self.killing(which, lambda: SG._split_run(self.SLOW, self.TESTS))
+                self.assertEqual((r["outcome"], r["violations"]), ("invalid-run", []), r["detail"])
+                self.assertIn(word, r["detail"])
+
+    def test_a_candidate_that_kills_itself_is_the_models(self):
+        for sig in ("SIGKILL", "SIGTERM"):
+            r = SG.grade({"solution.py": "import os, signal\ndef f():\n    os.kill(os.getpid(), signal.%s)\n    return 1\n" % sig}, self.TESTS)
+            self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), ("model-failure",) * 3, r)
+
+    def test_a_sandbox_that_cannot_start_is_no_result(self):
+        ok = {"solution.py": "def f(): return 1\n"}
+        SG.sandbox_status()
+
+        def fail(*a):
+            raise ValueError("limit")
+        with mock.patch.object(SG, "_limits", lambda *a: fail):
+            r = SG.grade(ok, self.TESTS)
+            self.assertEqual((r["outcome"], r["plain"]), ("invalid-run", None), r)
+            self.assertIn("SubprocessError", r["detail"])
+            with mock.patch.object(SG, "_split_run", return_value={"outcome": "pass", "detail": "", "tests": {}, "violations": [], "seconds": 0.0, "decided_by": "final-record"}):
+                r = SG.grade(ok, self.TESTS)
+            self.assertEqual((r["outcome"], r["plain"]["outcome"]), ("invalid-run", "invalid-run"), r)
+        with mock.patch.object(SG, "seccomp_program", lambda: b"x" * 8):
+            r = SG._run_plain(ok, self.TESTS, {"test_hidden.T.test_x"}, legacy=False, timeout=20, hashseed="0")
+            self.assertEqual(r["outcome"], "invalid-run")
+            self.assertRegex(r["detail"], "it never started: OSError: .*seccomp")
+
+    def test_a_function_of_the_tests_is_true(self):
+        code = "def f(cb=None, xs=()):\n    return (cb(2) if cb else 0) + (1 if xs else 10)\n"
+        for body in ("self.assertEqual((f(lambda x: x), f()), (12, 10))", "class Empty:\n            def __len__(self): return 0\n        class Full(Empty):\n            def __len__(self): return 3\n"
+                     "        self.assertEqual((f(xs=Empty()), f(xs=Full()), f(xs=object())), (10, 1, 1))"):
+            r = SG.grade({"solution.py": code}, [("test_hidden.py", "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self):\n        " + body + "\n")])
+            self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r["detail"])
 
 
 if __name__ == "__main__":

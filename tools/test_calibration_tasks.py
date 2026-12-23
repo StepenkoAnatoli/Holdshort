@@ -1271,6 +1271,14 @@ class T17_BreakTestOfB4ac1f2(unittest.TestCase):
             rec, _saved = self._attempt("```python\nx = 1\n```\n")
         self.assertEqual(rec.get("decided-by"), "progress-records", rec)
 
+    def test_a_folder_that_the_grader_could_not_remove_is_in_the_record(self):
+        # break test of 517e563, B2: it was silent. It is no part of the grade
+        graded = {"outcome": "pass", "detail": "1/1 tests passed", "tests": {}, "violations": [], "seconds": 1.0, "decided_by": "final-record"}
+        for more, want in (({}, None), ({"left": "/tmp/grok-grade-x"}, "/tmp/grok-grade-x")):
+            with mock.patch.object(C, "grade_reply", return_value={**graded, **more}):
+                rec, _saved = self._attempt("```python\nx = 1\n```\n")
+            self.assertEqual((rec["outcome"], rec["passed"], rec["left-on-host"]), ("pass", True, want), rec)
+
     @need_sandbox
     def test_b7_the_validator_grades_the_reference_as_a_paid_run_does(self):
         start = "CALLS = [0]\ndef add(a, b):\n    CALLS[0] += 1\n    return 0\ndef calls():\n    return CALLS[0]\n"

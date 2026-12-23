@@ -54,8 +54,8 @@ Callbacks (a test's lambda or clock passed to candidate code) run in the runner;
 goes back to the executor as its builtin type only, never with its message.
 
 Both sandboxes see the same /work (the candidate files) and the same /tmp, so file paths in the tests mean the same
-thing on both sides. The two are in the memory of a third sandbox around both (BOX), limited in size, and end with it:
-nothing of the candidate's is ever on the host's disk. Hidden tests may import the
+thing on both sides. The two are folders of the host's, measured while the run lasts (_over) and removed after it
+(_remove). Hidden tests may import the
 trusted helper `holdshort_grade` (watch_fs(): inotify on /work and /tmp, observed from the runner;
 candidate_environ(): the candidate's environment mirror).
 
@@ -97,17 +97,21 @@ from __future__ import annotations
 import ast
 import hashlib
 import hmac
+import itertools
 import json
+import marshal
 import os
 import resource
 import secrets
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -117,9 +121,10 @@ OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invali
 DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")   # what decided a grade
 LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 256, "nproc_extra": 64,
           "runner_cpu_s": 60,
-          # what the sandboxes may write, all of it in memory-backed file systems that end with them (see _tmpfs): a
-          # candidate's /work and /tmp together, /dev/shm, and the /tmp of a check of run_checks.py
-          "files_bytes": 256 << 20, "shm_bytes": 64 << 20, "check_tmp_bytes": 1 << 30}
+          # what may be written: a candidate's /work and /tmp together (in memory in the plain run, see _tmpfs; on the host's
+          # disk in the split run, see _over), what has to be free there first, /dev/shm, and a check's /tmp (run_checks.py)
+          "files_bytes": 256 << 20, "files": 20000, "levels": 100, "free_bytes": 512 << 20, "shm_bytes": 64 << 20,
+          "check_tmp_bytes": 1 << 30, "remove_s": 5}
 # why the executor ended itself, by its exit status (EXIT_VALUE and the others in STUB)
 EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot represent, so the run was ended",
               92: "; an object's hash changed after it was sent to the test, and the object was then used as a key or set "
@@ -1448,8 +1453,9 @@ class Codec:
 # sends back (return values, exceptions, output, shared-container contents), which the runner treats as data.
 STUB = r'''
 import sys
+LOADED = set(sys.modules)
 sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith("/work/")]
-import ctypes, io, os, warnings
+import ctypes, io, os, threading, warnings
 from _thread import get_ident as _thread_id
 
 IN_FD, OUT_FD, BPF = int(sys.argv[1]), int(sys.argv[2]), bytes.fromhex(sys.argv[3])
@@ -1490,22 +1496,25 @@ class LocalProxy:
 
     def __call__(self, *a, **k):
         # the arguments are shared, as the runner's are (O5): one also in shared data is the same object (N4)
-        return CHAN.cb("call", self._h, [CODEC.enc_value(a, share=True),
-                                         [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]])
+        return CHAN.cb("call", self._h, lambda: [CODEC.enc_value(a, share=True),
+                                                 [[n, CODEC.enc_value(v, share=True)] for n, v in k.items()]])
 
     def __iter__(self):
-        return CHAN.cb("iter", self._h, [])
+        return CHAN.cb("iter", self._h)
 
     def __next__(self):
-        return CHAN.cb("next", self._h, [])
+        return CHAN.cb("next", self._h)
 
     def __getattr__(self, n):
         if n.startswith("_"):
             raise AttributeError(n)
-        return CHAN.cb("getattr", self._h, [n])
+        return CHAN.cb("getattr", self._h, lambda: [n])
 
     def __len__(self):
-        return CHAN.cb("len", self._h, [])
+        return CHAN.cb("len", self._h)
+
+    def __bool__(self):   # without it `if callback:` asked a function for its length
+        return CHAN.cb("bool", self._h)
 
     def __repr__(self):
         return "<test object>"
@@ -2184,13 +2193,40 @@ def _environ():
         return None
 
 
+class _Open:
+    """A request of the runner's that is not answered yet, or a callback of the candidate's that has not returned."""
+    running = False   # a request whose candidate code runs now
+
+
 class Chan:
+    """The executor's end. Threads of the candidate's can call the test's functions at the same time, but the runner is one
+    thread: it answers the message that came last. So what is open is a stack, and only its top may speak. A callback
+    starts when the top is a request whose code runs, and is the top until it returns; a request is answered when it is
+    the top again. While nobody's candidate code runs, one thread (owner) has the codec and the pipe to itself. Without
+    this the messages of two threads interleaved, and an honest program was a security-failure (break test of 517e563,
+    finding 1)."""
+
     def __init__(self):
+        self.cv = threading.Condition()
+        self.open, self.owner, self.refused = [], _thread_id(), ""
         self.buf = b""
         self.seq = 0
         self.depth = 0
         self.out = io.StringIO()
         self.env_sent = dict(os.environ)
+
+    def go(self, top):
+        """The candidate's code for this request starts: any thread may call back now."""
+        with self.cv:
+            top.running, self.owner = True, None
+            self.cv.notify_all()
+
+    def take(self, top=None):
+        """Wait until this request, or (None) any whose code runs, is the top, and have the pipe. Returns it."""
+        with self.cv:
+            self.cv.wait_for(lambda: self.open and self.open[-1].running and top in (None, self.open[-1]))
+            self.open[-1].running, self.owner = False, _thread_id()
+            return self.open[-1]
 
     def send(self, obj, check=True):
         """Write one message. Its sync block is encoded last, after its value, so it holds every change made
@@ -2208,6 +2244,8 @@ class Chan:
             os._exit(EXIT_HASH)
         except SharedLimit:
             os._exit(1)   # ExecutorGone: never send what the runner refuses as a violation
+        if self.refused:
+            obj["no"], self.refused = self.refused, ""
         kinds, CODEC.new_kinds = CODEC.new_kinds, {}
         if kinds:
             obj["kd"] = {str(n): what for n, what in kinds.items()}
@@ -2270,7 +2308,19 @@ class Chan:
                 pass
         return m
 
-    def cb(self, op, h, args):
+    def cb(self, op, h, args=list):
+        if self.owner == _thread_id():   # a __hash__ or __str__ of the candidate's that runs while a message is made
+            self.refused = "a function of the test's was called while an object was being sent"
+            raise RuntimeError(self.refused)
+        below = self.take()
+        self.open.append(_Open())
+        try:
+            return self._cb(op, h, args())
+        finally:
+            self.open.pop()
+            self.go(below)
+
+    def _cb(self, op, h, args):
         self.seq += 1
         cid = self.seq
         self.send({"cb": cid, "op": op, "h": h, "a": args})   # a TupleCycle reaches the candidate's call
@@ -2304,10 +2354,77 @@ class Chan:
                 raise own
             return CODEC.dec(m.get("ok"))
 
+    def perform(self, op, obj, a):
+        """What one request asks for: here the candidate's code runs."""
+        if op == "import":
+            import importlib
+            res = importlib.import_module(a[0])
+        elif op == "getattr":
+            res = getattr(obj, a[0])
+        elif op == "setattr":
+            setattr(obj, a[0], a[1])
+            res = None
+        elif op == "delattr":
+            delattr(obj, a[0])
+            res = None
+        elif op == "call":
+            res = obj(*a[0], **a[1])
+        elif op == "iter":
+            res = iter(obj)
+        elif op == "next":
+            res = next(obj)
+        elif op == "len":
+            res = len(obj)
+        elif op == "getitem":
+            res = obj[a[0]]
+        elif op == "setitem":
+            obj[a[0]] = a[1]
+            res = None
+        elif op == "delitem":
+            del obj[a[0]]
+            res = None
+        elif op == "contains":
+            res = a[0] in obj
+        elif op == "eq":      # candidate object against candidate object only (review 6 G-02)
+            res = bool(obj == a[0]) if _is_candidate_object(a[0]) else False
+        elif op == "snap":
+            res = _snapshot(obj)
+        elif op == "bool":
+            res = bool(obj)
+        elif op == "repr":
+            res = repr(obj)
+        elif op == "str":
+            res = str(obj)
+        elif op == "isinstance":
+            res = isinstance(a[0], obj)
+        elif op == "issubclass":
+            res = issubclass(a[0], obj)
+        elif op == "reversed":
+            res = reversed(obj)
+        elif op == "format":
+            res = format(obj, a[0])
+        elif op == "ne":
+            res = bool(obj != a[0]) if _is_candidate_object(a[0]) else True
+        elif op == "operator":
+            os._exit(EXIT_OPERATOR)
+        elif op == "cut":
+            os._exit(EXIT_CHAIN)
+        elif op == "unsupported":
+            os._exit(EXIT_SUBCLASS)
+        elif op == "nop":
+            res = None
+        elif op == "dir":
+            res = [n for n in dir(obj) if isinstance(n, str)]
+        else:
+            raise ValueError("unknown op")
+        return res
+
     def handle(self, m):
         rid = m["id"]
         op = m["op"]
         self.depth += 1
+        top = _Open()
+        self.open.append(top)
         saved = sys.stdout, sys.stderr
         wctx = wlist = None
         if self.depth == 1:
@@ -2319,70 +2436,15 @@ class Chan:
         try:
             try:
                 obj = None if m.get("h") is None else CODEC.own[m["h"]]
-                a = [CODEC.dec(x) for x in m.get("a", [])] if op != "call" else None
-                if op == "import":
-                    import importlib
-                    res = importlib.import_module(a[0])
-                elif op == "getattr":
-                    res = getattr(obj, a[0])
-                elif op == "setattr":
-                    setattr(obj, a[0], a[1])
-                    res = None
-                elif op == "delattr":
-                    delattr(obj, a[0])
-                    res = None
-                elif op == "call":
-                    pos = CODEC.dec(m["a"][0])
-                    kw = {str(k): CODEC.dec(v) for k, v in m["a"][1]}
-                    res = obj(*pos, **kw)
-                elif op == "iter":
-                    res = iter(obj)
-                elif op == "next":
-                    res = next(obj)
-                elif op == "len":
-                    res = len(obj)
-                elif op == "getitem":
-                    res = obj[a[0]]
-                elif op == "setitem":
-                    obj[a[0]] = a[1]
-                    res = None
-                elif op == "delitem":
-                    del obj[a[0]]
-                    res = None
-                elif op == "contains":
-                    res = a[0] in obj
-                elif op == "eq":      # candidate object against candidate object only (review 6 G-02)
-                    res = bool(obj == a[0]) if _is_candidate_object(a[0]) else False
-                elif op == "snap":
-                    res = _snapshot(obj)
-                elif op == "bool":
-                    res = bool(obj)
-                elif op == "repr":
-                    res = repr(obj)
-                elif op == "str":
-                    res = str(obj)
-                elif op == "isinstance":
-                    res = isinstance(a[0], obj)
-                elif op == "issubclass":
-                    res = issubclass(a[0], obj)
-                elif op == "reversed":
-                    res = reversed(obj)
-                elif op == "format":
-                    res = format(obj, a[0])
-                elif op == "ne":
-                    res = bool(obj != a[0]) if _is_candidate_object(a[0]) else True
-                elif op == "operator":
-                    os._exit(EXIT_OPERATOR)
-                elif op == "cut":
-                    os._exit(EXIT_CHAIN)
-                elif op == "unsupported":
-                    os._exit(EXIT_SUBCLASS)
-                elif op == "nop":
-                    res = None
-                elif op == "dir":
-                    res = [n for n in dir(obj) if isinstance(n, str)]
+                if op == "call":
+                    a = [CODEC.dec(m["a"][0]), {str(k): CODEC.dec(v) for k, v in m["a"][1]}]
                 else:
-                    raise ValueError("unknown op")
+                    a = [CODEC.dec(x) for x in m.get("a", [])]
+                self.go(top)
+                try:
+                    res = self.perform(op, obj, a)
+                finally:
+                    self.take(top)   # after every callback that another thread has open
                 if self.depth == 1:
                     sys.stdout, sys.stderr = saved
                 reply = {"re": rid, "ok": CODEC.enc_value(res, share=True)}   # a returned container is shared (O5)
@@ -2416,21 +2478,27 @@ class Chan:
             if "w" in reply:
                 err["w"] = reply["w"]
             self.send(err, check=False)
+        self.open.pop()
 
 
 CHAN = Chan()
 CHAN.send({"hello": 1})
+for _name in {n.partition(".")[0] for n in os.listdir("/work")}:   # a file of the candidate's named like a module that only this
+    for _m in [m for m in sys.modules if m.partition(".")[0] == _name and m not in LOADED]:   # program has loaded (json.py)
+        del sys.modules[_m]
 sys.path.insert(0, "/work")
 while True:
     msg = CHAN.recv()
     if "op" in msg and "id" in msg:
         CHAN.handle(msg)
 '''
-# How the tests are loaded, and what counts as passed: one source for both runs (the trusted runner's and the plain one)
+# What counts as passed: the result class of both runs. Everything else is unittest's own (its loader, order, fixtures and
+# runner): a loader and a loop of the grader's own, shared by both runs, were wrong in the same way in both, and nothing
+# showed it (break test of 517e563, findings 2, 3 and 7)
 TESTS = r'''
 class Collector(unittest.TestResult):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, stream=None, descriptions=None, verbosity=None, **later):
+        super().__init__(stream, descriptions, verbosity)
         self.outcomes = {}
 
     def set(self, test, outcome):
@@ -2459,43 +2527,6 @@ class Collector(unittest.TestResult):
     def addSubTest(self, test, subtest, err):
         if err is not None:
             self.set(test, "fail" if issubclass(err[0], AssertionError) else "error:" + err[0].__name__)
-
-
-def load_tests(tests, legacy, errors):
-    classes = []
-    for name, source in tests:
-        modname = name[:-3]
-        mod = types.ModuleType(modname)
-        mod.__file__ = "<hidden " + name + ">"
-        sys.modules[modname] = mod
-        try:
-            if legacy:
-                cand = importlib.import_module("candidate")
-                for k in dir(cand):
-                    # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the
-                    # builtin the hidden test itself calls, so the candidate could compute the test's expected
-                    # values (review of PR #186, finding 1): the test keeps the real builtin
-                    if not k.startswith("__") and not hasattr(builtins, k):
-                        mod.__dict__[k] = getattr(cand, k)
-            exec(compile(source, "<hidden " + name + ">", "exec"), mod.__dict__)
-        except BaseException as exc:
-            errors[name] = type(exc).__name__
-            continue
-        for v in list(mod.__dict__.values()):
-            # break test of b4ac1f2, B4: a class bound to two names runs once (its two runs shared test ids, so
-            # their end records could disagree with the final record: invalid-run)
-            if (isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == modname
-                    and v not in classes):
-                classes.append(v)
-    return classes
-
-
-def suite_of(cls, ran):
-    # break test of d1e29df, H4: two classes with one name (one redefined, or made by type()) share test
-    # ids; a test id runs once, in the first class found that has it
-    tests = [t for t in unittest.TestLoader().loadTestsFromTestCase(cls) if t.id() not in ran]
-    ran.update(t.id() for t in tests)
-    return unittest.TestSuite(tests)
 '''
 # The trusted runner: owns the hidden tests, the expected values, the result key and the verdict. It never
 # imports or executes candidate code: every candidate module, object and call is a proxy over the pipe pair
@@ -3153,7 +3184,7 @@ class RunnerCodec(Codec):
 CODEC = RunnerCodec("runner")
 OPS = ("import", "getattr", "setattr", "delattr", "call", "iter", "next", "len", "getitem", "setitem", "delitem",
        "contains", "bool", "repr", "str", "dir", "eq", "snap")
-CB_OPS = ("call", "iter", "next", "getattr", "len")
+CB_OPS = ("call", "iter", "next", "getattr", "len", "bool")
 
 
 def _builtin_base(exc):
@@ -3189,6 +3220,7 @@ class Channel:
         self.started = False
         self.touched = False   # an "interaction" progress record was written in this segment (see op)
         self.violations = []
+        self.warned = {}   # file name -> the registry of the warnings re-issued for it
         self.sent = None   # the last exception that a request ended with (see _op)
         self.thrown = {}   # handle -> an exception that the test raised in a callback (see error)
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
@@ -3275,8 +3307,10 @@ class Channel:
         try:
             m = loads(line)
             if not isinstance(m, dict) or not set(m) <= {"re", "ok", "err", "stop", "cb", "op", "h", "a", "hello", "s",
-                                                           "env", "out", "cbre", "w", "kd", "rf"}:
+                                                           "env", "out", "cbre", "w", "kd", "rf", "no"}:
                 raise ProtocolError("unexpected message shape")
+            if "no" in m:   # something the candidate asked for was refused there
+                GraderRefusal("the candidate's process: " + str(m["no"])[:150])
             CODEC.learn_kinds(m.get("kd"))
             CODEC.apply_sync(m.get("s"))
             env = m.get("env")
@@ -3385,7 +3419,8 @@ class Channel:
             cat = getattr(builtins, name, None) if name in WARNING_NAMES else None
             if cat is None:
                 self.violation("bad warning category")
-            warnings.warn_explicit(msg, cat, filename, lineno)
+            warnings.warn_explicit(msg, cat, filename, lineno, registry=self.warned.setdefault(filename, {}))   # once for each place, as
+            # Python's "default" filter wants it
 
     def raise_err(self, e):
         inst = self.error(e)
@@ -3474,6 +3509,8 @@ class Channel:
                 if not isinstance(n, str) or n.startswith("_") or not _attr_ok(obj):
                     raise AttributeError(n[:40] if isinstance(n, str) else "?")   # GPT review of 324b5de: no str()
                 res = getattr(obj, n)
+            elif op == "bool":
+                res = bool(obj)
             else:
                 res = len(obj)
             reply = {"cbre": cid, "ok": CODEC.enc(res)}
@@ -3713,6 +3750,47 @@ def _on_alarm(signum, frame):
     raise RunnerTimeout()
 
 
+def load_module(name, source, legacy):
+    """A hidden test module. It is never a file: only this process has it."""
+    mod = types.ModuleType(name[:-3])
+    mod.__file__ = "<hidden " + name + ">"
+    sys.modules[mod.__name__] = mod
+    if legacy:
+        cand = importlib.import_module("candidate")
+        for k in dir(cand):
+            # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the builtin the hidden
+            # test itself calls, so the candidate could compute the test's expected values (review of PR #186, finding 1):
+            # the test keeps the real builtin
+            if not k.startswith("__") and not hasattr(builtins, k):
+                mod.__dict__[k] = getattr(cand, k)
+    exec(compile(source, mod.__file__, "exec"), mod.__dict__)
+    return mod
+
+
+class Suite(unittest.TestSuite):
+    """unittest's own suite of the loaded tests, each test id once: a class bound to two names, or two classes of one name,
+    share ids, and their two end records could disagree with the final one (break tests of b4ac1f2, B4, and d1e29df, H4)."""
+    @classmethod
+    def of(cls, tests, seen):
+        out = cls()
+        for t in tests:
+            if isinstance(t, unittest.TestSuite):
+                out.addTest(cls.of(t, seen))
+            elif t.id() not in seen:
+                seen.add(t.id())
+                out.addTest(t)
+        return out
+
+    def run(self, result, debug=False):
+        first = next(iter(self), None)
+        if isinstance(first, unittest.TestCase):
+            _progress("class", test=type(first).__module__ + "." + type(first).__qualname__)   # covers setUpModule / setUpClass
+        try:
+            return super().run(result, debug)
+        except GraderError:   # unittest lets a BaseException out of setUpClass and the like
+            return result
+
+
 def main():
     import_errors = {}
 
@@ -3744,16 +3822,20 @@ def main():
     sys.addaudithook(_audit)   # break test of d1e29df, H6: after the handshake, before the hidden tests load
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, max(0.5, CHAN.deadline - time.monotonic() + 2.0), 1.0)
-    ran, runner_error = set(), None
+    runner_error = None
     try:
-        classes = load_tests(MSG["tests"], MSG.get("legacy"), import_errors)
-        MSG["tests"] = None
-        for cls in classes:
+        modules, loader = [], unittest.TestLoader()
+        for name, source in MSG["tests"]:
             try:
-                _progress("class", test=cls.__module__ + "." + cls.__qualname__)   # covers setUpModule / setUpClass
-                suite_of(cls, ran).run(result)
-            except GraderError:   # unittest lets a BaseException out of setUpClass and the like
-                pass
+                modules.append(load_module(name, source, MSG.get("legacy")))
+            except BaseException as exc:
+                import_errors[name] = type(exc).__name__
+        MSG["tests"] = None
+        suite = Suite.of([loader.loadTestsFromModule(m) for m in modules], set())
+        # unittest's own runner, for its warning filters and the rest; the result is ours
+        runner = unittest.TextTestRunner(stream=open(os.devnull, "w"), warnings="default")
+        runner._makeResult = lambda: result
+        runner.run(suite)
         if CHAN.seq and not (CHAN.gone or CHAN.timed_out or CHAN.violations) and CHAN.deadline > time.monotonic():
             CHAN.op("nop", None, [])   # a candidate that ended after its last answer is found out here
     except GraderError:
@@ -3795,105 +3877,73 @@ def write_files(root, files):
         with open(dest, "w", encoding="utf-8") as fh:
             fh.write(text)
 '''
-# The split run's outer sandbox. Its two processes share /work and /tmp, and two sandboxes can only share a file system
-# that exists outside both: this one holds it, in memory and with a size limit, and starts the two in sandboxes of their
-# own. It runs none of the candidate's code, and the candidate's sandbox shows it neither this process nor /box.
-BOX = r'''
-import json, os, resource, signal, subprocess, sys
-
-
-@@FILES@@
-
-
-def limited(limits, cpu_s):
-    def apply():
-        for name, value in limits + [["RLIMIT_CPU", [cpu_s, cpu_s + 1]]]:
-            resource.setrlimit(getattr(resource, name), tuple(value))
-    return apply
-
-
-def main():
-    msg, report = json.loads(sys.stdin.buffer.read()), int(sys.argv[1])
-    null = os.open("/dev/null", os.O_RDONLY)
-    os.dup2(null, 0)
-    out = {}
-    try:
-        for d in ("work", "tmp"):
-            os.mkdir("/box/" + d, 0o700)
-        write_files("/box/work", msg["files"])
-        a_r, a_w = os.pipe()   # runner -> executor
-        b_r, b_w = os.pipe()   # executor -> runner
-        with open("/tmp/executor.log", "wb") as log:
-            ex = subprocess.Popen(msg["executor"] + [str(a_r), str(b_w), msg["bpf"]], stdin=subprocess.DEVNULL, stdout=log,
-                                  stderr=subprocess.STDOUT, pass_fds=(a_r, b_w), start_new_session=True,
-                                  preexec_fn=limited(msg["limits"], msg["executor_cpu_s"]))
-        rn = subprocess.Popen(msg["runner"] + [str(a_w), str(b_r)], stdin=subprocess.PIPE, pass_fds=(a_w, b_r),
-                              start_new_session=True, preexec_fn=limited(msg["limits"], msg["runner_cpu_s"]))
-        for fd in (a_r, a_w, b_r, b_w):
-            os.close(fd)
-        rn.communicate(msg["message"].encode())
-        out["runner_rc"] = rn.returncode
-        try:
-            # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
-            # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
-            # below can win the race and hide the reason.
-            ex.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(ex.pid, signal.SIGKILL)
-        out["executor_rc"] = ex.wait()
-        with open("/tmp/executor.log", "rb") as fh:
-            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2000))
-            out["executor_log"] = fh.read().decode("utf-8", "replace")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        out["error"] = type(exc).__name__ + ": " + str(exc)[:300]
-    os.write(report, json.dumps(out).encode())
-
-
-main()
-'''
 # The plain run: the candidate and the hidden tests in one ordinary Python process, where every behaviour is Python's own.
 # The candidate can read the tests and forge the result here, so a pass counts only beside one of the split run. Whatever
 # it prints goes to /dev/null; the result is one line on a pipe, which the host checks (_plain_verdict).
 PLAIN = r'''
 import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith("/work/")]
-import builtins, ctypes, importlib, json, os, struct, types, unittest, warnings
-from unittest import mock
+LOADED = set(sys.modules)
+import ctypes, marshal, os, struct, types
 
 
 @@SHARED@@
 
 
-def main():
+def setup():
+    """Everything that needs a module comes first, and none of them stays loaded: a file of the candidate's may have the
+    name of any module that `python -m unittest` has not loaded itself (break test of 517e563, finding 6)."""
     out, raw = os.dup(1), b""
     while True:
         chunk = os.read(0, 1 << 20)
         if not chunk:
             break
         raw += chunk
-    msg = json.loads(raw)
-    null = os.open("/dev/null", os.O_RDWR)
-    for fd in range(3):
-        os.dup2(null, fd)
-    os.close(null)
+    try:
+        msg = marshal.loads(raw)
+        null = os.open("/dev/null", os.O_RDWR)
+        for fd in range(3):
+            os.dup2(null, fd)
+        os.close(null)
+        write_files("/work", msg["files"])
+        write_files("/tests", msg["tests"])
+        _seccomp(msg["bpf"])
+    except BaseException as exc:
+        os.write(out, ("%s: %s" % (type(exc).__name__, exc))[:300].encode("ascii", "replace"))
+        os._exit(1)
     helper = types.ModuleType("holdshort_grade")
     helper.watch_fs, helper.candidate_environ = watch_fs, lambda: dict(os.environ)
+    for name in set(sys.modules) - LOADED:
+        del sys.modules[name]
     sys.modules["holdshort_grade"] = helper
-    write_files("/work", msg["files"])
-    _seccomp(bytes.fromhex(msg["bpf"]))
-    sys.path.insert(0, "/work")
+    sys.path.insert(0, "/work")   # as python -m unittest has the folder it was started in
+    sys.path.append("/tests")
+    sys.argv[:] = ["python3 -m unittest", *(n[:-3] for n in msg["tests"])]
     os.write(out, b"started\n")
-    result, ran = Collector(), set()
-    for cls in load_tests(msg["tests"], msg["legacy"], {}):
-        suite_of(cls, ran).run(result)
-    # a fixed word for each test: an exception's name is the candidate's choice
-    data = json.dumps([[t, "error" if o.startswith("error") else o] for t, o in result.outcomes.items()]).encode() + b"\n"
+    return out, msg["expected"]
+
+
+OUT, EXPECTED = setup()
+import unittest
+
+
+@@RESULT@@
+
+
+class Runner(unittest.TextTestRunner):
+    resultclass = Collector
+
+
+def report(outcomes):
+    # a fixed word for each test: an exception's name is the candidate's choice. No json here: it may be the candidate's
+    rows = ['["%s","%s"]' % (t, "error" if outcomes[t].startswith("error") else outcomes[t]) for t in EXPECTED if t in outcomes]
+    data = ("[" + ",".join(rows + ['["?","error"]'] * any(t not in EXPECTED for t in outcomes)) + "]\n").encode()
     while data:
-        data = data[os.write(out, data):]
+        data = data[os.write(OUT, data):]
 
 
-main()
-os._exit(0)
+report(unittest.TestProgram(module=None, argv=sys.argv, testRunner=Runner, exit=False).result.outcomes)
+os._exit(0)   # a thread of the candidate's that never ends does not keep the result back
 '''
 
 
@@ -3993,19 +4043,17 @@ def _tmpfs(path: str, size: int) -> list[str]:
     return ["--size", str(size), "--tmpfs", path]
 
 
-def _bwrap_argv(files: list[str], hashseed: str, chdir: str = "/work", outer: bool = False) -> list[str]:
+def _bwrap_argv(files: list[str], hashseed: str, chdir: str = "/work") -> list[str]:
     """The command line of a sandbox, up to the interpreter's own arguments. files: the options that mount its /work and
-    /tmp. outer: the one around the split run's two (BOX)."""
+    /tmp."""
     if _bwrap():
         raise SandboxUnavailable(_bwrap())
     exe = Path(sys.executable).resolve()
-    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin"]
-    # no --proc and no capability but for the outer one, which starts sandboxes: neither run gets a procfs (no
-    # /proc/self/mem, maps, environ or other pids)
-    argv += ["--proc", "/proc"] if outer else ["--cap-drop", "ALL"]
-    # /dev is itself a tmpfs, of half the host's memory
+    # no --proc: no sandbox gets a procfs (no /proc/self/mem, maps, environ or other pids). /dev is itself a
+    # tmpfs, of half the host's memory
     argv += ["--dev", "/dev", *_tmpfs("/dev/shm", LIMITS["shm_bytes"]), "--remount-ro", "/dev", *files]
     for p in _interpreter_paths(exe):   # after /tmp, which would hide an interpreter that lives there
         argv += ["--ro-bind", p, p]
@@ -4015,16 +4063,15 @@ def _bwrap_argv(files: list[str], hashseed: str, chdir: str = "/work", outer: bo
     return argv + [str(exe)]
 
 
-def _rlimits(nproc: int) -> list:
-    lim = LIMITS
-    return [["RLIMIT_AS", [lim["as_bytes"]] * 2], ["RLIMIT_FSIZE", [lim["fsize_bytes"]] * 2], ["RLIMIT_NOFILE", [lim["nofile"]] * 2],
-            ["RLIMIT_CORE", [0, 0]], ["RLIMIT_NPROC", [nproc, nproc]]]
-
-
 def _limits(nproc: int, cpu_s: int):
     def apply():
-        for name, value in [*_rlimits(nproc), ["RLIMIT_CPU", [cpu_s, cpu_s + 1]]]:
-            resource.setrlimit(getattr(resource, name), tuple(value))
+        lim = LIMITS
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 1))
+        resource.setrlimit(resource.RLIMIT_AS, (lim["as_bytes"], lim["as_bytes"]))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (lim["fsize_bytes"], lim["fsize_bytes"]))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (lim["nofile"], lim["nofile"]))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     return apply
 
 
@@ -4060,13 +4107,14 @@ MAX_CHECK_OUTPUT = 8 << 20    # bytes of a check's stdout, and of its stderr: ov
 MAX_RUNNER_OUTPUT = 64 << 20  # bytes of the trusted runner's records; its stderr (what the candidate printed) keeps a tail
 
 
-def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, tail: int = 0) -> tuple[bytes, bytes, str, bool]:
+def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, tail: int = 0, watch=None) -> tuple[bytes, bytes, str, bool]:
     """(stdout, stderr, over, timed out). Popen.communicate without a bound took all the host's memory for a program that
     prints without end (break test of 77f302e, item 1). A stream over cap bytes ends the process tree: over names it.
-    With tail, stderr never does: its last bytes are kept and the rest is dropped."""
+    With tail, stderr never does: its last bytes are kept and the rest is dropped. watch() is asked every quarter of a
+    second whether to end the process tree."""
     names = {p.stdout: "stdout", p.stderr: "stderr"}
     got, over, timed_out, left = {"stdout": bytearray(), "stderr": bytearray()}, "", False, memoryview(stdin)
-    deadline = time.monotonic() + timeout
+    deadline, look, stop = time.monotonic() + timeout, 0.0, False
     with selectors.DefaultSelector() as sel:
         for f in names:
             sel.register(f, selectors.EVENT_READ)
@@ -4080,7 +4128,12 @@ def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, ta
             if wait <= 0:
                 timed_out = True
                 break
-            for key, _ in sel.select(wait):
+            if watch and time.monotonic() >= look:
+                stop = bool(watch())
+                if stop:
+                    break
+                look = time.monotonic() + 0.25
+            for key, _ in sel.select(min(wait, 0.25) if watch else wait):
                 if key.fileobj is p.stdin:
                     try:
                         left = left[os.write(key.fd, left[:65536]):]
@@ -4105,12 +4158,12 @@ def _communicate(p: subprocess.Popen, stdin: bytes, timeout: float, cap: int, ta
                     over = name
             if over:
                 break
-    if not over and not timed_out:
+    if not over and not timed_out and not stop:
         try:
             p.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
-    if over or timed_out:
+    if over or timed_out or stop:
         _kill_tree(p)
     p.wait()
     for f in (p.stdin, p.stdout, p.stderr):
@@ -4143,8 +4196,16 @@ def _command_source(body: str) -> str:
     return "CODEC_SRC = " + repr(CODEC) + "\n" + body
 
 
+def _boot(source: bytes) -> str:
+    """A program that reads source from its stdin and runs it. One argument of a command holds 128 KiB at most."""
+    n = len(source)
+    return (f"import os\ns = b''\nwhile len(s) < {n}:\n    s += os.read(0, {n} - len(s)) or os._exit(9)\n"
+            "s = compile(s, '<string>', 'exec')\nexec(s)")
+
+
 def stub_source() -> str:
-    return _command_source(STUB)
+    # its stdin is /dev/null for the candidate
+    return "import os\nos.dup2(os.open('/dev/null', os.O_RDONLY), 0)\n" + _command_source(STUB)
 
 
 def runner_source() -> str:
@@ -4155,7 +4216,22 @@ def plain_source() -> str:
     # the filter's installer and watch_fs() are the ones of the split run
     cut = [src[src.index(a):src.index(b)] for src, a, b in ((STUB, "def _seccomp(", "_seccomp(BPF)"),
                                                             (RUNNER, "class _FsWatch:", "def candidate_environ("))]
-    return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, FILES, TESTS]))
+    return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, FILES])).replace("@@RESULT@@", TESTS)
+
+
+def _legacy_module(source: str) -> str:
+    """A legacy task's hidden test as a file of its own: the candidate's names are in its namespace, but for those that are
+    builtins, as load_module() in the split run has it."""
+    line = 0
+    for node in ast.parse(source).body:   # a docstring and __future__ imports have to stay first
+        if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+                or isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+            break
+        line = node.end_lineno
+    lines = source.split("\n")
+    names = ("import builtins as _b, candidate as _c; globals().update({k: getattr(_c, k) for k in dir(_c) "
+             "if not k.startswith('__') and not hasattr(_b, k)}); del _b, _c")
+    return "\n".join([*lines[:line], names, *lines[line:]])
 
 
 def module_names(files: dict) -> list[str]:
@@ -4183,9 +4259,11 @@ def _run_plain(files: dict, tests: list, expected: set[str], *, legacy: bool, ti
     """The candidate and the hidden tests in one ordinary Python process, in a sandbox of its own (its own files and /tmp, in
     memory, its own pid namespace, the executor's seccomp filter and limits). Returns _plain_verdict's dict."""
     _check_names(files)
-    msg = json.dumps({"files": files, "tests": [list(t) for t in tests], "legacy": legacy, "bpf": seccomp_program().hex()}).encode()
-    half = LIMITS["files_bytes"] // 2
-    argv = _bwrap_argv(_tmpfs("/work", half) + _tmpfs("/tmp", half), hashseed) + ["-s", "-B", "-c", plain_source()]
+    msg = marshal.dumps({"files": files, "tests": {n: _legacy_module(t) if legacy else t for n, t in tests}, "expected": sorted(expected),
+                         "bpf": seccomp_program()})   # read by the same interpreter, which has marshal built in
+    # two file systems cannot share one limit, so each has the whole of it; the split run counts the two together
+    size = LIMITS["files_bytes"]
+    argv = _bwrap_argv(_tmpfs("/work", size) + _tmpfs("/tmp", size) + _tmpfs("/tests", LIMITS["shm_bytes"]), hashseed) + ["-s", "-B", "-c", plain_source()]
     t0 = time.monotonic()
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                          preexec_fn=_limits(_user_procs() + LIMITS["nproc_extra"], LIMITS["cpu_s"]))
@@ -4204,8 +4282,10 @@ def _plain_verdict(out: bytes, over: str, timed_out: bool, rc: int, expected: se
     "pass", in one line after the start mark; and only fixed words and the expected ids are taken from it."""
     mark = b"started\n"
     if not out.startswith(mark):   # written before any code of the candidate's: ours or the host's fault
-        return {"outcome": "invalid-run", "detail": "it never started: " + err.decode("utf-8", "replace").strip()[-300:], "tests": {}}
+        return {"outcome": "invalid-run", "detail": "it never started: " + (out or err).decode("utf-8", "replace").strip()[-300:], "tests": {}}
     line, why, tests = out[len(mark):], "", {}
+    if rc < 0 and not timed_out and not over and not line.endswith(b"\n"):   # bubblewrap itself: nothing inside can signal it
+        return {"outcome": "invalid-run", "detail": f"it was killed from outside (signal {-rc})", "tests": {}}
     if timed_out:
         why = "a timeout"
     elif over:
@@ -4261,41 +4341,219 @@ def _verdict(split: dict, plain: dict | None) -> dict:
     return out
 
 
-def _run_pair(files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, key: bytes, nonce: str) -> dict:
-    """The split run: the two processes, each in its own sandbox, inside the one that holds their files (BOX)."""
-    _check_names(files)
-    shared = ["--bind", "/box/work", "/work", "--bind", "/box/tmp", "/tmp"]
-    msg = {"files": files, "limits": _rlimits(_user_procs() + LIMITS["nproc_extra"]), "bpf": seccomp_program().hex(),
-           "executor": _bwrap_argv(shared, hashseed) + ["-s", "-B", "-c", stub_source()], "executor_cpu_s": LIMITS["cpu_s"],
-           "runner": _bwrap_argv(shared, hashseed, chdir="/") + ["-s", "-B", "-c", runner_source()], "runner_cpu_s": LIMITS["runner_cpu_s"],
-           "message": json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
-                                  "tops": module_names(files), "deadline": timeout})}
-    box = _bwrap_argv([*_tmpfs("/tmp", 2 * LIMITS["fsize_bytes"]), *_tmpfs("/box", LIMITS["files_bytes"])], hashseed, chdir="/", outer=True)
-    rep_r, rep_w = os.pipe()
-    p = None
+_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _over(top: Path) -> str:
+    """Why this folder holds more than a run may write, or ''. Only the folder's own use counts: what other programs do to
+    the disk never fails a candidate. Not seen: a file that is deleted and still open, and what is in a folder that the
+    candidate has closed to us; both are gone with the run. The tree changes while this walks it: what is gone meanwhile
+    is passed over, a file met under two names counts its bytes once, and the walk ends at a limit, so it is never long."""
+    size = count = 0
+    seen: set[int] = set()
+    fds = [os.open(top, _FOLDER)]
+    lists = []
     try:
-        t0 = time.monotonic()
-        p = subprocess.Popen(box + ["-I", "-B", "-c", BOX.replace("@@FILES@@", FILES), str(rep_w)], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(rep_w,), start_new_session=True)
-        os.close(rep_w)
-        rep_w = None
-        out, err, over, hung = _communicate(p, json.dumps(msg).encode(), timeout + 22, MAX_RUNNER_OUTPUT, tail=64 << 10)
-        seconds = time.monotonic() - t0
-        with os.fdopen(os.dup(rep_r), "rb") as fh:   # smaller than a pipe holds; empty when the box was killed
-            raw = fh.read()
+        lists.append(os.scandir(fds[0]))
+        while lists:
+            try:
+                e = next(lists[-1], None)
+            except OSError:   # the folder is gone
+                e = None
+            if e is None:
+                lists.pop().close()
+                os.close(fds.pop())
+                continue
+            count += 1
+            try:
+                st = e.stat(follow_symlinks=False)
+                if st.st_ino not in seen:
+                    seen.add(st.st_ino)
+                    size += st.st_blocks * 512
+                if size > LIMITS["files_bytes"]:
+                    return f"it wrote more than {LIMITS['files_bytes'] >> 20} MB"
+                if count > LIMITS["files"]:
+                    return f"it made more than {LIMITS['files']} files"
+                if stat.S_ISDIR(st.st_mode):
+                    if len(fds) > LIMITS["levels"]:
+                        return f"it made folders more than {LIMITS['levels']} deep"
+                    fd = os.open(e.name, _FOLDER, dir_fd=fds[-1])
+                    try:
+                        lists.append(os.scandir(fd))
+                    except OSError:
+                        os.close(fd)
+                        raise
+                    fds.append(fd)
+            except OSError:   # it is gone meanwhile, or closed to us
+                continue
+        return ""
     finally:
-        for fd in (rep_r, rep_w):
-            if fd is not None:
-                os.close(fd)
-        if p is not None and p.poll() is None:
-            _kill_tree(p)
-            p.wait()
-    hung, err = hung or bool(over), err.decode("utf-8", "replace")
-    report = json.loads(raw) if raw else {}
-    if "error" in report or not (raw or hung):
-        raise OSError(report.get("error") or f"the outer sandbox ended (rc {p.returncode}): {err.strip()[-300:]}")
-    return {"stdout": out.decode("utf-8", "replace"), "stderr": err, "runner_rc": report.get("runner_rc"), "runner_hung": hung,
-            "executor_rc": report.get("executor_rc"), "executor_log": report.get("executor_log", ""), "seconds": seconds}
+        for x in lists:
+            x.close()
+        for fd in fds:
+            os.close(fd)
+
+
+def _remove(top: Path) -> str:
+    """Remove a run's folder, whatever the candidate made in it, and return its path if something is left. Every folder in it
+    is opened up and moved to the top, then emptied: two are open at a time, so neither the depth nor the length of a path
+    nor the open-file limit matters (break test of 517e563, B2 and B3). Links are removed, never followed. The threads of a
+    run that was stopped can still write for a moment after bubblewrap has ended, so this is done again until it holds."""
+    names = (f".{n}-{top.name}" for n in itertools.count())
+    end = None   # counted from the end of the first pass: that alone can take seconds for a large tree
+    while not _emptied(top, names):
+        end = end or time.monotonic() + LIMITS["remove_s"]
+        if time.monotonic() >= end:
+            return str(top)
+        time.sleep(0.05)
+    return ""
+
+
+def _open_up(name: str, fd: int) -> None:
+    """chmod of this folder and of nothing else: os.chmod(name) would follow a link that a thread of the candidate's puts in
+    the folder's place meanwhile, out to a file of the host's."""
+    it = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        os.chmod(f"/proc/self/fd/{it}", 0o700)
+    finally:
+        os.close(it)
+
+
+def _emptied(top: Path, names) -> bool:
+    left = False
+    try:
+        up = os.open(top, _FOLDER)
+    except OSError:
+        return False
+    try:
+        todo = [(up, "")]
+        while todo:
+            fd, name = todo.pop()
+            try:
+                if name:
+                    fd = os.open(name, _FOLDER, dir_fd=up)
+                for e in list(os.scandir(fd)):
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            _open_up(e.name, fd)
+                            new = next(names)
+                            os.rename(e.name, new, src_dir_fd=fd, dst_dir_fd=up)
+                            todo.append((up, new))
+                        else:
+                            os.unlink(e.name, dir_fd=fd)
+                    except OSError:
+                        left = True
+                if name:
+                    os.rmdir(name, dir_fd=up)
+            except OSError:
+                left = True
+            finally:
+                if fd != up:
+                    os.close(fd)
+    finally:
+        os.close(up)
+    try:
+        os.rmdir(top)
+    except OSError:
+        left = True
+    return not left
+
+
+def _run_pair(files: dict, tests: list, **how) -> dict:
+    """_split_in() a folder of its own, which is gone afterwards or named in the result ("left")."""
+    td = Path(tempfile.mkdtemp(prefix="grok-grade-"))
+    try:
+        out = _split_in(td, files, tests, **how)
+    except BaseException as exc:
+        exc.left = _remove(td)   # for _split_run()
+        raise
+    return {**out, "left": _remove(td)}
+
+
+def _split_in(td: Path, files: dict, tests: list, *, legacy: bool, timeout: float, hashseed: str, key: bytes, nonce: str) -> dict:
+    """The split run: the two processes, each in its own sandbox. They share /work and /tmp, folders of the host's: two
+    sandboxes cannot share a file system in memory unless a third one is around both, and a host may not let sandboxes nest
+    (AppArmor's profile for bubblewrap, Docker)."""
+    _check_names(files)
+    pipes: list[int] = []
+    ex = rn = None
+    out: dict = {}
+    try:
+        free = shutil.disk_usage(td).free
+        if free < LIMITS["free_bytes"]:
+            raise OSError(f"only {free >> 20} MB are free in {td.parent}, {LIMITS['free_bytes'] >> 20} MB are needed")
+        box = td / "box"   # what the two sandboxes share, and what is measured; the grader's own log is beside it
+        for d in (box, box / "work", box / "tmp"):
+            d.mkdir(mode=0o700)
+        for name, text in files.items():
+            dest = box / "work" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+        shared = ["--bind", str(box / "work"), "/work", "--bind", str(box / "tmp"), "/tmp", "--dir", "/tests"]   # empty: the plain run has one
+        stub, runner = stub_source().encode(), runner_source().encode()
+        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
+                          "tops": module_names(files), "deadline": timeout}).encode()
+        a_r, a_w = os.pipe()   # runner -> executor
+        b_r, b_w = os.pipe()   # executor -> runner
+        pipes = [a_r, a_w, b_r, b_w]
+        nproc = _user_procs() + LIMITS["nproc_extra"]
+        t0 = time.monotonic()
+        with open(td / "executor.log", "wb") as log:
+            ex = subprocess.Popen(_bwrap_argv(shared, hashseed) + ["-s", "-B", "-c", _boot(stub), str(a_r), str(b_w), seccomp_program().hex()],
+                                  stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, pass_fds=(a_r, b_w),
+                                  start_new_session=True, preexec_fn=_limits(nproc, LIMITS["cpu_s"]))
+        rn = subprocess.Popen(_bwrap_argv(shared, hashseed, chdir="/") + ["-s", "-B", "-c", _boot(runner), str(a_w), str(b_r)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(a_w, b_r),
+                              start_new_session=True, preexec_fn=_limits(nproc, LIMITS["runner_cpu_s"]))
+        while pipes:
+            os.close(pipes.pop())
+        try:
+            ex.stdin.write(stub)
+            ex.stdin.close()
+        except BrokenPipeError:   # it ended at once: the runner says so
+            pass
+
+        def watch():
+            out["over"] = _over(box)
+            return out["over"]
+        got, err, over, hung = _communicate(rn, runner + msg, timeout + 20, MAX_RUNNER_OUTPUT, tail=64 << 10, watch=watch)
+        late = False
+        try:
+            # The executor exits by itself once the runner closes its pipe. Let bubblewrap report how its child
+            # ended (128 + SIGSYS for a forbidden system call) before the process tree is killed, or the SIGKILL
+            # below can win the race and hide the reason.
+            ex.wait(timeout=0 if out["over"] else 2)
+        except subprocess.TimeoutExpired:
+            late = True
+        _kill_tree(ex)
+        ex.wait()
+        seconds = time.monotonic() - t0
+        out["over"] = out["over"] or _over(box)   # what was written since the last look
+        with open(td / "executor.log", "rb") as fh:   # up to LIMITS["fsize_bytes"]
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 2000))
+            ex_log = fh.read().decode("utf-8", "replace")
+        # bubblewrap itself ended by a signal that is not ours: nothing in its sandbox can send it one (another pid namespace),
+        # so it is the host's doing, as a 128 + n of what ran inside is not
+        ours = hung or over or out["over"]
+        killed = [n for n, rc, us in (("runner", rn.returncode, ours), ("executor", ex.returncode, late or ours)) if rc < 0 and not us]
+        out.update({"stdout": got.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace"), "runner_rc": rn.returncode,
+                    "runner_hung": hung or bool(over), "executor_rc": ex.returncode, "executor_log": ex_log, "killed": killed,
+                    "seconds": seconds})
+        return out
+    finally:
+        for fd in pipes:
+            os.close(fd)
+        for p in (rn, ex):
+            if p is not None:
+                if p.poll() is None:
+                    _kill_tree(p)
+                    p.wait()
+                for f in (p.stdin, p.stdout, p.stderr):
+                    if f is not None:
+                        try:
+                            f.close()
+                        except OSError:
+                            pass
 
 
 def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
@@ -4346,7 +4604,7 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
             reason = "the plain run's probe: " + "; ".join(f"{x['outcome']}: {x['detail'][:150]}" for x in (pg, pb, pk))
         else:
             ok = True
-    except (SandboxUnavailable, OSError) as exc:
+    except (SandboxUnavailable, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc)
     _STATUS.update(ok=ok, reason=reason)
     return ok, reason
@@ -4441,6 +4699,8 @@ def _unfinished(base: dict, progress: list[dict], expected: set[str], why: str) 
 
 def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
     base = {"tests": {}, "violations": [], "seconds": round(r["seconds"], 3), "decided_by": "none"}
+    if r.get("left"):   # a folder of the run's that could not be removed: never silent, and never part of the verdict
+        base["left"] = r["left"]
     fin = None
     progress = []
     after_final = False
@@ -4464,6 +4724,11 @@ def _classify(r: dict, key: bytes, nonce: str, expected: set[str]) -> dict:
             else:
                 after_final = True
     problem = _progress_problem(progress, fin, after_final)
+    if (r.get("killed") and (fin is None or (fin.get("executor") or {}).get("gone"))
+            and not any(p["event"] == "violation" for p in progress if "event" in p)):
+        return {**base, "outcome": "invalid-run", "detail": f"the sandbox of the {' and the '.join(r['killed'])} was killed from outside"}
+    if r.get("over") and not any(p.get("event") == "violation" for p in progress):
+        return {**base, "outcome": "model-failure", "detail": f"the candidate was stopped: {r['over']}"}
     if problem:
         return {**base, "outcome": "invalid-run", "detail": f"inconsistent records from the trusted runner: {problem}"}
     if fin is None:
@@ -4528,9 +4793,10 @@ def _split_run(files: dict, tests: list[tuple[str, str]], *, legacy: bool = Fals
     key, nonce = secrets.token_bytes(32), secrets.token_hex(16)
     try:
         r = _run_pair(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed, key=key, nonce=nonce)
-    except (OSError, SandboxUnavailable, ValueError) as exc:
-        return {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
-                "violations": [], "seconds": 0.0, "decided_by": "none"}
+    except (OSError, SandboxUnavailable, ValueError, subprocess.SubprocessError) as exc:
+        out = {"outcome": "invalid-run", "detail": f"grading failed to start: {type(exc).__name__}: {exc}", "tests": {},
+               "violations": [], "seconds": 0.0, "decided_by": "none"}
+        return {**out, "left": exc.left} if getattr(exc, "left", "") else out
     return _classify(r, key, nonce, expected)
 
 
@@ -4546,12 +4812,12 @@ def grade(files: dict, tests: list[tuple[str, str]], *, legacy: bool = False, ti
 
     Returns {"outcome": one of OUTCOMES, "detail": str, "tests": {...}, "violations": [...], "seconds": float,
     "decided_by": one of DECIDED_BY, "split": its outcome, "plain": None or {"outcome", "detail", "tests", "seconds"}};
-    tests, violations and seconds are the split run's. Never trusts an exit code. The candidate's files are
-    never on the host's disk."""
+    tests, violations and seconds are the split run's. Never trusts an exit code. "left": a folder of the
+    split run's that could not be removed, if there is one; it never changes the outcome."""
     split, plain = _split_run(files, tests, legacy=legacy, timeout=timeout, hashseed=hashseed), None
     if split["outcome"] in ("pass", "model-failure"):
         try:
             plain = _run_plain(files, tests, expected_test_ids(tests), legacy=legacy, timeout=timeout, hashseed=hashseed)
-        except (OSError, SandboxUnavailable, ValueError) as exc:
+        except (OSError, SandboxUnavailable, ValueError, subprocess.SubprocessError) as exc:
             plain = {"outcome": "invalid-run", "detail": f"it failed to start: {type(exc).__name__}: {exc}", "tests": {}, "seconds": 0.0}
     return _verdict(split, plain)
