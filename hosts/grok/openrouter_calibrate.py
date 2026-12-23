@@ -583,7 +583,8 @@ def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, proto
     complete = [t["id"] for t in order if t["id"] in by_task] == [t["id"] for t in order] and len(attempts) == len(order)
     panel = protocol["repeat-panel"]["tasks"]
     rep = {r["task"]: r for r in repeats}
-    complete = complete and all(t in rep for t in panel) and probe is not None
+    complete = (complete and all(t in rep for t in panel) and probe is not None
+                and not any(x.get("outcome") == "interrupted" for x in attempts + repeats))   # paid for and not graded
     all_recs = attempts + repeats + ([probe] if probe else [])
     identity_ok = bool(all_recs) and all(x.get("identity-ok") is True for x in all_recs)
     wrong_identity = any(x.get("identity-ok") is not True for x in all_recs)   # a response reported another identity
@@ -638,9 +639,14 @@ def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, proto
             "identity-ok": identity_ok, "complete": complete, "reasons": reasons}
 
 
-def _attempt(model, t, args, prices, label, out_dir):
+def _attempt(model, t, args, prices, label, out_dir, kept=None):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
+    # paid for from here on: in the results before anything else can end the run, and completed below (GPT review of 2377ad9)
+    rec = _rec(r, {"task": t["id"], "category": t["category"], "outcome": "interrupted", "passed": False, "left-on-host": None,
+                   "detail": "the run ended before this reply was graded", "decided-by": None, "reply-sha256": None})
+    if kept is not None:
+        kept.append(rec)
     content, malformed = _reply_content(r)
     perr = _provider_error(r)
     text = content if isinstance(content, str) else ""
@@ -674,11 +680,12 @@ def _attempt(model, t, args, prices, label, out_dir):
             g = grade_reply(t, text)
         except Exception as exc:  # a grader crash is never a model result
             g = {"outcome": "invalid-run", "detail": f"grading crashed: {type(exc).__name__}"}
-    return _rec(r, {"task": t["id"], "category": t["category"], "outcome": g["outcome"], "passed": g["outcome"] == "pass",
-                    "detail": None if g["outcome"] == "pass" else g["detail"][:400],
-                    "left-on-host": g.get("left"),   # a folder that the grader could not remove
-                    "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
-                    "reply-sha256": hashlib.sha256(raw).hexdigest()})
+    rec.update({"outcome": g["outcome"], "passed": g["outcome"] == "pass",
+                "detail": None if g["outcome"] == "pass" else g["detail"][:400],
+                "left-on-host": g.get("left"),   # a folder that the grader could not remove
+                "decided-by": g.get("decided_by"),   # break test of b4ac1f2, B9 (None: not graded)
+                "reply-sha256": hashlib.sha256(raw).hexdigest()})
+    return rec
 
 
 def _usable_usd(v) -> bool:
@@ -876,12 +883,10 @@ def main(argv=None, launch: dict | None = None) -> int:
                 r = call(model, [{"role": "user", "content": probe_prompt}], 2000, args, f"{model}:headroom", prices)
                 probe = _probe_record(r, probe_want)
                 for t in protocol["task-order"]:
-                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out)
-                    attempts.append(rec)
+                    rec = _attempt(model, tasks[t["id"]], args, prices, f"{model}:{t['id']}", args.out, attempts)
                     _say(f"{model} [{rec['category']}] {rec['task']}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
                 for tid in protocol["repeat-panel"]["tasks"]:
-                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out)
-                    repeats.append(rec)
+                    rec = _attempt(model, tasks[tid], args, prices, f"{model}:repeat:{tid}", args.out, repeats)
                     _say(f"{model} repeat {tid}: {rec['outcome']} cost=${rec['cost-usd']:.6f}")
             except OR.BudgetError as exc:
                 _say(f"STOP: {exc}")

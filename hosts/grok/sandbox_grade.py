@@ -124,8 +124,8 @@ LIMITS = {"cpu_s": 20, "as_bytes": 2 << 30, "fsize_bytes": 32 << 20, "nofile": 2
           "runner_cpu_s": 60,
           # what may be written: a candidate's /work and /tmp together (in memory in the plain run, see _tmpfs; on the host's
           # disk in the split run, see _over), what has to be free there first, /dev/shm, and a check's /tmp (run_checks.py)
-          "files_bytes": 256 << 20, "files": 20000, "levels": 100, "free_bytes": 512 << 20, "shm_bytes": 64 << 20,
-          "check_tmp_bytes": 1 << 30, "remove_s": 5}
+          "files_bytes": 256 << 20, "files": 20000, "levels": 100, "closed_bytes": 1 << 20, "free_bytes": 512 << 20, "shm_bytes": 64 << 20,
+          "check_tmp_bytes": 1 << 30, "remove_s": 30}
 # why the executor ended itself, by its exit status (EXIT_VALUE and the others in STUB)
 EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot represent, so the run was ended",
               92: "; an object's hash changed after it was sent to the test, and the object was then used as a key or set "
@@ -3175,16 +3175,16 @@ class RunnerCodec(Codec):
             name = name.replace("\0", "?").encode("utf-8", "replace").decode() or "?"
             ns = {"__slots__": (), "__module__": "candidate", "__doc__": property(lambda self: self._op("getattr", "__doc__")),
                   **{n: _METHODS[n] for n in have}, **dict.fromkeys(none)}
-            if base:
-                try:
+            try:
+                if base:   # types that no one class derives from: a TypeError
                     as_data = type(name, tuple(_BASES[i] for i in base), {"__module__": "candidate"})
-                except TypeError:   # types that no one class derives from
-                    raise ProtocolError("bad class description") from None
-                ns["__class__"] = property(lambda self: as_data)
-            cls = type(name, (RemoteRef,), ns)
-            for i in abcs:
-                if not issubclass(cls, _ABCS[i]):
-                    _ABCS[i].register(cls)
+                    ns["__class__"] = property(lambda self: as_data)
+                cls = type(name, (RemoteRef,), ns)
+                for i in abcs:
+                    if not issubclass(cls, _ABCS[i]):
+                        _ABCS[i].register(cls)
+            except Exception:   # whatever Python has against it, the description is forged: never the runner's own failure
+                raise ProtocolError("bad class description") from None
             self.kinds[kind] = what, cls
         return cls
 
@@ -3672,7 +3672,8 @@ def _installed(name):
 
 
 TOPS = frozenset(t for t in MSG["tops"] if isinstance(t, str) and t.isidentifier() and t not in _stdlib_names()
-                 and t not in sys.modules and t != "holdshort_grade" and not _installed(t))
+                 and t not in sys.modules and t != "holdshort_grade" and not _installed(t)
+                 and t not in {n[:-3] for n, _ in MSG["tests"]})   # a hidden test wins over a candidate's file of its name
 
 
 class _Loader(importlib.abc.Loader):
@@ -4008,6 +4009,16 @@ import ctypes, marshal, os, struct, types
 @@SHARED@@
 
 
+class Hidden:
+    """Finds the hidden tests, before any path: a file of the candidate's with the name of one hid it, and an honest candidate
+    failed (GPT review of 2377ad9). Not by the order of sys.path, which the candidate's code may read and change."""
+    def __init__(self, names, spec):
+        self.names, self.spec = names, spec
+
+    def find_spec(self, name, path=None, target=None):
+        return self.spec(name, "/tests/" + name + ".py") if path is None and name in self.names else None
+
+
 def setup():
     """Everything that needs a module comes first, and none of them stays loaded: a file of the candidate's may have the
     name of any module that `python -m unittest` has not loaded itself (break test of 517e563, finding 6)."""
@@ -4036,6 +4047,7 @@ def setup():
     sys.modules["holdshort_grade"] = helper
     sys.path.insert(0, "/work")   # as python -m unittest has the folder it was started in
     sys.path.append("/tests")
+    sys.meta_path.insert(0, Hidden({n[:-3] for n in msg["tests"]}, sys.modules["_frozen_importlib_external"].spec_from_file_location))
     sys.argv[:] = ["python3 -m unittest", *(n[:-3] for n in msg["tests"])]
     os.write(out, b"started\n")
     return out, msg["expected"]
@@ -4469,7 +4481,7 @@ _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 def _over(top: Path) -> str:
     """Why this folder holds more than a run may write, or ''. Only the folder's own use counts: what other programs do to
     the disk never fails a candidate. Not seen: a file that is deleted and still open, and what is in a folder that the
-    candidate has closed to us; both are gone with the run. The tree changes while this walks it: what is gone meanwhile
+    candidate has closed to us, but for its own size, which very many files show; both are gone with the run. The tree changes while this walks it: what is gone meanwhile
     is passed over, a file met under two names counts its bytes once, and the walk ends at a limit, so it is never long."""
     size = count = 0
     seen: set[int] = set()
@@ -4499,7 +4511,12 @@ def _over(top: Path) -> str:
                 if stat.S_ISDIR(st.st_mode):
                     if len(fds) > LIMITS["levels"]:
                         return f"it made folders more than {LIMITS['levels']} deep"
-                    fd = os.open(e.name, _FOLDER, dir_fd=fds[-1])
+                    try:
+                        fd = os.open(e.name, _FOLDER, dir_fd=fds[-1])
+                    except PermissionError:
+                        if st.st_size > LIMITS["closed_bytes"]:   # some 50,000 entries: their removal would not end in time
+                            return "it filled a folder that it had closed to the grader"
+                        continue
                     try:
                         lists.append(os.scandir(fd))
                     except OSError:
@@ -4517,18 +4534,22 @@ def _over(top: Path) -> str:
 
 
 def _remove(top: Path) -> str:
-    """Remove a run's folder, whatever the candidate made in it, and return its path if something is left. Every folder in it
-    is opened up and moved to the top, then emptied: two are open at a time, so neither the depth nor the length of a path
-    nor the open-file limit matters (break test of 517e563, B2 and B3). Links are removed, never followed. The threads of a
-    run that was stopped can still write for a moment after bubblewrap has ended, so this is done again until it holds."""
-    names = (f".{n}-{top.name}" for n in itertools.count())
-    end = None   # counted from the end of the first pass: that alone can take seconds for a large tree
-    while not _emptied(top, names):
-        end = end or time.monotonic() + LIMITS["remove_s"]
+    """Remove a run's folder, whatever the candidate made in it, and return its path if something is left after
+    LIMITS["remove_s"]. Every folder in it is opened up and moved to the top, then emptied, one entry at a time: neither the
+    depth nor the length of a path nor the number of files in one folder matters, and a few descriptors and no list of names
+    are held (break test of 517e563, B2 and B3; GPT review of 2377ad9: a folder closed to _over() can hold a million files).
+    Links are removed, never followed. The threads of a run that was stopped can still write for a moment after
+    bubblewrap has ended, so this is done again until it holds. Nothing here raises, without memory either."""
+    path, end, names = str(top), time.monotonic() + LIMITS["remove_s"], itertools.count()
+    while True:
+        try:
+            if _emptied(top, names, end):
+                return ""
+        except Exception:
+            pass
         if time.monotonic() >= end:
-            return str(top)
+            return path
         time.sleep(0.05)
-    return ""
 
 
 def _open_up(name: str, fd: int) -> None:
@@ -4541,44 +4562,56 @@ def _open_up(name: str, fd: int) -> None:
         os.close(it)
 
 
-def _emptied(top: Path, names) -> bool:
-    left = False
+def _emptied(top: Path, names, end: float) -> bool:
+    """Whether top is gone. Goes over it again as long as something went: the folders moved there are met on the way."""
     try:
         up = os.open(top, _FOLDER)
-    except OSError:
-        return False
+    except FileNotFoundError:   # an earlier try removed it and met an error after that
+        return True
     try:
-        todo = [(up, "")]
-        while todo:
-            fd, name = todo.pop()
-            try:
-                if name:
-                    fd = os.open(name, _FOLDER, dir_fd=up)
-                for e in list(os.scandir(fd)):
-                    try:
-                        if e.is_dir(follow_symlinks=False):
-                            _open_up(e.name, fd)
-                            new = next(names)
-                            os.rename(e.name, new, src_dir_fd=fd, dst_dir_fd=up)
-                            todo.append((up, new))
-                        else:
-                            os.unlink(e.name, dir_fd=fd)
-                    except OSError:
-                        left = True
-                if name:
-                    os.rmdir(name, dir_fd=up)
-            except OSError:
-                left = True
-            finally:
-                if fd != up:
-                    os.close(fd)
+        went = True
+        while went and time.monotonic() < end:
+            went = False
+            with os.scandir(up) as entries:
+                for e in entries:
+                    went = _cleared(e, up, names, end) or went
+                    if time.monotonic() >= end:
+                        break
     finally:
         os.close(up)
+    os.rmdir(top)
+    return True
+
+
+def _cleared(e: os.DirEntry, up: int, names, end: float) -> bool:
+    """Remove one entry of the top folder; the folders in it are moved to the top. Whether anything went."""
+    went, fd = False, None
     try:
-        os.rmdir(top)
+        if not e.is_dir(follow_symlinks=False):
+            os.unlink(e.name, dir_fd=up)
+            return True
+        _open_up(e.name, up)
+        fd = os.open(e.name, _FOLDER, dir_fd=up)
+        with os.scandir(fd) as entries:
+            for x in entries:
+                if time.monotonic() >= end:
+                    return went
+                try:
+                    if x.is_dir(follow_symlinks=False):
+                        _open_up(x.name, fd)
+                        os.rename(x.name, f".{next(names)}-{secrets.token_hex(4)}", src_dir_fd=fd, dst_dir_fd=up)
+                    else:
+                        os.unlink(x.name, dir_fd=fd)
+                    went = True
+                except OSError:
+                    pass
+        os.rmdir(e.name, dir_fd=up)
+        return True
     except OSError:
-        left = True
-    return not left
+        return went
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _run_pair(files: dict, tests: list, **how) -> dict:

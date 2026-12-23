@@ -384,7 +384,9 @@ opt-in OpenRouter real mode described below.
     on any way out (a spent budget, `^C`, `SIGTERM`, an error; a closed
     stdout does not end the run), with `complete: true` only when every model
     ran to its end. `openrouter_run_policy.py` refuses an incomplete run,
-    also for a model that had finished in it. Raw replies are saved under the run's
+    also for a model that had finished in it. A reply is in `results.json` as
+    soon as it is paid for: one whose grading was cut off has the outcome
+    `interrupted` and its cost, and the model is not qualified. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later. A reply is never
     graded when the spend ledger would read it as failed: a provider error at
     the top level or on any choice (`openrouter.provider_error()` is the
@@ -513,7 +515,8 @@ opt-in OpenRouter real mode described below.
       object; a changed `__hash__`; a chain of causes past the third; a
       `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
       `datetime`; more than 32 keys with one hash value; a live iterator over a
-      deque in which one of several equal items got another value; a
+      deque in which one of several equal items got another value (`d[1] = 2` on
+      `deque([1, 1])` looks like `popleft()` and `append()`); a
       `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
       `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
       class; some uses of `mock.patch("sys.stdout")` and of coroutines; `from
@@ -529,9 +532,11 @@ opt-in OpenRouter real mode described below.
       within 80 frames of Python's limit; a timer or thread that
       acts while the test sleeps (its calls wait for the test's next request,
       its changes to a shared list can be lost); a function of the test's that
-      waits for another one; reading `str(e)`, the `args` or the class name of
+      waits for another one, or that starts a thread which calls the candidate
+      and waits for it (both end at the time limit); reading `str(e)`, the `args` or the class name of
       an exception that the test's callback or a mock's `side_effect` raised
-      (the likeliest of all); setting an attribute on a function or class of the
+      (the likeliest of all: the candidate sees "raised in the test code", so
+      that it never learns an expected value); setting an attribute on a function or class of the
       test's (a decorator that registers it), or `functools.wraps` on one;
       `mock.Mock(spec=solution.C)`; `mock.patch("time.time")`. The grade is
       `needs-review`.
@@ -559,6 +564,8 @@ opt-in OpenRouter real mode described below.
       candidate then has less of it. When the
       kernel kills the Python in the plain run's sandbox for lack of memory,
       that looks like a candidate that kills itself, a `model-failure`.
+    - **Names.** A hidden test wins over a file or package of the candidate's
+      with its name, in both runs; the candidate's own test files are not run.
     - **Files.** The plain run has `/work` and `/tmp` in memory, 256 MB
       each; a write over that is an `OSError` in the candidate. The split
       run's two sandboxes share folders of the host's, which the grader
@@ -567,10 +574,11 @@ opt-in OpenRouter real mode described below.
       says which limit it was. Only the folders' own use counts, never what
       other programs write. These limits can be overshot by what is written
       between two looks, and two things are not seen: files that are deleted
-      but still open, and folders that the candidate has closed to the grader.
+      but still open, and what is in folders that the candidate has closed to
+      the grader (one with some 50,000 entries stops the run by its own size).
       With less than 512 MB free nothing is graded (`invalid-run`). The
       folders are removed after the run, whatever is in them; one that cannot
-      be is named in the result (`left`) and in the calibration's record
+      be within 30 seconds is named in the result (`left`) and in the calibration's record
       (`left-on-host`), and changes no grade. `/dev` is read-only and
       `/dev/shm` holds 64 MB. This needs a bubblewrap with `--size` (0.9.0 has
       it); without it grading is refused, with the reason. In the plain run
@@ -659,9 +667,14 @@ opt-in OpenRouter real mode described below.
         the tests.
       - A check that writes more than 8 MB to stdout or stderr is stopped, and
         `failed` with that reason: the host keeps no more of it.
-      - Every `.git` in the workspace (at most 200) is mounted read-only, and
+      - Every `.git` in the workspace, and every folder in it that a `.git`
+        names as its repository (at most 200), is mounted read-only, and
         a check after which one is new or replaced is `failed` with that
-        reason, as is one that lays the workspace out as a bare repository.
+        reason, as is one that lays the workspace out as a bare repository. A
+        workspace that is one already, or in which a `.git` is a symlink or
+        leads through one, is refused before the check runs. A new `.git` stays where it is: nothing
+        in your workspace is deleted or moved, and the reason says not to run
+        git there before it is removed.
         git runs commands that a repository's config and hooks name, so the
         next `git status` on the host would run the check's code outside the
         sandbox. Reading works (`git status`, `git log`); a check that commits
@@ -669,6 +682,8 @@ opt-in OpenRouter real mode described below.
         in a temporary folder does not. Limit: a file outside `.git` that a
         repository's own config already names (a hook path, a filter script)
         can be changed by a check, as any workspace file can.
+      - Limit: the workspace is your own folder, without a limit on size, so a
+        check can fill that disk, as it could without the sandbox.
       - The sandbox sees of the interpreter's prefix only the interpreter, its
         standard library and the shared libraries beside it, so a Python in
         `~/.local/bin` does not show the check `~/.local`.

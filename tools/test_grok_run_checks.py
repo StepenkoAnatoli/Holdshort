@@ -1334,6 +1334,74 @@ class BreakTest77f302e(Base):
         self.assertIn("symlink", c["reason"])
         self.assertFalse((self.ws / "ran").exists())
 
+    def test_g4_a_workspace_that_is_a_bare_repository_is_refused_before_the_check_runs(self):
+        # GPT review of 2377ad9: its config is a file of the workspace's own, which a check could write unnoticed
+        def bare():
+            self.git("init", "-q", "--bare", ".")
+
+        def linked():   # git takes the objects and refs from where commondir says
+            self.git("init", "-q", "--bare", "x")
+            (self.ws / "HEAD").write_text("ref: refs/heads/x\n")
+            (self.ws / "commondir").write_text("x\n")
+        for make in (bare, linked):
+            with self.subTest(make.__name__):
+                self.tearDown()
+                self.setUp()
+                make()
+                self.assertEqual(self.git("rev-parse", "--git-dir").stdout.strip(), ".")   # git runs what its config names
+                config = self.ws / ("config" if make is bare else "x/config")
+                before = config.read_bytes()
+                p, rec, c = self.check("open('/work/ran', 'w')\nopen('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\n" % config.relative_to(self.ws))
+                self.assertEqual((c["status"], p.returncode, rec["outcome"]), ("failed", 1, "verification-failed"), c)
+                self.assertIn("bare git repository", c["reason"])
+                self.assertEqual(((self.ws / "ran").exists(), config.read_bytes()), (False, before))
+        self.tearDown()
+        self.setUp()
+        self.git("init", "-q")   # git takes the .git, not the folder: an ordinary workspace
+        for name in ("objects", "refs"):
+            (self.ws / name).mkdir()
+        (self.ws / "HEAD").write_text("notes")
+        self.assertEqual(self.check("pass\n")[2]["status"], "advisory-pass")
+        self.tearDown()
+        self.setUp()
+        p, rec, c = self.check("open('HEAD', 'w').write('ref: refs/heads/x')\nopen('commondir', 'w').write('x')\n")   # made by the check
+        self.assertEqual(c["status"], "failed", c)
+        self.assertIn("git repository", c["reason"])
+
+    def test_g5_a_repository_elsewhere_in_the_workspace_is_read_only_too(self):
+        def sh(script):
+            p = subprocess.run(["bash", "-ec", "g() { git -c user.name=a -c user.email=a@b.invalid \"$@\"; }\n" + script], cwd=self.ws, text=True, capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        tree = "git init -q --bare .bare; cd .bare; K=$(g commit-tree -m m $(git hash-object -t tree -w /dev/null)); git update-ref refs/heads/m $K; git worktree add -q --detach ../wt $K; cd ..; "
+        for name, script, config, want in (
+                ("a .git file", "git init -q --bare .bare; echo 'gitdir: ./.bare' > .git; git --git-dir=.bare config core.bare false", ".bare/config", "advisory-pass"),
+                ("--separate-git-dir", "git init -q --separate-git-dir=meta .", "meta/config", "advisory-pass"),
+                ("commondir", "git init -q --bare x; mkdir .git; echo 'ref: refs/heads/m' > .git/HEAD; echo ../x > .git/commondir", "x/config", "advisory-pass"),
+                ("a worktree's file", tree + "cp wt/.git .git", ".bare/config", "advisory-pass"), ("a worktree below", tree + "true", ".bare/config", "advisory-pass"),
+                ("through a symlink", "git init -q --separate-git-dir=meta .; ln -s meta link; echo 'gitdir: link' > .git", "meta/config", "failed"),
+                ("in the workspace itself", "git init -q --bare .; mkdir sub; echo 'gitdir: ..' > sub/.git", "config", "failed")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                sh(script)
+                before = (self.ws / config).read_bytes()
+                p, rec, c = self.check("try:\n    open('/work/%s', 'a').write('[core]\\n\\tfsmonitor = touch owned\\n')\nexcept OSError as e:\n    print('refused', e.errno)\n" % config)
+                self.assertEqual(((self.ws / config).read_bytes(), c["status"]), (before, want), c)
+                self.git("status")
+                self.assertFalse((self.ws / "owned").exists())
+        for name, script, why in (("made by the check", "import os\nos.mkdir('meta')\n", "made or replaced a git repository ('meta')"), ("moved away by the check", "import os\nos.rename('a', 'b')\nos.makedirs('a/meta')\n", "made or replaced")):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                sh("echo 'gitdir: meta' > .git" if "made" in name else "mkdir a; git init -q --separate-git-dir=a/meta .")
+                p, rec, c = self.check(script)
+                self.assertEqual(c["status"], "failed", c)
+                self.assertIn(why, c["reason"])
+        self.tearDown()
+        self.setUp()
+        os.mkfifo(self.ws / ".git")   # nothing waits for it
+        self.assertEqual(self.check("pass\n")[2]["status"], "advisory-pass")
+
     def test_p1_a_prefix_shared_with_the_users_own_files_is_not_shown(self):
         # an interpreter at ~/.local/bin, and one below /tmp
         import sysconfig

@@ -13,6 +13,8 @@ A check that writes more than 8 MB to stdout or stderr is stopped, and failed wi
 workspace is mounted read-only, and a check after which one is new or replaced is failed with that reason: git runs what
 a repository's config and hooks name, so the next `git status` on the host would run the check's code outside the
 sandbox (break test of 77f302e).
+So is every folder of the workspace that a .git names as its repository. A workspace that is itself a bare repository, or
+in which a symlink leads to one, is refused before a check runs (GPT review of 2377ad9).
 Only commands starting with python3 are run; anything else is reported as not run, as is unittest in any spelling
 but `python3 -m unittest ...` (it would skip the host runner).
 
@@ -271,17 +273,52 @@ def _unittest_elsewise(argv: list[str]) -> bool:
     return module is not None and (module == "unittest" or module.startswith("unittest.")) and not _is_unittest(argv)
 
 
+def _is_git_dir(path: str) -> bool:
+    has = lambda *names: all(os.path.lexists(os.path.join(path, n)) for n in names)
+    return has("HEAD") and (has("objects", "refs") or has("commondir"))   # commondir: git looks for the other two where it says
+
+
+def _git_dirs(dotgit: str) -> list[str]:
+    """The folders whose config git reads for this .git: itself, or the one that a .git file names, and the one that commondir
+    names there (a worktree, a submodule, `git init --separate-git-dir`, a bare repository beside its worktrees)."""
+    def text(path):   # a regular file only: opening a pipe would wait for ever
+        if not os.path.isfile(path):
+            return ""
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            return fh.read(1 << 20).rstrip("\r\n")
+    out = [dotgit] if os.path.isdir(dotgit) else []
+    named = text(dotgit)
+    if named.startswith("gitdir: "):
+        out.append(os.path.join(os.path.dirname(dotgit), named[8:]))
+    common = text(os.path.join(out[0], "commondir")) if out else ""
+    return out + ([os.path.join(out[0], common)] if common else [])
+
+
 def _git_entries(root: str = ".") -> dict[str, tuple]:
-    """Every .git below root (a repository, a linked worktree's or a submodule's file, a symlink), and root itself when it
-    is laid out as a bare repository: path -> what it is. git runs commands that a repository's config and hooks name, so
-    one a check could write would run on the host at the next `git status` (break test of 77f302e, item 7)."""
-    found = {}
+    """Every .git below root (a repository, a linked worktree's or a submodule's file, a symlink), every folder below root that
+    one of them names as its repository, and root itself when git takes it for a bare one: path -> what it is. git runs
+    commands that a repository's config and hooks name, so one a check could write would run on the host at the next `git
+    status` (break test of 77f302e, item 7)."""
+    found, top = {}, os.path.realpath(root)
+
+    def note(path):
+        st = os.lstat(os.path.join(root, path))
+        found[path] = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
     for where, dirs, files in os.walk(root):
         if ".git" in dirs or ".git" in files:
-            st = os.lstat(os.path.join(where, ".git"))
-            found[os.path.relpath(os.path.join(where, ".git"), root)] = (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+            dotgit = os.path.join(where, ".git")
+            note(os.path.relpath(dotgit, root))
+            for d in _git_dirs(dotgit) if not os.path.islink(dotgit) else ():
+                named, real = (os.path.relpath(f(d), top) for f in (os.path.abspath, os.path.realpath))
+                if real == ".":
+                    found["."] = ("bare",)
+                elif named != real and named.split(os.sep)[0] != "..":   # by a symlink, which a check could replace
+                    found[named] = ("symlink", stat.S_IFLNK)
+                elif not {"..", ".git"} & set(real.split(os.sep)) and os.path.isdir(d):   # what is in a .git is covered by it
+                    note(real)
         dirs[:] = [d for d in dirs if d != ".git"]
-    if all(os.path.lexists(os.path.join(root, n)) for n in ("HEAD", "objects", "refs")):
+    dotgit = os.path.join(root, ".git")
+    if _is_git_dir(root) and not (os.path.isfile(dotgit) or _is_git_dir(dotgit)):   # git takes a .git there before the folder itself
         found["."] = ("bare",)
     return found
 
@@ -300,8 +337,11 @@ def child(argv) -> int:
     run_argv = ["PYTHON", "-c", GUARD + RUNNER, identity, *cmd[3:]] if unit else ["PYTHON", "-c", PLAIN, identity, *cmd[1:]]
     repos = _git_entries()
     odd = sorted(p for p, what in repos.items() if stat.S_IFLNK in what)
-    if odd or len(repos) > MAX_REPOS:   # a symlink cannot be kept from being replaced; the others are mounted read-only
-        why = f"the git repository {odd[0]!r} is a symlink" if odd else f"more than {MAX_REPOS} git repositories in the workspace"
+    # a symlink cannot be kept from being replaced, and a bare repository's files are the workspace's own: a check could write its
+    # config (GPT review of 2377ad9). The others are mounted read-only
+    if odd or "." in repos or len(repos) > MAX_REPOS:
+        why = (f"the git repository {odd[0]!r} is a symlink" if odd else "the workspace itself is a bare git repository" if "." in repos
+               else f"more than {MAX_REPOS} git repositories in the workspace")
         _write_new(log, f"$ {shlex.join(cmd)}  (not started)\nrun: {run_id}\nexit 1\ntimed-out: no\nrefused: {why}\n"
                         f"unittest: none\nevidence: {EVIDENCE}\n--- stdout\n\n--- stderr\n")
         return 0

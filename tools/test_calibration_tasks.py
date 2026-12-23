@@ -2100,7 +2100,7 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
     def tearDown(self):
         self._td.cleanup()
 
-    def main(self, *argv, out="o", hook=None, printer=None, ntasks=3):
+    def main(self, *argv, out="o", hook=None, printer=None, ntasks=3, grade=None):
         """Run main(); every reply is right. hook(n) runs before the n-th request is answered. Returns the exit code or
         the exception; results.json, if any, is in self.results."""
         C = load("cal_whole_t24", GROK / "openrouter_calibrate.py")
@@ -2138,7 +2138,7 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
                     mock.patch.object(C, "load_tasks", return_value=tasks), mock.patch.object(C.SG, "sandbox_status", return_value=(True, "")), \
                     mock.patch.object(C, "provider_limit_problem", side_effect=lambda f: self.requests.append("key") and None), \
                     mock.patch.object(C.OR, "live_prices", side_effect=lambda m: self.requests.append("prices") or prices), \
-                    mock.patch.object(C, "grade_reply", return_value={"outcome": "pass", "detail": ""}), \
+                    mock.patch.object(C, "grade_reply", side_effect=grade or (lambda t, text: {"outcome": "pass", "detail": ""})), \
                     mock.patch.dict(os.environ, {C.OR.KEY_ENV: "test-dummy-value-not-a-credential"}), mock.patch("builtins.print", side_effect=printer):
                 rc = C.main(args, launch={"protocol-sha256": "0" * 64, "sources": {}})
         except BaseException as exc:
@@ -2228,6 +2228,29 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
                 with self.assertRaises(SystemExit) as refused:
                     self.policy(self.dir / self.out)
                 self.assertIn("incomplete", str(refused.exception))
+
+    def test_a_reply_whose_grading_is_interrupted_is_in_the_results(self):
+        # GPT review of 2377ad9: the reply was paid for, and results.json did not know of it
+        for at, where, n in ((1, "attempts", 1), (3, "attempts", 3), (4, "repeats", 1)):   # three tasks, one repeat
+            with self.subTest(at=at):
+                self.requests, count = [], [0]
+
+                def grade(t, text):
+                    count[0] += 1
+                    if count[0] == at:
+                        raise KeyboardInterrupt
+                    return {"outcome": "pass", "detail": "", "decided_by": "final-record"}
+                self.assertIsInstance(self.main("--models", self.A, out="g%d" % at, grade=grade), KeyboardInterrupt)
+                m = self.results["models"][self.A]
+                self.assertEqual((self.results["complete"], m["complete"], m["label"], len(m[where])), (False, False, "not-qualified", n), m)
+                last = m[where][-1]
+                self.assertEqual((last["outcome"], last["passed"], last["decided-by"], last["identity-ok"]), ("interrupted", False, None, True))
+                self.assertIn("before this reply was graded", last["detail"])
+                self.assertGreater(last["cost-usd"], 0)
+                self.assertEqual({x["outcome"] for x in (m["attempts"] + m["repeats"])[:-1]}, {"pass"} if at > 1 else set())
+                self.assertAlmostEqual(m["cost-usd"], 1.5e-5 * len(self.requests), places=9)   # every paid reply, the last one too
+                with self.assertRaises(SystemExit):
+                    self.policy(self.dir / ("g%d" % at))
 
     def test_a_closed_stdout_does_not_end_a_paid_run(self):
         self.assertEqual(self.main("--models", self.A, printer=BrokenPipeError()), 0)

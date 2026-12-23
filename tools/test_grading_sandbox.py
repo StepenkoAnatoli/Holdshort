@@ -6200,6 +6200,28 @@ def get(n):
         r.learn_kinds({"1": [[], [], [], [0, 8]]})                   # an int and a dict: no class is both
         with self.assertRaises(ProtocolError):
             r.make_proxy("R", 7, {"ty": "X", "hs": 1, "kn": 1})
+        # whatever Python has against a forged one, building and registering it included, is a violation (GPT review of 2377ad9)
+        import itertools, random
+        rnd, names, n_abc, n_base = random.Random(7), sorted(g["_METHODS"]), len(g["_ABCS"]), len(g["_BASES"])
+        forged = [[[], [], [], list(b)] for n in (1, 2) for b in itertools.product(range(n_base), repeat=n)]
+        forged += [[[], [], [i], [b]] for i in range(n_abc) for b in range(0, n_base, 5)] + [[[n], [n], [], []] for n in names] + [[[], [n, n], list(range(n_abc)), []] for n in names + ["__hash__"]]
+        forged += [[rnd.choices(names, k=rnd.randrange(20)), rnd.choices(names + ["__hash__"], k=rnd.randrange(9)), rnd.choices(range(n_abc), k=rnd.randrange(9)), rnd.choices(range(n_base), k=rnd.randrange(4))] for _ in range(1500)]
+        made = 0
+        for what in forged:
+            for ty in ("X", "", "\0", "\ud800", "None", "a b\n"):
+                r = g["RunnerCodec"]("runner")
+                r.learn_kinds({"1": what})
+                try:
+                    r.make_proxy("R", 7, {"ty": ty, "hs": 1, "kn": 1})
+                    made += 1
+                except ProtocolError:
+                    pass
+        self.assertGreater(made, 1000)
+        r = g["RunnerCodec"]("runner")
+        r.learn_kinds({"1": ok})
+        with mock.patch.object(type(g["_ABCS"][0]), "register", side_effect=RuntimeError("Refusing to create an inheritance cycle")), self.assertRaises(ProtocolError):
+            r.learn_kinds({"2": [[], [], [1], []]})
+            r.make_proxy("R", 8, {"ty": "Y", "hs": 1, "kn": 2})
         r = g["RunnerCodec"]("runner")
         for k in (1, "1", True, -1):
             with self.subTest(k=k), self.assertRaises(ProtocolError):
@@ -6808,13 +6830,95 @@ class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
             top = Path(td, "grok-grade-x")
             outside = self.trees(top)
             try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, used + 12), hard))   # two are enough
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, used + 12), hard))   # a few are enough
                 self.assertEqual(SG._remove(top), "")
             finally:
                 resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
             self.assertEqual((sorted(os.listdir(td)), os.listdir(outside)), (["outside"], ["keep"]))
-            with mock.patch.dict(SG.LIMITS, remove_s=0):
-                self.assertEqual(SG._remove(top), str(top))    # not there: said, not raised
+            self.assertEqual(SG._remove(top), "")   # it is gone, whoever removed it
+
+    def test_a_folder_with_very_many_files_is_removed_without_a_list_of_them(self):
+        # GPT review of 2377ad9: a folder that the candidate has closed to _over() can hold a million
+        import tracemalloc
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td, "t")
+            (top / "work" / "closed").mkdir(parents=True)
+            for i in range(100000):
+                os.close(os.open(top / "work" / "closed" / ("e%d" % i), os.O_CREAT | os.O_WRONLY))
+            for i in range(3000):
+                (top / "work" / ("d%d" % i)).mkdir()
+            os.chmod(top / "work" / "closed", 0)
+            with mock.patch.dict(SG.LIMITS, remove_s=0.05):   # the time holds inside a large folder too
+                t0 = time.monotonic()
+                self.assertEqual(SG._remove(top), str(top))
+                self.assertLess(time.monotonic() - t0, 2)
+            tracemalloc.start()
+            try:
+                self.assertEqual(SG._remove(top), "")
+                self.assertLess(tracemalloc.get_traced_memory()[1], 1 << 20)
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(os.listdir(td), [])
+
+    def test_very_many_files_in_a_closed_folder_are_noticed(self):
+        # 2.7 GB of empty folders were left: closed to the measuring, and more than the removal can take away in its time
+        def look(resource):
+            out, td = [], tempfile.mkdtemp()
+            for n in (0, 300, 70000):
+                top = Path(td, "t%d" % n)
+                (top / "work" / "c").mkdir(parents=True)
+                for i in range(n):
+                    os.close(os.open(top / "work" / "c" / ("e%d" % i), os.O_CREAT | os.O_WRONLY))
+                os.chmod(top / "work" / "c", 0o300)
+                out.append(SG._over(top))
+                assert SG._remove(top) == ""
+            os.rmdir(td)
+            return out
+        self.assertEqual(S91_FaultsOfTheHost.as_an_ordinary_user(self, lambda resource: {}, look), ["", "", "it filled a folder that it had closed to the grader"])
+
+    def test_no_memory_and_an_error_after_the_end_of_a_removal(self):
+        for exc in (MemoryError, StopIteration, ValueError):   # whatever it is: the names were a generator, which an error ends
+            with self.subTest(exc=exc), tempfile.TemporaryDirectory() as td:
+                top, real, errors = Path(td, "t"), SG.itertools.count, [exc, exc]
+                (top / "a" / "b" / "c").mkdir(parents=True)
+
+                class Count:
+                    def __init__(self): self.n = real()
+
+                    def __next__(self):
+                        if errors:
+                            raise errors.pop()
+                        return next(self.n)
+
+                    def __iter__(self): return self
+                with mock.patch.object(SG.itertools, "count", Count):
+                    self.assertEqual((SG._remove(top), errors, os.listdir(td)), ("", [], []))
+        for name, times, left in (("unlink", 3, False), ("unlink", 10 ** 9, True), ("scandir", 3, False), ("rename", 2, False), ("rmdir", 2, False), ("open", 1, False)):
+            with self.subTest(name, times=times), tempfile.TemporaryDirectory() as td:
+                top = Path(td, "t")
+                (top / "a" / "b" / "c").mkdir(parents=True)
+                (top / "a" / "f").write_text("x")
+                real, count = getattr(os, name), [0]
+
+                def fail(*a, **k):
+                    count[0] += 1
+                    if count[0] <= times:
+                        raise MemoryError
+                    return real(*a, **k)
+                with mock.patch.object(SG.os, name, fail), mock.patch.dict(SG.LIMITS, remove_s=0.3 if left else 10):
+                    self.assertEqual(SG._remove(top), str(top) if left else "")
+                self.assertEqual(top.exists(), left)
+        with tempfile.TemporaryDirectory() as td:   # top went, and then came an error: it is not named as left
+            top, real, done = Path(td, "t"), os.rmdir, []
+            (top / "a").mkdir(parents=True)
+
+            def rmdir(path, *a, **k):
+                real(path, *a, **k)
+                if path == top and not done:
+                    done.append(1)
+                    raise OSError(5, "Input/output error")
+            with mock.patch.object(SG.os, "rmdir", rmdir):
+                self.assertEqual((SG._remove(top), done), ("", [1]))
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_a_stopped_run_still_writes_for_a_moment(self):
@@ -6872,14 +6976,12 @@ class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
             real, late = os.rmdir, [1, 2, 3]
 
             def rmdir(path, *a, **k):
-                if len(late) == 3:
-                    time.sleep(.6)   # a first pass longer than the time for the others
                 if late:
                     n = late.pop()
                     os.mkdir(top / ("late%d" % n))
                     (top / ("late%d" % n) / "x").write_text("x")
                 return real(path, *a, **k)
-            with mock.patch.object(SG.os, "rmdir", rmdir), mock.patch.dict(SG.LIMITS, remove_s=0.5):
+            with mock.patch.object(SG.os, "rmdir", rmdir):
                 self.assertEqual(SG._remove(top), "")
             self.assertEqual((os.listdir(td), late), ([], []))
 
@@ -7446,6 +7548,44 @@ class S94_ThreadsOfTheTests(unittest.TestCase):
         tests = "import unittest\nfrom concurrent.futures import ThreadPoolExecutor\nfrom solution import meet\nclass T(unittest.TestCase):\n    def test_x(self):\n        with ThreadPoolExecutor(2) as p: self.assertEqual([f.result() for f in [p.submit(meet), p.submit(meet)]], [True, True])\n"
         r = SG.grade({"solution.py": code}, [("test_hidden.py", tests)], timeout=4)
         self.assertEqual((r["outcome"], r["split"], r["violations"]), ("needs-review", "model-failure", []), r)
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S95_AFileOfTheCandidatesNamedLikeAHiddenTest(unittest.TestCase):
+    """GPT review of 2377ad9: /work came before /tests in the plain run, so a file test_solution.py of an honest candidate's hid
+    the hidden test of that name: a pass in the split run, a model-failure in the plain one. The hidden test wins."""
+    OWN = "import unittest\nfrom solution import f\nclass Mine(unittest.TestCase):\n    def test_mine(self): self.assertEqual(f(), 1)\n    def test_x(self): self.fail()\n"
+    TEST = "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_x(self): self.assertEqual(f(), 1)\n"
+
+    def test_whatever_the_file_is_called(self):
+        for name, more in (("an empty file", {"test_solution.py": ""}), ("tests of its own", {"test_solution.py": self.OWN}), ("the same class", {"test_solution.py": self.OWN.replace("Mine", "T")}),
+                           ("a package", {"test_solution/__init__.py": self.OWN}), ("a package with tests", {"test_solution/__init__.py": "", "test_solution/test_solution.py": self.OWN}),
+                           ("a folder", {"test_solution/data.txt": "x"}), ("a conftest", {"conftest.py": "raise SystemExit\n"}), ("another test file", {"test_other.py": self.OWN, "tests/test_solution.py": self.OWN}),
+                           ("one that ends the run", {"test_solution.py": "import os\nos._exit(0)\n"})):
+            for code, want in (("def f(): return 1\n", "pass"), ("def f(): return 2\n", "model-failure")):
+                with self.subTest(name, want=want):
+                    r = SG.grade({"solution.py": code, **more}, [("test_solution.py", self.TEST)])
+                    self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), (want,) * 3, r)
+                    self.assertEqual((set(r["tests"]), set(r["plain"]["tests"])), ({"test_solution.T.test_x"},) * 2)
+
+    def test_two_hidden_files_and_one_that_the_other_uses(self):
+        tests = [("test_a.py", self.TEST + "N = 5\n"), ("test_b.py", "import unittest\nfrom solution import f\nfrom test_a import N\nclass U(unittest.TestCase):\n    def test_y(self): self.assertEqual((f(), N), (1, 5))\n")]
+        for more in ({}, {"test_a.py": "N = 6\n"}, {"test_b.py": self.OWN}, {"test_a/__init__.py": "N = 6\n"}):
+            with self.subTest(more=sorted(more)):
+                r = SG.grade({"solution.py": "def f(): return 1\n", **more}, tests)
+                self.assertEqual((r["outcome"], set(r["plain"]["tests"])), ("pass", {"test_a.T.test_x", "test_b.U.test_y"}), r)
+
+    def test_the_path_is_the_candidates(self):
+        # it reads a file beside it through sys.path[0], and puts its own folder first, as many programs do
+        code = "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\ndef f():\n    with open(os.path.join(sys.path[%d], 'n.txt')) as h: return int(h.read())\n"
+        for i in (0, 1):
+            with self.subTest(i=i):
+                r = SG.grade({"solution.py": code % i, "n.txt": "1", "test_b.py": self.OWN}, [("test_a.py", self.TEST), ("test_b.py", self.TEST)])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    def test_the_candidates_own_modules_are_still_its_own(self):
+        r = SG.grade({"solution.py": "import json, helper\ndef f(): return json.X + helper.Y\n", "json.py": "X = 1\n", "helper.py": "Y = 0\n"}, [("test_solution.py", self.TEST)])
+        self.assertEqual(r["outcome"], "pass", r)
 
 
 if __name__ == "__main__":

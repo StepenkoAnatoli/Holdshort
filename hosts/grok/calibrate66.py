@@ -25,7 +25,7 @@ import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROTOCOL_66_SHA256 = "58de423a19be00e5d68698466bc6f1a14c1c9012d14014f5b03159914ed6046b"
+PROTOCOL_66_SHA256 = "de1776366d78dc8728778419ca11c30b5303238ce3bd80cce7b69cfb224301c0"
 EXECUTION_PATH = ("openrouter_calibrate.py", "openrouter.py", "sandbox_grade.py", "calibration_store.py",
                   "openrouter_run_policy.py")
 
