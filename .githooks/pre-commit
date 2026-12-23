@@ -19,7 +19,7 @@
 # request and every push to main.
 # Fail-closed: a failure to build that content, a gate failure, a change to that
 # content before the hook's last check, a signal, or a failure to clean up after
-# the gate refuses the commit. Besides git and python3 the hook runs only mktemp,
+# the gate refuses the commit. Besides git and Python the hook runs only mktemp,
 # cp and rm, and decides nothing on whether another command could run.
 #
 # How: git names the index it is committing in GIT_INDEX_FILE (a temporary
@@ -122,6 +122,18 @@
 # The one such variable the hook sets is GIT_NO_REPLACE_OBJECTS=1, for its own
 # git commands and the gate's alike, as tools/git_env.py sets it for every check
 # and test.
+#
+# Nor does the gate's Python import a module from the user's checkout: with one
+# installed editable (`pip install -e .`) or named in PYTHONPATH, a module the
+# commit lacks was found there, and the gate passed (the coordinator's test of
+# 4a278f3, A1). The gate runs under a Python environment of its own, made beside
+# its worktree with the caller's Python (a venv, as `python3 -m venv` makes it,
+# without pip): it sees the standard library, and no site-packages, neither the
+# caller's nor the user's. The project needs no other package. It is first on the
+# gate's PATH too, for a script that runs `python3`; on Windows it holds a
+# `python` only, and a `python3` such a script runs is the caller's. The variables
+# that change what Python imports, or which Python it takes itself for, are
+# cleared.
 #
 # No file system monitor runs for the hook's git or the gate's. core.fsmonitor,
 # from any config file or git's command line, names a program git runs, or
@@ -700,11 +712,37 @@ wt_git update-index --refresh >/dev/null \
   || refuse "the gate's checkout does not hold every file being committed"
 [ -f "$WT/$GATE" ] || { echo "pre-commit: $GATE missing — refusing commit" >&2; leave 1; }
 
+# The gate's own Python (see the top of this file). The configuration is written
+# here, not by venv, whose text holds the directory's path: it cannot write one
+# that is not UTF-8. $PY is run where it was looked up, the working tree's root,
+# as a relative entry of PATH may hold it; -I keeps that directory, and the
+# caller's variables, from what it imports.
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONPLATLIBDIR \
+      PYTHONEXECUTABLE PYTHONCASEOK PYTHONPYCACHEPREFIX __PYVENV_LAUNCHER__ \
+  || refuse "cannot clear Python's variables"
+"$PY" -I -c '
+import os, sys, venv
+made = venv.EnvBuilder(symlinks=os.name != "nt")
+context = made.ensure_directories(sys.argv[1])
+with open(os.path.join(sys.argv[1], "pyvenv.cfg"), "wb") as f:
+    f.write(b"home = " + os.fsencode(context.python_dir) + b"\ninclude-system-site-packages = false\n")
+made.setup_python(context)
+' "$PARENT/python" </dev/null \
+  || refuse "cannot make the gate a Python environment of its own (its message is above;" \
+            "Python's venv module is needed: Debian and Ubuntu have it in python3-venv)"
+GATE_PY=""
+for GATE_BIN in "$PARENT/python/bin" "$PARENT/python/Scripts"; do
+  for NAME in python3 python; do
+    [ -n "$GATE_PY" ] || [ ! -x "$GATE_BIN/$NAME" ] || GATE_PY="$GATE_BIN/$NAME"
+  done
+done
+[ -n "$GATE_PY" ] || refuse "the Python environment made for the gate holds no python"
+
 echo "pre-commit: running the regression gate on the content being committed" \
      "(tree ${TREE:0:12} $ON) in a temporary worktree"
 WT_MADE="${PARENT##*/}/${PARENT##*/}"
 GATE_EXIT=0
-(cd "$WT" && HOME="$WT" "$PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
+(cd "$WT" && HOME="$WT" PATH="${GATE_PY%/*}:$PATH" "$GATE_PY" "$GATE" --local-state-root "$REPO_ROOT") || GATE_EXIT=$?
 if ! cleanup; then
   echo "pre-commit: the gate ran (exit $GATE_EXIT) but its temporary worktree" \
        "was not removed — commit refused" >&2

@@ -149,7 +149,9 @@ new one, which git asks for then).
 The hook runs the gate in a temporary worktree checked out from that content, so
 untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
 progress are left as they are. Content staged while the gate runs refuses the
-commit; commit again to gate it.
+commit; commit again to gate it. The gate's Python sees the standard library only, no
+installed package, so that a module missing from the commit is not found elsewhere
+(Debian and Ubuntu need the `python3-venv` package for it if `import venv` fails).
 The gate includes local credential and application-store checks; an untriaged
 finding can stop a commit. Keep credentials out of tracked files.
 Keep the clone on a file system of the machine's own (a container's overlay works too): on a

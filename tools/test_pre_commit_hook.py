@@ -76,7 +76,10 @@ index, and these tests pin it:
  12. a file system monitor that core.fsmonitor in the user's config names (a program, or git's
      own daemon on macOS and Windows) runs for nothing in the gate's checkout: not for the
      hook's git there, and not for the gate's, as a check or a test runs it (break test of
-     08f6ac5, H5).
+     08f6ac5, H5);
+ 13. the gate's Python, and the `python3` of its PATH, import nothing from the user's checkout,
+     where the caller's do (PYTHONPATH, an editable install): a module the commit lacks refuses
+     it (the coordinator's test of 4a278f3, A1).
 
 Every case gives the hook a stub gate (tools/run_regression.py in the scratch repository)
 that records what it saw outside the repository, and its own TMPDIR, so a temporary
@@ -99,6 +102,7 @@ import tempfile
 import threading
 import time
 import unittest
+import venv
 from pathlib import Path
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
@@ -1613,6 +1617,60 @@ class WhatTheGateSees(HookCase):
         self.assert_gate_saw_commit(s)
         self.assert_no_leftovers(s)
 
+    def test_the_gate_imports_no_module_from_the_users_checkout(self):
+        """The coordinator's test of 4a278f3, A1: where the caller's Python can import from the checkout (PYTHONPATH,
+        or `pip install -e .` in a virtual environment), a module the commit lacks was found there, untracked, and the
+        gate passed. The stash-based hook took the file away first. The gate here starts a test as the real one does,
+        by sys.executable, and one by the `python3` of its PATH, as its scripts do (not on Windows, where the gate's
+        own Python has no `python3`); the test imports the module as the project's do, by its name or from `tools`."""
+        for setup in ("PYTHONPATH the checkout", "PYTHONPATH its tools", "installed editable"):
+            with self.subTest(setup=setup):
+                s = self.scratch()
+                s.write("tools/run_regression.py", "import subprocess, sys\n"
+                        "runs = [[sys.executable]] + ([] if sys.platform == 'win32' else [['python3']])\n"
+                        "sys.exit(any([subprocess.run(run + ['tools/test_it.py']).returncode for run in runs]))\n")
+                s.write("tools/test_it.py", "try:\n    import needed\nexcept ImportError:\n"
+                        "    from tools import needed\nprint('needed is', needed.VALUE)\n"
+                        "import sys\nfor p in sys.path:\n    if p.endswith('-packages'): print('packages from', p)\n")
+                s.git("add", "-A")
+                s.git("commit", "-q", "--no-verify", "-m", "a gate that imports")
+                if setup == "installed editable":
+                    env_dir = s.root / "env"
+                    venv.EnvBuilder(symlinks=os.name != "nt").create(env_dir)
+                    bin_dir = env_dir / ("Scripts" if os.name == "nt" else "bin")
+                    python = str(next(p for p in (bin_dir / "python3", bin_dir / "python.exe") if p.exists()))
+                    packages = subprocess.run([python, "-c", "import site; print(site.getsitepackages()[-1])"],
+                                              capture_output=True, encoding="utf-8", check=True, env=s.env).stdout
+                    (Path(packages.strip()) / "editable.pth").write_text(f"{s.repo}\n{s.repo / 'tools'}\n",
+                                                                         encoding="utf-8")
+                    s.env["PATH"] = f"{bin_dir}{os.pathsep}{s.env['PATH']}"
+                else:
+                    python = sys.executable
+                    s.env["PYTHONPATH"] = str(s.repo if setup == "PYTHONPATH the checkout" else s.repo / "tools")
+                s.write("tools/needed.py", "VALUE = 'here'\n")
+                s.write("f.txt", "1\n2-uses it\n3\n")
+                s.git("add", "f.txt")
+                found = subprocess.run([python, "-c", (s.repo / "tools/test_it.py").read_text(encoding="utf-8")],
+                                       cwd=s.root, env=s.env, capture_output=True, encoding="utf-8")
+                self.assertIn("needed is here\n", found.stdout, f"precondition: the caller's finds it {found}")
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook("commit", "-m", "the module forgotten")
+                output = done.stdout + done.stderr
+                self.assertEqual(done.returncode, 1, output)
+                runs = 1 if sys.platform == "win32" else 2
+                self.assertEqual(output.count("No module named 'tools'"), runs, output)
+                self.assertIn("regression gate FAILED (exit 1)", output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                s.git("add", "tools/needed.py")
+                done = s.through_hook("commit", "-m", "the module committed")
+                output = done.stdout + done.stderr
+                self.assertEqual(done.returncode, 0, output)
+                self.assertEqual(output.count("needed is here"), runs, output)
+                packages = re.findall(r"packages from (.*)", output)
+                self.assertEqual([p for p in packages if "holdshort-pre-commit." not in p], [], "no one else's packages")
+                self.assertEqual(len(packages), runs, output)
+                self.assert_no_leftovers(s)
+
     def test_a_checkout_path_may_end_in_a_newline_or_a_carriage_return(self):
         # Both are valid in a POSIX path. The hook reads every path from git whole, and the
         # gate is told the checkout's path as it is. A Windows name holds neither ([WinError
@@ -1790,6 +1848,45 @@ class FailClosed(HookCase):
                     shutil.rmtree(leftover)
                 s.git("worktree", "prune")
                 self.assert_no_leftovers(s)
+
+    @unittest.skipIf(sys.platform == "win32", "a link to python3 on PATH: Windows finds programs otherwise")
+    def test_a_python_of_a_relative_path_entry_runs_the_gate(self):
+        """The coordinator's test of 4a278f3, A3: python3 was looked up in the working tree's root and run in the
+        gate's worktree, so one found by a relative entry of PATH refused every commit with 127."""
+        s = self.scratch()
+        (s.repo / "bin").mkdir()
+        (s.repo / "bin" / "python3").symlink_to(sys.executable)
+        s.env["PATH"] = f"bin{os.pathsep}{s.env['PATH']}"
+        s.write("f.txt", "1\n2-relative\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "-m", "relative PATH")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assert_gate_saw_commit(s)
+        self.assert_no_leftovers(s)
+
+    def test_a_python_without_venv_refuses_and_says_what_is_missing(self):
+        """The gate's own Python is made by the standard library's venv, which some distributions package apart."""
+        s = self.scratch()
+        s.write("lib/venv.py", "raise ImportError('no venv here')\n")
+        s.git("add", "-A")
+        s.git("commit", "-q", "--no-verify", "-m", "a venv module of the checkout's: never read")
+        s.write("f.txt", "1\n2-venv\n3\n")
+        s.git("add", "f.txt")
+        s.env["PYTHONPATH"] = str(s.repo / "lib")
+        done = s.through_hook("commit", "-m", "the standard library's")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        hook = (s.repo / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+        self.assertEqual(hook.count("import os, sys, venv\n"), 1)
+        s.write(".githooks/pre-commit", hook.replace("import os, sys, venv\n", "import os, sys, no_venv_here\n"))
+        s.write("f.txt", "1\n2-no venv\n3\n")
+        s.git("add", "f.txt")
+        done = s.through_hook("commit", "-m", "none")
+        output = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 1, output)
+        self.assertIn("no_venv_here", output)
+        self.assertIn("pre-commit: cannot make the gate a Python environment of its own", output)
+        self.assertFalse(s.record.exists(), "the gate must not run")
+        self.assert_no_leftovers(s)
 
     def test_gate_missing_from_the_commit_refuses(self):
         s = self.scratch()
