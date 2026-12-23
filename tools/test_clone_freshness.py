@@ -76,11 +76,13 @@ def on_console(text: str) -> str:
 
 
 def _git(cwd: Path, *args: str, env: dict, check: bool = True):
-    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    # Read as bytes: under GIT_TRACE=1 git's stderr holds its arguments as raw bytes, which text=True may not decode.
+    proc = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True)
+    proc.stdout = proc.stdout.decode(sys.getfilesystemencoding(), "surrogateescape")
     if check and proc.returncode != 0:
         raise AssertionError(
             f"fixture git {' '.join(args)} failed (exit {proc.returncode}):\n"
-            f"{proc.stdout}{proc.stderr}")
+            f"{proc.stdout}{proc.stderr.decode('utf-8', 'backslashreplace')}")
     return proc
 
 

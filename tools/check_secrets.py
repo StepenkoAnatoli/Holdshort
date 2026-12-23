@@ -40,7 +40,13 @@ ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = [
     ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("openai-style-key", re.compile(r"sk-proj-[A-Za-z0-9_\-]{16,}")),
-    ("generic-sk-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{24,}\b")),
+    # Bounded by \b or a non-ASCII neighbour. Unicode \b counts a letter such as an e-acute as part of the word, so a
+    # key written right after or before one was neither detected nor redacted (under the C locale host_execution
+    # kept that letter as U+FFFD, a non-word character, until it kept the text). The lookbehind is that start in
+    # one assertion (no ASCII word character before), so the literal "sk-" stays the prefix the watcher's
+    # prefilter derives. re.ASCII would lose a boundary main has (after a final "-", before a non-ASCII letter).
+    # ASCII-only text matches exactly as before.
+    ("generic-sk-key", re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{24,}(?:\b|(?=[^\x00-\x7f]))")),
     ("key-assignment", re.compile(
         r"""(?i)\b(api_?key|secret|token|password)\b['"\s]*[=:]\s*["']?[A-Za-z0-9_\-]{12,}""")),
     ("bearer-token", re.compile(r"(?i)authorization['\"]?\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9_\-\.]{16,}")),

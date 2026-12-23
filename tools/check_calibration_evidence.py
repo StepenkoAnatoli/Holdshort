@@ -48,6 +48,7 @@ then one summary line. Exit 0 when no folder fails (a folder with limitations an
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -57,6 +58,24 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def _doc() -> str:
+    """This module's docstring, also when python -OO has stripped it. Never raises.
+
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
+
 
 ROOT = Path(__file__).resolve().parent.parent
 KIT = ROOT / "tools" / "calibration"
@@ -1216,7 +1235,7 @@ def main(argv=None) -> int:
     global USER_CHECKOUT
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
-        print(__doc__)
+        print(_doc())
         return 0
     USER_CHECKOUT = None
     if "--user-checkout" in args:

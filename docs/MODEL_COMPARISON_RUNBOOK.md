@@ -917,9 +917,17 @@ evidence, report or intervals.
 - **Response bodies (OpenAI, Arena, local):** a body over 8 MiB
   (`MAX_RESPONSE_BYTES`) is a `failed` cell (`response-too-large`), neither
   parsed nor kept, and keeps its reservation since its usage is unknown. A paid
-  body that is not a JSON object (invalid JSON, another JSON type, nesting too
-  deep to parse) is a `failed` cell (`malformed-response`) whose body is kept
-  in `raw/<cell-id>.json`, like a completed cell's, and never exported.
+  body that is not a JSON object (invalid JSON, another JSON type, nesting
+  deeper than 256 objects and arrays, `MAX_JSON_DEPTH`) is a `failed` cell
+  (`malformed-response`) whose body is kept in `raw/<cell-id>.json`, like a
+  completed cell's, and never exported. A document refused for its nesting
+  still has its top-level `model` checked (OpenAI, Arena, OpenRouter), so an
+  answer from another model stops its profile however deeply it nests, as one
+  with malformed usage does; a body `json.loads` refuses (too deep for its
+  stack included) names no model. The nesting bound is fixed, not
+  Python's own json limit, which differs between versions and from 3.14
+  follows the C stack: a body the runner parsed could then fail to be written
+  back to its raw file, ending the run after the paid call.
 - **Interrupted runs:** the report's "All scheduled cells" column and its pooled
   Wilson interval count every cell the plan scheduled for the profile
   (repeats x order conditions), so a never-recorded cell counts as unanswered.
@@ -1003,7 +1011,18 @@ The owner keeps these by procedure; the runner does not.
   apply a different scorer later without a new run.
 - **The body bound covers the comparison's HTTP transports only.** OpenAI,
   Arena and local read at most 8 MiB; `tools/dispatch_adapter.py` (Anthropic)
-  and `tools/gemini_adapter.py` read the whole body.
+  and `tools/gemini_adapter.py` read the whole body. The nesting bound covers
+  all of them: an Anthropic or Gemini document nested deeper, or too deep for
+  the adapter's json parse, is a `failed` cell (`malformed-response`) that
+  keeps its reservation and is not kept, since the adapter holds the body.
+  A `RecursionError` an adapter raises anywhere but in its `json.loads` of
+  the body is not taken for a deep document: it is recorded as any exception
+  a transport raises is (`transport-error`, sent, reservation kept).
+  Anthropic's adapter checks every document it parses first, however deep:
+  one that is no object, or names another model, is its refusal
+  (`adapter-refused`), and one with missing or invalid usage is
+  `malformed-usage`. Only a document that passes those checks meets the
+  nesting bound, and a body too deep to parse is `malformed-response`.
 - **The identity check covers OpenAI and Arena.** Anthropic's adapter refuses
   any model id but the qualified one; Gemini's adapter checks `modelVersion`;
   the local transport records the reported id without checking it.
