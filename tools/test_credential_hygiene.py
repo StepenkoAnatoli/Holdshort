@@ -1268,7 +1268,9 @@ class CredentialHygiene(unittest.TestCase):
         kept that answer. GPT review of fe30970, F1: it also gave no path where git lists no entry, or names a file
         that is not there, so the commit's view never looked the file up. It names the path wherever git reads a
         system file; every other answer fails closed and is asked again."""
-        with tempfile.TemporaryDirectory() as td:
+        # the caller's GIT_CONFIG_NOSYSTEM turns off what git is asked here (the coordinator's break test of 0463bff, F2)
+        caller = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG_NOSYSTEM"}
+        with mock.patch.dict(os.environ, caller, clear=True), tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
             # break test of 43b032e, H4: tracing on, which writes to stderr before git's words
             env = {"PATH": os.environ.get("PATH", ""), "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8", "GIT_TRACE": "1",
