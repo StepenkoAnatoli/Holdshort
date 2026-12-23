@@ -59,6 +59,15 @@ name: regression-gate
 # the job and first on PATH, and Python 3.10: the toolchain a contributor may
 # actually have; see the job's comment.
 #
+# pre-commit-hook-macos runs the pre-commit hook's suite on macOS, under Homebrew's
+# and the system's bash and git; see the job's comment. Not a required context.
+#
+# pre-commit-hook-git-2.34 runs the same suite on Ubuntu 22.04's own Git 2.34, in a
+# container, as root and as a user without root's override. gate-older-toolchain
+# runs the whole gate on the Git 2.34.1 it builds, as the runner's user; the
+# runner's /usr/bin/git is the image's current Git (2.56.1 on 2026-12-09).
+# Not a required context.
+#
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
 # trigger the gate job runs on, because the Python regression gate has no Node
@@ -257,6 +266,98 @@ jobs:
       - name: Claude Code host adapter suite (node --test)
         run: node --test hosts/claude-code/route.test.mjs
 
+  # The pre-commit hook's own suite (tools/test_pre_commit_hook.py) on macOS, where no gate job
+  # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
+  # user's files alone, and still refuses on a failing gate. With it, the suites of what the
+  # hook's gate runs on the user's checkout and the commit (tools/test_run_regression.py,
+  # tools/test_credential_hygiene.py, tools/test_app_db_secrets.py), and of the guard that keeps
+  # SQLite from writing beside a message store, which looks a store up through links
+  # (tools/test_message_schema.py). The second step runs them
+  # under the system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the
+  # suites inside the gate (regression-gate on the runner image's Git, gate-older-toolchain on
+  # the Git 2.34.1 it builds), and all but tools/test_message_schema.py on Ubuntu 22.04's own
+  # Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
+  pre-commit-hook-macos:
+    name: pre-commit-hook-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Pre-commit hook suite
+        run: |
+          set -e
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; python "tools/$suite.py"; echo "::endgroup::"
+          done
+      - name: Pre-commit hook suite under the system bash and git
+        if: ${{ !cancelled() }}
+        run: |
+          set -e
+          PY="$(command -v python)"
+          export PATH="/bin:/usr/bin:$PATH"
+          command -v bash git python3
+          bash --version | head -n 1
+          git --version
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; "$PY" "tools/$suite.py"; echo "::endgroup::"
+          done
+
+  # The hook's suite on Git 2.34, the distribution Git of Ubuntu 22.04, with its
+  # Python 3.10, and with it the suites of what the hook's gate runs on the user's
+  # checkout and the commit (as on macOS above). The step fails if the Git it installs
+  # is not 2.34. Run as root, then as a user without root's file-permission override,
+  # for whom the test of a worktree that cannot be removed runs instead of skipping.
+  pre-commit-hook-git-2-34:
+    name: pre-commit-hook-git-2.34
+    runs-on: ubuntu-24.04
+    # ubuntu:22.04 as pulled by this job's first run (2026-12-09)
+    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    steps:
+      - name: Install the distribution's git and python3
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git python3 ca-certificates
+          git --version
+          python3 --version
+          git --version | grep -q '^git version 2\.34\.' || { echo "expected Git 2.34"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pre-commit hook suite on Git 2.34 (root)
+        run: |
+          set -e
+          # The workspace belongs to the runner's user, and git refuses a repository the
+          # current user does not own ("dubious ownership") unless safe.directory names it.
+          # actions/checkout names it in the global config, which the suites replace with
+          # an empty file (tools/git_env.py), so root takes the checkout over, as the next
+          # step does for its user.
+          chown -R root:root .
+          # The suites' temporary directories (TMPDIR) go in the runner's temporary
+          # directory, which the runner mounts into the container from its own disk: the
+          # container's /tmp is on its overlay file system, whose naming the home checks
+          # do not model (tools/user_checkout.py, _MODELED_FILE_SYSTEMS; GPT review of
+          # bc185f2, R28-F4), so they refuse a lookup there beside any other name the
+          # commit holds.
+          export TMPDIR="$RUNNER_TEMP/tmp-root"
+          mkdir -p "$TMPDIR"
+          # Python takes TMPDIR only where it can make a file there, and else takes the
+          # next candidate (/tmp): the step fails unless it took this one (GPT review of
+          # 45a286d, R29-F3; C52 checks the file system, not which directory it is).
+          python3 -c 'import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))' "$TMPDIR"
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+            echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"
+          done
+      - name: Pre-commit hook suite on Git 2.34 (a user without root's override)
+        if: ${{ !cancelled() }}
+        run: |
+          useradd -m tester
+          chown -R tester .
+          # TMPDIR in the runner's temporary directory, as in the step above: the tester's own,
+          # checked as there to be the one Python takes.
+          install -d -o tester -m 700 "$RUNNER_TEMP/tmp-tester"
+          su tester -c 'set -e; export TMPDIR="$1"; python3 -c "import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))" "$1"; for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"; done' sh "$RUNNER_TEMP/tmp-tester"
+
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a
   # test run on its own under `git -c commit.gpgsign=true`. Not the full gate, and
@@ -289,6 +390,77 @@ jobs:
           # check that each new skip is right for this step, then change the list. Never drop the variable.
           HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: python tools/test_pr_overlap.py
+
+  # The pre-commit hook runs on Windows too, under Git for Windows' bash (README, tools/install_hooks.py), and the
+  # checks of its gate model there how Windows and Git for Windows take a path (GPT review of 7133cc0, R20-F1 and
+  # F2). This job checks each model against Windows and Git for Windows themselves: GIT_CONFIG_SYSTEM normalized as
+  # Git for Windows normalizes it (C39, C40), and a store name taken alike by the machine's walk and the commit's
+  # (A22). The hook's suites, run whole, must pass here (since 774dbbc); among them A24, A25 and C43 make natively
+  # what other platforms inject or simulate (a verbatim or device path, a junction: GPT review of 0298984, R21-F1
+  # and F2). The last step runs the full gate and is reported, not yet required (continue-on-error): it stops at
+  # test_calibration_kit (see the step). Not a required context.
+  pre-commit-hook-windows:
+    name: pre-commit-hook-windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      # test_run_regression's HomeChecks skip on a machine whose Windows Credential Manager holds a gh entry, which the
+      # credential check lists beside their scratch home; the runner's should hold none, and this makes them fail
+      # instead of skipping if it does.
+      HOLDSHORT_REQUIRE_HOME_CHECKS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Versions
+        shell: bash
+        run: |
+          git --version
+          python --version
+          bash --version | head -n 1
+      - name: GIT_CONFIG_SYSTEM normalized as Git for Windows normalizes it (C39, C40)
+        run: >-
+          python tools/test_credential_hygiene.py
+          CredentialHygiene.test_c39_git_for_windows_normalizes_as_its_own_build_does
+          CredentialHygiene.test_c40_git_normalized_is_git_for_windows_own_normalization
+      - name: A store name taken alike by the machine's walk and the commit's (A22)
+        if: ${{ !cancelled() }}
+        run: python tools/test_app_db_secrets.py AppDbSecrets.test_a22_the_machine_and_the_commit_take_a_store_name_alike
+      # Required since 774dbbc, the first head where each passed here (GPT review of 7133cc0, section 4: the hook and
+      # the committed-tree checks, run natively on Windows)
+      - name: The hook's suites, whole
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          rc=0
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; python "tools/$suite.py" || rc=1; echo "::endgroup::"
+          done
+          exit $rc
+      - name: The full gate (reported, not yet required)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        # The temporary directory on the checkout's drive (D:, where the runner's default is C:): test_live_dispatcher
+        # T17, which predates this job, takes a path relative to the checkout to a temporary file, which Windows
+        # cannot give across drives ("path is on mount 'C:', start on mount 'D:'"), and the gate stops at its first
+        # failure (8a41240). The suites above keep the default, a checkout and a temporary directory on two drives.
+        # The gate then stops at test_calibration_kit (f660467), which also predates this job and which no job ran on
+        # Windows before: its tests start `bash` by name, and Windows finds WSL's System32\bash.exe before Git's
+        # ("Windows Subsystem for Linux has no installed distributions").
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here, the 8 that the step "PR
+          # overlap tests on Windows" lists, for the reasons it gives. That step shows the list right; this gate stops
+          # before that test (above).
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/run_regression.py
 
   # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
   # shows: there "x.CSV" and its CSV "x.csv" are one directory entry, and pilot_close must refuse the pair before

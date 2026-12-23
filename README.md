@@ -135,9 +135,30 @@ python tools/run_regression.py
 ```
 
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
-commit runs the gate against the content being committed and refuses on failure.
+`git commit` runs the gate against the content being committed and refuses on failure.
+Git runs no pre-commit hook for a merge it completes on its own, a cherry-pick, revert
+or rebase step that applies cleanly, or the step `git rebase --continue` resumes, so
+those are gated by CI only. The exceptions are an interactive rebase's `reword` step that
+applies cleanly and, with `--rebase-merges`, a `merge` step without `-C`: git runs the hook
+for them, as an amend of the commit the step has already made. A `squash` or `fixup -c`
+step writes a new message too, but runs no hook.
+A refusal stops the rebase, but `git rebase --continue` then keeps that commit as it is,
+with its old message, ungated. A step that stopped for a conflict is committed by
+`git rebase --continue` ungated too, with the step's own message (for a `reword`, the
+new one, which git asks for then).
+In a sparse checkout that leaves out `.githooks`, git finds no hook and commits without the
+gate.
+The hook runs the gate in a temporary worktree checked out from that content, so
+untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
+progress are left as they are. Content staged while the gate runs refuses the
+commit; commit again to gate it. The gate's Python sees the standard library only, no
+installed package, so that a module missing from the commit is not found elsewhere
+(Debian and Ubuntu need the `python3-venv` package for it if `import venv` fails).
 The gate includes local credential and application-store checks; an untriaged
 finding can stop a commit. Keep credentials out of tracked files.
+Keep the clone on a file system of the machine's own (a container's overlay works too): on a
+network share, or one shared into a container or VM over 9p or FUSE, the hook refuses commits
+where it cannot tell which file a name means, and says so.
 
 For the extended onboarding proof in a **clean checkout**, run:
 
