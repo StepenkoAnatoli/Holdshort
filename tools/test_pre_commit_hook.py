@@ -217,6 +217,11 @@ if mode == "fsmonitor":
     for who in ("check", "test"):
         subprocess.run([sys.executable, "-c", probe, {git_env!r}, who], check=True, capture_output=True)
     (RECORD.parent / "fsmonitor-probe").write_text("ran", encoding="utf-8")
+if mode.startswith("rewrite-hook"):
+    # The hook that runs this gate, rewritten in place (truncated, then written) in the user's checkout.
+    user = pathlib.Path(sys.argv[sys.argv.index("--local-state-root") + 1])
+    with open(user / ".githooks" / "pre-commit", "wb") as hook:
+        hook.write((RECORD.parent / "new-hook").read_bytes())
 if mode == "interrupt":
     os.killpg(0, signal.SIGINT)
 if mode in ("wait", "move-worktree wait"):
@@ -295,7 +300,7 @@ if mode == "lock-entry":
     locked.mkdir()
     (locked / "f").write_text("x", encoding="utf-8")
     locked.chmod(0o500)
-sys.exit(1 if mode in ("fail", "scratch-config fail") or any(MARKER in t for t in contents.values())
+sys.exit(1 if mode in ("fail", "scratch-config fail", "rewrite-hook fail") or any(MARKER in t for t in contents.values())
          else 0)
 '''
 
@@ -1184,6 +1189,70 @@ class FailingGate(HookCase):
                     self.assertEqual(s.state(), {})
                     self.assert_dirt_untouched(s, kind)
                     self.assert_no_leftovers(s)
+
+    def test_the_hook_rewritten_in_place_during_the_gate_decides_as_it_was_started(self):
+        """The coordinator's break test of 0463bff, F1: bash reads a script as it runs it. The hook rewritten in place
+        while the gate ran was read on at the old offset once the gate returned, past the lines that refuse or at the
+        file's end: the commit was made though the gate had failed, and the worktree was left."""
+        hook = HOOK.read_bytes()
+        lines = hook.splitlines(keepends=True)
+        comments = [i for i, line in enumerate(lines) if line.startswith(b"# ")][:8]
+        rewrites = {
+            "shortened": b"".join(line for i, line in enumerate(lines) if i not in comments),
+            "emptied": b"",
+            "longer": b"".join(lines[:2] + [b"# one more line of the header\n"] * 8 + lines[2:]),
+            "a short hook": b"#!/usr/bin/env bash\nset -u\necho 'another hook'\n",
+            "exit 0 throughout": b"#!/usr/bin/env bash\n" + b"exit 0\n" * (len(hook) // 4),
+        }
+        for what, text in rewrites.items():
+            for gate in ("fail", "pass"):
+                with self.subTest(hook=what, gate=gate):
+                    s = self.scratch()
+                    (s.root / "new-hook").write_bytes(text)
+                    s.write("f.txt", "1\n2-x\n3\n")
+                    s.git("add", "f.txt")
+                    head = s.out("rev-parse", "HEAD")
+                    s.set_gate(f"rewrite-hook {gate}")
+                    done = s.through_hook("commit", "-m", "x")
+                    output = done.stdout + done.stderr
+                    self.assertEqual((s.repo / ".githooks" / "pre-commit").read_bytes(), text,
+                                     "precondition: the gate rewrote the hook\n" + output)
+                    if gate == "fail":
+                        self.assertNotEqual(done.returncode, 0, "a failing gate must refuse the commit\n" + output)
+                        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                        self.assertIn("pre-commit: regression gate FAILED (exit 1)", output)
+                    else:
+                        self.assertEqual(done.returncode, 0, output)
+                        self.assertEqual(s.parents(), [head])
+                        self.assert_gate_saw_commit(s)
+                    self.assert_no_leftovers(s, output=output)
+
+    def test_a_hook_that_ends_before_its_last_line_refuses(self):
+        """The same finding: an exit with status 0 that is not the hook's last allows no commit, and a hook cut short
+        (half written as git starts it) is a syntax error, which refuses."""
+        hook = HOOK.read_text(encoding="utf-8")
+        last = "ALLOWED=1\ntrap - EXIT\n"
+        self.assertEqual(hook.count(last), 1)
+        self.assertTrue(hook.endswith("\nexit 0\n}\n"), "nothing of the hook comes after its last exit")
+        third = hook.index("\n", hook.index("\n") + 1) + 1
+        said = "pre-commit: the hook ended before its last check had passed — commit refused"
+        for what, text, words in (("no last exit", hook[:hook.index(last)] + "}\n", said),
+                                  ("two lines", hook[:third], "syntax error"),
+                                  ("half", hook[:len(hook) // 2], "syntax error"),
+                                  ("all but the end", hook[:-2], "syntax error")):
+            with self.subTest(hook=what):
+                s = self.scratch()
+                s.write(".githooks/pre-commit", text)
+                s.write("f.txt", "1\n2-x\n3\n")
+                s.git("add", "f.txt")
+                head = s.out("rev-parse", "HEAD")
+                s.env["ALLOWED"] = "1"  # the caller's is not the hook's
+                done = s.through_hook("commit", "-m", "x")
+                output = done.stdout + done.stderr
+                self.assertNotEqual(done.returncode, 0, output)
+                self.assertEqual(s.out("rev-parse", "HEAD"), head)
+                self.assertIn(words, output)
+                self.assert_no_leftovers(s, output=output)
 
     def test_clean_tree_commits(self):
         s = self.scratch()

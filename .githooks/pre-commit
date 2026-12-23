@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+{ # to the last line: bash reads the whole hook before it runs any of it (see "Bash reads" below)
 # Pre-commit hook: `git commit` creates no commit unless the full regression
 # gate passes on the content being committed (HEAD + the index git is
 # committing), as the index holds it at the hook's last check: git reads the
@@ -144,6 +145,18 @@
 # value, which turns it off) after the caller's command-line config, for its
 # git and the gate's, and tools/git_env.py gives it to every check and test in
 # place of the caller's.
+#
+# Bash reads a script as it runs it, by its offset in the file. A hook rewritten
+# in place while the gate ran (an editor, or an agent, that truncates the file
+# and writes it) was read on from there once the gate returned: past the lines
+# that refuse, or at the file's end, where bash exits 0. The commit was made
+# though the gate had failed (the coordinator's break test of 0463bff, F1). So
+# the hook is one `{ ... }`, which ends in `exit`: bash runs none of it before it
+# has read it to its end, and reads nothing after it. A hook cut short as bash
+# reads it is a syntax error, which refuses the commit. Left: a file with nothing
+# in it but its first line, or not even that, as git starts it is a hook that
+# does nothing. And no exit with status 0 but the last line's allows a commit
+# (ALLOWED, below).
 #
 # A checkout must lead git to its repository by its .git (a directory, or a
 # file such as `git worktree add` and `git init --separate-git-dir` make): git
@@ -346,6 +359,8 @@ EXITING=""
 # starts and until cleanup() has looked for it; and whether it was moved.
 WT_MADE=""
 WT_MOVED=""
+# Set in one place, once the last check has passed.
+ALLOWED=""
 # Removes the gate's worktree and the hook's temporary directory, and says what
 # it could not remove. A signal must not stop the removal half-way, so the
 # removal ignores the signals the hook traps (TRAPPED, below). The hook itself
@@ -561,9 +576,15 @@ on_exit() {
   case "$SIGNAL_EXITS" in
     *" $EXIT_STATUS "*) return 0 ;;
   esac
-  [ -n "$SIGNALLED" ] || return 0
-  echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
-  exit "$SIGNALLED"
+  if [ -n "$SIGNALLED" ]; then
+    echo "pre-commit: interrupted (exit $SIGNALLED) while removing the gate's worktree — commit refused" >&2
+    exit "$SIGNALLED"
+  fi
+  # The last exit drops this trap: a 0 that comes here without ALLOWED is not its.
+  if [ "$EXIT_STATUS" -eq 0 ] && [ -z "$ALLOWED" ]; then
+    echo "pre-commit: the hook ended before its last check had passed — commit refused" >&2
+    exit 1
+  fi
 }
 trap on_exit EXIT
 TRAPPED=""
@@ -779,6 +800,8 @@ if [ "$DIFF_EXIT" -eq 1 ]; then
 elif [ "$DIFF_EXIT" -ne 0 ]; then
   refuse "cannot compare the index with the tree the gate checked (git diff-index exit $DIFF_EXIT)"
 fi
+ALLOWED=1
 trap - EXIT
 echo "pre-commit: regression gate PASS — commit allowed"
 exit 0
+}
