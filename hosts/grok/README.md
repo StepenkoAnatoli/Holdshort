@@ -367,8 +367,12 @@ opt-in OpenRouter real mode described below.
     1.
 - **Real-run helpers (operator tools, not run by the regression gate):**
   - `openrouter_calibrate.py`: a small measured smoke calibration on the 66
-    `public-smoke` tasks (labels `smoke-qualified` / `not-qualified` /
-    `invalid-run`; never a kit qualification). A real run starts only through
+    `public-smoke` tasks (labels `smoke-qualified` / `needs-review` /
+    `not-qualified` / `invalid-run`; never a kit qualification). A task graded
+    `needs-review` (see `sandbox_grade.py` below) counts as not passed. The
+    label `needs-review` says that the model would qualify only if a person
+    finds those tasks right; `results.json` names them, and no run policy
+    qualifies the model. A real run starts only through
     `calibrate66.py`, the trusted launcher: it checks
     `calibration-tasks/PROTOCOL-66.json` against its pinned
     `PROTOCOL_66_SHA256` (per-category thresholds, a 12-task repeat panel, the
@@ -466,7 +470,8 @@ opt-in OpenRouter real mode described below.
       `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
       `datetime`; more than 32 keys with one hash value. The grade is
       `needs-review`. `tools/validate_calibration_tasks.py` refuses a task whose
-      reference solution gets it. One exception: a `__hash__` that calls a
+      reference solution gets it, and names the test; the starting files and
+      the known-wrong solutions have to fail the plain run. One exception: a `__hash__` that calls a
       function of the test's while its object is being sent can end as
       `security-failure`.
     - **Time.** Each run has the full limit (20 seconds), so a grade can take

@@ -681,7 +681,7 @@ class Helpers(Base):
                 for n in G.EXECUTION_PATH}
         (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
-        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "complete": True, "finished-at": "2026-12-05T05:00:00Z", "models": {
             "x-ai/a": {"qualified": True, "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
                        "identity-ok": True, "tokens": 10, "cost-usd": 0.01, "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},
             "x-ai/b": {"qualified": False, "coding-passed": 3, "coding-total": 6, "reported-models": ["x-ai/b"],
@@ -773,7 +773,7 @@ class Helpers(Base):
                 for n in G.EXECUTION_PATH}
         (cal / "protocol.json").write_text(json.dumps({"pass-rule": rule, "execution-path-sha256": pins}))
         psha = hashlib.sha256((cal / "protocol.json").read_bytes()).hexdigest()
-        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "finished-at": "2026-12-05T05:00:00Z", "models": {
+        res = {"protocol-sha256": psha, "execution-path-sha256": pins, "complete": True, "finished-at": "2026-12-05T05:00:00Z", "models": {
             "x-ai/a": {"status": "smoke-qualified", "coding-passed": 6, "coding-total": 6, "reported-models": ["x-ai/a"],
                        "identity-ok": True, "tokens": 10, "cost-usd": 0.01,
                        "headroom": {"passed": True, "prompt-tokens": 20000, "completion-tokens": 100}},

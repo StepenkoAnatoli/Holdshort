@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A small real smoke calibration of OpenRouter x-ai models on the 66 public-smoke tasks.
 
-Its outcome is labelled "smoke-qualified", "not-qualified" or "invalid-run", never a full qualification:
+Its outcome is labelled "smoke-qualified", "needs-review", "not-qualified" or "invalid-run", never a full qualification:
 the 66 tasks have been public in git history (commit 44576c0), so they can only smoke-test a model.
 Future qualification tasks must be new and private (a held-out pool).
 
@@ -20,7 +20,7 @@ refuses before any request. Every
 call goes through hosts/grok/openrouter.py (this user's one spend ledger, the one dispatch.py --real-openrouter
 uses; stop-at; redacted request log). There are no
 retries: each task is asked once (plus the protocol's repeat panel), and every outcome is recorded with
-its class (pass / model-failure / security-failure / invalid-run). Raw replies are saved under
+its class (pass / model-failure / needs-review / security-failure / invalid-run). Raw replies are saved under
 OUT/replies/ (outside the repo) so a later grader change can re-grade them for free.
 
 The 6-task PASS_RULE and the 20-task EXTRA_RULE below are kept only to read the results of runs 1 and 2.
@@ -247,7 +247,7 @@ GRADE_TIMEOUT_S = 20
 
 
 def grade_files(files: dict, tests: dict, legacy: bool = False, hashseed: str = "0") -> dict:
-    """Grade in the sandbox (sandbox_grade.grade): {"outcome": pass|model-failure|security-failure|invalid-run, ...}."""
+    """Grade in the sandbox (sandbox_grade.grade): {"outcome": one of OUTCOMES, ...}."""
     return SG.grade(files, list(tests.items()), legacy=legacy, timeout=GRADE_TIMEOUT_S, hashseed=hashseed)
 
 
@@ -282,7 +282,7 @@ def unwritable(files: dict) -> str:
 def grade_reply(t: dict, text: str) -> dict:
     """Grade one model reply for a loaded task, in the sandbox. Local only; never trusts an exit code.
 
-    Returns the grader's dict; `outcome` is pass, model-failure, security-failure or invalid-run. A reply refused
+    Returns the grader's dict; `outcome` is one of OUTCOMES. A reply refused
     before grading is a model-failure decided by no record (decided_by "none")."""
     def fail(why):
         return {"outcome": "model-failure", "detail": why, "tests": {}, "violations": [], "seconds": 0.0,
@@ -442,8 +442,8 @@ def _rec(r, extra: dict) -> dict:
 # ----------------------------------------------------------------------------- 66-task public-smoke protocol
 CS = _load("grok_calibration_store", "calibration_store.py")
 PROTOCOL_66 = HERE / "calibration-tasks" / "PROTOCOL-66.json"
-OUTCOMES = ("pass", "model-failure", "security-failure", "invalid-run")
-LABELS = ("smoke-qualified", "not-qualified", "invalid-run")
+OUTCOMES = ("pass", "model-failure", "needs-review", "security-failure", "invalid-run")
+LABELS = ("smoke-qualified", "needs-review", "not-qualified", "invalid-run")
 # The whole paid-run execution path is part of the pre-registered protocol (review 4 F-06; review 3 F-07 pinned
 # only the grader): PROTOCOL-66.json pins these files ("execution-path-sha256"). The trusted launcher
 # calibrate66.py verifies them and runs exactly the verified bytes; main() refuses a real run started any other way.
@@ -551,6 +551,20 @@ def load_tasks(task_dir: Path | None = None, private_dir: Path | None = None) ->
 
 def classify66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict,
                budget_exhausted: bool = False) -> dict:
+    """The pre-registered 66-task rule (_rule66), where only a pass is a pass. A model that fails it, and would hold it if
+    each of its needs-review tasks were a pass, is labelled needs-review: a person has to read those tasks. That is no
+    qualification, and an invalid run, a security failure or an incomplete run comes before it."""
+    out = _rule66(attempts, repeats, probe, protocol, budget_exhausted)
+    out["needs-review"] = sorted({x["task"] for x in attempts + repeats if x.get("outcome") == "needs-review"})
+    if out["label"] == "not-qualified" and out["needs-review"]:
+        a, r = ([{**x, "outcome": "pass"} if x.get("outcome") == "needs-review" else x for x in xs] for xs in (attempts, repeats))
+        if _rule66(a, r, probe, protocol, budget_exhausted)["label"] == "smoke-qualified":
+            out["label"] = "needs-review"
+            out["reasons"].insert(0, f"qualified only if a person finds these tasks right: {out['needs-review']}")
+    return out
+
+
+def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, protocol: dict, budget_exhausted: bool) -> dict:
     """Apply the pre-registered 66-task rule. attempts/repeats: [{task, category, outcome, identity-ok, ...}].
 
     Label precedence: any invalid attempt or headroom probe (provider/HTTP error, missing response, grading crash,
@@ -719,7 +733,7 @@ class _Results:
         try:
             self.doc["spent-total-usd"] = OR.spent_usd(self.ledger)
         except Exception:   # a ledger that cannot be read may be what ends the run: the results are still kept
-            self.doc.setdefault("spent-total-usd", None)
+            self.doc["spent-total-usd"] = None   # not the total of an earlier save: it is not known now
         raw = json.dumps(self.doc, indent=2, sort_keys=True).encode()
         tmp = self.path.with_suffix(".tmp")
         for attempt in (0, 1):

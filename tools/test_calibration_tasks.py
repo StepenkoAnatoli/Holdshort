@@ -183,7 +183,7 @@ class T2_PublicRepo(unittest.TestCase):
         self.assertEqual([t["id"] for t in proto["task-order"]], [t["id"] for s in sets for t in s["tasks"]])
         self.assertEqual(sum(c["tasks"] for c in proto["categories"].values()), 66)
         self.assertIs(proto["attempts"]["silent-retries"], False)
-        self.assertEqual(set(proto["labels"]), {"smoke-qualified", "not-qualified", "invalid-run"})
+        self.assertEqual(set(proto["labels"]), {"smoke-qualified", "needs-review", "not-qualified", "invalid-run"})
         panel_cats = {t["category"] for t in proto["task-order"] if t["id"] in proto["repeat-panel"]["tasks"]}
         self.assertEqual(panel_cats, set(proto["categories"]))
 
@@ -778,7 +778,7 @@ class T12_HeadroomFirstAndRunPolicyPinned(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cal = Path(td)
             (cal / "protocol.json").write_bytes(raw)
-            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
+            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "complete": True, "finished-at": "2026-12-05T10:00:00Z",
                    "models": {}, "execution-path-sha256": pins}
             (cal / "results.json").write_text(json.dumps(res))
             with self.assertRaises(SystemExit) as cm:
@@ -808,7 +808,7 @@ class T13_RunPolicyExactPathAndFiniteBudget(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cal = Path(td)
             (cal / "protocol.json").write_bytes(raw)
-            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "finished-at": "2026-12-05T10:00:00Z",
+            res = {"protocol-sha256": hashlib.sha256(raw).hexdigest(), "complete": True, "finished-at": "2026-12-05T10:00:00Z",
                    "models": {}, "execution-path-sha256": res_pins}
             (cal / "results.json").write_text(json.dumps(res))
             with mock.patch.object(G.OR, "live_prices", return_value={}):
@@ -841,7 +841,7 @@ class T13_RunPolicyExactPathAndFiniteBudget(unittest.TestCase):
                             (cal / "protocol.json").write_bytes(raw)
                             (cal / "results.json").write_text(json.dumps({
                                 "protocol-sha256": hashlib.sha256(raw).hexdigest(),
-                                "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
+                                "complete": True, "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
                             with mock.patch.object(G.OR, "live_prices", return_value={}):
                                 G.build(type("A", (), {"calibration": cal})())
                     else:
@@ -888,7 +888,7 @@ class T14_RunPolicyHashesActualFilesAndProviderLimit(unittest.TestCase):
         (cal / "protocol.json").write_bytes(raw)
         (cal / "results.json").write_text(json.dumps({"protocol-sha256": hashlib.sha256(raw).hexdigest(),
                                                       "execution-path-sha256": pins,
-                                                      "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
+                                                      "complete": True, "finished-at": "2026-12-05T10:00:00Z", "models": {}}))
         return cal
 
     def _args(self, cal, td):
@@ -1064,7 +1064,9 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
         def classify(lines, hung=False, rc=0):
             r = {"stdout": "\n".join(lines) + "\n", "stderr": "", "runner_rc": rc, "runner_hung": hung, "executor_rc": 0,
                  "executor_log": "", "seconds": 1.0}
-            return SG._classify(r, key, nonce, cls.EXPECTED)
+            split = SG._classify(r, key, nonce, cls.EXPECTED)   # and a plain run that says the same
+            same = {"outcome": split["outcome"], "detail": "the same", "tests": {}, "seconds": 0.1}
+            return SG._verdict(split, same if split["outcome"] in ("pass", "model-failure") else None)
 
         touched = [{"event": "class", "test": "test_hidden.T"}, {"event": "start", "test": "test_hidden.T.test_a"},
                    {"event": "interaction"}]
@@ -1176,10 +1178,14 @@ class T16_GradedWithoutFinalRecord(unittest.TestCase):
 
     def test_final_record_grades_are_not_flagged(self):
         self.assertEqual(self.problems(self.adversarial(), self.grades()), [])
-        for name in ("model-failure, a test failed", "model-failure, the candidate timed out", "security-failure, final record"):
+        for name in ("model-failure, a test failed", "model-failure, the candidate timed out"):
             with self.subTest(grade=name):
                 g = self.FINAL[name]
                 self.assertEqual(self.problems(self.adversarial(), self.grades(start=g, overlay_a=g, overlay_c=g)), [])
+        # plain Python has to show that a start or an overlay is wrong: it was not run beside a security-failure
+        g = self.FINAL["security-failure, final record"]
+        p = self.problems(self.adversarial(), self.grades(start=g, overlay_a=g))
+        self.assertEqual([x.split(",")[0] for x in p], ["starting files (hidden tests): security-failure", "overlay a: security-failure"])
 
     def test_an_invalid_run_keeps_its_existing_handling(self):
         for name in ("invalid-run, no record", "invalid-run, runner error", "invalid-run, inconsistent records"):
@@ -1588,8 +1594,9 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
         def grade_files(files, tests, legacy=False, hashseed="0"):
             graded.append(dict(files))
             ok = files.get("solution.py", files.get("candidate.py")).rstrip("\n") == self.OK.rstrip("\n")
-            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
-                    "seconds": 0.0, "decided_by": "final-record"}
+            outcome = "pass" if ok else "model-failure"
+            return {"outcome": outcome, "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record", "plain": {"outcome": outcome}}
         cases = {
             "31 starting files, one changed": (synth(files=start, reference={**start, "solution.py": self.OK}),
                                                {**start, "solution.py": self.OK}),
@@ -1610,8 +1617,9 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
     def test_f2_a_file_changed_only_as_the_parser_normalizes_is_not_sent_or_counted(self):
         def grade_files(files, tests, legacy=False, hashseed="0"):
             ok = files.get("solution.py") == self.OK
-            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
-                    "seconds": 0.0, "decided_by": "final-record"}
+            outcome = "pass" if ok else "model-failure"
+            return {"outcome": outcome, "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record", "plain": {"outcome": outcome}}
         # 30 starting files the reference rewrites with other final newlines (none, or several: a `### path` block
         # ends in exactly one), and one real change: a reply sends solution.py alone, so the reference validates
         # (it was refused: 31 files). GPT review of f7126b3: leading blank lines and trailing spaces are not in this
@@ -1640,8 +1648,9 @@ class T19_ReferenceAReplyCanReproduce(unittest.TestCase):
         def grade_files(files, tests, legacy=False, hashseed="0"):
             graded.append(dict(files))
             ok = files.get("solution.py") == self.OK and all(files.get(n) == c for n, c in (need or {}).items())
-            return {"outcome": "pass" if ok else "model-failure", "detail": "", "tests": {}, "violations": [],
-                    "seconds": 0.0, "decided_by": "final-record"}
+            outcome = "pass" if ok else "model-failure"
+            return {"outcome": outcome, "detail": "", "tests": {}, "violations": [],
+                    "seconds": 0.0, "decided_by": "final-record", "plain": {"outcome": outcome}}
         return grade_files
 
     def test_g5_a_starting_file_is_unchanged_only_when_no_reply_needs_to_send_it(self):
@@ -2240,7 +2249,7 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
             self.assertEqual(json.loads((self.dir / "results.json").read_text())["models"], {"a": {}})
             kept.finish(True)
         doc = json.loads((self.dir / "results.json").read_text())
-        self.assertEqual((doc["complete"], doc["spent-total-usd"], sorted(p.name for p in self.dir.iterdir())), (True, 0.5, ["results.json"]))
+        self.assertEqual((doc["complete"], doc["spent-total-usd"], sorted(p.name for p in self.dir.iterdir())), (True, None, ["results.json"]))   # the ledger cannot be read any more
 
     def policy(self, cal):
         P = load("cal_policy_t24", GROK / "openrouter_run_policy.py")
@@ -2320,7 +2329,7 @@ class T22_ThePolicyIsBuiltFromTheShippedProtocol(unittest.TestCase):
         (cal / "results.json").write_text(json.dumps({
             "protocol-sha256": hashlib.sha256(proto_raw).hexdigest(),
             "execution-path-sha256": proto["execution-path-sha256"],
-            "finished-at": "2026-12-05T10:00:00Z", "models": {self.MID: model}}))
+            "complete": True, "finished-at": "2026-12-05T10:00:00Z", "models": {self.MID: model}}))
         return cal
 
     def test_a_policy_builds_from_the_shipped_protocol_with_a_model_result(self):
@@ -2383,6 +2392,122 @@ class T22_ThePolicyIsBuiltFromTheShippedProtocol(unittest.TestCase):
                       (GROK / "openrouter_calibrate.py").read_text(encoding="utf-8"))
         self.assertIsNotNone(m)
         self.assertEqual(int(m.group(1)), proto["request"]["max-tokens"])
+
+
+class T25_NeedsReview(unittest.TestCase):
+    """PROTOCOL-66 v10: a reply that only the grader's plain run passes is needs-review. It is never a pass, and a model that
+    would qualify only with such tasks gets a label of its own, which is no qualification."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.p = json.loads((TASKS / "PROTOCOL-66.json").read_text())
+        cls.basic = [t["id"] for t in cls.p["task-order"] if t["category"] == "basic"]
+        cls.must = cls.p["categories"]["adversarial"]["all-must-pass"][0]["tasks"][0]
+
+    def label(self, review=(), fail=(), security=(), repeat=None, **kw):
+        att, rep, probe = fixture(self.p)
+        for a in att:
+            a["outcome"] = "needs-review" if a["task"] in review else "model-failure" if a["task"] in fail else "security-failure" if a["task"] in security else "pass"
+        first = {a["task"]: a["outcome"] for a in att}
+        for x in rep:
+            x["outcome"] = (repeat or {}).get(x["task"], first[x["task"]])
+        return C.classify66(att, rep, probe, self.p, **kw)
+
+    def test_the_label(self):
+        order = [t["id"] for t in self.p["task-order"]]
+        panel = self.p["repeat-panel"]["tasks"]
+        need = self.p["total-min-pass"]
+        for name, kw, want in (
+                ("none", {}, "smoke-qualified"), ("one where every one must pass", {"review": [self.must]}, "needs-review"),
+                ("one that the thresholds can spare", {"review": [next(t for t in order if t not in panel and t != self.must and t in self.basic)]}, "smoke-qualified"),
+                ("all of them", {"review": order}, "needs-review"),
+                ("and a failure that no review can mend", {"review": [order[5]], "fail": [self.must]}, "not-qualified"),
+                ("too many failures beside it", {"review": [self.must], "fail": [t for t in order if t != self.must][:len(order) - need + 1]}, "not-qualified"),
+                ("a security failure beside it", {"review": [self.must], "security": [order[0]]}, "not-qualified"),
+                ("a spent budget", {"review": [self.must], "budget_exhausted": True}, "not-qualified"),
+                ("only in the repeats", {"repeat": {t: "needs-review" for t in panel[:3]}}, "needs-review"),
+                ("in the repeats of failures", {"fail": [], "repeat": {t: "model-failure" for t in panel[:3]}}, "not-qualified")):
+            with self.subTest(name):
+                c = self.label(**kw)
+                self.assertEqual(c["label"], want, c["reasons"])
+                self.assertIn(c["label"], C.LABELS)
+                self.assertIn(want, self.p["labels"])
+                named = sorted(set(kw.get("review", [])) | {t for t, o in kw.get("repeat", {}).items() if o == "needs-review"})
+                self.assertEqual(c["needs-review"], named)
+                self.assertEqual(c["passed"], len(order) - len(kw.get("review", [])) - len(kw.get("fail", [])) - len(kw.get("security", [])))
+                if want == "needs-review":
+                    self.assertIn(str(named), c["reasons"][0])
+        att, rep, probe = fixture(self.p)
+        att[0]["outcome"], att[1]["outcome"] = "needs-review", "invalid-run"
+        self.assertEqual(C.classify66(att, rep, probe, self.p)["label"], "invalid-run")
+
+    def test_the_protocol_names_what_the_code_uses(self):
+        self.assertEqual((self.p["version"], self.p["supersedes"]["version"]), (10, 9))
+        self.assertEqual(set(self.p["outcome-classes"]), set(C.OUTCOMES))
+        self.assertEqual(C.OUTCOMES, C.SG.OUTCOMES)
+        self.assertEqual(set(self.p["labels"]), set(C.LABELS))
+
+    def test_no_run_policy_qualifies_it(self):
+        G, t22 = load("grok_run_policy_t25", GROK / "openrouter_run_policy.py"), T22_ThePolicyIsBuiltFromTheShippedProtocol
+        raw = (TASKS / "PROTOCOL-66.json").read_bytes()
+        for label, qualified in (("smoke-qualified", True), ("needs-review", False), ("not-qualified", False)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                cal = t22._cal(t22, td, raw)
+                doc = json.loads((cal / "results.json").read_text())
+                doc["models"][t22.MID].update(label=label, status=label)
+                (cal / "results.json").write_text(json.dumps(doc))
+                args = T14_RunPolicyHashesActualFilesAndProviderLimit._args(None, cal, td)
+                with mock.patch.object(G.OR, "live_prices", return_value={t22.MID: {"input-per-mtok": 1.0, "output-per-mtok": 2.0}}):
+                    prof = next(p for p in G.build(args)["profiles"] if p.get("model") == t22.MID)
+                self.assertEqual((bool(prof["qualified-for"]), prof["qualification-level"]), (qualified, "smoke-qualified" if qualified else "not-qualified"))
+                self.assertEqual(prof["evidence"]["calibration-label"], label)
+
+    def test_results_that_do_not_say_they_are_complete_are_refused(self):
+        G, t22 = load("grok_run_policy_t25b", GROK / "openrouter_run_policy.py"), T22_ThePolicyIsBuiltFromTheShippedProtocol
+        for value in (None, False, 1, "true", "gone"):
+            with self.subTest(complete=value), tempfile.TemporaryDirectory() as td:
+                cal = t22._cal(t22, td, (TASKS / "PROTOCOL-66.json").read_bytes())
+                doc = json.loads((cal / "results.json").read_text())
+                doc["complete"] = value
+                if value == "gone":
+                    del doc["complete"]
+                (cal / "results.json").write_text(json.dumps(doc))
+                with self.assertRaises(SystemExit) as c:
+                    G.build(T14_RunPolicyHashesActualFilesAndProviderLimit._args(None, cal, td))
+                self.assertIn("is of an incomplete run", str(c.exception))
+
+    def test_a_total_that_cannot_be_read_any_more_is_unknown(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(C.OR, "spent_usd", side_effect=[0.5, OSError("gone"), 0.75]):
+            kept, seen = C._Results(Path(td), Path(td) / "ledger", {}, 10), []
+            seen.append(json.loads((Path(td) / "results.json").read_text())["spent-total-usd"])
+            for _ in range(2):
+                seen.append(json.loads(kept.save())["spent-total-usd"])
+        self.assertEqual(seen, [0.5, None, 0.75])   # the second was 0.5: the total of the first save
+
+    SWAP = "import contextlib\n@contextlib.contextmanager\ndef swap(d):\n    d['a'] = %d\n    yield d\n    d['a'] = 1\n"
+    TESTS = ("import unittest\nfrom solution import swap, add\nclass T(unittest.TestCase):\n"
+             + "".join("    def test_%s(self): self.assertEqual(add(%d, 1), %d)\n" % (c, i, i + 1) for i, c in enumerate("abcde"))
+             + "    def test_with(self):\n        with swap({'a': 1}) as d: self.assertEqual(d['a'], 2)\n")
+
+    @need_sandbox
+    def test_the_validator_names_the_test_the_runs_disagree_on(self):
+        add = "def add(a, b):\n    return a + b\n"
+        t = synth(tests=self.TESTS, reference={"solution.py": self.SWAP % 2 + add})
+        p = V.run_task(t, 3)["problems"]
+        self.assertEqual(len(p), 1, p)
+        self.assertIn("needs-review, the split run does not agree with plain Python on test_hidden.T.test_with", p[0])
+        # the same as starting files that plain Python passes, and as ones that it fails
+        for start, word in ((self.SWAP % 2 + add + "# x\n", "starting files (hidden tests): needs-review"), (self.SWAP % 3 + add, None)):
+            t = synth(category="debugging", tests=self.TESTS, files={"solution.py": start}, reference={"solution.py": self.SWAP % 2 + add})
+            p = V.run_task(t, 1)["problems"]
+            self.assertEqual(any(word in x for x in p) if word else any("starting files" in x for x in p), bool(word), p)
+
+    @need_sandbox
+    def test_a_reply_that_needs_a_person(self):
+        t = {**synth(tests=self.TESTS), "v2": True}
+        g = C.grade_reply(t, "```python\n" + self.SWAP % 2 + "def add(a, b):\n    return a + b\n```\n")
+        self.assertEqual((g["outcome"], g["split"], g["plain"]["outcome"]), ("needs-review", "model-failure", "pass"), g)
+        self.assertIn("the plain run passed, the split run did not", g["detail"])
 
 
 class T23_AliasAnalysisConverges(unittest.TestCase):
