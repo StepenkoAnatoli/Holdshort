@@ -10414,7 +10414,8 @@ class GroupIdReuse(unittest.TestCase):
         another process and passed). The owner's second thread, whose /proc/<tid> the outside row's stand-in hides
         (H12), is asked for there only once that is shown (the fresh tester of 3670367, F1: asked first, it failed
         the test with another namespace's /proc, or none).
-        Once the owner has ended (killed: this test's own unreaped child), a sweep
+        That row asks too that /proc has its locks file, which the preflight reads (F2: a /proc mounted subset=pid
+        has none). Once the owner has ended (killed: this test's own unreaped child), a sweep
         removes them all, and only them: another .pth and a .pth without a lock are left, as they were written; and so
         does a sweep of each row after the first, of a hook claimed by a process that has then ended (the break test of
         3779ba3, H1: only a sweep as it is was asked to remove anything, so a sweep that gave up where /proc could not
@@ -10482,6 +10483,12 @@ class GroupIdReuse(unittest.TestCase):
                     self.need_namespace(prefix, self.no_pid_namespace)
                 if how == "hidden, outside the PID view":  # it hides the owner's pid in this runner's /proc
                     own_pid_view()
+                    if not os.path.exists("/proc/locks"):  # which its preflight reads (H8): a /proc mounted
+                        # subset=pid has none (the fresh tester of 3670367, F2: both outside rows failed there)
+                        why = "/proc has no locks file (mounted subset=pid?), which the stand-in's preflight reads"
+                        if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
+                            self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
+                        self.skipTest(why)
                 if how.startswith("hidden"):  # the stand-in reads a descriptor's file, and walks a name, there
                     why = fd_links_problem()
                     if why and os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
@@ -10742,13 +10749,24 @@ class GroupIdReuse(unittest.TestCase):
                             mock.patch.dict(os.environ, env, clear=True):
                         test.run(result)
                     expected = "fail" if strict else outcome
-                    namespace_row = [(str(t), why) for t, why in [*result.failures, *result.errors, *result.skipped]]
-                    self.assertTrue(asked, f"the namespace probe was not asked: {namespace_row}")
-                    self.assertEqual((len(result.failures), len(result.errors), len(result.skipped)),
-                                     (2, 0, 0) if expected == "fail" else (0, 0, 2), namespace_row)
+                    every = [(str(t), why) for t, why in [*result.failures, *result.errors, *result.skipped]]
+                    self.assertTrue(asked, f"the namespace probe was not asked: {every}")
+
+                    def ours(outcomes) -> list:  # the namespace rows' (the live row's, and the one once the owner has
+                        # ended): another row's is left to the environment, which may lack its prerequisite (the
+                        # fresh tester of 3670367, F2: under a /proc mounted subset=pid the outside rows skipped, and
+                        # this test counted them)
+                        return [(str(t), why) for t, why in outcomes if "in a PID namespace of its own" in str(t)]
+                    namespace_row = ours([*result.failures, *result.errors, *result.skipped])
+                    self.assertEqual((len(ours(result.failures)), len(ours(result.errors)), len(ours(result.skipped))),
+                                     (2, 0, 0) if expected == "fail" else (0, 0, 2), every)
                     self.assertEqual(sorted(t.rsplit("(sweeper=", 1)[-1] for t, _ in namespace_row),
                                      ["'in a PID namespace of its own')",
                                       "'once the owner has ended, in a PID namespace of its own')"], namespace_row)
+                    others = [(str(t), why) for t, why in [*result.failures, *result.errors]
+                              if (str(t), why) not in namespace_row
+                              and not (strict and "HOLDSHORT_REQUIRE_PIDNS=1, but " in why)]  # strict: only an
+                    self.assertEqual(others, [], "another row failed")  # identified unmet prerequisite may fail
 
     @unittest.skipIf(WINDOWS, "the stand-in's pipe is polled as it is elsewhere than on Windows")
     def test_run_bounded_names_a_pipe_whose_close_was_refused(self):
