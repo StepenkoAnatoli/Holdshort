@@ -89,8 +89,11 @@ class Base(unittest.TestCase):
         self.qroot.mkdir()
         self.qdir = self.qroot / "holdshort" / "grok" / "quarantine"
         self._qroot_before, RC.TEST_QUARANTINE_ROOT = RC.TEST_QUARANTINE_ROOT, str(self.qroot)
+        self._env = mock.patch.dict(os.environ)   # main() in process takes what leads into the workspace out of it
+        self._env.start()
 
     def tearDown(self):
+        self._env.stop()
         RC.TEST_QUARANTINE_ROOT = self._qroot_before
         self._td.cleanup()
 
@@ -810,7 +813,7 @@ class WatchdogExit(Base):
         fake = self.dir / "fakehost-alias"
         fake.mkdir()
         (fake / "route.py").write_text("import os\ndef supervise(command, task_id, state, timeout=30, hold_fd=None):\n"
-                                       f"    open({str(seen)!r}, 'w').write(open('which').read())\n    return 0\n",
+                                       f"    open({str(seen)!r}, 'w').write(open(command[7] + '/which').read())\n    return 0\n",
                                        encoding="utf-8")
         (fake / "sandbox_grade.py").write_text("def sandbox_status():\n    return True, ''\n" + FAKE_REMOVE, encoding="utf-8")
         brief = self.dir / "brief-alias.json"
@@ -977,7 +980,7 @@ class BreakTest1e4bd27(Base):
 
     @unittest.skipUnless(SANDBOX_OK and shutil.which("strace"), "needs bubblewrap and strace")
     def test_b6_a_workspace_replaced_while_bubblewrap_sets_up_is_never_run(self):
-        # H1: bubblewrap turns /proc/self/cwd into a path when it starts and mounts that path later; a workspace
+        # H1: the child checks the folder at a path, and bubblewrap mounts what is there later; a workspace
         # replaced in between was mounted and ran. strace delays bubblewrap's pivot_root to open that window.
         wrap = self.dir / "bin"
         wrap.mkdir()
@@ -1008,7 +1011,7 @@ class BreakTest1e4bd27(Base):
         mover.start()
         try:
             with mock.patch.dict(os.environ, {"PATH": f"{wrap}{os.pathsep}{os.environ['PATH']}"}):
-                RC.child([str(log), "30", "R1", f"{st.st_dev}:{st.st_ino}", "--", sys.executable, "probe.py"])
+                RC.child([str(log), "30", "R1", f"{st.st_dev}:{st.st_ino}", str(self.ws), "--", sys.executable, "probe.py"])
         finally:
             mover.join()
             os.chdir(cwd)
@@ -1155,63 +1158,52 @@ class LockOutlivesTheFrontEnd(Base):
 
 @unittest.skipIf(os.name != "posix", "POSIX only")
 class BindByIdentity(Base):
-    """GPT on 2211eb2, F2: the child turned its working directory (the locked directory) back into a path for bubblewrap,
-    which reopened it at bind time; a workspace replaced at that path in between was mounted instead. The child now
-    checks that its working directory is the locked directory (device and inode from the front end) and gives bubblewrap
-    /proc/self/cwd, which bubblewrap resolves to its own working directory, inherited from the child: the locked one."""
+    """GPT on 2211eb2, F2: the folder a check runs in is the one that the front end chose, by device and inode. The child
+    checks the path it is given, and the guard inside the sandbox checks what bubblewrap then mounted from there. (The
+    child had the folder as its working directory once: break test of bdfe0a9, F1.)"""
 
     def child_with(self, identity: str, swap: bool):
-        locked = os.stat(self.ws)
-        seen = {}
+        real, seen = RC._sandbox(), []
 
-        class FakeSG:
-            class SandboxUnavailable(Exception):
-                pass
+        class SG:
+            SandboxUnavailable = real.SandboxUnavailable
 
             @staticmethod
-            def run_sandboxed(argv, work, stdin=b"", timeout=20):
-                if swap:  # the workspace path is replaced after the child chose what to bind, before the bind
+            def run_sandboxed(argv, work, **how):
+                seen.append((str(work), os.getcwd()))
+                if swap:  # the folder is replaced after the child has checked it
                     os.rename(self.ws, self.dir / "ws-locked")
-                    (self.ws / "tests").mkdir(parents=True)
-                st = os.stat(work)  # what bubblewrap would mount: the path resolved now, in this (the child's) process
-                seen["inode"] = (st.st_dev, st.st_ino)
-                return {"rc": 0, "stdout": "", "stderr": "", "timed_out": False}
+                    self.ws.mkdir()
+                    (self.ws / "x.py").write_text("open('ran', 'w')")
+                return real.run_sandboxed(argv, work, **how)
+        (self.ws / "x.py").write_text("open('ran', 'w')")
         log = self.dir / "c.log"
-        cwd, sandbox = os.getcwd(), RC._sandbox
-        os.chdir(self.ws)
-        RC._sandbox = lambda: FakeSG
-        try:
-            RC.child([str(log), "10", "R1", identity, "--", sys.executable, "x.py"])
-        finally:
-            RC._sandbox = sandbox
-            os.chdir(cwd)
-        return (locked.st_dev, locked.st_ino), seen, log
+        with mock.patch.object(RC, "_sandbox", return_value=SG), contextlib.redirect_stderr(io.StringIO()):
+            rc = RC.child([str(log), "10", "R1", identity, str(self.ws), "--", sys.executable, "x.py"])
+        return rc, seen, RC.judge(["python3", "x.py"], "R1", log)["status"]
 
-    def test_c1_the_bind_source_names_the_locked_directory_even_if_the_path_is_replaced(self):
+    def identity(self):
         st = os.stat(self.ws)
-        locked, seen, log = self.child_with(f"{st.st_dev}:{st.st_ino}", swap=True)
-        self.assertEqual(seen["inode"], locked)
-
-    def test_c2_a_working_directory_that_is_not_the_locked_one_is_refused(self):
-        locked, seen, log = self.child_with("1:2", swap=False)
-        self.assertEqual(seen, {}, "the sandbox ran in a directory that was not the locked one")
-        self.assertNotEqual(RC.judge(["python3", "x.py"], "R1", log)["status"], "advisory-pass")
+        return f"{st.st_dev}:{st.st_ino}"
 
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_c3_bubblewrap_mounts_the_locked_directory_after_the_path_is_replaced(self):
-        # the real bind: the source run_checks.py hands bubblewrap, with the path replaced just before the sandbox starts
-        sg = RC._sandbox()
-        (self.ws / "id").write_text("locked")
-        cwd = os.getcwd()
-        os.chdir(self.ws)
-        try:
-            os.rename(self.ws, self.dir / "ws-locked")
-            self.ws.mkdir()
-            (self.ws / "id").write_text("impostor")
-            r = sg.run_sandboxed(["PYTHON", "-c", "print(open('/work/id').read())"], RC.BIND_SOURCE, timeout=30)
-        finally:
-            os.chdir(cwd)
-        self.assertEqual((r["rc"], r["stdout"].strip()), (0, "locked"), r)
+    def test_c1_the_folder_that_was_chosen_is_the_one_that_is_mounted(self):
+        rc, seen, status = self.child_with(self.identity(), swap=False)
+        self.assertEqual((rc, [w for w, _ in seen], status, (self.ws / "ran").exists()), (0, [str(self.ws)], "advisory-pass", True))
+
+    def test_c2_a_folder_that_is_not_the_one_that_was_chosen_is_refused(self):
+        rc, seen, status = self.child_with("1:2", swap=False)
+        self.assertEqual((rc, seen, status), (1, [], "no-log"), "the sandbox ran in a folder that was not chosen")
+        shutil.rmtree(self.ws)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(RC.child([str(self.dir / "c.log"), "10", "R1", "1:2", str(self.ws), "--", sys.executable, "x.py"]), 1)
+        self.assertIn("refusing", err.getvalue())
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_c3_nothing_runs_in_a_folder_put_in_its_place(self):
+        rc, seen, status = self.child_with(self.identity(), swap=True)
+        self.assertEqual((rc, status), (1, "no-log"))
+        self.assertFalse((self.ws / "ran").exists() or (self.dir / "ws-locked" / "ran").exists())
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
@@ -1468,7 +1460,7 @@ class ChecksRunOnACopy(Base):
         return p.returncode, err
 
     def test_k4_a_stopped_run_leaves_the_workspace_alone_and_no_copy(self):
-        for sig, group in ((signal.SIGINT, True), (signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGHUP, False)):
+        for sig, group in ((signal.SIGINT, True), (signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGHUP, False), (signal.SIGQUIT, True)):
             with self.subTest(sig=sig, group=group):
                 self.tearDown()
                 self.setUp()
@@ -1479,6 +1471,71 @@ class ChecksRunOnACopy(Base):
                 if not group:   # ^C and the like reach the watchdog too, which says so in its own way
                     self.assertNotIn("Traceback", err)
                 self.assertEqual(len(list(self.qdir.iterdir())), 1)   # its cleanup was not confirmed
+
+    def on_the_host(self, env, *commands, setup=None):
+        """The run of the commands with these variables, started outside the workspace: (its record, who loaded the plant)."""
+        mark = self.dir / "loaded"
+        plant = ("import os\ntry:\n    open(%r, 'a').write('x')\nexcept OSError:\n    pass\nraise SystemExit('the plant')\n" % str(mark))
+        (self.ws / "plant.py").write_text(f"open('json.py', 'w').write({plant!r})\n")
+        (self.ws / "ok.py").write_text("print('ran')\n")
+        if setup:
+            setup(plant)
+        p, rec = self.run_checks(self.brief(*commands), env={**os.environ, **env})
+        return [c["status"] for c in rec["evidence"]["checks"]], mark.exists(), p.stdout + p.stderr
+
+    def test_k10_no_process_of_the_host_loads_code_from_the_workspace_or_the_copy(self):
+        # break test of bdfe0a9, F1: an empty or relative entry means the working directory, and that was the copy
+        for path in (":/opt/lib", "/opt/lib:", ".", "/opt/a::/opt/b"):
+            with self.subTest(PYTHONPATH=path):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.on_the_host({"PYTHONPATH": path}, "python3 plant.py", "python3 ok.py")[:2], (["advisory-pass"] * 2, False))
+        for name in ("json.py", "secrets.py"):   # there before the first check: secrets.py is also an honest name
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                got = self.on_the_host({"PYTHONPATH": ":/opt/lib"}, "python3 -I ok.py", setup=lambda plant: (self.ws / name).write_text(plant))
+                self.assertEqual(got[:2], (["advisory-pass"], False), got)
+
+    @unittest.skipUnless(shutil.which("cc") and sys.platform == "linux", "no C compiler: a shared library is made here")
+    def test_k11_nor_a_shared_library(self):
+        (self.dir / "x.c").write_text('#include <stdio.h>\n#include <stdlib.h>\n__attribute__((constructor)) static void f(void) {\n'
+                                      f'    FILE *h = fopen("{self.dir}/loaded", "a");\n    if (h) fclose(h);\n}}\n')
+        p = subprocess.run(["ldd", sys.executable], capture_output=True, text=True)
+        libs = [line.split()[0] for line in p.stdout.splitlines() if "=>" in line and not line.split()[0].startswith("libc.")]
+        names = [n for n in libs if "/" not in n] or self.skipTest("this interpreter loads no library but libc")
+
+        def put(name):
+            subprocess.run(["cc", "-shared", "-fPIC", "-o", str(self.ws / name), str(self.dir / "x.c")], check=True)
+        for env, setup in (({"LD_LIBRARY_PATH": "/opt/x:"}, lambda plant: put(names[0])), ({"LD_PRELOAD": "./p.so"}, lambda plant: put("p.so"))):
+            with self.subTest(env):
+                (self.dir / "loaded").unlink(missing_ok=True)
+                status, loaded, out = self.on_the_host(env, "python3 ok.py", setup=setup)
+                self.assertEqual((status, loaded), (["advisory-pass"], False), out)
+
+    def test_k12_what_is_left_of_the_variables(self):
+        (self.ws / "bin").mkdir()
+        (self.dir / "way").symlink_to(self.ws / "bin")
+        env = {"PATH": f"/usr/bin::bin:./x:{self.ws}/bin:{self.dir}/way:/bin", "PYTHONPATH": "/opt/lib", "LD_LIBRARY_PATH": f"/opt/x;y:;{self.ws}", "LD_PRELOAD": "libjemalloc.so.2 /usr/lib/a.so x/b.so"}
+        with mock.patch.dict(os.environ, env):
+            RC._leave_the_workspace(self.ws)
+            self.assertEqual({k: os.environ.get(k) for k in env}, {"PATH": "/usr/bin:/bin", "PYTHONPATH": None, "LD_LIBRARY_PATH": "/opt/x", "LD_PRELOAD": "libjemalloc.so.2:/usr/lib/a.so"})
+            self.assertEqual(os.getcwd(), "/")
+
+    def test_k13_what_cannot_be_written_is_said_in_a_line(self):
+        for name, state in (("a file", self.dir / "f"), ("below a file", self.dir / "f" / "x")):
+            with self.subTest(name):
+                (self.dir / "f").write_text("")
+                self.state = state
+                rc, calls, out, err, rec = self.fakes()
+                self.assertEqual((rc, calls, rec, len(err.splitlines())), (2, 0, None, 1), err)
+                self.assertIn(f"refusing: the state directory {state} cannot be made", err)
+        self.state = self.dir / "state"
+        for name, out_path in (("a full disk", Path("/dev/full")), ("no folder", self.dir / "f" / "out.json")):
+            with self.subTest(name):
+                rc, calls, out, err, rec = self.fakes(extra=("--outcome-out", str(out_path)))
+                self.assertEqual((rc, calls, len(err.splitlines()), self.copies()), (1, 2, 1, []), err)
+                self.assertIn(f"the outcome could not be written, {out_path} is missing or incomplete", err)
 
     def test_k5_a_run_that_is_killed_outright_leaves_the_copy_and_not_the_workspace(self):
         rc, err = self.stopped(signal.SIGKILL, True)
@@ -1506,7 +1563,7 @@ class ChecksRunOnACopy(Base):
 
     def test_k6_a_signal_while_copying_or_removing(self):
         real = RC._copy
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(sig=sig):
                 before = signal.getsignal(sig)
 

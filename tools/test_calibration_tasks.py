@@ -2264,6 +2264,29 @@ class T24_ARunIsKeptAndCountsOnlyWhenWhole(unittest.TestCase):
         self.assertEqual(len(self.results["models"][self.A]["attempts"]), 1)
         self.assertEqual(len(list((self.dir / "o" / "replies").rglob("*.txt"))), 2)
 
+    def test_a_full_disk_keeps_the_reply_and_its_record_and_ends_the_run(self):
+        # break test of bdfe0a9, N1: the text was cut short, as the room set aside was only free after it
+        real = Path.write_bytes
+        for name, frees in (("the reserve is enough", True), ("it is not", False)):
+            with self.subTest(name):
+                self.requests, out = [], "o" if frees else "p"
+                room = self.dir / out / "results.room"
+
+                def write(path, data):
+                    if "replies" in path.parts and len(self.requests) > 4 and (room.exists() or not frees):   # two paid replies were kept
+                        real(path, data[:3])
+                        raise OSError(28, "No space left on device")
+                    return real(path, data)
+                with mock.patch.object(Path, "write_bytes", write):
+                    rc = self.main("--models", self.A, out=out)
+                self.assertIsInstance(rc, OSError)
+                a = self.results["models"][self.A]["attempts"]
+                self.assertEqual(([x["outcome"] for x in a], self.results["complete"]), (["pass", "interrupted"], False))
+                texts = {hashlib.sha256(p.read_bytes()).hexdigest() for p in (self.dir / out / "replies").rglob("*") if p.is_file()}
+                self.assertEqual(texts, {x["reply-sha256"] for x in a if x["reply-sha256"]})   # a whole text and its hash, or neither
+                self.assertEqual((a[-1]["reply-sha256"] is not None, len(list((self.dir / out / "replies").rglob("*.*")))), (frees, 2 if frees else 1))
+                self.assertEqual(sum(type(r) is dict for r in self.requests), 3)   # the probe and two tasks: nothing more was paid for
+
     def test_a_run_killed_outright_has_every_paid_reply_in_the_results(self):
         # break test of f36e55d: results.json was written after each model only, and SIGKILL cannot be caught
         for at, attempts, repeats in ((1, 1, 0), (3, 3, 0), (4, 3, 1)):

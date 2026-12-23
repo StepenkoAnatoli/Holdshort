@@ -392,7 +392,10 @@ opt-in OpenRouter real mode described below.
     entry for a reply and that write. The ledger has that call and its cost,
     `results.json` does not, and its `spent-total-usd` can be `null` or an
     older total: the ledger is right. The text of a reply is saved before
-    `results.json`, so a save that fails loses one of the two at most. Raw replies are saved under the run's
+    `results.json`, so a save that fails loses one of the two at most. On a
+    full disk both are tried again with the room set aside for
+    `results.json`, and the run ends there. A text is saved whole or not at
+    all, and only then has the record its `reply-sha256`. Raw replies are saved under the run's
     `--out` directory so they can be re-graded later. A reply is never
     graded when the spend ledger would read it as failed: a provider error at
     the top level or on any choice (`openrouter.provider_error()` is the
@@ -686,9 +689,9 @@ opt-in OpenRouter real mode described below.
         hooks name, so whatever a check wrote in the workspace could run on the
         host, outside the sandbox, at the next `git status`. In a check git
         works as usual, commits included.
-        - It needs time and space. On the machine of the tests 100,000 small
-          files took 1.5 s to copy and 0.5 s to remove, 1 GB in one file
-          0.4 s. If the copy and 512 MB do not fit into the state directory's
+        - It needs time and space. The time depends on the disk: 100,000 small
+          files took 1.5 s to copy on one machine and 3 s on a slow, busy one,
+          1 GB in one file 0.4 s, and 2 GB on the slow one 27 s. If the copy and 512 MB do not fit into the state directory's
           file system, nothing runs (exit 2). What a check writes there has no
           limit but the disk; the space comes back at the end. Do not put the
           state directory on a disk in memory, or on one mounted `noexec` if a
@@ -703,11 +706,22 @@ opt-in OpenRouter real mode described below.
           names them, and the outcome record as `not-in-the-copy`. A file that
           vanishes meanwhile is skipped. If the copy cannot be written, no
           check runs, and each is `not-run`.
-        - The copy is also removed after `^C`, `SIGTERM` and `SIGHUP`. What
+        - The copy is also removed after `^C`, `SIGTERM`, `SIGHUP` and
+          `SIGQUIT`. What
           cannot be removed within 30 seconds stays, and its path is printed.
           After `SIGKILL` the copy always stays: `copy-<run id>` in the state
           directory. It holds files that a check wrote, so do not run git
           there; delete it.
+        - No process on the host has its working directory in the workspace or
+          the copy. What `run_checks.py` starts gets no `PYTHONPATH`, and of
+          `PATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD` and `LD_AUDIT` only absolute
+          entries outside the workspace: Python and the dynamic linker take an
+          empty or relative entry (`PYTHONPATH=:/x`) for the working directory
+          and would load a model's `json.py` from there. Limit: all
+          this is read for `run_checks.py` itself before its first line. So do
+          not start it inside the workspace with such a variable, nor with a
+          Python or an entry that lies in the workspace. `python3 -I` ignores
+          `PYTHONPATH`.
       - The sandbox sees of the interpreter's prefix only the interpreter, its
         standard library and the shared libraries beside it, so a Python in
         `~/.local/bin` does not show the check `~/.local`.
@@ -775,10 +789,8 @@ opt-in OpenRouter real mode described below.
       `run_checks.py` dies mid-check, the workspace stays locked until the
       check is gone. The check never gets the descriptor. The copy is made
       from the locked directory itself, through that descriptor. The child
-      checks that its working directory is the copy that was made (device
-      and inode), and bubblewrap binds `/proc/self/cwd`, its own working
-      directory inherited from the child. bubblewrap reads that link as a
-      path when it starts and mounts the path later, so a folder
+      checks that the path it is given is the copy that was made (device
+      and inode). bubblewrap mounts what is at that path later, so a folder
       replaced in between would be mounted. A guard therefore runs first
       inside the sandbox, before any workspace code: once the sandbox
       runs, `/work` no longer changes, and the guard checks its device and

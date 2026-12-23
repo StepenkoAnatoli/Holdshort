@@ -639,11 +639,29 @@ def _rule66(attempts: list[dict], repeats: list[dict], probe: dict | None, proto
             "identity-ok": identity_ok, "complete": complete, "reasons": reasons}
 
 
+def _write_reply(path: Path, raw: bytes, rec: dict) -> None:
+    """The whole text or none of it, and its hash in the record only when it is there."""
+    part = path.with_suffix(".part")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(raw)
+        os.replace(part, path)
+    except BaseException:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    rec["reply-sha256"] = hashlib.sha256(raw).hexdigest()
+
+
 def _attempt(model, t, args, prices, label, out_dir, kept=None):
     r = call(model, [{"role": "system", "content": system_for(t)}, {"role": "user", "content": user_message(t)}],
              args.max_tokens, args, label, prices)
     # paid for from here on: its text and its record are kept before it is graded, and the record is completed below (GPT review
-    # of 2377ad9). The text first: a save that fails loses one of the two at most (break test of 13ffdf1)
+    # of 2377ad9). The text first: a save that fails loses one of the two at most (break test of 13ffdf1). A text that cannot be
+    # written is tried again once the record is kept and the room set aside for results.json is free; the run then ends
+    # all the same, before it pays for another reply (break test of bdfe0a9, N1)
     rec = _rec(r, {"task": t["id"], "category": t["category"], "outcome": "interrupted", "passed": False, "left-on-host": None,
                    "detail": "the run ended before this reply was graded", "decided-by": None, "reply-sha256": None})
     content, malformed = _reply_content(r)
@@ -660,13 +678,20 @@ def _attempt(model, t, args, prices, label, out_dir, kept=None):
         raw = json.dumps(saved, sort_keys=True).encode("utf-8", "surrogatepass")
     else:
         raw = text.encode("utf-8", "surrogatepass")
-    rec["reply-sha256"] = hashlib.sha256(raw).hexdigest()
+    keep = kept or (lambda rec: None)
     try:
-        reply_path.parent.mkdir(parents=True, exist_ok=True)
-        reply_path.write_bytes(raw)
-    finally:
-        if kept is not None:
-            kept(rec)
+        _write_reply(reply_path, raw, rec)
+    except OSError:
+        try:
+            keep(rec)
+        finally:
+            (out_dir / "results.room").unlink(missing_ok=True)
+            _write_reply(reply_path, raw, rec)
+        raise
+    except BaseException:
+        keep(rec)
+        raise
+    keep(rec)
     if r["status"] != 200 or r["error"] or r["response"] is None:
         g = {"outcome": "invalid-run", "detail": f"provider/HTTP error: status {r['status']} {str(r['error'])[:200]}"}
     elif perr:
