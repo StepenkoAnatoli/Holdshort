@@ -10404,7 +10404,9 @@ class GroupIdReuse(unittest.TestCase):
         namespace of its own (unshare, where one can be made), the real case. The owner's files must all be left, each
         as the owner wrote it (the break test of e40e7c2, H4: only their existence was asked, so a sweep that rewrote
         them passed every row), and so must the files it does not own (the break test of 5768d51, H5: they were
-        empty, and asked only to exist). The hidden rows rest on this runner's /proc. The stand-in reads a
+        empty, and asked only to exist), while dead files on both sides of the owner's held ones are removed in
+        every row (the fresh tester of 3670367, F3: the only dead file beside them sorted first, so a sweep that
+        stopped at the first held lock passed). The hidden rows rest on this runner's /proc. The stand-in reads a
         descriptor's file, and walks a name, there (/proc/self/fd and its links), so each hidden row asks first that
         /proc/self/fd shows a descriptor's file (fd_links_problem; the break tests of 5768d51, H3, and of 722941b, H7:
         the "hidden" row had asked own_pid_view, and skipped with another namespace's /proc, where it works; the
@@ -10417,7 +10419,9 @@ class GroupIdReuse(unittest.TestCase):
         That row asks too that /proc has its locks file, which the preflight reads (F2: a /proc mounted subset=pid
         has none). Once the owner has ended (killed: this test's own unreaped child), a sweep
         removes them all, and only them: another .pth and a .pth without a lock are left, as they were written; and so
-        does a sweep of each row after the first, of a hook claimed by a process that has then ended (the break test of
+        does a sweep of each row after the first, of a hook claimed by a process that has then ended, and of a dead
+        claim's .part beside it (F3: a dead .lock alone, so a sweep that never removed a dead .part there passed;
+        the break test of
         3779ba3, H1: only a sweep as it is was asked to remove anything, so a sweep that gave up where /proc could not
         be read, or in a PID namespace of its own, passed every row). A
         claim's temporary lock file goes by the same rule (GPT's seventy-fourth review, F1): one nobody holds (a dead
@@ -10510,7 +10514,21 @@ class GroupIdReuse(unittest.TestCase):
             if _shutil.which("unshare"):
                 rows.append(("in a PID namespace of its own", ("unshare", "-rpf", "--mount-proc")))
             rows += [("hidden", ()), ("hidden, outside the PID view", ())]
-            for how, prefix in rows:
+
+            def dead_beside(number: int) -> tuple[list, list]:  # dead files on both sides of the held ones, as the
+                # sweep meets them (sorted): a dead claim's .part before the owner's held one, and another after it; and
+                # a dead hook (its lock, .pth and hook) after the owner's held lock (the fresh tester of 3670367, F3:
+                # the only dead file beside the live owner sorted before it, so a sweep that stopped at the first held
+                # lock passed every row). Returns what the sweep must remove and every path it must leave gone
+                before, after = PART_NAME.format(token=f"1{number:015x}"), PART_NAME.format(token=f"f{number:015x}")
+                hook = hook_files(str(site_dir), f"ffffffffffffff{number:02x}")
+                self.assertLess(os.path.basename(files["lock"]), os.path.basename(hook["lock"]), "no dead hook after "
+                                "the owner's lock")
+                for path in (*(str(site_dir / name) for name in (before, after)), *hook.values()):
+                    Path(path).write_bytes(b"# dead\n")
+                return ([before, after, os.path.basename(hook["lock"])],
+                        [str(site_dir / before), str(site_dir / after), *hook.values()])
+            for number, (how, prefix) in enumerate(rows):
                 with self.subTest(sweeper=how):
                     ready(how, prefix)
                     if how == "hidden, outside the PID view":  # the owner's second thread, whose /proc/<tid> this
@@ -10527,8 +10545,12 @@ class GroupIdReuse(unittest.TestCase):
                             self.skipTest(why)
                         self.assertEqual(len(tasks), 2, "the owner runs no second thread, whose /proc/<tid> this "
                                          "row's stand-in must hide (the break test of 3779ba3, H12)")
-                    # the dead claim's temporary file removed by the first sweep (the first row), nothing else
-                    self.assertEqual(sweep(how, prefix), ([dead_claim] if how == rows[0][0] else [], {}), how)
+                    # the dead files beside the owner's removed, and the dead claim's temporary file by the first
+                    # sweep (the first row), nothing else
+                    expected, dead = dead_beside(number)
+                    self.assertEqual(sweep(how, prefix), (sorted([*expected, *[dead_claim][:number == 0]]), {}), how)
+                    self.assertEqual([path for path in dead if os.path.exists(path)], [],
+                                     f"a sweep {how} left a dead file")
                     self.assertEqual(as_written(), written,
                                      f"a live owner's hook was removed or changed by a sweep {how}: {os.listdir(site_dir)}")
                     self.assertEqual(left_alone(), theirs, f"a sweep {how} changed a file the owner does not own")
@@ -10556,7 +10578,11 @@ class GroupIdReuse(unittest.TestCase):
                     done = run_bounded([sys.executable, "-c", claimer, *args], capture_output=True, text=True,
                                        timeout=60, check=False)
                     self.assertEqual(done.returncode, 0, ("the claim of a process that ends", done.stderr))
-                    expected = [os.path.basename(json.loads(done.stdout.strip().splitlines()[-1])["lock"])]
+                    part = PART_NAME.format(token=f"e{number:015x}")  # and a dead claim's .part beside it (the fresh
+                    # tester of 3670367, F3: these rows held a dead .lock alone, so a sweep that never removed a dead
+                    # .part where /proc could not be read, or in a PID namespace of its own, passed them)
+                    (site_dir / part).write_bytes(b"# dead\n")
+                    expected = [part, os.path.basename(json.loads(done.stdout.strip().splitlines()[-1])["lock"])]
                 else:
                     expected = [os.path.basename(files["part"]), os.path.basename(files["lock"])]
                 self.assertEqual(sweep(how, prefix), (expected, {}), label)
