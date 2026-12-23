@@ -183,6 +183,7 @@ CHECKS = [
     ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),
     ("test_grok_run_checks", [sys.executable, "tools/test_grok_run_checks.py"]),
     ("test_calibration_tasks", [sys.executable, "tools/test_calibration_tasks.py"]),
+    ("test_grok_evidence", [sys.executable, "tools/test_grok_evidence.py"]),
     ("test_grading_sandbox", [sys.executable, "tools/test_grading_sandbox.py"]),
     ("test_fault_mutants", [sys.executable, "tools/test_fault_mutants.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
