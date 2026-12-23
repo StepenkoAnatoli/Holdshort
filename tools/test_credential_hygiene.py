@@ -4966,9 +4966,24 @@ class CredentialHygiene(unittest.TestCase):
         self.assertEqual(cch.printed(f"a new message: {FAKE_PAT} at /var/{uuid}: git:https://me:{password}@h.example"),
                          f"a new message: *** at /var/{uuid}: git:https://***@h.example")
         self.assertEqual(cch.printed(f"a new message: gh%70_{FAKE_PAT[4:]}"), "a new message: ***")
+        # a secret is hidden wherever in a long name it is known for one
+        for n in (1, 41, 65, 201, 5000):
+            for text, want in ((f"?{'a' * n}token=Zq7rTx", f"?{'a' * n}token=***"),
+                               (f"?token{'a' * n}=Zq7rTx&b=c", f"?token{'a' * n}=***&b=c"),
+                               (f"?{'a' * n}=b?%74oken=Zq7rTx", f"?{'a' * n}=b?%74oken=***"),
+                               (f"?{'a' * n}%ccred=Zq:{FAKE_PAT}:7rTx", f"?{'a' * n}%ccred=***"),
+                               ("h" + "f_" + "a" * (n + 15) + "B", "***"), ("n" + "pm_" + "a" * (n + 15) + "B", "***"),
+                               ("s" + "k-" + "a" * (n + 15) + "-Bc1x", "***"),
+                               ("s" + "k-" + "1" * (n + 15) + "-aB-x", "***"),
+                               (f"sk-{'a-' * n}{'0a' * 20}", f"sk-{'a-' * n}***"),
+                               ("h" + "f_eyJ" + "aB" * (n + 9) + "_cD", "***")):
+                with self.subTest(text[:12], n=n):
+                    self.assertEqual(cch.printed(text), want)
+                    self.assertEqual(cch.shown_key(f"git:https://h.example/{text}"), f"git:https://h.example/{want}")
         # a long name is read in linear time: a pattern that looks ahead to its end took over 10 s for these
         began = time.monotonic()
-        for part in ("s" + "k-", "://", "token", "h" + "f_", "n" + "pm_", "%70", "a.", "/a", "?"):
+        for part in ("s" + "k-", "s" + "k-a-", "://", "token", "h" + "f_", "n" + "pm_", "%70", "a.", "/a", "?", "?a=b",
+                     "?key="):
             for name in (part * (48000 // len(part)), "://" + part * (48000 // len(part)) + "@h",
                          "?" + part * (48000 // len(part))):
                 cch.shown_key(f"git:{name}")

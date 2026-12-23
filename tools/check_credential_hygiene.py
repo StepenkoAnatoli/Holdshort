@@ -191,24 +191,23 @@ class FailClosed(Exception):
 # is a password or a token that stands beside one, or in its place in a form that is known for one.
 
 HIDDEN = "***"
-# GitHub's tokens, GitLab's (the newer ones go on after a dot), Slack's, a JWT, 40 hex digits; and Hugging Face's
-# (letters alone), npm's, OpenAI's and Anthropic's, which need the capitals, and all but the first the digits, that a
-# name such as hf_internationalbusinessmachines or sk-bratislava-01 lacks. Each looks ahead a bounded way, so a long
-# name is read in linear time
-KNOWN_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}"
-    r"|gl(?:pat|ptt|rt|dt|cbt|ft|soat|imt|agent|oas)-[\w-]{16,}(?:\.[\w-]+)*"
-    r"|xox[a-z]-[\w-]{16,}|eyJ[\w-]{16,}(?:\.[\w-]*)*|[0-9a-f]{40}(?![A-Za-z0-9])"
-    r"|hf_(?=[A-Za-z0-9]{0,40}[a-z])(?=[A-Za-z0-9]{0,40}[A-Z])[A-Za-z0-9]{30,}"
-    r"|npm_(?=[A-Za-z0-9]{0,40}[A-Z])(?=[A-Za-z0-9]{0,40}[0-9])[A-Za-z0-9]{30,}"
-    r"|sk-(?=[\w-]{0,200}[a-z])(?=[\w-]{0,200}[A-Z])(?=[\w-]{0,200}[0-9])[\w-]{20,})")
+# GitHub's tokens, GitLab's (the newer ones go on after a dot), Slack's, a JWT, 40 hex digits; and Hugging Face's and
+# npm's, which need a capital, as a name such as hf_internationalbusinessmachines lacks it. No pattern here has an upper
+# limit on a length: past it a secret would show. Each reads a long name in linear time all the same
+KNOWN_TOKENS = [re.compile(rf"(?<![A-Za-z0-9]){form}") for form in (
+    r"gh[pousr]_[A-Za-z0-9]{16,}", r"github_pat_\w{16,}",
+    r"gl(?:pat|ptt|rt|dt|cbt|ft|soat|imt|agent|oas)-[\w-]{16,}(?:\.[\w-]+)*",
+    r"xox[a-z]-[\w-]{16,}", r"eyJ[\w-]{16,}(?:\.[\w-]*)*", r"[0-9a-f]{40}(?![A-Za-z0-9])",
+    r"(?:hf|npm)_(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{16,}")]
+# OpenAI's and Anthropic's, where it holds a small letter, a capital and a digit: sk-bratislava-01 is a name (_tokens())
+SK_KEY = re.compile(r"(?<![A-Za-z0-9])sk-([\w-]{20,})")
+A_FIELD = re.compile(r"[?&;]([\w.%-]*)=")
+A_SECRET_NAME = re.compile(r"(?i)token|secret|pass|pwd|key|auth|sig|cred")
 A_DOMAIN = r"[\w-]+(?:\.[\w-]+)+"
 # before a URL's last `@`: me, me%40example.com, DOMAIN\me, me@example.com; or no account but github.com/ of @scope
 PLAIN_ACCOUNT = re.compile(rf"[\w.%+-]+(?:\\[\w.%+-]+|@{A_DOMAIN})?")
 HOST_AND_PATH = re.compile(rf"(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?(?:/[\w.%+-]*)*/")
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.-]+")
-A_SECRET_FIELD = re.compile(r"(?i)([?&;][\w.%-]{0,64}(?:token|secret|pass|pwd|key|auth|sig|cred)[\w.%-]{0,64}=)"
-                            r"[^&;#\s]+")
 
 
 def _no_password(text: str, start: int) -> str:
@@ -220,17 +219,35 @@ def _no_password(text: str, start: int) -> str:
     return text[:start] + HIDDEN + text[end:]
 
 
+def _tokens(text: str) -> list[tuple[int, int]]:
+    """Where `text` holds one of KNOWN_TOKENS or an SK_KEY. Where a run from one `sk-` on is no key, none in it is."""
+    keys = [m for m in SK_KEY.finditer(text) if all(re.search(kind, m[1]) for kind in ("[a-z]", "[A-Z]", "[0-9]"))]
+    return [m.span() for found in (keys, *(form.finditer(text) for form in KNOWN_TOKENS)) for m in found]
+
+
 def _no_token(text: str) -> str:
-    """`text` with each KNOWN_TOKEN and secret field hidden, and each run that holds a token once it is percent-decoded
-    (`gh%70_...`), as git decodes a URL's parts."""
-    text = re.sub(r"[\w.%-]+", lambda m: HIDDEN if "%" in m[0] and KNOWN_TOKEN.search(unquote(m[0])) else m[0], text)
-    return KNOWN_TOKEN.sub(HIDDEN, A_SECRET_FIELD.sub(rf"\1{HIDDEN}", text))
+    """`text` with `***` for each token, for each run that holds one once it is percent-decoded (`gh%70_...`), as git
+    decodes a URL's parts, and for the value of each field with a secret's name (`?token=`). Each is looked for in
+    `text` as it came: what hides one does not keep another from being seen."""
+    spans = _tokens(text)
+    spans += [m.span() for m in re.finditer(r"[\w.%-]+", text) if "%" in m[0] and _tokens(unquote(m[0]))]
+    end = 0
+    for m in A_FIELD.finditer(text):
+        if m.end() > end and A_SECRET_NAME.search(f"{m[1]} {unquote(m[1])}"):
+            end = re.compile(r"[^&;#\s]*").match(text, m.end()).end()
+            spans += [(m.end(), end)] if end > m.end() else []
+    kept, at = "", 0
+    for start, end in sorted(spans):
+        if start >= at:
+            kept += text[at:start] + HIDDEN
+        at = max(at, end)
+    return kept + text[at:]
 
 
 def shown(text: str) -> str:
     """`text`, one value from outside (a store target, a host, a config key), with `***` for a password or a token it
     holds: what stands before a URL's last `@`, or that of `git:me:PASSWORD@host`, and is no plain account name (an
-    unencoded `/`, `@` or space in a password does not end it); the value of a URL's `?token=`; a KNOWN_TOKEN
+    unencoded `/`, `@` or space in a password does not end it); the value of a URL's `?token=`; a known token
     anywhere. A password that stands where a name does, alone, cannot be told from one, and shows."""
     # `git:me:PASSWORD@host`: a `://` further on is the password's
     if "://" in text and not re.match(r"git:(?![A-Za-z][\w+.-]*://)", text):
@@ -242,7 +259,7 @@ def shown(text: str) -> str:
 
 def printed(line: str) -> str:
     """A line as this check prints it, each through here (_say()): what a message that forgot shown() still holds of a
-    URL's password or of a KNOWN_TOKEN is hidden. No name is."""
+    URL's password or of a known token is hidden. No name is."""
     def word(m: re.Match) -> str:
         return _no_password(m[0], m[0].index("://") + len("://")) if "://" in m[0] else m[0]
     return _no_token(re.sub(r"\S+", word, line))
