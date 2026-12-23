@@ -1,4 +1,6 @@
-# Re-grade of saved outputs (offline, new sandbox grader)
+# Re-grade of saved outputs (offline, #186's sandbox graders)
+
+"New" and "now" below mean #186's sandboxed graders, which ran each candidate once. The current grader (PROTOCOL-66 version 10, every candidate run twice) has not re-graded these outputs, and no verdict here is one of its passes.
 
 ## txn-report (real task) outputs
 

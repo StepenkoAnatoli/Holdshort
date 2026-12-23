@@ -702,7 +702,7 @@ class F10_SmokeLabel(Base):
         for label, extra in (("new", {"status": "smoke-qualified"}), ("legacy", {"qualified": True})):
             with self.subTest(results=label):
                 (cal / "results.json").write_text(json.dumps({"protocol-sha256": psha, "execution-path-sha256": pins,
-                                                              "finished-at": "2026-12-05T05:00:00Z",
+                                                              "complete": True, "finished-at": "2026-12-05T05:00:00Z",
                                                               "models": {"x-ai/a": {**base, **extra}}}))
                 G.OR.live_prices = lambda ids: {"fetched-at": now_iso(), **{i: dict(PRICE) for i in ids}}
                 doc = G.build(SimpleNamespace(calibration=cal, spend_ledger=self.spend, workspace=[self.ws], tasks=["t"],
