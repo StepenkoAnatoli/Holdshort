@@ -2904,9 +2904,9 @@ class CredentialHygiene(unittest.TestCase):
         the commit holds beside the one looked up may be taken for it whatever _alike() says. Where the checkout's
         directory is on a file system _MODELED_FILE_SYSTEMS does not name, or one whose type cannot be told, the
         lookup is refused wherever the commit holds another name there, and is not where it holds none: FAT's
-        too, whose short names need not have a `~` (GPT review of bc185f2, R28-F1), and an overlay's, whose
-        layers are file systems of their own (R28-F4), and exFAT's on Linux, whose names the driver maps by the
-        character set its `iocharset` mount option names (GPT review of 45a286d, R29-F1), and on macOS, which
+        too, whose short names need not have a `~` (GPT review of bc185f2, R28-F1), and exFAT's on Linux, whose
+        names the driver maps by the character set its `iocharset` mount option names (GPT review of 45a286d,
+        R29-F1), and on macOS, which
         reports exFAT under the same name and whose driver's naming is not established, so it is left out with it
         (GPT review of e8c1576, R30-F1). The type
         is given at user_checkout's `_file_system`, the symbol _no_other_spelling() calls, which asks it of the
@@ -2938,8 +2938,8 @@ class CredentialHygiene(unittest.TestCase):
                                 ("msdos", "a file system of type 'msdos'"),
                                 ("FAT", "a file system of type 'FAT'"),
                                 ("FAT32", "a file system of type 'FAT32'"),
-                                # R28-F4: an overlay's layers are file systems of their own
-                                ("overlay", "a file system of type 'overlay'"),
+                                ("9p", "a file system of type '9p'"),
+                                ("fuse", "a file system of type 'fuse'"),
                                 # GPT review of 45a286d, R29-F1: Linux's exFAT driver maps names by its
                                 # `iocharset` mount option's character set, which need not be UTF-8 (macOS
                                 # names exFAT the same, and how its driver names is not established: R30-F1)
@@ -2952,6 +2952,7 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(loc.state, "error", loc)
                     self.assertTrue(loc.error.startswith(f"{uc.NOT_MODELED}: {checkout / 'a'} is on {says}"), loc)
                     self.assertIn(f"the commit holds 'other.txt' in {checkout / 'a' / 'b'}", loc.error)
+                    self.assertTrue(loc.error.endswith(f"; {uc._REMEDY}"), loc)
                     self.assertEqual(asked, [checkout / "a"], "asked of the deepest directory the checkout has")
                     self.assertTrue(uc.changes(looked_up, loc, checkout), "a refused lookup counts as a change")
                     # control: the name the commit holds is looked up where it holds no other one
@@ -2991,8 +2992,102 @@ class CredentialHygiene(unittest.TestCase):
                         "on, and so which file system's naming applies, cannot be told"), loc)
                     self.assertIn(f"the commit holds 'other.txt' in {unreadable}", loc.error)
                     self.assertEqual(asked, [], "no file system asked in the directory's place")
-            self.assertIn(uc._file_system(tmp), uc._MODELED_FILE_SYSTEMS, "the machine's own file system")
+            self.assertIn(uc._file_system(tmp), uc._MODELED_FILE_SYSTEMS | {uc._OVERLAY},
+                          "the machine's own file system")
             self.assertEqual(uc.locate(checkout / "a" / "b" / ".config" / "key", checkout, tree).state, "missing")
+
+    # C75 ------------------------------------------------------------------
+    def _overlay_lookups(self, uc, checkout: Path, tree: Path) -> dict[str, str]:
+        """What locate() says of three names in the checkout's directory `d`, where the commit holds `other.txt` and
+        `.Config`: a name like neither, one a file system that folds case takes for `.Config`, and `key`."""
+        return {n: (lambda loc: loc.error or loc.state)(uc.locate(checkout / "d" / n, checkout, tree))
+                for n in ("absent", ".config", "key")}
+
+    def _overlay_sides(self, checkout: Path, tree: Path) -> None:
+        for root in (checkout, tree):
+            (root / "d").mkdir(parents=True)
+            (root / "d" / "other.txt").write_text("x\n", encoding="utf-8")
+        (tree / "d" / ".Config").write_text("x\n", encoding="utf-8")
+
+    def test_c75_an_overlay_is_modeled_unless_a_lookup_finds_a_name_it_does_not_list(self):
+        """Main's test of 4a278f3, B1: overlayfs (Docker's default for / and /tmp) was refused outright (GPT review of
+        bc185f2, R28-F4), so in a checkout there every commit was, and with TMPDIR there this gate's own tests
+        failed. The kernel refuses a layer that hashes or compares names its own way (user_checkout._OVERLAY), so
+        names are one there as _alike() has it, unless a layer's server names by rules of its own: then a lookup
+        finds an entry under a name the listing does not have, and the lookup is refused, with the remedy. The type
+        is given at `_file_system`, and such a layer by a listing without the entry `key`, which lstat() finds; the
+        test below asks a real overlay."""
+        uc = cch.user_checkout
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree = tmp / "checkout", tmp / "tree"
+            self._overlay_sides(checkout, tree)
+            (checkout / "d" / "key").write_text("x\n", encoding="utf-8")
+            real_listdir, real_lstat = os.listdir, os.lstat
+            with mock.patch.object(uc, "_file_system", lambda path: "overlay"):
+                said = self._overlay_lookups(uc, checkout, tree)
+                self.assertEqual(said["absent"], "missing")
+                self.assertIn("a name a file system may take for '.config'", said[".config"])
+                self.assertEqual(said["key"], "present", "control: listed, the working tree's own entry")
+                for unlisted, asked in (("key", "key"), ("other.txt", "absent")):
+                    # the name looked up, and one the commit holds: each found under an entry listed otherwise
+                    def listdir(path, *args):
+                        held = real_listdir(path, *args)
+                        return [n for n in held if n != unlisted] if Path(path) == checkout / "d" else held
+                    with self.subTest(unlisted=unlisted), mock.patch.object(uc.os, "listdir", listdir):
+                        loc = uc.locate(checkout / "d" / asked, checkout, tree)
+                        self.assertEqual(loc.state, "error", loc)
+                        self.assertTrue(loc.error.startswith(
+                            f"{uc.NOT_MODELED}: {checkout / 'd'} is on a file system of type 'overlay', a layer of "
+                            "which names by rules that are not modeled: "
+                            f"a lookup of {unlisted!r} there finds an entry its listing does not have"), loc)
+                        self.assertTrue(loc.error.endswith(f"; {uc._REMEDY}"), loc)
+                        self.assertTrue(uc.changes(checkout / "d" / asked, loc, checkout), "counts as a change")
+
+                def no_listing(path, *args):
+                    if Path(path) == checkout / "d":
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                    return real_listdir(path, *args)
+
+                def no_lookup(path, *args, **kwargs):
+                    if Path(path) == checkout / "d" / "absent":
+                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+                    return real_lstat(path, *args, **kwargs)
+                for call, fails in (("listdir", no_listing), ("lstat", no_lookup)):
+                    with self.subTest(fails=call), mock.patch.object(uc.os, call, fails):
+                        loc = uc.locate(checkout / "d" / "absent", checkout, tree)
+                        self.assertEqual(loc.state, "error", loc)
+                        self.assertIn("whether a layer of it names by its own rules cannot be told", loc.error)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "overlayfs is Linux's")
+    def test_c75_a_real_overlay_is_looked_up(self):
+        """The same on an overlay this test mounts, in a mount namespace of its own (`unshare`, with a user namespace
+        where not root). Skipped where that cannot be done."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            for name in ("lower", "upper", "work", "at", "tree"):
+                (tmp / name).mkdir()
+            self._overlay_sides(tmp / "lower" / "checkout", tmp / "tree")
+            mounts = ('mount -t overlay overlay -o "lowerdir=$1/lower,upperdir=$1/upper,workdir=$1/work" "$1/at" '
+                      '|| exit 97; shift; exec "$@"')
+            own = ["unshare", "-m"] if os.geteuid() == 0 else ["unshare", "-rm"]
+            code = ("import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
+                    "import test_credential_hygiene as t; uc = t.cch.user_checkout\n"
+                    "c, tree = Path(sys.argv[2]) / 'at' / 'checkout', Path(sys.argv[2]) / 'tree'\n"
+                    "print(json.dumps([uc._file_system(c), t.CredentialHygiene._overlay_lookups(None, uc, c, tree)]))")
+            try:
+                done = subprocess.run([*own, "sh", "-c", mounts, "sh", str(tmp), sys.executable, "-c", code,
+                                       str(Path(__file__).resolve().parent), str(tmp)],
+                                      capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+            except FileNotFoundError as e:
+                self.skipTest(f"no unshare here ({e})")
+            if done.returncode == 97 or done.stderr.startswith("unshare:"):
+                self.skipTest(f"no overlay can be mounted here: {done.stderr.strip()}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            kind, said = json.loads(done.stdout)
+            self.assertEqual(kind, "overlay", "precondition")
+            self.assertEqual((said["absent"], said["key"]), ("missing", "missing"))
+            self.assertIn("a name a file system may take for '.config'", said[".config"])
 
     def test_c53_a_windows_drive_that_is_neither_remote_nor_the_machines_own_fails_closed(self):
         """GPT review of bc185f2, R28-F3: on Windows, _file_system() took every answer of GetDriveTypeW() but

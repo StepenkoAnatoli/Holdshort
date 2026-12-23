@@ -152,6 +152,9 @@ progress are left as they are. Content staged while the gate runs refuses the
 commit; commit again to gate it.
 The gate includes local credential and application-store checks; an untriaged
 finding can stop a commit. Keep credentials out of tracked files.
+Keep the clone on a file system of the machine's own (a container's overlay works too): on a
+network share, or one shared into a container or VM over 9p or FUSE, the hook refuses commits
+where it cannot tell which file a name means, and says so.
 
 For the extended onboarding proof in a **clean checkout**, run:
 

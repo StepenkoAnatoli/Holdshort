@@ -47,7 +47,7 @@ name Windows changes or reserves, or a junction in the checkout) is refused as a
 for an absent file. On every platform, so is a name in the checkout shaped like a short 8.3 name,
 and a name the commit holds that a file system may take for the one looked up, or any other name
 the commit holds beside it where the checkout is on a file system whose naming is not modeled
-(_no_other_spelling()).
+(_no_other_spelling(), which says so and names the remedy).
 """
 
 # No `from __future__ import annotations` here: check_calibration_evidence.py loads this file without entering it
@@ -127,9 +127,7 @@ _SHORT_NAME = re.compile(r"[^.~]{0,7}~[0-9]{1,7}(\.[^.]{0,3})?")
 # mangles names and maps characters as it is set up to), nor a FUSE driver's, nor one this module does not know.
 # Nor FAT's, on any platform: its short names need not take the _SHORT_NAME form (Linux's `nonumtail` mount option
 # makes `LONGFILE.TXT` for `longfilename.txt`), and how a FAT volume was mounted is not established (GPT review of
-# bc185f2, R28-F1). Nor an overlay's: it finds a name in its upper layer, then in each lower one, each a file
-# system of its own whose type is not told from inside it (in a container, the layers are the host's), so which
-# names are one there is not established (GPT review of bc185f2, R28-F4). Nor exFAT's on Linux: the driver turns
+# bc185f2, R28-F1). Nor an overlay's as it stands (_OVERLAY, below). Nor exFAT's on Linux: the driver turns
 # names into the volume's UTF-16 by the character set its `iocharset` mount option names, which need not be UTF-8,
 # and in a multibyte one (CP932) a byte Python reads as an ASCII character may be part of another character, so
 # the ASCII characters _pattern() keeps are not established as the volume's; how it was mounted is not either
@@ -142,6 +140,23 @@ _MODELED_FILE_SYSTEMS = frozenset({
     "apfs", "hfs",
     # Windows, GetVolumeInformationW()'s file system name, on a volume that is not remote
     "NTFS", "ReFS", "exFAT"})
+# overlayfs, Docker's default for a container's own / and /tmp: it finds a name in its upper layer, then in each lower
+# one, each a file system of its own whose type is not told from inside it (GPT review of bc185f2, R28-F4). Refusing
+# it outright refused every commit there (Main's test of 4a278f3, B1). What the kernel's fs/overlayfs says, read at
+# v4.4, v5.4, v5.10, v5.15, v6.1, v6.6, v6.12, v6.17, v6.18, v7.0 and master:
+#   - what git checks out is written to the upper layer. A layer whose file system hashes or compares names its own
+#     way is refused (ovl_dentry_weird(): FAT, exFAT, ...), save, from v6.18, casefolded directories, whose names
+#     _alike() covers. An upper layer whose file system checks its names again at each use (NFS, SMB, FUSE) is refused
+#     too, or, from v5.10 at the latest, taken only where it has RENAME_WHITEOUT, d_type and extended attributes
+#     ("upper fs missing required features"), which NFS and SMB do not.
+#   - a lower layer may be any other file system, a share or a FUSE driver among them, with names of its own rules.
+#     The checkout shows what it holds, so _found_unlisted() asks there.
+# So the model is for an overlay where _found_unlisted() finds nothing. Not covered: an upper layer on a FUSE driver
+# that has those features, or on 9p mounted without a cache, whose server gives new files other names by rules
+# _alike() does not have.
+_OVERLAY = "overlay"
+_REMEDY = ("use a clone on a file system of the machine's own (such as ext4, xfs, btrfs, tmpfs, APFS or NTFS; in a "
+           "container, a volume), or, where the checkout named is a test's, set TMPDIR to a directory on one")
 # GetDriveTypeW()'s answers: a remote volume is "remote"; a removable, fixed or RAM disk is the machine's own, and
 # its file system names its type (GetVolumeInformationW()); any other answer (an unknown drive, a path with no
 # volume root, a CD-ROM, one this module does not know) is refused (GPT review of bc185f2, R28-F3).
@@ -447,6 +462,29 @@ def _landing(checkout: Path, pos: list[str]) -> Path:
     return where
 
 
+def _found_unlisted(where: Path, names: list[str]) -> str | None:
+    """The first of `names` that a lookup in the directory `where` finds and its listing does not have: a name the
+    file system gives an entry listed under another one. None where there is no such name, or no directory `where`.
+    Raises OSError where that cannot be told. Reads only: nothing is made in the user's checkout."""
+    try:
+        listed = set(os.listdir(where))
+    except OSError as e:
+        if e.errno in _MISSING:
+            return None
+        raise
+    for name in names:
+        if name in listed:
+            continue
+        try:
+            os.lstat(where / name)
+        except OSError as e:
+            if e.errno in _MISSING:
+                continue
+            raise
+        return name
+    return None
+
+
 def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) -> None:
     """Refuses (_Refused) the lookup of `name` in the directory `pos` where the commit's tree holds an entry
     there under another name that a file system may take for `name` (_alike(): `.Config` for `.config`). The
@@ -457,11 +495,12 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     nothing, and the commit's run passed clean (break test of 08f6ac5, H1). Which file system takes which names
     for one is not modeled, so the lookup is refused wherever the commit holds such a name, and the caller fails
     closed. Where the checkout's directory there is on a file system whose naming the model is not for (a network
-    share, a FUSE driver, FAT, an overlay, one _file_system() cannot tell, or a directory _landing() cannot tell;
-    _MODELED_FILE_SYSTEMS), any other name the commit holds there may be taken for `name`, and the lookup is refused
-    wherever it holds one (GPT review of 162c1b6, R27-F2: a Samba share mangles names and maps characters by its own
-    settings; of bc185f2, R28-F1: a FAT volume mounted with `nonumtail` gives short names with no `~`, R28-F2, and
-    R28-F4: an overlay's layers are file systems of their own)."""
+    share, a FUSE driver, FAT, one _file_system() cannot tell, or a directory _landing() cannot tell;
+    _MODELED_FILE_SYSTEMS; an overlay where a lookup there finds a name its listing does not have, _OVERLAY), any
+    other name the commit holds there may be taken for `name`, and the lookup is refused wherever it holds one (GPT
+    review of 162c1b6, R27-F2: a Samba share mangles names and maps characters by its own settings; of bc185f2,
+    R28-F1: a FAT volume mounted with `nonumtail` gives short names with no `~`, R28-F2, and R28-F4: an overlay's
+    layers are file systems of their own). That refusal names the file system and the remedy."""
     try:
         held = os.listdir(tree.joinpath(*pos))
     except OSError as e:
@@ -474,21 +513,33 @@ def _no_other_spelling(name: str, pos: list[str], checkout: Path, tree: Path) ->
     try:
         landing = _landing(checkout, pos)
     except OSError as e:
-        kind, said = "", (f"which directory of the checkout the commit's entries in {checkout.joinpath(*pos)} land "
-                          f"on, and so which file system's naming applies, cannot be told ({e})")
+        kind, remedy = "", ""
+        said = (f"which directory of the checkout the commit's entries in {checkout.joinpath(*pos)} land "
+                f"on, and so which file system's naming applies, cannot be told ({e})")
     else:
+        remedy = f"; {_REMEDY}"
         try:
             kind = _file_system(landing)
         except OSError as e:
             kind, why = "", f"a file system whose type cannot be told ({e})"
         else:
             why = f"a file system of type {kind!r}"
-        said = (f"{landing} is on {why}, whose naming is not modeled (a network share's server, a FUSE driver, a "
-                "FAT volume's short names or an overlay's layers decide which names are one)")
-    if kind not in _MODELED_FILE_SYSTEMS:
+        said = (f"{landing} is on {why}, whose naming is not modeled (a network share's server, a FUSE driver or a "
+                "FAT volume's short names decide which names are one)")
+        if kind == _OVERLAY and landing == checkout.joinpath(*pos) and not any(_alike(o, name) for o in others):
+            try:
+                hidden = _found_unlisted(landing, [name, *others])
+            except OSError as e:
+                kind, said = "", f"{landing} is on {why}, and whether a layer of it names by its own rules cannot be " \
+                                 f"told ({e})"
+            else:
+                if hidden is not None:
+                    kind, said = "", (f"{landing} is on {why}, a layer of which names by rules that are not modeled: "
+                                      f"a lookup of {hidden!r} there finds an entry its listing does not have")
+    if kind not in _MODELED_FILE_SYSTEMS and kind != _OVERLAY:
         raise _Refused(Location("error", tree.joinpath(*pos, others[0]), "commit", used_commit=True,
                                 error=f"{NOT_MODELED}: {said}, and the commit holds {others[0]!r} in "
-                                      f"{checkout.joinpath(*pos)}, which it may take for {name!r}"))
+                                      f"{checkout.joinpath(*pos)}, which it may take for {name!r}{remedy}"))
     for other in others:
         if _alike(other, name):
             raise _Refused(Location("error", tree.joinpath(*pos, other), "commit", used_commit=True,
