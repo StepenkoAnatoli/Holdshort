@@ -4597,7 +4597,7 @@ class CredentialHygiene(unittest.TestCase):
             "another program's target": ("", "", (f"https://me:{password}@example.com",), "store", 0,
                                          "not judged (not git:/gh: targets): https://***@example.com"),
             "an inline helper": ("", "", ("git:https://github.com",), f"!f() {{ echo password={password}; }}; f", 1,
-                                 "effective chain: a command (not shown: it can hold a password)"),
+                                 "a command (not shown: it can hold a password)"),  # Apple's Git has osxkeychain first
             "control: an account's name": ("https://me:x@github.com/@scope/a\n", "", ("git:https://me@github.com",),
                                            "store", 1, "stale-git-credential: git:https://me@github.com"),
             "control: a host and a port": (f"https://me:{password}@git.example.com:8443\n", "", (), "store", 0,
