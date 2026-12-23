@@ -24,13 +24,36 @@ class Evidence(unittest.TestCase):
     def test_the_summaries_say_what_the_raw_files_give(self):
         ev = E.check()
         self.assertEqual(ev.problems, [])
-        self.assertGreater(ev.checked, 900)
+        self.assertGreater(ev.checked, 2200)
+
+    def test_one_changed_byte_of_any_raw_file_is_caught(self):
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / "e"
+            shutil.copytree(E.HERE, copy)
+            raw = sorted(p for p in copy.rglob("*") if p.is_file() and p.relative_to(copy).as_posix() not in E.SUMMARIES)
+            self.assertEqual((len(raw), len([1 for x in E.SUMMARIES if (copy / x).is_file()])), (111, len(E.SUMMARIES)))
+            self.assertEqual(E.raw_sha256(copy), E.RAW_SHA256)
+            for p in raw:
+                was = p.read_bytes()
+                p.write_bytes(was[:-2] + bytes([was[-2] ^ 1]) + was[-1:])
+                self.assertNotEqual(E.raw_sha256(copy), E.RAW_SHA256, p)
+                p.write_bytes(was)
+            p = copy / "reviews" / "pr186-security-review.txt"  # nothing else compares its words
+            p.write_text(p.read_text(encoding="utf-8") + "x", encoding="utf-8")
+            self.assertEqual(E.check(copy, raw_unchanged=False).problems, [])
+            self.assertTrue(any("RAW_SHA256" in x for x in E.check(copy).problems))
 
     def test_a_changed_number_is_caught_wherever_it_stands(self):
         with tempfile.TemporaryDirectory() as td:
             copy = Path(td) / "e"
             shutil.copytree(E.HERE, copy)
-            self.assertEqual(E.check(copy).problems, [])
+
+            def look():  # without RAW_SHA256, which would report every raw file changed here and hide a gap
+                return E.check(copy, raw_unchanged=False)
+            self.assertEqual(look().problems, [])
+
+            def text_of(name):
+                return (copy / name).read_text(encoding="utf-8")
 
             def caught(name, old, new):
                 path = copy / name
@@ -38,7 +61,7 @@ class Evidence(unittest.TestCase):
                 self.assertEqual(text.count(old), 1, f"{name}: {old!r}")
                 path.write_text(text.replace(old, new), encoding="utf-8")
                 with self.subTest(file=name, old=old, new=new):
-                    self.assertTrue(E.check(copy).problems, "not caught")
+                    self.assertTrue(look().problems, "not caught")
                 path.write_text(text, encoding="utf-8")
             for run in ("run-1", "run-2"):  # every column of a row but its time, which no raw file gives
                 line = next(x for x in (copy / run / "spend-table.md").read_text(encoding="utf-8").splitlines()
@@ -120,11 +143,46 @@ class Evidence(unittest.TestCase):
                     ("validation-grader-v4/always-equal-probe-f5f79f5.json", '"passed": [\n  "roman_to_int"', '"passed": [\n  "clamp_number"')):
                 caught(name, old, new)
 
+            # GPT review of f52845b0 and the tester of that head: values were picked out of a line, and the rest was not compared
+            for name, old, new in (
+                    ("run-1/spend-table.md", "rounded to six places", "rounded to seven places"),
+                    ("run-2/spend-table.md", "total $0.621437.", "total $0.621437 across 56 calls."),
+                    ("run-2/spend-table.md", text_of("run-2/spend-table.md").splitlines()[-3] + "\n", ""),  # the last call
+                    ("run-2/dispatch-txn.txt", "identity ok", "identity no"),
+                    ("run-2/dispatch-txn.txt", "HTTP 200", "HTTP 500"),
+                    ("run-1/acceptance-checks-txn.txt", "after dropping 2 duplicate", "after dropping 3 duplicate"),
+                    ("README.md", "4 failures (json", "4 passes (json"),
+                    ("README.md", "(16 failures)", "(16 passes)"),
+                    ("README.md", "S32, 2 failures", "S32, 2 passes"),
+                    ("README.md", "GREEN: sandbox tests against", "Sandbox tests against"),
+                    ("README.md", "| `run-2/spend-table.md` |", "| all of it | reviewed |\n| `run-2/spend-table.md` |"),
+                    ("README.md", "| Calibration run log |\n| `run-1/decision", "| Calibration run log|fine |\n| `run-1/decision"),
+                    ("regrade/README.md", "10 unique transactions after dropping 2", "10 unique transactions after dropping 3"),
+                    ("run-2/calibration-results.json", '"tokens": 65361', '"tokens": 65362'),
+                    ("validation-grader-v8/validate_calibration_tasks-repeat3.txt", "alt-raw-socket:FAIL", "alt-raw-socket:PASS"),
+                    ("validation-grader-v3/refs-and-overlays-summary.json", '"alt-raw-socket"', '"alt-raw-sockets"')):
+                caught(name, old, new)
+            copies = ["regrade/regrade.json", *(f"validation-grader-v{v}/regrade-txn-report.json" for v in range(3, 9))]
+            for member, old, new, row in (
+                    ("original-extra", '"20/20"', '"19/20"', ("smoke-qualified coding 6/6 extra 20/20", "smoke-qualified coding 6/6 extra 19/20")),
+                    ("original-coding", '"6/6"', '"5/6"', ("coding 6/6 extra", "coding 5/6 extra")),
+                    ("raw-replies-saved", "0", "1", ("| 0 | not possible", "| 1 | not possible"))):  # the same in every copy and in the README
+                was = {name: text_of(name) for name in [*copies, "regrade/README.md"]}
+                for name in copies:
+                    self.assertIn(f'"{member}": {old}', was[name])
+                    (copy / name).write_text(was[name].replace(f'"{member}": {old}', f'"{member}": {new}'), encoding="utf-8")
+                self.assertIn(row[0], was["regrade/README.md"])
+                (copy / "regrade/README.md").write_text(was["regrade/README.md"].replace(*row), encoding="utf-8")
+                with self.subTest(member=member):
+                    self.assertTrue(any(member in p for p in look().problems), "not caught")
+                for name, text in was.items():
+                    (copy / name).write_text(text, encoding="utf-8")
+
             def changed(name, new):  # new(text) -> text, or None for no file
                 path, text = copy / name, (copy / name).read_text(encoding="utf-8")
                 path.unlink() if new is None else path.write_text(new(text), encoding="utf-8")
                 with self.subTest(file=name):
-                    self.assertTrue(E.check(copy).problems, "not caught")
+                    self.assertTrue(look().problems, "not caught")
                 path.write_text(text, encoding="utf-8")
             logs = [p.relative_to(copy).as_posix() for p in copy.rglob("*.txt") if p.name.startswith(("red-", "green-"))
                     and "\nRan " in p.read_text(encoding="utf-8")]
@@ -136,26 +194,29 @@ class Evidence(unittest.TestCase):
                 if "/green-" in name:
                     changed(name, lambda t: "\n".join(x for x in t.splitlines() if not x.startswith("test_")))
                     changed(name, lambda t: t.replace("... ok\n", "... FAIL\n", 1))
+                    changed(name, lambda t: t.replace("... ok\n", "... skipped 'reason'\nok\n", 1))
+                    changed(name, lambda t: "ok\n" + t.replace("... ok\n", "... skipped 'reason'\n", 1))
+                    changed(name, lambda t: t.replace("... ok\n", "... ok\na line between\n", 1))
             changed("run-1/hashes.txt", lambda t: t.splitlines()[0][:-1] + "0\n" + t)
             changed("validation-grader-v5/refs-and-overlays-summary.json", lambda t: t.replace('"tasks": 66', '"tasks": 65,\n "tasks": 66'))
             for v in ("", "-grader-v3", "-grader-v8"):
                 changed(f"validation{v}/validate_calibration_tasks-repeat3.txt", lambda t: t.replace("ref=pass/pass/pass", "ref=pass/fail/pass", 1))
-            self.assertEqual(E.check(copy).problems, [])
+            self.assertEqual(look().problems, [])
             (copy / "run-1" / "extra.txt").write_text("in no index", encoding="utf-8")
-            self.assertTrue(any("run-1/extra.txt" in p for p in E.check(copy).problems))
+            self.assertTrue(any("run-1/extra.txt" in p for p in look().problems))
             (copy / "run-1" / "extra.txt").unlink()
             raw = copy / "run-2" / "calibration-results.json"  # and a changed raw file
             text = raw.read_text(encoding="utf-8")
             raw.write_text(re.sub(r'"completion-tokens": (\d+)', r'"completion-tokens": 1\1', text, count=1), encoding="utf-8")
-            self.assertTrue(any("completion tok" in p for p in E.check(copy).problems))
+            self.assertTrue(any(p.startswith("run-2/spend-table.md, line ") for p in look().problems))
             raw.unlink()
-            self.assertTrue(E.check(copy).problems)
+            self.assertTrue(look().problems)
             shutil.copy(E.HERE / "run-2" / "calibration-results.json", raw)
             (copy / "run-2" / "dispatch-txn.txt").write_text("cut off\n", encoding="utf-8")  # a problem, not a crash
-            self.assertTrue(any("cannot be read as expected" in p for p in E.check(copy).problems))
+            self.assertTrue(any("cannot be read as expected" in p for p in look().problems))
             shutil.copy(E.HERE / "run-2" / "dispatch-txn.txt", copy / "run-2" / "dispatch-txn.txt")
             raw.write_text("[" * 200_000, encoding="utf-8")  # nested deeper than Python reads
-            self.assertTrue(any("RecursionError" in p for p in E.check(copy).problems))
+            self.assertTrue(any("RecursionError" in p for p in look().problems))
             raw.unlink()
             readme = copy / "README.md"
             readme.write_text(readme.read_text(encoding="utf-8").replace("| settled calls | 15 |", "| settled calls | \u05d0 |"), encoding="utf-8")
