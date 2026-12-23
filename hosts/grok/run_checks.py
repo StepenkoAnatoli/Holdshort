@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Run a brief's acceptance checks in its workspace, each under supervise() (host_watchdog).
+"""Run a brief's acceptance checks on a copy of its workspace, each under supervise() (host_watchdog).
 
 Each check's command is split with shlex (no shell) and run by a small child that writes its
 output to <state-dir>/check-N.log, because the watchdog captures the command's own output.
 The checks run model-written code, so each runs inside the grader's bubblewrap sandbox
-(hosts/grok/sandbox_grade.py run_sandboxed): the workspace is the only writable directory
+(hosts/grok/sandbox_grade.py run_sandboxed): a copy of the workspace is the only writable directory
 (/work), the system is read-only, there is no network, no /proc and no host home or key
 folder, the environment is cleared (no API keys or proxies), and rlimits apply. Without a
 working sandbox no check runs (each is reported NOT RUN and the exit is 1); there is no
 unsandboxed fallback (review of PR #186, finding 2).
+A check that writes more than 8 MB to stdout or stderr is stopped, and failed with that reason.
+A check never writes the workspace: git on the host runs what a repository's config and hooks name, so the next
+`git status` could run what a check wrote there, outside the sandbox. All checks of an invocation run on one private copy
+in the state directory (_copy), which is removed at the end, also after ^C, SIGTERM, SIGHUP and SIGQUIT. What does not fit there is
+refused (exit 2); what cannot be read is left out and named; if the copy cannot be written, no check runs.
 Only commands starting with python3 are run; anything else is reported as not run, as is unittest in any spelling
 but `python3 -m unittest ...` (it would skip the host runner).
 
@@ -41,9 +46,9 @@ runs sharing a state directory never read each other's evidence. For the whole i
 flock on the workspace directory itself, whatever the state directory: a second invocation on the same workspace is
 refused (exit 2) before any check runs. Each check's host_watchdog and its keeper hold the same locked descriptor
 (--hold-fd) until the check's tree has ended, so the lock outlives this process if it dies mid-check; the check never
-gets it. The checks run in the locked directory (fchdir); the child checks its working directory is that directory
-(st_dev, st_ino) and binds /proc/self/cwd (BIND_SOURCE); GUARD, run first inside the sandbox, checks /work is that
-directory before the check runs, since bubblewrap mounts the path it read at start. Quarantine: a check counts only once
+gets it. The copy is made from the locked directory (its descriptor); the child checks that the path it binds is that copy
+(st_dev, st_ino); GUARD, run first inside the sandbox, checks /work is that
+copy before the check runs, since bubblewrap mounts the path it read at start. Quarantine: a check counts only once
 host_watchdog's per-run state shows a kernel-confirmed cleanup (none-left, verified; a missing state is not one); a
 marker keyed to the locked directory's identity (<st_dev>-<st_ino>.json in this user's one quarantine directory,
 walked from / without following symlinks, no component changeable by another user; no flag or variable, and no
@@ -63,6 +68,7 @@ Exit 0 = every check ran and passed; the record says partial / advisory; a human
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib.util
 import json
@@ -71,8 +77,10 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -82,13 +90,11 @@ except ImportError:  # no flock (Windows): no bubblewrap there either, so no che
     fcntl = None
 
 HERE = Path(__file__).resolve().parent
-# What the child hands bubblewrap to bind as /work: its own working directory, inherited from the child, whose working
-# directory the child has just checked is the locked directory (GPT on 2211eb2). bubblewrap still reads it as a path
-# when it starts and mounts that path later, so GUARD checks /work inside the sandbox before anything runs (break test
-# of 1e4bd27). The sandbox has no /proc.
-BIND_SOURCE = Path("/proc/self/cwd")
 VERIFIED_CLEANUP = ("none-left", "verified")  # host_execution: NONE_LEFT, VERIFIED (kernel-confirmed, nothing left)
 CHECK_TIMEOUT_S = 110      # wall clock per check inside the sandbox (the watchdog's own timeout is the outer bound)
+COPY_TRIES = 3             # copies of a file that changes while it is copied, before the last is kept and named
+COPY_TICK_NS = 20_000_000  # two writes closer than the kernel's clock tick (up to 10 ms) leave the same time on a file
+COPY_ROOM = 512 << 20      # bytes that stay free beside the copy of the workspace, for what the checks write
 NO_SANDBOX = 97            # the child's exit when the sandbox cannot start: reported as NOT RUN, never as a result
 # What a pass is worth (the owner's decision on GPT's F1 for 0bccd46: "Advisory for part C, make it honest"). The check
 # runs workspace code in the same interpreter as whatever counts and reports its result, and the tests themselves are
@@ -208,9 +214,9 @@ _holdshort_run()
 """
 
 
-# Run first inside the sandbox, before any workspace code: bubblewrap reads /proc/self/cwd as a path when it starts and
-# mounts that path later, so a workspace replaced in between would be mounted (break test of 1e4bd27, H1). Once the
-# sandbox runs, /work no longer changes, so its identity is checked here against the locked directory's (the first
+# Run first inside the sandbox, before any workspace code: the child has checked the copy's path, and bubblewrap mounts what
+# is there later, so a folder put in its place in between would be mounted (break test of 1e4bd27, H1). Once the
+# sandbox runs, /work no longer changes, so its identity is checked here against the copy's (the first
 # argument); only then is the start marker written, as the first line of stderr, and the check run.
 GUARD = """
 import os, sys
@@ -266,39 +272,293 @@ def _unittest_elsewise(argv: list[str]) -> bool:
     return module is not None and (module == "unittest" or module.startswith("unittest.")) and not _is_unittest(argv)
 
 
+class _Stopped(BaseException):
+    """^C, SIGTERM, SIGHUP or SIGQUIT: the copy of the workspace is removed before this process ends (_run)."""
+
+
+class _Signals:
+    """Within it, the first of these signals raises _Stopped; after that, and after ignore(), they do nothing, so nothing
+    cuts the removal of the copy short (it has a deadline of its own). A signal that was ignored stays ignored (nohup)."""
+
+    def __enter__(self):
+        self.old = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (getattr(signal, name, None) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT")):
+                if sig is not None and signal.getsignal(sig) not in (signal.SIG_IGN, None):
+                    self.old[sig] = signal.signal(sig, self._stop)
+        return self
+
+    def _stop(self, sig, frame):
+        self.ignore()
+        raise _Stopped(sig)
+
+    def ignore(self) -> None:
+        for sig in self.old:
+            signal.signal(sig, signal.SIG_IGN)
+
+    def __exit__(self, *exc) -> None:
+        for sig, old in self.old.items():
+            signal.signal(sig, old)
+
+
+_FOLDER = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_CHANGED = "it changed while it was copied"
+
+
+def _down(root: int, parts: tuple[str, ...]) -> int:
+    """A descriptor of a folder below root. Each name is opened from the one before and a link is refused, so a folder of
+    the workspace that is swapped for a link meanwhile does not lead out of it."""
+    fd = os.open(".", _FOLDER, dir_fd=root)
+    for name in parts:
+        try:
+            below = os.open(name, _FOLDER, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
+
+
+def _entries(fd: int):
+    """(name, its lstat or the error) for all in an open folder; what vanished meanwhile is left out."""
+    with os.scandir(fd) as found:
+        names = [e.name for e in found]
+    for name in names:
+        try:
+            yield name, os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            yield name, exc
+
+
+def _no_room(src: int, state: Path) -> str:
+    """Why a copy of the workspace does not fit into the state directory's file system, or ''."""
+    need = count = 0
+    todo: list[tuple[str, ...]] = [()]
+    while todo:
+        parts, fd = todo.pop(), None
+        try:
+            fd = _down(src, parts)
+            for name, st in _entries(fd):
+                if isinstance(st, OSError):
+                    continue
+                count += 1
+                # what it takes there: whole blocks, and none for the holes of a sparse file
+                need += max(4096, (min(st.st_size, st.st_blocks * 512) + 4095) & ~4095) if stat.S_ISREG(st.st_mode) else 4096
+                if stat.S_ISDIR(st.st_mode):
+                    todo.append((*parts, name))
+        except OSError:   # _copy() names it
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    there = os.statvfs(state)
+    free = there.f_bavail * there.f_frsize
+    if need + COPY_ROOM > free:
+        return (f"a copy of it takes {need / 1e6:,.0f} MB and {COPY_ROOM / 1e6:,.0f} MB have to stay free; {state} has "
+                f"{free / 1e6:,.0f} MB")
+    if there.f_files and count + 1000 > there.f_favail:
+        return f"it has {count:,} files and folders; {state} has room for {there.f_favail:,}"
+    return ""
+
+
+def _mode(st: os.stat_result) -> int:
+    """The mode of the copy. The copy is this user's: of another user's file, the owner may do what group and others may."""
+    mode = stat.S_IMODE(st.st_mode)
+    return mode if st.st_uid == os.getuid() else mode & ~0o6000 | ((mode | mode >> 3) & 7) << 6
+
+
+def _copy_file(name: str, fd: int, into: int) -> tuple[str, str]:
+    """Copy one regular file: ("copied", ""); ("gone", ""); ("left", why it could not be read), and then nothing of it is
+    there; or ("changed", ""): it was another one after each of COPY_TRIES copies, and the last is kept as it was read (a log
+    that a program writes all the time). Else the copy is the file as it was at one time (GPT review of 969ef2b): no mix of
+    two, and no zeros where the file was cut. An error on the copy's side is raised."""
+    for more in range(COPY_TRIES - 1, -1, -1):
+        try:   # O_NONBLOCK: a pipe in its place would wait for a writer
+            src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            return "gone", ""
+        except OSError as exc:
+            return "left", _CHANGED if exc.errno == errno.ELOOP else exc.strerror
+        try:
+            st = os.fstat(src)
+            if not stat.S_ISREG(st.st_mode):
+                return "left", _CHANGED
+            if 0 <= time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) < COPY_TICK_NS:
+                time.sleep(COPY_TICK_NS / 1e9)
+                st = os.fstat(src)
+            out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=into)
+            try:
+                try:
+                    size = _copy_data(src, out, st)
+                    now = os.fstat(src)
+                except OSError as exc:
+                    os.unlink(name, dir_fd=into)
+                    return "left", exc.strerror
+                same = size == st.st_size and _state(now) == _state(st)
+                if same or not more:
+                    os.ftruncate(out, size if same else max(os.lseek(out, 0, os.SEEK_END), min(size, now.st_size)))
+                    os.fchmod(out, _mode(now))
+                    os.utime(out, ns=(now.st_atime_ns, now.st_mtime_ns))
+                    return "copied" if same else "changed", ""
+            finally:
+                os.close(out)
+            os.unlink(name, dir_fd=into)
+        finally:
+            os.close(src)
+
+
+def _state(st: os.stat_result) -> tuple[int, int, int]:
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _copy_data(src: int, out: int, st: os.stat_result) -> int:
+    """Copy what the file has up to the size in st, but no holes, and return how far it went: that size, or less if it was
+    cut short meanwhile. OSError: it cannot be read; _CopyError: the copy cannot be written."""
+    at, holes = 0, st.st_blocks * 512 < st.st_size
+    while at < st.st_size:   # not to the end of a file that grows meanwhile
+        end = st.st_size
+        if holes:
+            try:
+                data = os.lseek(src, at, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:   # only a hole is left
+                    return st.st_size
+                holes = False   # this file system cannot tell
+            else:
+                if data >= end:
+                    return end
+                at, end = data, min(end, os.lseek(src, data, os.SEEK_HOLE))
+            os.lseek(src, at, os.SEEK_SET)
+            os.lseek(out, at, os.SEEK_SET)
+        while at < end:
+            block = os.read(src, min(end - at, 1 << 20))
+            if not block:   # cut short meanwhile
+                return at
+            at += len(block)
+            view = memoryview(block)
+            while view:
+                try:
+                    view = view[os.write(out, view):]
+                except OSError as exc:
+                    raise _CopyError(exc) from exc
+    return at
+
+
+class _CopyError(Exception):
+    """The copy cannot be written: no check runs."""
+
+
+def _copy(src: int, top: Path) -> tuple[list[str], list[str]]:
+    """Copy the workspace open as src to top/work, as it is: links stay links, modes and times are kept, a pipe is made anew.
+    Sockets, devices and what cannot be read are left out: the first list returned names them and why. The second names the
+    files that changed all the time (_copy_file). Each file is as it was at one time, not all of them at the same time. What
+    vanishes meanwhile is skipped, what cannot be written raises. top is private (0700), so the modes in it open nothing to anyone."""
+    os.mkdir(top, 0o700)
+    own = os.stat(top)
+    os.mkdir(top / "work", 0o700)
+    dst = os.open(top / "work", _FOLDER)
+    left: list[str] = []
+    changed: list[str] = []
+
+    def leave(parts, why) -> None:
+        left.append(f"{ascii('/'.join(parts) or '.')} ({why})")
+    todo: list[tuple[tuple[str, ...], os.stat_result]] = [((), os.fstat(src))]
+    try:
+        while todo:
+            parts, st = todo.pop()
+            into = _down(dst, parts)
+            fd = None
+            try:
+                try:
+                    fd = _down(src, parts)
+                    found = list(_entries(fd))
+                except FileNotFoundError:
+                    found = []
+                except OSError as exc:
+                    leave(parts, "a folder: " + (_CHANGED if exc.errno in (errno.ELOOP, errno.ENOTDIR) else exc.strerror))
+                    found = []
+                for name, it in found:
+                    path = (*parts, name)
+                    if isinstance(it, OSError):
+                        leave(path, it.strerror)
+                    elif stat.S_ISREG(it.st_mode):
+                        what, why = _copy_file(name, fd, into)
+                        if what == "left":
+                            leave(path, why)
+                        elif what == "changed":
+                            changed.append(ascii("/".join(path)))
+                    elif stat.S_ISDIR(it.st_mode):
+                        if (it.st_dev, it.st_ino) == (own.st_dev, own.st_ino):
+                            leave(path, "the copy itself, mounted there")
+                            continue
+                        os.mkdir(name, 0o700, dir_fd=into)
+                        todo.append((path, it))
+                    elif stat.S_ISLNK(it.st_mode):
+                        try:
+                            target = os.readlink(name, dir_fd=fd)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            leave(path, _CHANGED if exc.errno == errno.EINVAL else exc.strerror)
+                            continue
+                        os.symlink(target, name, dir_fd=into)
+                        os.utime(name, ns=(it.st_atime_ns, it.st_mtime_ns), dir_fd=into, follow_symlinks=False)
+                    elif stat.S_ISFIFO(it.st_mode):
+                        os.mkfifo(name, 0o600, dir_fd=into)
+                        os.chmod(name, _mode(it), dir_fd=into)
+                        os.utime(name, ns=(it.st_atime_ns, it.st_mtime_ns), dir_fd=into)
+                    else:
+                        leave(path, "a socket" if stat.S_ISSOCK(it.st_mode) else "a device")
+                os.fchmod(into, _mode(st))   # all that is made in it is there: neither changes any more
+                os.utime(into, ns=(st.st_atime_ns, st.st_mtime_ns))
+            finally:
+                os.close(into)
+                if fd is not None:
+                    os.close(fd)
+    finally:
+        os.close(dst)
+    return left, changed
+
+
 def child(argv) -> int:
-    # argv: log, timeout, run id, the locked directory's "st_dev:st_ino", "--", command (cmd[0] is the interpreter)
-    log, timeout, run_id, identity, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[3], argv[5:]
-    st = os.stat(".")
-    if f"{st.st_dev}:{st.st_ino}" != identity:  # the working directory inherited from the front end is not the locked one
-        print(f"run_checks child: refusing: the working directory is not the locked workspace ({identity})",
-              file=sys.stderr)
+    # argv: log, timeout, run id, the copy's "st_dev:st_ino", its path, "--", command (cmd[0] is the interpreter)
+    log, timeout, run_id, identity, work, cmd = Path(argv[0]), float(argv[1]), argv[2], argv[3], Path(argv[4]), argv[6:]
+    try:
+        st = os.stat(work, follow_symlinks=False)
+    except OSError:
+        st = None
+    if st is None or f"{st.st_dev}:{st.st_ino}" != identity:
+        print(f"run_checks child: refusing: {work} is not the copy of the workspace ({identity})", file=sys.stderr)
         return 1  # no log: no evidence
     SG = _sandbox()
     unit = _is_unittest(cmd)
     nonce = secrets.token_hex(16)
     run_argv = ["PYTHON", "-c", GUARD + RUNNER, identity, *cmd[3:]] if unit else ["PYTHON", "-c", PLAIN, identity, *cmd[1:]]
     try:
-        r = SG.run_sandboxed(run_argv, BIND_SOURCE, stdin=(nonce + "\n").encode() if unit else b"",
-                             timeout=timeout)
+        r = SG.run_sandboxed(run_argv, work, stdin=(nonce + "\n").encode() if unit else b"", timeout=timeout)
     except SG.SandboxUnavailable as exc:
         _write_new(log, f"$ {shlex.join(cmd)}\nrun: {run_id}\nNOT RUN: no sandbox ({exc})\n")
         return 0  # recorded: judge() reads not-run from the log; the watchdog spends no repair on it
     if not r["timed_out"] and not r["stderr"].startswith(GUARD_OK):
-        # the guard did not confirm /work is the locked workspace (or the sandbox never started the check): no evidence
-        why = ("the sandbox's /work is not the locked workspace" if r["stderr"].startswith("HOLDSHORT-WORK-MISMATCH")
+        # the guard did not confirm /work is the copy of the workspace (or the sandbox never started the check): no evidence
+        why = ("the sandbox's /work is not the copy of the workspace" if r["stderr"].startswith("HOLDSHORT-WORK-MISMATCH")
                else "the check did not start in the sandbox")
         print(f"run_checks child: {why}; no evidence ({r['stderr'][:200]!r})", file=sys.stderr)
         return 1
     rc = 124 if r["timed_out"] else r["rc"]
+    refused = ""
+    if r.get("over_limit"):
+        refused = f"the check wrote more than {SG.MAX_CHECK_OUTPUT >> 20} MB to {r['over_limit']} and was stopped"
     result = "not-applicable"
     if unit:  # the verdict comes from the runner's framed line, never from text the tested code printed
         tag = f"HOLDSHORT-UNITTEST {nonce} "
         found = [line[len(tag):] for line in r["stdout"].splitlines() if line.startswith(tag)]
         result = "none" if not found else "ambiguous" if len(found) > 1 else found[0]
     # the header is written by the host from what it observed; the run's own output comes after "--- stdout"
-    _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is the workspace)\nrun: {run_id}\nexit {rc}\n"
-                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\nunittest: {result}\nevidence: {EVIDENCE}\n"
+    _write_new(log, f"$ {shlex.join(cmd)}  (sandboxed; /work is a copy of the workspace)\nrun: {run_id}\nexit {rc}\n"
+                    f"timed-out: {'yes' if r['timed_out'] else 'no'}\n{'refused: ' + refused + chr(10) if refused else ''}"
+                    f"unittest: {result}\nevidence: {EVIDENCE}\n"
                     f"--- stdout\n{r['stdout']}\n--- stderr\n{r['stderr']}")
     # recorded: the verdict (failed, timed-out, ...) is in the log; a non-zero exit here would make host_watchdog count
     # a failed attempt and spend a repair on a verification result (GPT on 966b74c)
@@ -317,12 +577,14 @@ def judge(argv: list[str], run_id: str, log: Path) -> dict:
     run = r"\nrun: " + re.escape(run_id)
     if re.fullmatch(r"\$ [^\n]*" + run + r"\nNOT RUN: no sandbox[^\n]*\n?", header):
         return {"exit-code": None, "tests-ran": None, "status": "not-run", "output-sha256": sha}
-    m = re.fullmatch(r"\$ [^\n]*" + run + r"\nexit (-?\d+)\ntimed-out: (yes|no)\nunittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
+    m = re.fullmatch(r"\$ [^\n]*" + run + r"\nexit (-?\d+)\ntimed-out: (yes|no)\n(?:refused: ([^\n]*)\n)?unittest: ([^\n]*)\nevidence: " + re.escape(EVIDENCE),
                      header)
     if not m:
         return {"exit-code": None, "tests-ran": None, "status": "no-log", "output-sha256": sha}
-    code, timed_out, unit = int(m.group(1)), m.group(2) == "yes", m.group(3)
+    code, timed_out, refused, unit = int(m.group(1)), m.group(2) == "yes", m.group(3), m.group(4)
     ev = {"exit-code": code, "tests-ran": None, "output-sha256": sha}
+    if refused:  # too much output: a failure with its reason
+        return {**ev, "status": "failed", "reason": refused}
     if timed_out:
         return {**ev, "status": "timed-out"}  # no observed violation: indeterminate, not failed
     if not _is_unittest(argv):
@@ -639,42 +901,141 @@ def main() -> int:
             except FileNotFoundError:
                 print(f"{ws} is not quarantined")
             return 0
-        if marker.exists():
+        try:
+            quarantined = marker.exists()
+        except OSError as exc:
+            print(f"refusing: the quarantine marker {marker.path} cannot be looked at ({exc.strerror})", file=sys.stderr)
+            return 2
+        if quarantined:
             print(f"refusing: the workspace {ws} is quarantined ({marker.path}): a check's cleanup was never confirmed, so a "
-                  f"process from it may still write the workspace. Check that nothing from that run still runs, then "
+                  f"process from it may still run. Check that nothing from that run still runs, then "
                   f"run this command again with --clear-quarantine.", file=sys.stderr)
             return 2
-        return _run(a, brief, dec, out, route, ws, lock, marker)
+        try:
+            return _run(a, brief, dec, out, route, ws, lock, marker)
+        except _Stopped as exc:
+            sig = signal.Signals(exc.args[0])
+            held = (f"; a check was running and its cleanup is not confirmed, so the workspace is quarantined ({marker.path}): "
+                    f"see --clear-quarantine" if marker.exists() else "")
+            print(f"stopped by {sig.name}: no outcome{held}", file=sys.stderr)
+            return 128 + sig
     finally:
         os.close(qfd)
         if lock >= 0:
             os.close(lock)
 
 
+# Of Python's variables, what is started keeps these two if their path is a good one, and the four that cannot name code. The
+# rest goes: PYTHONPATH and PYTHONUSERBASE name folders with code, and PYTHONSAFEPATH=1 hides tools/ from host_watchdog.py.
+_PYTHON_PATHS = ("PYTHONHOME", "PYTHONPYCACHEPREFIX")
+_PYTHON_KEPT = (*_PYTHON_PATHS, "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONCOERCECLOCALE", "PYTHONDONTWRITEBYTECODE")
+
+
+def _leave_the_workspace(ws: Path) -> None:
+    """No process that is started from here loads code from the workspace or its copy: Python and the dynamic linker take an
+    empty or relative entry of these variables for the working directory, so a check's json.py or libutil.so.1 ran on the
+    host, outside the sandbox (break test of bdfe0a9, F1). What runs here needs the standard library only."""
+    real = Path(os.path.realpath(ws))
+
+    def inside(path: str) -> bool:
+        return Path(os.path.realpath(path)).is_relative_to(real)
+    if sys.executable:   # relative if PATH has a relative entry: after the chdir it would be another Python (48ed913)
+        sys.executable = os.path.abspath(sys.executable)
+        if inside(sys.executable) or inside(os.path.dirname(sys.executable)) or inside(sys.prefix):
+            print(f"note: the Python that runs this, {sys.executable}, lies in the workspace: code there runs on the host, "
+                  f"outside the sandbox. Start run_checks.py with another one", file=sys.stderr)
+            if not inside(sys.executable):   # a virtual environment: the Python it was made from
+                sys.executable = os.path.realpath(sys.executable)
+    os.chdir("/")
+    for name in [n for n in os.environ if n.startswith("PYTHON") and n not in _PYTHON_KEPT]:
+        del os.environ[name]
+    os.environ["PYTHONNOUSERSITE"] = "1"   # its folder is in HOME, which may be the workspace
+    for name, between in (("PATH", ":"), ("LD_LIBRARY_PATH", "[:;]"), ("LD_PRELOAD", "[: ]"), ("LD_AUDIT", ":"),
+                          *((name, ":") for name in _PYTHON_PATHS)):
+        if name in os.environ:
+            kept = [p for p in re.split(between, os.environ[name]) if (os.path.isabs(p) and not inside(p))
+                    or (p and "/" not in p and name in ("LD_PRELOAD", "LD_AUDIT"))]   # a library's plain name is looked up
+            os.environ.pop(name)
+            if kept:
+                os.environ[name] = ":".join(kept)
+
+
 def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int, marker: "_Marker") -> int:
-    """Run every check of the brief, with the workspace lock held (main)."""
-    a.state_dir.mkdir(parents=True, exist_ok=True)
-    # the checks run in the directory that was locked, by its descriptor, never by reopening a path that may since
-    # name another directory (GPT on 81c10aa)
-    if lock >= 0:
-        os.fchdir(lock)
-    else:
-        os.chdir(ws)
-    here = os.stat(".")
-    identity = f"{here.st_dev}:{here.st_ino}"  # the child refuses a working directory that is not this one
-    quarantined = None
-    ready, why = _sandbox().sandbox_status()
-    checks = []
+    """Run every check of the brief on one copy of the workspace, with the workspace lock held (main). The copy is gone
+    afterwards, whichever way this ends, or its path is printed."""
+    try:
+        a.state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"refusing: the state directory {a.state_dir} cannot be made ({exc.strerror})", file=sys.stderr)
+        return 2
+    _leave_the_workspace(ws)
+    SG = _sandbox()
+    ready, why = SG.sandbox_status()
     # this invocation's own evidence paths: another run sharing the state directory never writes or reads them, and
     # each log's header names the run id, which judge() requires (GPT on c6aa77d)
     run_id = secrets.token_hex(8)
+    if not ready:
+        return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, None, "", f"no sandbox: {why}", [], [])
+    # the directory that was locked, by its descriptor, never by reopening a path that may since name another directory
+    # (GPT on 81c10aa)
+    try:
+        src = os.open(".", _FOLDER, dir_fd=lock)
+    except OSError as exc:
+        print(f"refusing: the workspace {ws} cannot be opened ({exc.strerror})", file=sys.stderr)
+        return 2
+    try:
+        try:
+            why = _no_room(src, a.state_dir)
+        except OSError as exc:   # the state directory is gone, or its disk
+            print(f"refusing: the state directory {a.state_dir} cannot be used ({exc.strerror})", file=sys.stderr)
+            return 2
+        if why:
+            print(f"refusing: the checks run on a copy of the workspace {ws}, and it does not fit: {why}", file=sys.stderr)
+            return 2
+        top = a.state_dir / f"copy-{run_id}"
+        with _Signals() as signals:
+            try:
+                try:
+                    left, changed, identity, cannot, start = [], [], "", "", time.monotonic()
+                    try:
+                        left, changed = _copy(src, top)
+                        made = os.stat(top / "work")
+                        identity = f"{made.st_dev}:{made.st_ino}"  # the child refuses a folder that is not this one
+                    except Exception as exc:
+                        cannot = "the workspace could not be copied: " + str(exc).encode("ascii", "backslashreplace").decode()
+                    else:
+                        print(f"the checks run on a copy of the workspace, made in {time.monotonic() - start:.1f} s")
+                    for what, paths in (("not in the copy", left), ("changed while it was copied, and is there as it was last read", changed)):
+                        for path in paths[:20]:
+                            print(f"  {what}: {path}")
+                        if paths[20:]:
+                            print(f"  {what}: {len(paths) - 20} more")
+                    return _checked(a, brief, dec, out, route, ws, lock, marker, run_id, top, identity, cannot, left, changed)
+                finally:
+                    signals.ignore()
+            finally:   # twice: a signal can arrive as the first of these starts
+                signals.ignore()
+                rest = SG._remove(top)
+                if rest:
+                    print(f"the copy of the workspace could not be removed: {rest}. It holds files that a check wrote: do not "
+                          f"run git there, delete it", file=sys.stderr)
+    finally:
+        os.close(src)
+
+
+def _checked(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int, marker: "_Marker", run_id: str,
+             top: Path | None, identity: str, cannot: str, left: list[str],
+             changed: list[str]) -> int:
+    """Run the checks on the copy, top/work, or none of them if `cannot` says why, and write the outcome."""
+    quarantined = None
+    checks = []
     for i, c in enumerate(brief["acceptanceChecks"], 1):
-        if quarantined is not None:  # a check's tree may still be running: run nothing more in this workspace
+        if quarantined is not None:  # a check's tree may still be running: run nothing more in this copy
             print(f"check {i}: NOT RUN (the workspace is quarantined after check {quarantined}): {c['command']}")
             checks.append(_not_run(c))
             continue
-        if not ready:
-            print(f"check {i}: NOT RUN (no sandbox: {why}): {c['command']}")
+        if cannot:
+            print(f"check {i}: NOT RUN ({cannot}): {c['command']}")
             checks.append(_not_run(c))
             continue
         try:
@@ -693,13 +1054,13 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
         log.unlink(missing_ok=True)  # only a log this run writes is evidence (never an older or planted one)
         check_timeout = min(CHECK_TIMEOUT_S, max(1, a.timeout - 10))  # inside the watchdog's own bound
         state = a.state_dir / f"check-{i}-{run_id}-watchdog.json"
-        info = {"workspace": str(ws), "identity": identity, "run-id": run_id, "check": i, "command": c["command"],
+        info = {"workspace": str(ws), "copy": str(top), "run-id": run_id, "check": i, "command": c["command"],
                 "state": str(state), "started": time.time(),
                 "reason": "a check was started and its cleanup has not been confirmed (if this file is still here, "
                           "the run ended before it was)"}
         marker.write(info, new=True)
         rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--child", str(log), str(check_timeout), run_id,
-                              identity, "--",
+                              identity, str(top / "work"), "--",
                               sys.executable, *argv[1:]],
                              f"grok-check-{brief['taskId']}-{i}", state, a.timeout,
                              **({"hold_fd": lock} if lock >= 0 else {}))
@@ -709,7 +1070,7 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
             marker.remove()
         else:
             marker.write({**info, "cleanup": cleanup, "reason": f"check {i}'s cleanup was not confirmed ({cleanup}): a "
-                          f"process from it may still write the workspace"}, new=False)
+                          f"process from it may still run"}, new=False)
             quarantined = i
             if ev["status"] == "advisory-pass":  # never a pass while a writer may be left (GPT on 2211eb2)
                 ev = {**ev, "status": "cleanup-unverified", "log-status": "advisory-pass"}
@@ -726,7 +1087,7 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
                 "timed-out": "TIMED OUT", "tampered": "TAMPERED", "incomplete": "INCOMPLETE (suite stopped)",
                 "watchdog-failed": "WATCHDOG DID NOT SUCCEED",
                 "cleanup-unverified": "CLEANUP NOT CONFIRMED"}[ev["status"]]
-        ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else ""
+        ran = f", {ev['tests-ran']} tests" if ev["tests-ran"] is not None else f": {ev['reason']}" if "reason" in ev else ""
         print(f"check {i}: {word} (rc {rc}, exit {ev['exit-code']}{ran}) {c['command']}  [expect: {c['expect']}]  log: {log}")
         checks.append({"command": c["command"], "output-ref": str(log), **ev})
     outcome, verification = outcome_of([c["status"] for c in checks])
@@ -736,15 +1097,19 @@ def _run(a, brief: dict, dec: dict, out: Path | None, route, ws: Path, lock: int
     if out is not None:
         record = {"task-id": brief.get("taskId"), "outcome": outcome, "verification": verification,
                   "evidence": {"checks": checks, "run-id": run_id, "actual-spend": a.actual_spend,
-                               "files-touched": [],
+                               "files-touched": [], "not-in-the-copy": left, "changed-while-copied": changed,
                                "notes": "observed by hosts/grok/run_checks.py; no worker claim is evidence; a pass is "
                                         + EVIDENCE},
                   "original-brief-fingerprint": dec.get("brief-fingerprint"), "owner-profile": dec.get("profile"),
                   "decision-sha256": dec.get("decision-sha256")}
-        out.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)  # never via a symlink
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, indent=2) + "\n")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)  # never via a symlink
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, indent=2) + "\n")
+        except OSError as exc:
+            print(f"the outcome could not be written, {out} is missing or incomplete ({exc.strerror})", file=sys.stderr)
+            return 1
     # exit 0 = every check ran and passed; the record says partial / advisory; a human approves the work
     return 0 if verification == "advisory" else 1
 
