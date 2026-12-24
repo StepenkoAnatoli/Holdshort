@@ -4281,9 +4281,12 @@ class S70_WhatTheExecutorSendsTheRunnerAccepts(unittest.TestCase):
             def __hash__(self):
                 return 7
         Own.__hash__ = lambda s: 7
+        # Python's own decimal (a build without the C module _decimal, as GitHub's 3.15.2) makes, hashes and compares a Decimal
+        # through int(), whose limit the grader's codec sets to 10000 digits: there no candidate can use a longer one
+        longest = 10001 if sys.modules.get("_decimal") else 9999
         scalar = [lambda: r.randint(-5, 5), lambda: 2 ** r.randint(0, 4000), lambda: r.choice([1.5, float("nan"), -0.0, 2.0 ** 61]),
                   lambda: "s" * r.randint(0, 3), lambda: None, lambda: True, lambda: b"x", lambda: 2j,
-                  lambda: decimal.Decimal("1" * r.choice([1, 300, 9999, 10001])), lambda: decimal.Decimal("NaN"),
+                  lambda: decimal.Decimal("1" * r.choice([1, 300, 9999, longest])), lambda: decimal.Decimal("NaN"),
                   lambda: fractions.Fraction(1, r.randint(1, 9)), lambda: range(r.randint(0, 3)), lambda: datetime.date(2020, 1, 2),
                   lambda: datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc), Weak, Plain,
                   lambda: type(r.choice(["E", "a b", "a\nb", "\u202e", "x" * 90]), (KeyError,), {}),
