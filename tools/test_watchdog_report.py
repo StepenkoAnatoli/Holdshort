@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -188,6 +189,24 @@ class EscalationOut(unittest.TestCase):
                              cmd=[sys.executable, "-c", code, str(TOOL), str(d / "b.json")])
             self.stopped(r, d / "state.json")
             self.assertEqual(json.loads((d / "b.json").read_text(encoding="utf-8"))["task_id"], "b")
+
+    def test_a_report_under_another_tasks_lock_or_state_is_refused(self):
+        # fresh test of 69f52111: a folder was made where that task's lock goes, and it was refused from then on
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "gone.json.lock").touch()  # a task whose state was moved away
+            for out in ("b.json.lock/r.json", "B.LOCK/x/r.json", "new/b.json.lock/r.json", "gone.json/r.json", "gone.json/x/r.json"):
+                with self.subTest(out=out):
+                    self.refused(d, d / out, "a task's lock or state")
+            for folder in ("dir", "old.lock"):  # controls: a folder that is there is no task's file, whatever its name
+                (d / folder).mkdir()
+            (d / "dir.lock").touch()
+            for out in ("dir/r.json", "dir/new/r.json", "old.lock/r.json"):
+                with self.subTest(out=out):
+                    (d / "state.json").unlink(missing_ok=True)
+                    r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out", str(d / out),
+                                     cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
+                    self.assertEqual((r.returncode, (d / out).is_file()), (2, True), r.stderr)
 
     def test_a_state_may_not_be_named_like_a_lock(self):
         with tempfile.TemporaryDirectory() as td:
@@ -371,7 +390,7 @@ class OneIsARepairGrant(unittest.TestCase):
                 stack.enter_context(patch.object(wd, name, side_effect=effect))
             stack.enter_context(contextlib.redirect_stdout(out))
             stack.enter_context(contextlib.redirect_stderr(err))
-            code = wd._script(list(argv))
+            code = wd.script(list(argv))
         return code, err.getvalue()
 
     def test_no_value_of_an_option_ends_in_1(self):
@@ -434,6 +453,21 @@ class OneIsARepairGrant(unittest.TestCase):
                     self.assertIn("in_flight", json.loads(state.read_text(encoding="utf-8")))
                     r = run_watchdog(state, "t", "--timeout", "10", cmd=[sys.executable, "-c", EscalationOut.RAN, str(ran)])
                     self.assertEqual((r.returncode, ran.exists()), (2, False), r.stderr)
+
+    def test_the_installed_command_too(self):
+        # fresh test of 69f52111: pyproject.toml named main(), so holdshort-watchdog still ended in 1
+        entry = re.search(r'(?m)^holdshort-watchdog = "([\w.]+):(\w+)"$', (REPO / "pyproject.toml").read_text(encoding="utf-8"))
+        module, function = entry.groups()
+        for fails, child, want in ((1, "pass", 3), (2, "pass", 2), (2, "import sys; sys.exit(1)", 2), (0, "pass", 0),
+                                   (0, "import sys; sys.exit(1)", 1)):  # the n-th save fails; 0: none
+            with self.subTest(fails=fails, child=child), tempfile.TemporaryDirectory() as td:
+                generated = (f"import sys\nfrom {module} import {function}\nimport {module} as m\nreal, calls = m.save_state, []\n"
+                             "def save(path, doc):\n    calls.append(1)\n"
+                             f"    if len(calls) == {fails}:\n        raise OSError(28, 'No space left on device')\n"
+                             f"    real(path, doc)\nm.save_state = save\nsys.exit({function}())\n")
+                r = subprocess.run([sys.executable, "-c", generated, "--task-id", "t", "--state", str(Path(td) / "s.json"), "--timeout",
+                                    "30", "--", sys.executable, "-c", child], capture_output=True, text=True, timeout=60, cwd=REPO)
+                self.assertEqual(r.returncode, want, r.stderr)
 
     def test_a_state_that_the_command_replaced_with_a_directory(self):  # the same without a patch, from outside
         with tempfile.TemporaryDirectory() as td:

@@ -460,14 +460,14 @@ def report_write_problem(path: Path, state: Path, brief: str = "", decision: str
                       (decision, "--decision file")):
         if own and _same_place(path, Path(own)):
             return f"{path} is, or may be, this task's own {name}, which the report would replace"
-    foreign = _supervisors_file(path)
-    if foreign:
-        return foreign
     for own, name in ((state, "state file"), (_TaskLock(state).path, "lock")):  # neither may exist yet
         if any(_same_place(path, p) for p in own.parents):
             return f"{path} is, or may be, the directory of this task's own {name}"
         if any(_same_place(p, own) for p in path.parents):
             return f"{path} lies under this task's own {name}, which is no directory"
+    foreign = _supervisors_file(path)
+    if foreign:
+        return foreign
     # the first name on the way that does not exist: the report itself, or the directory _escalate makes in the nearest
     # one there is. The check tries such an entry there, and removes it
     entry, new = path, [path.name]
@@ -492,6 +492,11 @@ def _supervisors_file(path: Path) -> str | None:
         return f"{path} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks"
     if os.path.lexists(_TaskLock(path).path):
         return f"{path} may be a task's state: a supervisor's lock is beside it ({_TaskLock(path).path.name})"
+    for parent in path.parents:  # those that _escalate would make: a directory there keeps that task from its lock or state
+        if parent.is_dir():
+            break
+        if _folded(parent.name).endswith(LOCK_SUFFIX) or os.path.lexists(_TaskLock(parent).path):
+            return f"{path} lies under {parent}, which is, or may be, a task's lock or state"
     if not path.is_file():
         return None
     try:
@@ -620,7 +625,7 @@ def _tell(line: str, *, stdout: bool = False) -> None:
     """Every message of the supervisor: safe_print to stderr (or stdout), flushed. No message may change the
     exit code, which is what a host acts on: a stream that cannot be written (a closed pipe, a full disk) raised, and a
     traceback's exit 1 is a repair grant, for a success or a refusal too, and before the attempt was recorded
-    (break tests of 7c3fcb0c and 2b4d9157). What the stream did not take is lost; _script sees to the flush at exit."""
+    (break tests of 7c3fcb0c and 2b4d9157). What the stream did not take is lost; script() sees to the flush at exit."""
     stream = sys.stdout if stdout else sys.stderr
     try:
         safe_print(line, file=stream)
@@ -801,7 +806,7 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
-_launching = False  # whether this call of main() may have started the command: _script's exit code for an unexpected error
+_launching = False  # whether this call of main() may have started the command: script()'s exit code for an unexpected error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1136,8 +1141,9 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
     return 2
 
 
-def _script(argv: list[str] | None = None) -> int:
-    """main() as a script: its code, or parse_args' (3; 0 for --help). Python flushes stdout and stderr once more at
+def script(argv: list[str] | None = None) -> int:
+    """main() as a command, this file's and the installed holdshort-watchdog (pyproject.toml): its code, or parse_args' (3; 0
+    for --help; the only SystemExit that reaches this). Python flushes stdout and stderr once more at
     exit and turns a failure into exit 120, so a stream that still holds what it could not write ends in the null device."""
     try:
         code = main(argv)
@@ -1165,4 +1171,4 @@ def _script(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(_script())
+    sys.exit(script())
