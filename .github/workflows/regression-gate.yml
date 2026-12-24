@@ -533,6 +533,9 @@ jobs:
       - name: The watchdog under other text encodings
         if: ${{ !cancelled() }}
         run: python tools/test_watchdog_locale.py
+      - name: The watchdog's report path, and a stop that cannot be written down
+        if: ${{ !cancelled() }}
+        run: python tools/test_watchdog_report.py
       - name: Grok route --supervise-demo on this OS (a harmless local command under host_watchdog)
         if: ${{ !cancelled() }}
         run: python tools/test_generic_host.py GenericHostSmoke.test_grok_supervise_demo_runs_a_local_command_without_dispatching
@@ -593,7 +596,7 @@ jobs:
   newer-python:
     name: newer-python (${{ matrix.python }})
     runs-on: ubuntu-24.04
-    # 17 minutes before the Grok suites joined the gate (#190), which take some 25 on the hosted runners
+    # 24 and 27 minutes on 2026-12-24 with the Grok suites in the gate (#190), 15 and 17 before; hosted runners vary
     timeout-minutes: 75
     strategy:
       fail-fast: false

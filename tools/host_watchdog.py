@@ -414,6 +414,36 @@ def state_write_problem(path: Path) -> str | None:
     already exists, so nothing at any path can block it or be written through. Not checked: the rename itself
     (performing it would replace the state), and the I/O limits of the write itself: the space it needs (a full disk
     or quota) and an I/O error while it is written or flushed still fail save_state."""
+    return _replacing_problem(path, "state", durable=True)
+
+
+def report_write_problem(path: Path) -> str | None:
+    """Why the report cannot go to path, an explicit --escalation-out, or None: asked before the command runs, since a
+    report is written by renaming a new file over path (_write_replacing) and that must not be what fails, or does
+    harm, once the task has stopped. Before this check (break test of 7c3fcb0c) a device there became a regular file
+    (/dev/null, as root), a symbolic link was replaced and its target kept the old report, and a pipe (/dev/fd/N, the
+    shell's >(...), /dev/stdout) or a directory without write permission raised, which exited 1: "one repair granted".
+    Accepted: a new name, a regular file (one with other names too: they keep their content), a FIFO (replaced, never
+    opened), and a directory that does not exist yet, which _escalate makes. Not seen: what appears at path later, and
+    a rename refused for another reason (a file that is itself a mount point); _escalate reports those."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError as e:
+        return f"cannot inspect {path} ({e.strerror or e})"
+    if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISFIFO(mode)):
+        kind = ("a symbolic link" if stat.S_ISLNK(mode) else "a directory" if stat.S_ISDIR(mode) else
+                "a socket" if stat.S_ISSOCK(mode) else "a device")
+        return f"{path} is {kind}; the report replaces what is there, so name a regular file or a new one"
+    if not os.path.lexists(path.parent):
+        return None
+    return _replacing_problem(path, "report", durable=False)
+
+
+def _replacing_problem(path: Path, what: str, *, durable: bool) -> str | None:
+    """Why _write_replacing(path, ..., durable=durable) would fail, or None, for the state or the report (what). What is
+    checked, and what is not: state_write_problem's description. Without durable nothing is flushed, here as there."""
     parent = path.parent
     try:
         st_dir = os.stat(parent)
@@ -423,7 +453,7 @@ def state_write_problem(path: Path) -> str | None:
     if not stat.S_ISDIR(st_dir.st_mode):
         return f"{parent} is not a directory"
     if st_path is not None and stat.S_ISDIR(st_path.st_mode):
-        return f"state file {path} is a directory; the new state cannot be renamed over it"
+        return f"{what} file {path} is a directory; the new {what} cannot be renamed over it"
     if (os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid()
             and st_path is not None and st_path.st_uid != os.geteuid()):
         return f"{path} belongs to another user in the sticky directory {parent}; it cannot be replaced"
@@ -436,10 +466,11 @@ def state_write_problem(path: Path) -> str | None:
         try:
             _narrow_to(fd, path)  # as save_state narrows its sibling to the state's mode (GPT on 26570ad, 4)
         except OSError as e:
-            unflushed = f"a new file beside {path} cannot be given the state's mode ({e.strerror or e})"
+            unflushed = f"a new file beside {path} cannot be given the {what}'s mode ({e.strerror or e})"
         else:
             try:
-                os.fsync(fd)
+                if durable:
+                    os.fsync(fd)
             except OSError as e:
                 unflushed = f"a new file beside {path} cannot be flushed ({e.strerror or e})"
     except BaseException as e:  # an interruption: the close and the removal below still run (GPT on c5e4566, F6)
@@ -457,7 +488,7 @@ def state_write_problem(path: Path) -> str | None:
         unflushed = unflushed or f"a new file beside {path} cannot be closed ({closed.strerror or closed})"
     if unflushed:
         return unflushed
-    if os.name != "nt":
+    if durable and os.name != "nt":
         try:
             fd = os.open(parent, os.O_RDONLY)
         except OSError as e:
@@ -492,25 +523,36 @@ def diff_hash_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+def _tell(line: str) -> None:
+    """safe_print to stderr where the exit code must stand: a stderr nobody can write to (a closed pipe, a full disk)
+    is no reason to leave with a traceback's exit 1, which grants a repair."""
+    try:
+        safe_print(line, file=sys.stderr)
+    except OSError:
+        pass
+
+
 def build_package(*, task_id: str, brief_path: str, decision_path: str, reason: str,
                   state: dict, diff_ref: str = "", pr_url: str = "",
                   log_tail: str = "", human_requested: bool = False) -> dict:
     """The HITL §6 escalation package (JSON-serializable). Values are operator-supplied;
     this function never reads secrets — it only assembles paths and history."""
-    def _read_maybe(p: str):
+    def _read_maybe(option: str, p: str):
         if not p:
             return None
         try:
             return json.loads(_read_regular_text(p))  # never blocks on a FIFO (GPT on 1d5ac28, F3)
-        except Exception:
+        except Exception as e:
+            why = str(e) if isinstance(e, OSError) else type(e).__name__  # never its content
+            _tell(f"host_watchdog: note — {option} {p} could not be read as JSON ({why}); the package holds its path only")
             return {"_unparsed_path": p}
     return sanitize({
         "status": "needs-human" if human_requested else "blocked",
         "human_requested": human_requested,
         "task_id": task_id,
         "reason": reason,
-        "brief": _read_maybe(brief_path),
-        "decision": _read_maybe(decision_path),
+        "brief": _read_maybe("--brief", brief_path),
+        "decision": _read_maybe("--decision", decision_path),
         "attempt_history": state.get("history", []),
         "diff_ref": diff_ref,
         "pr_url": pr_url,
@@ -638,7 +680,9 @@ def parse_args(argv: list[str] | None = None):
                     help="enable HITL only when the user explicitly requested it")
     ap.add_argument("--nongoal-violation", default="")
     ap.add_argument("--high-risk", default="")
-    ap.add_argument("--escalation-out", type=Path, default=None, help="where to write the terminal JSON package")
+    ap.add_argument("--escalation-out", type=Path, default=None,
+                    help="where to write the terminal JSON package: a new name or a regular file, which is replaced; not "
+                         "a link, a device or a pipe such as /dev/stdout (exit 3 before anything runs)")
     ap.add_argument("--repair-exit-code", type=int, action="append", default=None,
                     help="opt in, once per code: an exit code (1-255) whose failure may be repaired; every other "
                          "failure is then terminal (owner decision 2026-12-08; hosts/grok/dispatch.py uses it). "
@@ -698,6 +742,12 @@ def main(argv: list[str] | None = None) -> int:
         safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
                    "preserved for host reconciliation", file=sys.stderr)
         return 3
+    if args.escalation_out is not None:  # before the lock and the command: nothing is created or launched
+        report_refused = report_write_problem(args.escalation_out)
+        if report_refused:
+            safe_print(f"host_watchdog: FAIL-CLOSED — --escalation-out: {report_refused}; nothing launched",
+                       file=sys.stderr)
+            return 3
     lock = _TaskLock(args.state)
     held = lock.acquire()
     if held == _TaskLock.BUSY:
@@ -934,19 +984,32 @@ def supervisor_paths(state: Path) -> list[Path]:
 
 
 def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
+    """The terminal stop: the reason in the state, then the package. Always 2, whatever cannot be written: a traceback
+    exits 1, and that is a repair grant (break test of 7c3fcb0c: a report that could not be written granted one on
+    every call)."""
     state["terminal_reason"] = reason
     state["repair_pending"] = False
-    save_state(args.state, state)
-    pkg = build_package(task_id=args.task_id, brief_path=args.brief,
-                        decision_path=args.decision, reason=reason, state=state,
-                        diff_ref=args.diff_ref, pr_url=args.pr_url, log_tail=log_tail,
-                        human_requested=args.human_requested)
-    out = args.escalation_out or package_path(args.state, pkg["status"])
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
-    _write_replacing(out, json.dumps(pkg, indent=2) + "\n", durable=False)
-    safe_print(f"host_watchdog: {pkg['status']} — {reason} (package: {out}; actions: {', '.join(pkg['actions']) or 'none'})",
-          file=sys.stderr)
+    try:
+        save_state(args.state, state)
+        kept = f"state file {args.state} holds the reason"
+    except OSError as e:
+        kept = f"state file {args.state} could not be saved either ({e}) and holds what the save before this one left"
+        _tell(f"host_watchdog: the terminal reason could not be saved in {args.state} ({e})")
+    status, out = "needs-human" if args.human_requested else "blocked", args.escalation_out
+    try:
+        pkg = build_package(task_id=args.task_id, brief_path=args.brief,
+                            decision_path=args.decision, reason=reason, state=state,
+                            diff_ref=args.diff_ref, pr_url=args.pr_url, log_tail=log_tail,
+                            human_requested=args.human_requested)
+        out = out or package_path(args.state, pkg["status"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
+        _write_replacing(out, json.dumps(pkg, indent=2) + "\n", durable=False)
+    except Exception as e:  # an interruption still propagates
+        _tell(f"host_watchdog: {status} — {reason} (NO PACKAGE: {out or 'the default report'} could not be written: "
+              f"{type(e).__name__}: {e}; {kept})")
+        return 2
+    _tell(f"host_watchdog: {pkg['status']} — {reason} (package: {out}; actions: {', '.join(pkg['actions']) or 'none'})")
     return 2
 
 

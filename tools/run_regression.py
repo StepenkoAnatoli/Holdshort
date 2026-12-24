@@ -188,6 +188,7 @@ CHECKS = [
     ("test_redact_text", [sys.executable, "tools/test_redact_text.py"]),
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
     ("test_watchdog_locale", [sys.executable, "tools/test_watchdog_locale.py"]),
+    ("test_watchdog_report", [sys.executable, "tools/test_watchdog_report.py"]),
     ("test_watchdog_containment", [sys.executable, "tools/test_watchdog_containment.py"]),
     ("test_host_execution_failures", [sys.executable, "tools/test_host_execution_failures.py"]),
     ("test_watchdog_crash", [sys.executable, "tools/test_watchdog_crash.py"]),
