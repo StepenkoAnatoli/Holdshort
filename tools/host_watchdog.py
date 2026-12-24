@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -299,8 +300,24 @@ def _unique_state_object(pairs):
     return doc
 
 
+def _absent(e: OSError) -> bool:
+    """Whether e says that nothing is at a path, and not only that the system could not look (EACCES, EIO, ESTALE)."""
+    return (e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP)
+            or getattr(e, "winerror", None) in (123, 1921))  # Windows: no valid name; a link that leads nowhere
+
+
+def _may_exist(path) -> bool:
+    """os.path.lexists, except that a path the system could not look up counts as there. lexists says no for it, and so
+    does Path.exists from Python 3.14: a state would be taken for a new task's (the class of GPT's P2 on 013ccb1d)."""
+    try:
+        os.lstat(path)
+    except OSError as e:
+        return not _absent(e)
+    return True
+
+
 def load_state(path: Path, task_id: str) -> dict[str, Any]:
-    if not path.exists() and not path.is_symlink():
+    if not _may_exist(path):
         return {"task_id": task_id, "attempts": 0, "repairs_used": 0, "history": []}
     try:
         doc = json.loads(_read_regular_text(path), object_pairs_hook=_unique_state_object)
@@ -475,7 +492,7 @@ def report_write_problem(path: Path, state: Path, brief: str = "", decision: str
     # the first name on the way that does not exist: the report itself, or the directory _escalate makes in the nearest
     # one there is. The check tries such an entry there, and removes it
     entry, new = path, [path.name]
-    while not os.path.lexists(entry.parent) and entry.parent != entry:
+    while not _may_exist(entry.parent) and entry.parent != entry:
         entry = entry.parent
         new.append(entry.name)
     if ".." in new:
@@ -503,7 +520,7 @@ def _lies_under_a_lock_or_state(path: Path) -> str | None:
     for parent in path.parents:
         if not parent.name or os.path.isdir(parent):
             break
-        if _named_like_a_lock(parent) or os.path.lexists(_TaskLock(parent).path):
+        if _named_like_a_lock(parent) or _may_exist(_TaskLock(parent).path):
             return f"{path} lies under {parent}, which is, or may be, a task's lock or state"
     return None
 
@@ -511,24 +528,33 @@ def _lies_under_a_lock_or_state(path: Path) -> str | None:
 def _supervisors_file(path: Path) -> str | None:
     """Why path is, or may be, the lock or the state of any task, or None. A report renamed over another task's lock put
     a new file in its place, so a second supervisor could take the lock while the first still ran (GPT on e03523ec);
-    renamed over a state, it lost that state."""
+    renamed over a state, it lost that state. Only what the file holds shows that it is no state: any other failure of
+    the check, such as no memory left, refuses (GPT on 013ccb1d, P2)."""
     if _named_like_a_lock(path):
         return f"{path} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks"
-    if os.path.lexists(_TaskLock(path).path):
-        return f"{path} may be a task's state: a supervisor's lock is beside it ({_TaskLock(path).path.name})"
+    if _may_exist(_TaskLock(path).path):
+        return f"{path} may be a task's state: a supervisor's lock is, or may be, beside it ({_TaskLock(path).path.name})"
     under = _lies_under_a_lock_or_state(path)
     if under:
         return under
-    if not path.is_file():
+    if not _may_exist(path):
         return None
     try:
+        if stat.S_ISFIFO(os.lstat(path).st_mode):
+            return None
         doc = json.loads(_read_regular_text(path, STATE_MAX_BYTES), object_pairs_hook=_unique_state_object)
+        if not isinstance(doc, dict) or not isinstance(doc.get("task_id"), str):
+            return None
         _validate_state(doc, doc["task_id"])
     except OSError as e:
         return f"{path} cannot be read, so it may be a task's state ({e.strerror or e})"
-    except Exception:  # an older report, or anything else that no supervisor would take for a state
+    except (ValueError, RecursionError):  # an older report, no JSON, nested too deeply, or larger than STATE_MAX_BYTES
         return None
-    return f"{path} is the state of task {doc['task_id']}"
+    except Exception as e:
+        doc, failed = None, type(e).__name__  # said below, when what was read is freed
+    else:
+        return f"{path} is the state of task {doc['task_id']}"
+    return f"{path} cannot be checked, so it may be a task's state ({failed})"
 
 
 def _folded(name) -> str:
@@ -539,12 +565,12 @@ def _folded(name) -> str:
 
 def _same_place(a: Path, b: Path) -> bool:
     """Whether a and b name the same file, or would: one file (a hard link, a link, another spelling), or one name in
-    one directory, of which either may not exist yet."""
+    one directory, of which either may not exist yet. Yes, too, when the system cannot look one of them up."""
     def one(x, y) -> bool:
         try:
             return os.path.samefile(x, y)
-        except OSError:  # one of them does not exist
-            return False
+        except OSError as e:
+            return not _absent(e)
     return one(a, b) or _folded(a.name) == _folded(b.name) and (
         one(a.parent, b.parent) or _folded(os.path.realpath(a.parent)) == _folded(os.path.realpath(b.parent)))
 
@@ -557,7 +583,7 @@ def _replacing_problem(path: Path, what: str, *, durable: bool, folder: bool = F
     parent = path.parent
     try:
         st_dir = os.stat(parent)
-        st_path = os.lstat(path) if os.path.lexists(path) else None
+        st_path = os.lstat(path) if _may_exist(path) else None
     except OSError as e:
         return f"cannot inspect {parent} ({e.strerror or e})"
     if not stat.S_ISDIR(st_dir.st_mode):
@@ -921,7 +947,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     except SystemExit as e:
         _tell(str(e))
         return 3
-    fresh = not args.state.exists()
+    fresh = not _may_exist(args.state)
 
     if state.get("terminal_reason"):
         return _escalate(args, state, state["terminal_reason"])

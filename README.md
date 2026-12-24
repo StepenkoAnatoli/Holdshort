@@ -216,12 +216,14 @@ file, or a folder that cannot be written or made is refused with exit `3` before
 the command runs. Names that end in `.lock` are reserved for the supervisors'
 locks (`<state>.lock`, which stays after a run): neither a report nor a state
 may have one, and a file with such a lock beside it counts as a task's state.
-Neither may lie in a folder that would first have to be made under such a name; a
-folder that already exists is accepted, whatever its name. An existing report that
-this user cannot read is refused too. Also refused is a `..` after a folder that
-does not exist yet, and, on every system, a name that differs from one of the
-task's own files or from `.lock` only in case or Unicode form, or from `.lock` by
-dots or spaces at its end. A named pipe (FIFO) at that path is
+Neither may lie in a folder that would first have to be made under such a name, or
+that has such a lock beside it: next to a `uv.lock`, a new folder `uv/` is refused.
+Make the folder first to avoid that: one that already exists is accepted, whatever
+its name. An existing report that this user cannot read is refused too, and so is
+one that cannot be checked (no memory left, an I/O error). Also refused is a `..`
+after a folder that does not exist yet, and, on every system, a name that differs
+from one of the task's own files or from `.lock` only in case or Unicode form, or
+from `.lock` by dots or spaces at its end. A named pipe (FIFO) at that path is
 replaced like a file. If the report still cannot be written once the task has
 stopped, the supervisor says so on stderr and exits with `2` all the same; the
 state file holds the reason. A message that cannot be written (a closed pipe, a
@@ -232,9 +234,11 @@ run. `1` only ever means that one repair is granted, for
 task that is called again with a refused `--escalation-out` gives `3`, not `2`:
 the option is checked first. `--brief` and `--decision` must name regular files
 too: one that cannot be read as JSON (a pipe such as `<(...)`) is named on
-stderr, and the package holds only its path. A supervisor killed while it saves
-can leave a `.hs-<hex>.tmp` file beside the state, which can be deleted once no
-supervisor runs there.
+stderr, and the package holds only its path. One that cannot even be looked up (in
+a folder this user may not enter) is refused with `3` when the `--escalation-out`
+file exists already, which may then be the same file. A supervisor killed while it
+saves can leave a `.hs-<hex>.tmp` file beside the state, which can be deleted once
+no supervisor runs there.
 
 The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
 It records the stop without requesting human approval. Human involvement requires

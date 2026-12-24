@@ -7,6 +7,7 @@ and it accepts only the forms those two use (test_watchdog_locale.py is apart fo
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -247,6 +248,138 @@ class EscalationOut(unittest.TestCase):
                              cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+
+    def test_a_check_that_fails_is_no_proof_that_the_file_is_no_state(self):
+        # GPT on 013ccb1d, P2: a state without its lock was replaced when parsing or validating it ran out of memory
+        doc = json.dumps({"task_id": "b", "attempts": 0, "repairs_used": 0, "history": []})
+        for step in ("_unique_state_object", "_validate_state"):  # while it is parsed, and after
+            for error in (MemoryError(), RuntimeError("unexpected")):
+                for when, want in (("before", 3), ("after", 2)):
+                    with self.subTest(step=step, error=type(error).__name__, when=when), tempfile.TemporaryDirectory() as td:
+                        d = Path(td)
+                        out, ran = d / "b.json", d / "ran"
+                        (d / "source").write_text(doc, encoding="utf-8")
+                        if when == "before":
+                            shutil.copy(d / "source", out)
+                        code = "import shutil, sys; open(sys.argv[3], 'w').close(); shutil.copy(sys.argv[1], sys.argv[2]); sys.exit(1)"
+                        said = io.StringIO()
+                        with patch.object(wd, step, side_effect=error), contextlib.redirect_stderr(said):
+                            got = wd.script(["--task-id", "t", "--state", str(d / "state.json"), "--timeout", "30", "--allowance", "0",
+                                             "--escalation-out", str(out), "--", sys.executable, "-c", code, str(d / "source"),
+                                             str(out), str(ran)])
+                        self.assertEqual((got, ran.exists()), (want, when == "after"), said.getvalue())
+                        self.assertIn(f"cannot be checked, so it may be a task's state ({type(error).__name__})", said.getvalue())
+                        self.assertEqual(out.read_text(encoding="utf-8"), doc)
+
+    def test_only_what_a_supervisor_would_take_is_a_state(self):
+        # each field of a state with each odd value: a report stays replaceable, whatever it holds
+        record = {"outcome": '"failed"', "ts": "1.5", "elapsed_s": "2", "log_tail": '""', "failing_tests": "[]", "diff_hash": '""',
+                  "error": '""'}
+        repair = {"task_id": '"b"', "attempts": "1", "repairs_used": "1", "history": None, "repair_pending": "true"}
+        flight = {"task_id": '"b"', "attempts": "0", "repairs_used": "0", "history": "[]", "in_flight": None}
+        started = {"started": "1.5", "pid": "7"}
+        stopped = {"task_id": '"b"', "attempts": "0", "repairs_used": "0", "history": "[]", "terminal_reason": '"stopped"'}
+        odd = ("null", "true", "[]", "{}", "[[1]]", '"x"', '"\\ud800"', "-1", "1.5", "NaN", "Infinity", "-Infinity", "1e999",
+               "9" * 400, "9" * 5000)
+        text, number = {'"x"', '"\\ud800"'}, {"1.5"}
+        valid = {"task_id": text, "terminal_reason": text, "log_tail": text, "diff_hash": text, "error": text, "ts": number,
+                 "elapsed_s": number, "started": number, "pid": {"9" * 400}, "failing_tests": {"[]"}, "repair_pending": {"true"}}
+
+        def dump(fields, **inner):
+            return "{" + ", ".join(f'"{k}": {inner[k] if v is None else v}' for k, v in fields.items()) + "}"
+
+        def state(top, inner):
+            return dump(top, history=f"[{dump(inner)}]", in_flight=dump(inner))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "r.json"
+
+            def is_state(content) -> bool:
+                path.write_bytes(content if isinstance(content, bytes) else content.encode())
+                why = wd._supervisors_file(path)
+                self.assertTrue(why is None or "is the state of task" in why, why and why[:300])
+                return why is not None
+            for top, inner in ((repair, record), (flight, started), (stopped, {})):
+                self.assertTrue(is_state(state(top, inner)))
+                for part in (top, inner):
+                    for field in part:
+                        for value in odd:
+                            if value == part[field]:
+                                continue
+                            with self.subTest(field=field, value=value[:12]):
+                                changed = {**part, field: value}
+                                content = state(changed, inner) if part is top else state(top, changed)
+                                self.assertEqual(is_state(content), value in valid.get(field, ()))
+                        with self.subTest(missing=field):
+                            left = {k: v for k, v in part.items() if k != field}
+                            content = state(left, inner) if part is top else state(top, left)
+                            self.assertEqual(is_state(content), field in ("repair_pending", "in_flight", "terminal_reason"))
+            whole = state(stopped, {})
+            for content in (*odd, "", " ", "{", '{"status": "blocked", "task_id": "b"}', "[" * 100_000, "[" * 100_000 + "]" * 100_000,
+                            '{"a":' * 100_000, whole[:-1] + ', "task_id": "b"}', whole + whole, b"\xff\xfe", b"\xed\xa0\x80",
+                            whole.encode().replace(b"stopped", b"\xff"), whole.encode("utf-16"), b"\xef\xbb\xbf" + whole.encode()):
+                with self.subTest(content=content[:20], size=len(content)):
+                    self.assertFalse(is_state(content))
+
+    @contextlib.contextmanager
+    def lookups_fail(self, target: Path, times: int = 1000):
+        """stat and lstat of target end in an I/O error, the first so many times."""
+        left = [times]
+
+        def failing(real):
+            def look(path, *args, **kw):
+                if left[0] and isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(target):
+                    left[0] -= 1
+                    raise OSError(errno.EIO, "Input/output error", str(path))
+                return real(path, *args, **kw)
+            return look
+        with patch.object(os, "stat", failing(os.stat)), patch.object(os, "lstat", failing(os.lstat)):
+            yield
+
+    def test_a_lookup_that_fails_is_no_proof_that_nothing_is_there(self):
+        # the class of GPT's P2 on 013ccb1d: os.path.lexists and samefile's handler took an I/O error for "no such file"
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state = d / "state.json"
+            for name in ("damaged.json", "damaged.json.lock", "gone.lock", "brief.json"):
+                (d / name).write_text("{")
+            os.link(d / "brief.json", d / "alias.json")
+            for out, target, why in ((d / "damaged.json", d / "damaged.json.lock", "may be a task's state"),
+                                     (d / "gone" / "r.json", d / "gone.lock", "a task's lock or state"),
+                                     (d / "alias.json", d / "brief.json", "may be, this task's own --brief file"),
+                                     (d / "r.json", d / "r.json", "cannot inspect")):
+                with self.subTest(out=out.name, target=target.name), self.lookups_fail(target):
+                    self.assertIn(why, wd.report_write_problem(out, state, str(d / "brief.json")) or "accepted")
+            with self.lookups_fail(state):
+                self.assertIn("cannot inspect", wd.state_write_problem(state) or "accepted")
+            if sys.platform != "win32":  # controls: errors that do say that nothing is there
+                os.symlink("loop", d / "loop")
+                for brief in (d / "loop", d / "brief.json" / "x", d / ("n" * 300)):
+                    self.assertIsNone(wd.report_write_problem(d / "alias.json", state, str(brief)))
+
+    def test_a_stopped_task_whose_state_cannot_be_looked_up_does_not_run_again(self):
+        # Path.exists says no to an I/O error from Python 3.14 on: the task looked new, ran, and lost its state
+        for times in (1, 2, 3, 4, 5, 6, 1000):
+            with self.subTest(times=times), tempfile.TemporaryDirectory() as td:
+                state, ran, said = Path(td) / "s.json", Path(td) / "ran", io.StringIO()
+                state.write_text(json.dumps({"task_id": "t", "attempts": 0, "repairs_used": 0, "history": [], "terminal_reason": "stopped"}))
+                with self.lookups_fail(state, times), contextlib.redirect_stderr(said):
+                    code = wd.script(["--task-id", "t", "--state", str(state), "--timeout", "30", "--", sys.executable, "-c", self.RAN,
+                                      str(ran)])
+                self.assertIn(code, (2, 3), said.getvalue())
+                self.assertFalse(ran.exists())
+                self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["terminal_reason"], "stopped")
+
+    def test_a_failed_launch_keeps_a_state_that_could_not_be_looked_up(self):
+        # the same question decides whether the state is this call's own, to be removed when nothing could be launched
+        for times in range(1, 7):
+            with self.subTest(times=times), tempfile.TemporaryDirectory() as td:
+                state, said = Path(td) / "s.json", io.StringIO()
+                state.write_text(json.dumps({"task_id": "t", "attempts": 1, "repairs_used": 0, "history": [
+                    {"ts": 1.5, "outcome": "success", "elapsed_s": 2, "log_tail": ""}]}))
+                with self.lookups_fail(state, times), contextlib.redirect_stderr(said):
+                    code = wd.script(["--task-id", "t", "--state", str(state), "--timeout", "30", "--", str(Path(td) / "no-such-command")])
+                self.assertEqual(code, 3, said.getvalue())
+                self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["attempts"], 1)
 
     def test_a_state_may_not_be_named_like_a_lock(self):
         with tempfile.TemporaryDirectory() as td:
