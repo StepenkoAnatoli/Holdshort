@@ -26,6 +26,16 @@ SPEND_HEAD = ("| # | time (Asia/Jerusalem, UTC+2) | kind | label | model reporte
 SPEND_LEGEND = ("'usage.cost' rows book the cost OpenRouter reported; 'tokens x bound price' rows book a deliberate upper bound "
                 "(the billed amount is in key-usage.md).")
 SOURCE = {1: "usage.cost", 2: "tokens x bound price (usage.cost was lower)"}
+SECTIONS = {  # run 2's refusals: each file's attempts, in order
+    "refusal-blocked.txt": [f"{task}, {what}" for task in ("risky-wipe", "csv-summary")
+                            for what in ("no decision", "txn-report decision substituted")],
+    "refusal-replay.txt": ["txn-report replay"],
+    "refusal-send-child.txt": [
+        "1. old-style child args (fabricated brief/policy/decision paths)",
+        "2. fabricated, never-issued authorization (correct fields, fresh nonce, copied payload/price)",
+        "3. replay of the real, already-consumed authorization"],
+    "guard-fake-missing.txt": [f"{what} with policy-{kind}{more}" for kind in ("no-FAKE", "FAKE-string") for what, more in (
+        ("route", ""), ("dispatch --real-openrouter", " (decision: the route's if any, else the run's txn decision)"))]}
 HEADS = {4: "6976dc0", 5: "46e2e5f", 6: "945c00a", 7: "a6cea41", 8: "1e485e8"}  # validation-grader-vN: the grader's commit
 QUIET = "host_watchdog: after the command exited — nothing was left running, verified"
 SUMMARIES = ("README.md", "regrade/README.md", "run-1/spend-table.md", "run-1/key-usage.md", "run-2/spend-table.md",
@@ -206,10 +216,12 @@ def refusals(ev: Evidence, run: str, decision: dict) -> None:
         ev.same(f"{run}/{name}, route", route(name), ["blocked"])
     ev.same(f"{run}/refusal-replay.txt", re.findall(r"^REFUSED: decision (\w+) was already used", ev.text(
         f"{run}/refusal-replay.txt"), re.M), [decision["decision-sha256"]])
-    for name in ("refusal-blocked.txt", "refusal-replay.txt", "refusal-send-child.txt", "guard-fake-missing.txt"):
+    for name, titles in SECTIONS.items():
         if run == "run-1":
             continue
-        for part in re.split(r"^== ", ev.text(f"{run}/{name}"), flags=re.M)[1:]:
+        before, *parts = re.split(r"^== ", ev.text(f"{run}/{name}"), flags=re.M)
+        ev.same(f"{run}/{name}, sections", (before, [part.partition("\n")[0] for part in parts]), ("", titles))
+        for part in parts:
             routed = name.startswith("guard") and part.startswith("route ")  # the route decides; the dispatch refuses
             ev.same(f"{run}/{name}, {part.splitlines()[0]}", ("\nREFUSED" in part, re.findall(r"^rc=(\d+)", part, re.M)),
                     (not routed, ["0" if routed else "3"]))
@@ -337,10 +349,14 @@ def tests_run(ev: Evidence, name: str, failures: int | None = None) -> int:
         ev.lines(f"{name}, its end", "\n".join(lines[n:]), ["", "-" * 70, f"Ran {n} tests in <n>s", "", "OK",
                                                             *(x for x in lines[n + 5:n + 6] if x in ("rc=0", "exit=0"))])
         return n
-    shown = re.findall(r"^( *)(test_\w+ \([\w.]+\))(?: \(.*\)| \[.*\])* \.\.\. (ok|FAIL|ERROR|skipped)?", text, re.M)
-    tests = {t for _, t, _ in shown}
-    n = len(tests)
-    ev.same(f"{name}, tests without a result", sorted(tests - {t for _, t, result in shown if result}), [])
+    shown = {}  # each test: whether a line of it, or of one of its subtests, ends in a result
+    for line in lines:
+        m = re.match(r" *(test_\w+ \([\w.]+\)) ", line)
+        if m and " ... " in line:
+            result = re.match(r"(?:ok|FAIL|ERROR|skipped)\b", line.rpartition(" ... ")[2])
+            shown[m[1]] = shown.get(m[1], False) or bool(result)
+    n = len(shown)
+    ev.same(f"{name}, tests without a result", sorted(t for t, result in shown.items() if not result), [])
     got = [r for r in re.findall(r"\.\.\. (ok|FAIL|ERROR|skipped)(?: .*)?$", text, re.M) if r != "ok"]
     counts = {k: got.count(r) for k, r in (("failures", "FAIL"), ("errors", "ERROR"), ("skipped", "skipped")) if r in got}
     heads = re.findall(r"^(FAIL|ERROR): ", text, re.M)

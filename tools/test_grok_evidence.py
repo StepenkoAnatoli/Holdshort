@@ -199,6 +199,15 @@ class Evidence(unittest.TestCase):
                     changed(name, lambda t: t.replace("... ok\n", "... ok\na line between\n", 1))
             changed("run-1/hashes.txt", lambda t: t.splitlines()[0][:-1] + "0\n" + t)
             changed("validation-grader-v5/refs-and-overlays-summary.json", lambda t: t.replace('"tasks": 66', '"tasks": 65,\n "tasks": 66'))
+            # break test of 136a68cd, A2: a section that is not there was not missed
+            for name, n in (("refusal-blocked.txt", 4), ("refusal-replay.txt", 1), ("refusal-send-child.txt", 3), ("guard-fake-missing.txt", 4)):
+                parts = re.split(r"(?m)^(?=== )", text_of(f"run-2/{name}"))
+                self.assertEqual((parts[0], len(parts) - 1), ("", n))
+                changed(f"run-2/{name}", lambda t: "")
+                changed(f"run-2/{name}", lambda t: "a line before\n" + t)
+                for i in range(1, n + 1):
+                    changed(f"run-2/{name}", lambda t: "".join(parts[:i] + parts[i + 1:]))
+                    changed(f"run-2/{name}", lambda t: "".join(parts[:i + 1] + parts[i:]))
             for v in ("", "-grader-v3", "-grader-v8"):
                 changed(f"validation{v}/validate_calibration_tasks-repeat3.txt", lambda t: t.replace("ref=pass/pass/pass", "ref=pass/fail/pass", 1))
             self.assertEqual(look().problems, [])
@@ -223,6 +232,19 @@ class Evidence(unittest.TestCase):
             p = subprocess.run([sys.executable, E.__file__, str(copy)], capture_output=True, text=True,
                                env={**os.environ, "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"})
             self.assertEqual((p.returncode, p.stderr), (1, ""))
+
+    def test_a_red_log_with_many_groups_in_a_line_is_read_quickly(self):
+        # break test of 136a68cd, A1: 28 groups and no result took 22 seconds, twice as long with each one more
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / "e"
+            shutil.copytree(E.HERE, copy)
+            log = copy / "validation-grader-v8" / "red-S32-on-b68667e.txt"
+            text = log.read_text(encoding="utf-8")
+            for groups in (" (a)" * 5000, " [a]" * 5000, " (a) [b]" * 2500, " (" * 5000, " ((a) b)" * 2500):
+                log.write_text(f"test_x (tools.test_x.X.test_x){groups}\n" + text, encoding="utf-8")
+                code = "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import check_grok_evidence as E; E.check(pathlib.Path(sys.argv[2]))"
+                p = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools"), str(copy)], timeout=20, capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stderr), (0, ""))
 
     def test_a_checkout_with_crlf_line_ends_keeps_the_hashed_bytes(self):
         files = [p.relative_to(ROOT).as_posix() for p in E.HERE.rglob("*") if p.is_file()]
