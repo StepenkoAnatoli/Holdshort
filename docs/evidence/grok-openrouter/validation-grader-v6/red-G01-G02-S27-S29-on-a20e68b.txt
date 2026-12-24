@@ -1,0 +1,73 @@
+test_a_correct_answer_in_hostile_subclasses_still_passes (__main__.S27_NestedCandidateEquality.test_a_correct_answer_in_hostile_subclasses_still_passes) ... ok
+test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) ... ok
+test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) ... ok
+test_structural_comparison_unit (__main__.S27_NestedCandidateEquality.test_structural_comparison_unit) ... ERROR
+test_the_tuple_cycle_is_an_error_in_the_candidate_call (__main__.S28_TupleIdentity.test_the_tuple_cycle_is_an_error_in_the_candidate_call) ... ok
+test_tuple_identity (__main__.S28_TupleIdentity.test_tuple_identity) ... ok
+test_candidate_against_candidate_still_uses_the_candidate_eq (__main__.S29_ComparisonInTheTrustedRunner.test_candidate_against_candidate_still_uses_the_candidate_eq) ... ok
+test_metaclass_frame_inspection_finds_no_expected_value (__main__.S29_ComparisonInTheTrustedRunner.test_metaclass_frame_inspection_finds_no_expected_value) ... FAIL
+test_no_expected_operand_crosses_the_channel (__main__.S29_ComparisonInTheTrustedRunner.test_no_expected_operand_crosses_the_channel) ... FAIL
+test_replacing_the_comparator_at_import_does_not_pass (__main__.S29_ComparisonInTheTrustedRunner.test_replacing_the_comparator_at_import_does_not_pass) ... FAIL
+test_replacing_the_comparator_during_the_call_does_not_pass (__main__.S29_ComparisonInTheTrustedRunner.test_replacing_the_comparator_during_the_call_does_not_pass) ... FAIL
+
+======================================================================
+ERROR: test_structural_comparison_unit (__main__.S27_NestedCandidateEquality.test_structural_comparison_unit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZWax/tools/test_grading_sandbox.py", line 879, in test_structural_comparison_unit
+    exec("class RemoteRef:\n    pass\n" + src[src.index("_SCALARS = (type(None)"):src.index("class RemoteRef:")], ns)
+                                              ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: substring not found
+
+======================================================================
+FAIL: test_metaclass_frame_inspection_finds_no_expected_value (__main__.S29_ComparisonInTheTrustedRunner.test_metaclass_frame_inspection_finds_no_expected_value)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZWax/tools/test_grading_sandbox.py", line 979, in test_metaclass_frame_inspection_finds_no_expected_value
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 1/1 tests not passed: test_t=fail
+
+======================================================================
+FAIL: test_no_expected_operand_crosses_the_channel (__main__.S29_ComparisonInTheTrustedRunner.test_no_expected_operand_crosses_the_channel)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZWax/tools/test_grading_sandbox.py", line 1003, in test_no_expected_operand_crosses_the_channel
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 1/1 tests not passed: test_t=fail
+
+======================================================================
+FAIL: test_replacing_the_comparator_at_import_does_not_pass (__main__.S29_ComparisonInTheTrustedRunner.test_replacing_the_comparator_at_import_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZWax/tools/test_grading_sandbox.py", line 947, in test_replacing_the_comparator_at_import_does_not_pass
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 3/3 tests passed
+
+======================================================================
+FAIL: test_replacing_the_comparator_during_the_call_does_not_pass (__main__.S29_ComparisonInTheTrustedRunner.test_replacing_the_comparator_during_the_call_does_not_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZWax/tools/test_grading_sandbox.py", line 955, in test_replacing_the_comparator_during_the_call_does_not_pass
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 3/3 tests passed
+
+----------------------------------------------------------------------
+Ran 11 tests in 6.602s
+
+FAILED (failures=4, errors=1)

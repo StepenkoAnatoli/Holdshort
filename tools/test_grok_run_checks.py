@@ -1936,7 +1936,8 @@ class StrictSandbox(unittest.TestCase):
     """Break test of 77f302e, item 6: both hosted gate jobs skipped every sandbox test (145 of 263 in the grader's suite,
     20 of 65 here), so a green CI said nothing about the sandbox."""
     SUITES = {"test_grading_sandbox.py": "S50_TheSandboxSourcesAreAscii", "test_grok_run_checks.py": "StrictSandbox.test_ci_runs_the_suites_strict",
-              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol"}
+              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol",
+              "test_grok_openrouter.py": "Helpers.test_q3_checks_run_supervised_with_a_scrubbed_environment"}
 
     def test_the_flag_makes_a_missing_sandbox_a_failure(self):
         with tempfile.TemporaryDirectory() as td:   # a PATH without bwrap
@@ -1945,6 +1946,11 @@ class StrictSandbox(unittest.TestCase):
                     with self.subTest(suite, strict=strict):
                         p = subprocess.run([sys.executable, str(ROOT / "tools" / suite), one], text=True, capture_output=True, timeout=120,
                                            env={**os.environ, "PATH": td, "HOLDSHORT_REQUIRE_SANDBOX": strict})
+                        self.assertEqual(p.returncode, rc, p.stderr[-1500:])
+                        self.assertEqual("the grading sandbox is unavailable" in p.stderr, strict == "1", p.stderr[-500:])
+                        module = f"tools.{suite[:-3]}.{one}"   # the other way to start it (an early test of #189's 0f950f44)
+                        p = subprocess.run([sys.executable, "-m", "unittest", module], text=True, capture_output=True, timeout=120,
+                                           cwd=ROOT, env={**os.environ, "PATH": td, "HOLDSHORT_REQUIRE_SANDBOX": strict})
                         self.assertEqual(p.returncode, rc, p.stderr[-1500:])
                         self.assertEqual("the grading sandbox is unavailable" in p.stderr, strict == "1", p.stderr[-500:])
 

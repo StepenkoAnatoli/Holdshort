@@ -31,7 +31,7 @@ ROOT = os.path.dirname(TOOLS)
 SUITES = ("tools/test_grok_host.py", "tools/test_grok_review_fixes.py", "tools/test_grok_openrouter.py",
           "tools/test_generic_host.py", "tools/test_openrouter_comparison.py", "tools/test_host_watchdog.py",
           "tools/test_check_test_collection.py", "tools/test_grading_sandbox.py", "tools/test_calibration_tasks.py",
-          "tools/test_grok_run_checks.py")
+          "tools/test_grok_run_checks.py", "tools/test_grok_evidence.py")
 
 
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)

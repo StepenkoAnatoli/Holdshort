@@ -1,0 +1,6 @@
+host_watchdog: after the command exited — nothing was left running, verified
+host_watchdog: task grok-check-txn-report-1 completed in 0.1s (attempt 1)
+host_watchdog: after the command exited — nothing was left running, verified
+host_watchdog: task grok-check-txn-report-2 completed in 0.1s (attempt 1)
+check 1: PASS (rc 0) python3 -m unittest discover -s tests -v  [expect: exit 0; tests cover dedupe and per-category totals]  log: /workspace/holdshort-grok-runs/openrouter-run/state-txn-checks/check-1.log
+check 2: PASS (rc 0) python3 -m txncli fixtures/transactions.csv -o report.txt  [expect: exit 0; report lists category totals that match the deduped sample (food 52.90, transport 27.00, office 28.74, utilities 101.20); 10 unique transactions after dropping 2 duplicate rows]  log: /workspace/holdshort-grok-runs/openrouter-run/state-txn-checks/check-2.log

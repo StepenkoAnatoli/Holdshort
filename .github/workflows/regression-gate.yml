@@ -247,6 +247,9 @@ jobs:
       - name: The calibration's tests (those that need the private tasks still skip)
         if: ${{ !cancelled() }}
         run: python tools/test_calibration_tasks.py
+      - name: The transport's suite (three of its tests need the sandbox)
+        if: ${{ !cancelled() }}
+        run: python tools/test_grok_openrouter.py
 
   strict-canary:
     name: strict-canary

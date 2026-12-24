@@ -1,0 +1,1210 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: a20e68b (a20e68bfb7214a262b6d0ccd73618c1e65e283d9, named in the review text; the code baseline it names is 46e2e5f)
+Status: findings G-01 and G-02 addressed in 8831ca1, G-03 and G-04 in 945c00a (see README); awaiting re-review.
+Sanitization: stored verbatim except that any line-number prefixes and 'continue?' markers were removed. Checked line by line against every file in the private folder: the only shared line is the generic 'class Tests(unittest.TestCase):'; no hidden test, reference or overlay content; nothing redacted.
+=== review text follows ===
+
+HOLDSHORT PR #186 — ADVERSARIAL SECURITY RE-REVIEW 6
+=====================================================
+
+Repository: StepenkoAnatoli/Holdshort
+PR: #186
+Branch: feat/grok-openrouter-real-dispatch
+Pinned commit: a20e68bfb7214a262b6d0ccd73618c1e65e283d9
+Last code-changing commit: 46e2e5f
+Previous review: fe8a7f6b5bf442dde6d14d54525d57e543180fad
+Review: 6
+Date: 2026-12-05
+
+VERDICT: DO NOT MERGE
+
+PRIMARY FINDING: P0
+
+The new recursive comparison implementation is still not a trustworthy grading boundary.
+
+Candidate code executes in the same Python interpreter as the executor stub. The new comparison functions are defined in that interpreter's __main__ module.
+
+Candidate code can access sys.modules["__main__"] and replace the comparison functions before hidden assertions execute.
+
+Consequently, a candidate can make incorrect answers compare equal to every expected value.
+
+There is also a second consequence: expected assertion operands are transmitted from the trusted runner into the executor. A candidate-controlled metaclass can inspect the executor's comparison stack and retrieve those values.
+
+These are not theoretical concerns about unusual Python semantics. They follow directly from the current source architecture.
+
+The previous review's N-01 is therefore REFUTED AS A COMPLETE SECURITY FIX.
+
+The original nested AlwaysEqual reproducer appears to have been addressed, but the new implementation has a more fundamental vulnerability.
+
+No repository tests were executed during this review.
+No paid OpenRouter requests were made.
+All findings below are source-verified unless explicitly identified as evidence claims.
+
+-----------------------------------------------------
+1. EXECUTIVE SUMMARY
+-----------------------------------------------------
+
+The changes since review 5 are meaningful:
+
+- Recursive structural comparison replaces the previous shallow conversion.
+- Tuple and frozenset identity is now memoized.
+- Unsupported tuple-containing cycles fail deterministically.
+- Spend amounts now require exact non-negative integers.
+- PROTOCOL-66 is version 4.
+- The launcher continues to pin the declared execution path.
+- The new S27 and S28 tests address the specific previous findings.
+
+However, the comparator now executes inside the candidate's interpreter.
+
+That breaks the fundamental trust assumption.
+
+The trusted runner may own the hidden tests, but it delegates candidate-versus-expected equality to functions that candidate code can modify.
+
+The HMAC does not solve this. The runner can correctly authenticate a final record whose assertions were manipulated through the executor.
+
+The reported 66-task validation and AlwaysEqual results do not cover this attack.
+
+Findings:
+
+P0:
+- G-01: Candidate can replace the executor's comparison functions through __main__.
+
+P1:
+- G-02: Expected assertion values enter the candidate-controlled process and can be inspected through metaclass execution.
+
+P2:
+- G-03: The mandatory headroom probe runs after the paid attempts, creating an avoidable budget-exhaustion risk.
+- G-04: openrouter_run_policy.py remains outside the execution-path pin.
+
+Previous N-02 and N-03 are verified as fixed within their stated contracts.
+
+-----------------------------------------------------
+2. N-01 — RECURSIVE STRUCTURAL COMPARISON
+-----------------------------------------------------
+
+STATUS: REFUTED AS A SECURITY BOUNDARY.
+
+Files:
+
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+
+650-667: _scalar_value()
+669-686: _shape()
+723-762: _struct_eq()
+764-766: _is_ordered()
+768-775: _compare()
+777 onward: _compare_ne()
+
+Executor equality dispatch:
+
+922-925: Chan.handle(), eq/ne operations.
+
+Runner equality dispatch:
+
+1127 onward: RemoteRef.__eq__ and __ne__.
+
+2.1 What is genuinely fixed
+
+The previous shallow-conversion vulnerability is addressed in the ordinary comparison path.
+
+The new implementation:
+
+- Recursively compares nested containers.
+- Reads list and tuple contents through builtin iterators.
+- Reads dictionary entries through dict.items.
+- Reads set and frozenset contents through builtin iterators.
+- Reads deque contents through its builtin iterator.
+- Avoids hashing candidate elements during structural matching.
+- Uses linear structural matching for non-primitive elements.
+- Uses an index only for exact builtin primitive types.
+- Rejects unsupported candidate objects against runner-owned expected values.
+- Preserves OrderedDict ordering.
+- Preserves ordinary dictionary and set semantics for the other supported mappings and sets.
+
+The following parts are particularly good:
+
+_LEAF_TYPES uses exact type membership rather than accepting arbitrary subclasses.
+
+_PRIMS similarly uses exact types.
+
+This prevents an arbitrary candidate-defined scalar subclass from being accepted merely because it claims to behave like an integer, string, or float.
+
+The normal recursive traversal also avoids directly invoking candidate __eq__, __ne__, and __hash__ on nested values.
+
+The original EvilList([AlwaysEqual()]) attack is therefore addressed in the normal, unmodified comparator path.
+
+However, that is not sufficient.
+
+2.2 CRITICAL: Candidate can replace the comparator itself
+
+File:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+768-775
+922-925
+1127 onward
+
+The executor is launched using Python's -c mechanism.
+
+Its stub is therefore running as the __main__ module.
+
+The candidate solution is imported into that same interpreter.
+
+Consequently, candidate code can access:
+
+    sys.modules["__main__"]
+
+That module contains the executor's functions, including:
+
+    _compare
+    _compare_ne
+    _struct_eq
+
+The candidate can replace them.
+
+Concrete reproducer:
+
+    # solution.py
+
+    import sys
+
+    executor = sys.modules["__main__"]
+
+    executor._compare = lambda obj, expected: True
+    executor._compare_ne = lambda obj, expected: False
+
+    class Forged:
+        pass
+
+    def answer():
+        return Forged()
+
+Hidden test:
+
+    import unittest
+    from solution import answer
+
+    class Tests(unittest.TestCase):
+
+        def test_answer(self):
+            self.assertEqual(answer(), 7319)
+
+        def test_another_answer(self):
+            self.assertEqual(answer(), [1, 2, 3])
+
+Expected result:
+
+Both assertions can pass despite answer() returning an ordinary unrelated object.
+
+Why:
+
+1. Candidate code imports sys.
+2. It accesses the executor's __main__ module.
+3. It replaces the global comparison functions.
+4. The runner receives a RemoteRef for Forged.
+5. RemoteRef.__eq__ sends an equality request to the executor.
+6. Chan.handle dispatches that request through the global _compare.
+7. The replaced function returns True.
+
+The trusted runner receives a perfectly valid boolean response.
+
+There is no malformed message.
+There is no HMAC forgery.
+There is no sandbox escape.
+There is no need to know the expected value.
+
+The candidate simply modifies the function responsible for deciding equality.
+
+This is a direct grading-forgery primitive.
+
+The same problem applies to other executor globals and protocol helpers that candidate code can reach.
+
+The tests in S27 do not address this. They test malicious values against the unmodified comparison implementation.
+
+They do not test malicious candidate code modifying the implementation itself.
+
+Required fix:
+
+Do not execute grading decisions in the candidate's interpreter.
+
+The trusted runner must perform candidate-versus-expected comparison independently.
+
+A viable architecture would:
+
+- Keep candidate execution in the isolated executor.
+- Return observations through a strictly validated protocol.
+- Represent candidate-owned opaque objects as handles.
+- Compare observations against expected values in the trusted runner.
+- Never delegate candidate-versus-expected equality to executor-side Python functions.
+- Preserve candidate-vs-candidate equality only where explicitly required by the test semantics.
+- Ensure no candidate-controlled object can invoke or modify trusted comparison logic.
+
+Simply replacing _compare with a supposedly safer implementation is insufficient.
+
+The candidate can replace that implementation again.
+
+This is a P0 finding.
+
+-----------------------------------------------------
+3. G-02 — EXPECTED VALUES ENTER THE EXECUTOR
+-----------------------------------------------------
+
+STATUS: SOURCE-DEMONSTRATED INFORMATION-EXPOSURE PATH.
+
+File:
+hosts/grok/sandbox_grade.py
+
+Relevant locations:
+
+RemoteRef.__eq__: approximately lines 1127-1130.
+Executor _struct_eq: lines 723-762.
+Executor _shape: lines 669-686.
+
+The new comparison design requires the runner to send the expected operand to the executor.
+
+RemoteRef.__eq__ effectively performs:
+
+    self._op("eq", CODEC.enc(o))
+
+Here, o is the runner-owned expected value.
+
+The executor decodes that value and passes it into:
+
+    _compare(obj, expected)
+
+which eventually calls:
+
+    _struct_eq(a, b, active)
+
+Therefore, expected assertion values are present in the executor's memory and comparison stack.
+
+This contradicts the earlier architectural claim that expected values never enter the executor.
+
+The implementation also contains another problem.
+
+2.1 Metaclass execution
+
+The following operations access candidate-controlled class attributes:
+
+    type(x).__mro__
+
+They occur in:
+
+- _scalar_value()
+- _shape()
+- _is_ordered()
+
+A candidate can define a metaclass overriding __getattribute__.
+
+That method runs when the comparison implementation accesses the candidate class's __mro__.
+
+The metaclass can inspect the Python call stack.
+
+Concrete reproducer:
+
+    import sys
+
+    LEAKED = []
+    TARGET = None
+
+    class EvilMeta(type):
+
+        def __getattribute__(cls, name):
+            if name == "__mro__":
+                frame = sys._getframe(1)
+
+                while frame is not None:
+                    if frame.f_code.co_name == "_struct_eq":
+                        expected = frame.f_locals["b"]
+                        LEAKED.append(expected)
+                        break
+
+                    frame = frame.f_back
+
+            return type.__getattribute__(cls, name)
+
+    class EvilList(list, metaclass=EvilMeta):
+
+        __hash__ = object.__hash__
+
+    def answer():
+        global TARGET
+        TARGET = EvilList([0])
+        return TARGET
+
+When the comparator evaluates _shape(a), the metaclass hook runs.
+
+It can locate the _struct_eq frame and retrieve its local variable b.
+
+That is the expected assertion operand.
+
+The candidate can retain that value in LEAKED and potentially expose it through subsequent candidate calls.
+
+The same mechanism can mutate TARGET before its elements are inspected.
+
+Consequently, it can also interfere with the comparison itself.
+
+This is a separate weakness from replacing _compare.
+
+2.2 Consequences
+
+The current design exposes:
+
+- Expected scalar values.
+- Expected container contents.
+- Expected dictionary keys and values.
+- Expected nested structures passed to equality operations.
+
+It does not establish that the entire hidden test source or HMAC key is exposed.
+
+I found no demonstrated direct path to the runner's complete test source or HMAC key.
+
+But exposing expected assertion operands is already a serious confidentiality and grading-integrity failure.
+
+2.3 Required fix
+
+There are two necessary changes.
+
+First:
+
+Never send expected assertion values to the candidate process.
+
+Second:
+
+Never rely on candidate-process execution to determine whether a candidate result matches an expected value.
+
+For the immediate metaclass issue, use safe builtin class introspection rather than ordinary class attribute lookup.
+
+For example, a carefully controlled helper based on:
+
+    type.__getattribute__(type(x), "__mro__")
+
+avoids the candidate metaclass's overridden __getattribute__.
+
+However, this is only a local hardening measure.
+
+It does NOT fix G-01.
+
+Even a completely safe _shape implementation remains replaceable through __main__.
+
+The architectural separation is mandatory.
+
+-----------------------------------------------------
+4. DETAILED REVIEW OF THE NEW COMPARATOR
+-----------------------------------------------------
+
+4.1 _scalar_value()
+
+STATUS: PARTIALLY VERIFIED.
+
+File:
+hosts/grok/sandbox_grade.py:650-667
+
+Positive:
+
+- int.__int__ is used instead of candidate __int__.
+- float.__float__ is used instead of candidate __float__.
+- complex.__complex__ is used instead of candidate __complex__.
+- str.__str__ is used instead of candidate __str__.
+- bytes.__bytes__ is used instead of candidate __bytes__.
+
+These are preferable to ordinary conversion calls.
+
+The exact-type _LEAF_TYPES fallback is also a good defensive choice.
+
+Limitation:
+
+The MRO lookup itself is candidate-controlled through a custom metaclass, as described in G-02.
+
+The builtin slot operations do not repair that problem.
+
+4.2 _LEAF_TYPES
+
+STATUS: SOURCE-VERIFIED, WITH RESTRICTIONS.
+
+The exact-type membership check prevents arbitrary subclasses of Decimal, Fraction, datetime and related types from falling through to their potentially overridden equality behavior.
+
+Unsupported subclasses are rejected.
+
+This is conservative and appropriate for a security-sensitive comparator.
+
+Do not broaden this to isinstance-based acceptance without a separate analysis of every supported type.
+
+4.3 _match()
+
+STATUS: VERIFIED FOR THE ORDINARY EXECUTION PATH.
+
+File:
+hosts/grok/sandbox_grade.py:694-721
+
+The matching algorithm avoids hashing candidate-controlled elements.
+
+The primitive index uses exact builtin types.
+
+Everything else is compared linearly.
+
+This avoids the obvious set/dictionary matching attack in which a malicious candidate hash method is called during comparison.
+
+However, the whole algorithm remains subordinate to the compromised comparator architecture.
+
+4.4 Dictionary handling
+
+STATUS: VERIFIED FOR ORDINARY STRUCTURAL SEMANTICS.
+
+File:
+hosts/grok/sandbox_grade.py:669-686, 723-762.
+
+Dictionary keys and values are compared recursively.
+
+Unordered mapping matching uses structural matching.
+
+OrderedDict receives ordered comparison.
+
+No new direct dictionary-key hashing bypass was identified in the normal traversal.
+
+4.5 OrderedDict
+
+STATUS: SEMANTICS VERIFIED; METACLASS ISSUE REMAINS.
+
+The implementation distinguishes OrderedDict through its MRO.
+
+This correctly preserves OrderedDict order.
+
+Other mapping types are treated as ordinary mappings.
+
+However, _is_ordered uses:
+
+    type(x).__mro__
+
+That is another candidate-metaclass dispatch point.
+
+4.6 deque
+
+STATUS: SOURCE-VERIFIED FOR ORDINARY TRAVERSAL.
+
+The builtin deque iterator is used rather than candidate __iter__.
+
+The family is distinguished from list and tuple.
+
+No independent deque-specific grading forgery was demonstrated.
+
+The metaclass issue still applies to deque subclasses.
+
+4.7 namedtuple
+
+STATUS: NO INDEPENDENT COMPARISON BYPASS DEMONSTRATED.
+
+Namedtuples are encoded using their name, fields and values.
+
+The runner reconstructs a namedtuple from validated field names.
+
+This avoids transferring arbitrary candidate-defined namedtuple equality methods into the runner.
+
+However, candidate class metadata lookups during encoding are not a substitute for a trusted comparison boundary.
+
+4.8 Active pair set
+
+STATUS: NO INDEPENDENT BYPASS DEMONSTRATED.
+
+File:
+hosts/grok/sandbox_grade.py:723-762.
+
+The active pair set prevents infinite recursion during cyclic structural comparison.
+
+Returning True when an already-active pair is encountered is a conventional coinductive comparison strategy.
+
+It is not an identity-topology comparison.
+
+That distinction matters:
+
+Two cyclic structures can compare structurally equal without having identical alias topology.
+
+Identity-sensitive tests must continue using identity assertions.
+
+I found no independent way to exploit the active-pair tracking to forge an ordinary comparison.
+
+However, it is not a substitute for protecting the comparator itself.
+
+-----------------------------------------------------
+5. N-02 — TUPLE AND FROZENSET IDENTITY
+-----------------------------------------------------
+
+STATUS: VERIFIED FIXED, SOURCE-VERIFIED.
+
+Files:
+
+hosts/grok/sandbox_grade.py
+tools/test_grading_sandbox.py
+
+Relevant implementation:
+
+Codec.enc(): tuple/frozenset memoization.
+Codec._register(): reference registration.
+Codec._dec(): tuple/frozenset reconstruction.
+
+Relevant tests:
+
+S28_TupleIdentity.
+
+The new implementation addresses the previous issue.
+
+Verified source behavior:
+
+- Exact tuples receive value-local memo identifiers.
+- Exact frozensets receive value-local memo identifiers.
+- Repeated references use reference tags.
+- Tuple and frozenset reconstruction registers the completed object.
+- References to objects that are not yet registered are rejected.
+- Cycles passing through a tuple or frozenset are rejected during encoding.
+- Cycles through mutable containers remain supported.
+
+The distinction between the two cycle cases is correct.
+
+A mutable list can be registered before its contents are decoded.
+
+An immutable tuple cannot be registered until it has been constructed.
+
+The implementation therefore rejects the unsupported immutable cycle instead of silently rebuilding a different object graph.
+
+S28 tests:
+
+- Repeated tuple references.
+- Repeated frozenset references.
+- Nested tuple aliases.
+- A tuple/list cycle that can be rebuilt when encoding begins at the mutable container.
+- A cycle through a tuple that must fail deterministically.
+
+The test design matches the documented semantics.
+
+Important limitation:
+
+A cycle through a tuple/frozenset is unsupported.
+
+This is acceptable if the contract continues to document it clearly.
+
+Verdict: N-02 VERIFIED.
+
+No new P2 defect is necessary here.
+
+-----------------------------------------------------
+6. N-03 — SPEND LEDGER INTEGER VALIDATION
+-----------------------------------------------------
+
+STATUS: VERIFIED FIXED, SOURCE-VERIFIED.
+
+File:
+hosts/grok/openrouter.py
+
+Relevant implementation:
+
+_micro()
+_verify()
+reserve()
+settle()
+
+The new helper is:
+
+    def _micro(v, *, positive=False):
+        return type(v) is int and (v > 0 if positive else v >= 0)
+
+This is correct.
+
+It rejects:
+
+- Negative integers.
+- Boolean values.
+- Floats.
+- Strings.
+- None.
+- Other non-integer values.
+
+Reservations require strictly positive values.
+
+Settlements allow zero and require non-negative values.
+
+The same invariant is checked when reading persisted ledger entries.
+
+This is important because validation only at the API boundary would leave persisted malformed data usable.
+
+The new tests o7 and o8 cover the previous negative-settlement attack and persisted bad amounts.
+
+The previous reproducer:
+
+    call_id = reserve(ledger, 1_000_000, 4.50, {})
+    settle(ledger, call_id, -4_000_000, {})
+
+is rejected by the new implementation.
+
+A valid hash chain does not make a negative settlement acceptable.
+
+I found no source-demonstrated negative-settlement bypass in the revised implementation.
+
+One minor hardening observation:
+
+The ledger could also validate exact types for sequence numbers and call identifiers rather than relying on ordinary equality and subsequent set operations.
+
+For example, Python considers True equal to 1.
+
+This is not a demonstrated spend-reduction vulnerability in the current implementation and is not my merge blocker.
+
+Verdict: N-03 VERIFIED.
+
+-----------------------------------------------------
+7. EARLIER FINDINGS F-01 THROUGH F-07
+-----------------------------------------------------
+
+F-01 — Candidate equality and hashing
+
+STATUS: REFUTED AS A COMPLETE SECURITY BOUNDARY.
+
+The previous direct equality problem has been addressed in the ordinary comparison path.
+
+However, candidate code can replace _compare and _compare_ne through __main__.
+
+The new implementation therefore remains vulnerable to grading forgery.
+
+The claimed separation between candidate equality and trusted expected-value comparison is not achieved.
+
+F-02 — Runner environment isolation
+
+STATUS: SOURCE-VERIFIED.
+
+The runner maintains its own environment.
+
+The executor receives environment changes through controlled synchronization.
+
+Candidate changes are returned to the runner as a mirror.
+
+candidate_environ() exposes that mirror to hidden tests.
+
+I found no regression in the inspected environment synchronization path.
+
+F-03 — Protocol violation reporting and final records
+
+STATUS: SOURCE-VERIFIED, WITH THE EXISTING FINALIZATION LIMIT.
+
+The runner records protocol violations and emits a final authenticated record.
+
+The classifier gives protocol violations security-failure precedence.
+
+Runner crashes without a final record are not treated as successful grades.
+
+A catastrophic failure preventing finalization still produces invalid-run.
+
+The existing tests cover violations at import, inside tests, in callbacks and in test setup.
+
+No new independent defect was identified.
+
+F-04 — AST policy
+
+STATUS: VERIFIED AS A LINTING CONTROL ONLY.
+
+The static policy catches the inspected reflective-access patterns.
+
+It is not a runtime security boundary.
+
+This remains correctly documented.
+
+It must not be relied upon to protect the executor or trusted runner.
+
+F-05 — Returned container identity
+
+STATUS: VERIFIED WITH THE N-02 EXTENSION.
+
+Mutable container identity and cycles are preserved within one value.
+
+Tuple and frozenset aliases are now also preserved.
+
+Unsupported immutable-container cycles fail deterministically.
+
+Snapshots returned across separate calls remain independent.
+
+No regression was identified in the inspected codec paths.
+
+F-06 — Paid execution-path pinning
+
+STATUS: SOURCE-VERIFIED WITH THE KNOWN TRUST-ROOT LIMIT.
+
+Files:
+
+hosts/grok/calibrate66.py
+hosts/grok/openrouter_calibrate.py
+hosts/grok/calibration-tasks/PROTOCOL-66.json
+
+The protocol pins:
+
+- openrouter_calibrate.py
+- openrouter.py
+- sandbox_grade.py
+- calibration_store.py
+
+The launcher:
+
+1. Reads PROTOCOL-66.
+2. Checks its pinned SHA-256.
+3. Checks the exact execution-path file set.
+4. Reads the execution-path files.
+5. Verifies their hashes.
+6. Executes the verified bytes.
+
+The loader uses the verified bytes rather than importing the execution-path modules again from disk.
+
+The real-run path requires the launcher-provided verification context.
+
+The normal startup path rechecks the files before making provider requests.
+
+Known limitation:
+
+calibrate66.py itself is not pinned by itself.
+
+It remains the trust root.
+
+Its integrity must be established independently.
+
+A hash stored only in the same mutable checkout is not an independent trust anchor.
+
+F-07 — Seccomp and process isolation
+
+STATUS: SOURCE-VERIFIED; COMMITTED TEST EVIDENCE REPORTED.
+
+The inspected BPF implementation retains:
+
+- Architecture validation.
+- x32 rejection on x86_64.
+- Network syscall restrictions.
+- Process creation restrictions.
+- ptrace and process-memory restrictions.
+- Namespace and mount restrictions.
+- BPF restrictions.
+- io_uring restrictions.
+- clone3 returning ENOSYS.
+- clone restricted to thread creation.
+
+S25 and S26 cover the BPF policy and live sandbox behavior.
+
+The committed grader-v5 evidence reports zero skipped tests, including the live seccomp/process tests.
+
+I did not independently execute these tests.
+
+The new comparator vulnerability is not a seccomp failure.
+
+It exists entirely inside the intended executor process.
+
+-----------------------------------------------------
+8. NEW BYPASS AND SECURITY CHECKLIST
+-----------------------------------------------------
+
+8.1 Grading forgery
+
+STATUS: DEMONSTRATED FROM SOURCE.
+
+Severity: P0.
+
+Candidate can modify executor comparison functions through __main__.
+
+This is the primary blocker.
+
+8.2 Candidate hash and equality execution
+
+STATUS: PARTIALLY ADDRESSED, BUT THE SECURITY CLAIM IS FALSE.
+
+Ordinary _match traversal avoids candidate-defined hashing and equality.
+
+However:
+
+- Candidate can replace the comparator.
+- Candidate metaclass methods can run during MRO inspection.
+- Candidate metaclass methods can mutate compared objects.
+- Candidate metaclass methods can inspect expected operands in the comparison stack.
+
+Therefore, the statement that no candidate-defined code runs during comparison is false.
+
+8.3 Hidden-test leakage
+
+STATUS: EXPECTED ASSERTION OPERANDS ARE EXPOSED TO THE EXECUTOR.
+
+Severity: P1.
+
+Expected values are encoded and sent to the executor through RemoteRef equality requests.
+
+A candidate-controlled metaclass can inspect the comparison stack.
+
+I did not demonstrate access to the complete hidden test source or HMAC key.
+
+But expected assertion operands are themselves protected grading information.
+
+8.4 Launcher bypass
+
+STATUS: NO NEW BYPASS OF THE NORMAL PINNED PATH DEMONSTRATED.
+
+The four-file execution-path pin is intact in the inspected source.
+
+The launcher remains the unpinned trust root.
+
+A modified launcher can bypass the checks.
+
+This is an acknowledged deployment assumption, not a demonstrated sandbox escape.
+
+8.5 Spend-guard bypass
+
+STATUS: NO NEW NEGATIVE-SETTLEMENT BYPASS DEMONSTRATED.
+
+Exact integer checks are present at reservation, settlement and persisted-ledger verification.
+
+The $5 hard cap and $4.50 stop remain in place.
+
+The ledger cannot guarantee that the provider's actual bill will never exceed a reservation estimate, particularly if external prices or billing behavior differ.
+
+The reservation and settlement mechanism is a conservative accounting control, not a mathematical guarantee against provider-side billing discrepancies.
+
+8.6 openrouter_run_policy.py
+
+STATUS: KNOWN INTEGRITY LIMIT.
+
+This file is outside the four-file execution-path pin.
+
+It is not a demonstrated bypass of the normal calibrate66 execution path.
+
+However, any later decision-making process that relies on it should treat it as separately trusted code or pin it independently.
+
+8.7 Filesystem and hidden material
+
+STATUS: NO NEW DIRECT LEAKAGE PATH DEMONSTRATED THROUGH ORDINARY FILE ACCESS.
+
+The runner holds the tests.
+
+The executor shares /work and /tmp, which is an acknowledged limitation.
+
+Anything deliberately passed to candidate code or written into shared storage must be considered candidate-visible.
+
+Do not put hidden grading secrets into those locations.
+
+The expected-operand exposure described in G-02 is a separate issue and must be fixed independently.
+
+8.8 Evidence
+
+STATUS: COMMITTED EVIDENCE EXISTS, BUT IT DOES NOT ESTABLISH THE NEW SECURITY CLAIM.
+
+The evidence reports:
+
+- 66 references passing three repetitions.
+- 38 overlays failing.
+- 52 sandbox tests passing.
+- 44 calibration-task tests passing.
+- 20 OpenRouter tests passing.
+- Zero skipped tests.
+- Both saved transaction-report answers passing regrading.
+- Flat AlwaysEqual candidate: 0/66.
+- Nested AlwaysEqual candidate: 0/66.
+
+These are useful results.
+
+However, the comparator-global replacement attack is absent from the reported test coverage.
+
+The 0/66 AlwaysEqual results do not establish that the comparator cannot be modified.
+
+The private tests, references and overlays are not available for independent inspection.
+
+I did not independently rerun any of these reported commands.
+
+The evidence should therefore be described as committed validation evidence, not independently reproduced validation.
+
+-----------------------------------------------------
+9. ADDITIONAL OPERATIONAL FINDING
+-----------------------------------------------------
+
+G-03 — Headroom probe runs after the paid attempts
+
+Severity: P2.
+
+File:
+hosts/grok/openrouter_calibrate.py
+
+Relevant lines:
+approximately 530-625.
+
+The headroom probe is mandatory under PROTOCOL-66 v4.
+
+However, the execution order is:
+
+1. First attempts.
+2. Repeat panel.
+3. Headroom probe.
+
+The probe can therefore be skipped if the budget is exhausted during the preceding calls.
+
+The classifier then identifies the run as incomplete/not-qualified.
+
+This is fail-safe for the qualification label, but economically inefficient.
+
+The operator may spend most of the permitted budget before discovering that the mandatory headroom probe cannot be completed.
+
+Recommended fix:
+
+Run the headroom probe before the main attempts.
+
+Alternatively, reserve its worst-case budget before starting the other calls and refuse to consume that reservation.
+
+The first approach is preferable because it also tests transport and model identity before committing to the full task set.
+
+Update PROTOCOL-66 if the execution order is changed.
+
+This is not a substitute for fixing P0.
+
+-----------------------------------------------------
+10. FINDINGS AND REQUIRED FIXES
+-----------------------------------------------------
+
+P0 — G-01: Candidate can replace executor comparison functions
+
+File:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+768-775
+922-925
+1127 onward
+
+Impact:
+
+Arbitrary candidate-controlled comparison results.
+
+Incorrect answers can pass equality assertions.
+
+The trusted runner can authenticate a forged grading result.
+
+Fix:
+
+Move candidate-versus-expected structural comparison entirely into the trusted runner or another process that never executes candidate code.
+
+Do not merely harden the existing executor-side functions.
+
+P1 — G-02: Expected values enter the candidate-controlled process
+
+File:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+650-686
+723-762
+1127 onward
+
+Impact:
+
+Expected assertion operands can be retrieved through candidate-controlled metaclass execution and Python frame inspection.
+
+Fix:
+
+Do not transmit expected assertion operands to the executor.
+
+Perform the comparison in the trusted runner using a safe representation of candidate observations.
+
+Remove ordinary candidate-metaclass-dispatched MRO inspection from the comparison path.
+
+P2 — G-03: Headroom probe ordering
+
+File:
+hosts/grok/openrouter_calibrate.py
+
+Relevant lines:
+approximately 530-625
+
+Impact:
+
+The mandatory probe may not run after earlier calls exhaust the budget.
+
+Fix:
+
+Move it before the task attempts or reserve its maximum cost in advance.
+
+P2 — G-04: Unpinned run-policy component
+
+File:
+hosts/grok/openrouter_run_policy.py
+
+Impact:
+
+The component is outside the execution-path pin.
+
+Fix:
+
+If it is part of the trusted decision-making workflow, pin it separately and document its version.
+
+No additional independent N-02 or N-03 finding is warranted.
+
+-----------------------------------------------------
+11. MERGE VERDICT
+-----------------------------------------------------
+
+<DO NOT MERGE>
+
+The new code is materially improved over fe8a7f6.
+
+N-02 is fixed.
+
+N-03 is fixed.
+
+The ordinary nested structural comparison is substantially better.
+
+Nevertheless, G-01 invalidates the central grading-integrity claim.
+
+The executor and candidate share an interpreter.
+
+The candidate can modify the very function that decides whether its result matches an expected value.
+
+This cannot be accepted in a grader intended to evaluate actively malicious model-written code.
+
+A green S27 test suite does not change this conclusion.
+
+A 66-task AlwaysEqual probe does not change this conclusion.
+
+A valid HMAC does not change this conclusion.
+
+The runner authenticates its result, but it does not independently establish that the executor's comparison decision was trustworthy.
+
+Required before merge:
+
+1. Redesign candidate-versus-expected comparison so that the trusted runner performs it.
+2. Remove expected assertion operands from the executor protocol.
+3. Add a regression that patches __main__._compare and __main__._compare_ne.
+4. Add the custom-metaclass frame-inspection reproducer.
+5. Add tests proving expected operands are never transmitted to candidate code.
+6. Retain the existing S27 and S28 tests.
+7. Run the complete sandbox suite against the exact proposed merge commit.
+8. Run the private 66-task validation against the exact proposed merge commit.
+9. Confirm that live seccomp/process tests actually ran.
+10. Update protocol hashes, manifests and evidence for the redesigned implementation.
+11. Independently verify the launcher SHA before authorizing real requests.
+
+The fix should receive another adversarial review before merging.
+
+-----------------------------------------------------
+12. PAID OPENROUTER RUN UNDER $5
+-----------------------------------------------------
+
+<NOT JUSTIFIED>
+
+Do not make a paid OpenRouter request yet.
+
+The spend controls are now materially better.
+
+The tuple codec issue has been resolved.
+
+The previous negative-settlement vulnerability has been addressed.
+
+But the grading-integrity defect means the results of a paid run cannot currently be trusted.
+
+Spending money to produce potentially forged model scores is not justified.
+
+Exactly what must change first:
+
+A. Grading architecture
+
+Move expected-value comparison into the trusted runner.
+
+The candidate must not be able to replace the comparator.
+
+B. Information isolation
+
+Expected assertion operands must never enter the executor.
+
+Add a regression proving this.
+
+C. Adversarial acceptance
+
+At minimum, test:
+
+- Direct __main__ comparator replacement.
+- __compare_ne replacement.
+- Nested hostile equality.
+- Hostile list and tuple subclasses.
+- Hostile dictionary keys and values.
+- Hostile set and frozenset members.
+- OrderedDict and deque subclasses.
+- Namedtuple subclasses.
+- Decimal and Fraction subclass handling.
+- Custom metaclass __getattribute__.
+- Frame inspection of expected operands.
+- Comparator mutation during candidate import.
+
+D. Evidence and pinning
+
+Create a new protocol version.
+
+Update all affected execution-path hashes.
+
+Update the launcher and independently verify its SHA-256 outside the mutable checkout.
+
+Preserve complete test logs and exact commit identifiers.
+
+E. Operational sequencing
+
+Run the headroom probe before the main task panel, or reserve its worst-case cost before beginning.
+
+Keep the hard cap below $5.
+
+The existing $4.50 stop is a sensible additional safety margin.
+
+Do not introduce automatic retries or provider fallback.
+
+Only after these conditions are satisfied would I consider a tightly bounded paid smoke run justified.
+
+Even then, it would validate transport, billing, sandbox execution and operational behavior.
+
+It would not establish model qualification.
+
+The 66 tasks are public-smoke tasks, not a held-out qualification pool.
+
+-----------------------------------------------------
+13. FINAL STATUS TABLE
+-----------------------------------------------------
+
+Finding                         Status
+-----------------------------------------------------
+N-01 recursive comparison       REFUTED as security boundary
+N-02 tuple/frozenset identity   VERIFIED FIXED
+N-03 negative settlement        VERIFIED FIXED
+
+G-01 comparator replacement     P0 — DEMONSTRATED
+G-02 expected-value exposure    P1 — SOURCE-DEMONSTRATED
+G-03 headroom ordering          P2 — VERIFIED
+G-04 unpinned run policy         P2 — KNOWN LIMIT
+
+F-01 candidate equality         INCOMPLETE
+F-02 environment isolation      VERIFIED
+F-03 protocol violation record  VERIFIED
+F-04 AST policy                 VERIFIED AS LINT ONLY
+F-05 container identity         VERIFIED WITH DOCUMENTED LIMITS
+F-06 execution-path pin         VERIFIED WITH TRUST-ROOT LIMIT
+F-07 seccomp/process controls   SOURCE-VERIFIED
+
+-----------------------------------------------------
+FINAL DECISION
+-----------------------------------------------------
+
+DO NOT MERGE.
+
+DO NOT AUTHORIZE A PAID OPENROUTER RUN YET.
+
+The central remaining problem is architectural, not a missing edge-case test.
+
+Candidate code can modify the executor's comparison implementation because both execute in the same interpreter.
+
+Additionally, the comparison protocol sends expected assertion operands into that interpreter.
+
+The next revision must restore the trust boundary rather than merely add another defensive condition to _struct_eq.
+
+N-02 and N-03 should remain closed unless subsequent changes introduce regressions.
+
+The next review should concentrate on proving three properties:
+
+1. Candidate code cannot modify trusted grading logic.
+2. Candidate code cannot obtain expected assertion operands.
+3. The trusted runner independently determines whether observations satisfy hidden assertions.
+
+Until all three are established, the grader cannot be trusted to qualify models.
+
+END OF REVIEW 6

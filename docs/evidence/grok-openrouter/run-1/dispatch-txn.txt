@@ -1,0 +1,4 @@
+Dispatching decision c290bf35206a5923480c0b2b03dcfb449246876ebd1ac8dd93955d582236c741 for txn-report to https://openrouter.ai/api/v1 (REAL, model x-ai/grok-4.20, provider xAI only); max_tokens 15620 (prompt estimate 759); worst case $0.079997 within the reservation $0.080000; spent so far $0.123337
+host_watchdog: after the command exited — nothing was left running, verified
+host_watchdog: task grok-dispatch-txn-report completed in 27.5s (attempt 1)
+Response (REAL OpenRouter): HTTP 200, model x-ai/grok-4.20, provider xAI, tokens 781+4692 (reasoning 3956), cost $0.01257185 (usage.cost); content 3261 chars -> /workspace/holdshort-grok-runs/openrouter-run/state-txn-real/response-content.txt
