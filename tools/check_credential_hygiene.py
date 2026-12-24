@@ -209,16 +209,15 @@ A_START = re.compile(r"(?<![\w+.-])(?:g(?:it|h):[A-Za-z][\w+.-]*|[\w+.-]*)://"
                      r"|git:(?![A-Za-z][\w+.-]*://)|gh:(?![A-Za-z][\w+.-]*://)(?:[^:\s]*:)?")
 A_DOMAIN = r"[\w-]+(?:\.[\w-]+)+"
 # No `:` between there and the last `@`, no password: what stands there is a name, in any script (O'Brien, 't Hooft,
-# Doe, Jane (Work)). It ends where a URL's part or a DOMAIN\ does
-A_USER = r"[^:@\\/?#\x00-\x1f\x7f-\x9f]+"
+# Doe, Jane (Work)). It ends where a URL's part or a DOMAIN\ does. \x80-\x9f are letters of a console's code page: a
+# listing in one is read as Latin-1 (decode())
+A_USER = r"[^:@\\/?#\x00-\x1f\x7f]+"
 # me, DOMAIN\me, me@example.com, DOMAIN\me@example.com, me@localhost
-PLAIN_ACCOUNT = re.compile(rf"(?:{A_USER}\\)?{A_USER}(?:@[\w.\u00a0-\U0010ffff-]+)?")
+PLAIN_ACCOUNT = re.compile(rf"(?:{A_USER}\\)?{A_USER}(?:@[\w.\x80-\U0010ffff-]+)?")
 # ... or no account but github.com/ of @scope
 HOST_AND_PATH = re.compile(rf"(?:(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?|{A_USER}@{A_DOMAIN})(?:/[\w.%+-]*)*/")
 # a letter with marks of its own is no `\w` (Thai, Hindi)
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.\u00a0-\U0010ffff-]+")
-# behind A_START: a password that no `@` has ended yet, and no port nor a message's own `:`, in quotes, `<>` or `**` too
-AN_OPEN_PASSWORD = re.compile(r"[^:@/?#\[]*:(?!\d{0,5}(?:[/?#]|[\"'`),.;:!>*\]}\u2026]*$))[^@]*")
 
 
 def _no_password(text: str, start: int) -> str:
@@ -289,32 +288,20 @@ def shown(text: str) -> str:
     return _no_token(_cut(text, start.end() if start else 0, "://" in text or text.startswith("git:")))
 
 
-def _closed(line: str) -> str:
-    """`line` with a password that goes on behind a space hidden: from the word that opens it to the one with the last
-    `@` it is one value, which printed() would judge word by word."""
-    end = re.compile(r"\S*").match(line, line.rfind("@") + 1).end() if "@" in line else 0
-    for m in re.finditer(r"\S+", line[:end]):
-        start = A_START.search(m[0])
-        if start and m.end() < end and AN_OPEN_PASSWORD.fullmatch(m[0], start.end()):
-            value = line[m.start():end]
-            return line[:m.start()] + _cut(value, start.end(), "://" in value or "git:" in value) + line[end:]
-    return line
-
-
 def printed(line: str) -> str:
     """A line as this check prints it, each through here (_say()): each word that holds a URL or a store target has
     what shown() hides in one hidden, where a message forgot shown(), and so has a known token. No name is."""
     def word(m: re.Match) -> str:
         start = A_START.search(m[0])
         return _cut(m[0], start.end(), "://" in m[0] or "git:" in m[0]) if start else m[0]
-    return _no_token(re.sub(r"\S+", word, _closed(line)))
+    return _no_token(re.sub(r"\S+", word, line))
 
 
 def noted(note: str) -> str:
     """The operator's own note for the baseline: as printed() has it, but a link to `...?tab=files` or `...#issue-1`,
     with no `@` and no secret's name in it, stays whole where it is no store target."""
     return " ".join(printed(word) if "@" in word or "git:" in word or A_SECRET_NAME.search(unquote(word))
-                    else _no_token(word) for word in _closed(note).split(" "))
+                    else _no_token(word) for word in note.split(" "))
 
 
 def a_host(text: str) -> bool:

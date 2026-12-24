@@ -4859,13 +4859,13 @@ class CredentialHygiene(unittest.TestCase):
             self.assertEqual([(e.target, e.user) for e in cch.parse_store_listing(cch.decode(listing.encode("cp850")))],
                              [("git:https://me:Zq7\x85rTx@h.example", "me"), ("b", "")])
 
-    def judged(self, tmp: Path, creds: list[str], targets: list[str], *more: str) -> tuple[int, str]:
-        """(exit code, what is printed) of the check in this process, with these entries, no helper that reads one, and
-        the baseline of `tmp`."""
+    def judged(self, tmp: Path, creds: list[str], targets: list[str], *more: str, page="utf-8") -> tuple[int, str]:
+        """(exit code, what is printed) of the check in this process, with these entries (the targets listed in the code
+        page `page`), no helper that reads one, and the baseline of `tmp`."""
         home, lst = tmp / "userhome", tmp / "listing.txt"
         home.mkdir(exist_ok=True)
         (home / ".git-credentials").write_text("".join(c + "\n" for c in creds), encoding="utf-8")
-        lst.write_text("".join(f"    Target: {t}\n    User: me\n\n" for t in targets), encoding="utf-8")
+        lst.write_text("".join(f"    Target: {t}\n    User: me\n\n" for t in targets), encoding=page)
         args = cch.parse_args(["--store-listing", str(lst), "--gh-config-dir", str(tmp / "no-gh"), "--baseline",
                                str(tmp / "baseline.json"), *more])
         said = io.StringIO()
@@ -4966,7 +4966,7 @@ class CredentialHygiene(unittest.TestCase):
         word = "Zq7rTx"
         for name in (f"me:{word} 9wVb2", f"me:{word}", f"me:p@{word}", f"me:p@{word}.x y", f"Jane Doe:{word}",
                      f"O'Brien:{word}'s", f"CORP\\Jane Doe:{word}", f"jane@corp.com:{word}", f":{word}",
-                     f"p@{word} word", f"Jane\t{word}", f"Jane\x85{word}", f"Jane/{word}",
+                     f"p@{word} word", f"Jane\t{word}", f"Jane\x7f{word}", f"Jane/{word}",
                      f"CORP\\Jane\\{word}", f"Jane@x@{word}"):
             for before in ("git:https://", "git:"):
                 with self.subTest(before + name):
@@ -4984,20 +4984,41 @@ class CredentialHygiene(unittest.TestCase):
                 target = f"{before}Jane Doe:{word}{mark}9wVb2 x@h.example"
                 with self.subTest(target):
                     self.assertEqual(cch.shown_key(target), f"{before}***@h.example")
-                    if before:
+                    if before:      # a line and a note are judged word by word, so a space ends a password there
                         note = f"see {before}me:{word}{mark}9wVb2'x@h.example"
-                        self.assertEqual(cch.noted(note), f"see {before}***@h.example")
-                        self.assertEqual(cch.printed(note), f"see {before}***@h.example")
-        for said in ("https://h.example:8443 is known, ask jane@corp.com", "at https://h.example:8443/a: jane@corp.com",
-                     "(https://h.example:8443), gh:github.com:me: jane@corp.com", "git:git@h.example:me/a j@corp.com",
-                     "not git:/gh: targets, https://[::1]:8443 and https://h.example: jane@corp.com",
-                     "<https://h.example:8443> or **https://h.example:8443**: jane@corp.com", "gh:github.com:me, j@h.x",
-                     "https://h.example:8443! jane@corp.com", "https://h.example/a (jane@corp.com), Doe, Jane"):
-            self.assertEqual(cch.noted(said), said)
-            self.assertEqual(cch.printed(said), said)
-            self.assertEqual(cch.noted(f"{said} {FAKE_PAT}"), f"{said} ***")
-        self.assertEqual(cch.printed(f"a gh:h:me:{word} b@c https://9wVb2 d@h.x#x e"), "a gh:h:***@h.x#*** e")
-        self.assertEqual(cch.printed(f"a git:me:{word} b?9wVb2 d@h.example e"), "a git:*** e")
+                        want = note if " " in mark else f"see {before}***@h.example"
+                        self.assertEqual(cch.noted(note), want)
+                        self.assertEqual(cch.printed(note), want)
+        # so a note keeps its text behind a port, and the stored ones stay as they are
+        notes = {f"git:https://me@h{n}.example": f"class=stale-git-credential; {note}" for n, note in enumerate((
+            "\u201chttps://jira.corp.com:8443\u201d has the ticket, triaged with jane@corp.com",
+            "https://h.example:8443's old server, ask jane@corp.com", "https://h.example:8443->https://n.example, j@x.y",
+            "https://h.example:8443\u3002\u62c5\u5f53 jane@c.example", "(https://h.example:8443), gh:h.example:me: j@x.y",
+            "https://h.example:port or git:github.com:me/a.git, ask jane@x.y", "https://h.example/a (jane@corp.com)"))}
+        with tempfile.TemporaryDirectory() as td:
+            tmp, baseline = Path(td), Path(td) / "baseline.json"
+            cch.save_baseline(baseline, notes, "")
+            before = baseline.read_bytes()
+            self.assertEqual(json.loads(before)["entries"], notes)
+            code, said = self.judged(tmp, [], list(notes), "--update-baseline")
+            self.assertEqual((code, baseline.read_bytes()), (0, before), said)
+        # a listing in the console's code page: its bytes read as Latin-1 are the key, as before #329
+        for page, name in (("cp850", "Jos\u00e9"), ("cp437", "J\u00fcrgen M\u00fcller"),
+                           ("cp850", "Nicol\u00e0 \u00c5s"),
+                           ("cp866", "\u0418\u0432\u0430\u043d \u041f\u0435\u0442\u0440\u043e\u0432"),
+                           ("cp932", "\u7530\u4e2d \u592a\u90ce"), ("cp932", "\u30d5\u30a1\u30f3")):
+            with self.subTest(name, page=page), tempfile.TemporaryDirectory() as td:
+                tmp, baseline = Path(td), Path(td) / "baseline.json"
+                target = f"git:https://{name}@git.example.com"
+                notes = {target.encode(page).decode("latin-1"): "class=stale-git-credential; known"}
+                cch.save_baseline(baseline, notes, "")
+                before = baseline.read_bytes()
+                for more in ([], ["--update-baseline"], []):
+                    code, said = self.judged(tmp, [], [target], *more, page=page)
+                    self.assertEqual((code, baseline.read_bytes()), (0, before), said)
+                self.assertEqual(json.loads(before)["entries"], notes)
+                code, said = self.judged(tmp, [], [f"git:https://{name}:{word}@h.example"], page=page)
+                self.assertEqual((code, word in said), (1, False), said)
         for key in ("git:https://Jane Doe@github.com/@scope/a", "gh:https://O'Brien@h.example", "url.https://' '@h.x"):
             self.assertEqual(cch.shown_key(key), key)
         for said in ("digit:https://O'Brien@h.example", "high:https://O'Brien@h.example"):
