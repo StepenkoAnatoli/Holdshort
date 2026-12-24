@@ -217,8 +217,8 @@ PLAIN_ACCOUNT = re.compile(rf"(?:{A_USER}\\)?{A_USER}(?:@[\w.\u00a0-\U0010ffff-]
 HOST_AND_PATH = re.compile(rf"(?:(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?|{A_USER}@{A_DOMAIN})(?:/[\w.%+-]*)*/")
 # a letter with marks of its own is no `\w` (Thai, Hindi)
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.\u00a0-\U0010ffff-]+")
-# behind A_START: a password that no `@` has ended yet, and no port nor a message's own `:`
-AN_OPEN_PASSWORD = re.compile(r"[^:@/?#\[]*:(?!\d{0,5}(?:[/?#]|[\"'`),.;:]*$))[^@]*")
+# behind A_START: a password that no `@` has ended yet, and no port nor a message's own `:`, in quotes, `<>` or `**` too
+AN_OPEN_PASSWORD = re.compile(r"[^:@/?#\[]*:(?!\d{0,5}(?:[/?#]|[\"'`),.;:!>*\]}\u2026]*$))[^@]*")
 
 
 def _no_password(text: str, start: int) -> str:

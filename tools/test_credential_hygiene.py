@@ -4990,7 +4990,9 @@ class CredentialHygiene(unittest.TestCase):
                         self.assertEqual(cch.printed(note), f"see {before}***@h.example")
         for said in ("https://h.example:8443 is known, ask jane@corp.com", "at https://h.example:8443/a: jane@corp.com",
                      "(https://h.example:8443), gh:github.com:me: jane@corp.com", "git:git@h.example:me/a j@corp.com",
-                     "not git:/gh: targets, https://[::1]:8443 and https://h.example: jane@corp.com"):
+                     "not git:/gh: targets, https://[::1]:8443 and https://h.example: jane@corp.com",
+                     "<https://h.example:8443> or **https://h.example:8443**: jane@corp.com", "gh:github.com:me, j@h.x",
+                     "https://h.example:8443! jane@corp.com", "https://h.example/a (jane@corp.com), Doe, Jane"):
             self.assertEqual(cch.noted(said), said)
             self.assertEqual(cch.printed(said), said)
             self.assertEqual(cch.noted(f"{said} {FAKE_PAT}"), f"{said} ***")
