@@ -4932,6 +4932,45 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertEqual(json.loads(held)["entries"], {mine: "why, https://***@h"})
                 self.assertNotIn(FAKE_PAT, held)
 
+    def test_c86_a_persons_name_is_an_account(self):
+        """The break test of 358087e1: a user name with a space or an apostrophe was taken for a password, so the
+        triaged entry for it was dropped with its note and none could be made again. Its key is the name as it is, as
+        before #329. What else may be a password stays hidden, and the message says that it may be one."""
+        for name in ("O'Brien", "O\u2019Brien", "Jane Doe", "Jane van der Doe", "Personal Access Token",
+                     "o'brien%40corp.com", "o'brien@corp.com", "CORP\\Jane Doe", "CORP\\O'Brien", "J\u00fcrgen D'Arc",
+                     "plain.name", "jane@corp.com", "O%27Brien", "Jane%20Doe"):
+            for before in ("git:https://", "git:"):
+                target = f"{before}{name}@git.example.com"
+                with self.subTest(target), tempfile.TemporaryDirectory() as td:
+                    tmp, baseline = Path(td), Path(td) / "baseline.json"
+                    entries = {target: f"class=stale-git-credential; {target} is known"}
+                    code, said = self.judged(tmp, [], [target])
+                    self.assertEqual((code, f"stale-git-credential: {target}\n" in said), (1, True), said)
+                    self.assertIn("if it is known and acceptable", said)
+                    baseline.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+                    for more in ([], ["--update-baseline"], []):
+                        code, said = self.judged(tmp, [], [target], *more)
+                        self.assertEqual((code, "dropped" in said), (0, False), said)
+                        self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["entries"], entries)
+                    baseline.unlink()
+                    code, said = self.judged(tmp, [], [target], "--update-baseline", "--note", f"{target} is known")
+                    self.assertEqual(code, 0, said)
+                    self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["entries"], entries)
+        word = "Zq7rTx"
+        for name in (f"me:{word} 9wVb2", f"Jane Doe:{word}", f"p@{word} word", f"O'Brien:{word}'s", f"Jane  {word}",
+                     f" {word}", f"{word} ", f"'{word}", f"{word}'", f"Jane '{word}", f"Jane\t{word}", f"Jane~{word}",
+                     f"{word}!", f"Jane {word}=", f"CORP\\ {word}", f"CORP\\Jane\\{word}", f"Jane Doe@{word} x.y"):
+            for before in ("git:https://", "git:"):
+                with self.subTest(before + name):
+                    self.assertEqual(cch.shown_key(f"{before}{name}@h.example"), f"{before}***@h.example")
+        for name in (f"Jane {FAKE_PAT}", f"{FAKE_PAT} Doe", f"O'{FAKE_PAT}", f"Jane gh%70_{FAKE_PAT[4:]}"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                for more in ([], ["--update-baseline", "--note", "x"]):
+                    code, said = self.judged(Path(td), [], [f"git:https://{name}@h.example"], *more)
+                    self.assertEqual(code, 1, said)
+                    self.assertNotIn(FAKE_PAT[4:], said)
+                    self.assertIn("its name may hold a password or a token", said)
+
     def test_c81_the_verdict_is_that_of_the_keys_as_they_are(self):
         """For random sets of ordinary entries and baselines, exactly those are new whose name, as the entry has it, the
         baseline does not hold; whatever it looks like."""

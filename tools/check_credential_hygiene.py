@@ -207,8 +207,10 @@ A_SECRET_NAME = re.compile(r"(?i)token|secret|pass|pwd|key|auth|sig|cred")
 A_GIT_TARGET = re.compile(r"git:(?!//|[A-Za-z][\w+.-]*://)")
 A_GH_TARGET = re.compile(r"gh:(?:[^:]*:)?")
 A_DOMAIN = r"[\w-]+(?:\.[\w-]+)+"
+# a user's name: Jane Doe and O'Brien too, with one space or apostrophe at a time and none at an end
+A_USER = r"[\w.%+-]+(?:[ '\u2019][\w.%+-]+)*"
 # before a URL's last `@`: me, me%40example.com, DOMAIN\me, me@example.com; or no account but github.com/ of @scope
-PLAIN_ACCOUNT = re.compile(rf"[\w.%+-]+(?:\\[\w.%+-]+|@{A_DOMAIN})?")
+PLAIN_ACCOUNT = re.compile(rf"{A_USER}(?:\\{A_USER}|@{A_DOMAIN})?")
 HOST_AND_PATH = re.compile(rf"(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?(?:/[\w.%+-]*)*/")
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.-]+")
 
@@ -1301,7 +1303,7 @@ class Finding:
     subject: str        # stable baseline key: a store target, or file:<host>/hosts:<host>
     reason: str
     fix: str
-    hidden_as: str = ""     # what to show for a subject that holds a password or a token; no baseline covers it
+    hidden_as: str = ""     # what to show for a subject that may hold a password or a token; no baseline covers it
 
     def render(self) -> list[str]:
         fix = self.fix + (UNCOVERED if self.hidden_as and not self.subject.startswith("commit:") else "")
@@ -1310,7 +1312,7 @@ class Finding:
 
 # A key with `***` would cover each credential that shows the same, and one as it is would put the secret in the
 # repository; so there is none
-UNCOVERED = (" — no baseline entry can cover it: a password or a token stands in its name, for all to read who list "
+UNCOVERED = (" — no baseline entry can cover it: its name may hold a password or a token, for all to read who list "
              "it, so it is to be removed or replaced")
 
 
@@ -1951,7 +1953,7 @@ def load_baseline(path: Path) -> dict[str, str]:
 
 
 def drop_secret_keys(baseline: dict[str, str], findings: list[Finding]) -> int:
-    """Take out of `baseline` each key that holds a password or a token, or is that of a finding which does and of no
+    """Take out of `baseline` each key that may hold a password or a token, or is that of a finding which may and of no
     other: it covers nothing (Finding.hidden_as). Their number is returned."""
     secret = {f.subject for f in findings if f.hidden_as} - {f.subject for f in findings if not f.hidden_as}
     gone = [k for k in baseline if k in secret or shown_key(k) != k]
@@ -2034,7 +2036,7 @@ def parse_args(argv: list[str] | None = None):
                     help=f"baseline allowlist (default: {BASELINE_DEFAULT.name})")
     ap.add_argument("--update-baseline", action="store_true",
                     help="record the subjects of all current findings, then exit 0 (use after triage); "
-                         "exit 1 where one holds a password or a token, which is never recorded")
+                         "exit 1 where one may hold a password or a token, which is never recorded")
     ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
     ap.add_argument("--user-checkout", type=Path, default=None,
                     help="audit this checkout of the user's as the stash-based pre-commit hook "
@@ -2175,7 +2177,7 @@ def run(args) -> int:
             _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
                  f"{args.baseline}")
             if dropped:
-                _say(f"  {dropped} older entr(ies) dropped: each key held a password or a token, or a part of one")
+                _say(f"  {dropped} older entr(ies) dropped: each key may hold a password or a token, or a part of one")
             new = [f for f in new if f.hidden_as]
             if not new:
                 return 0
