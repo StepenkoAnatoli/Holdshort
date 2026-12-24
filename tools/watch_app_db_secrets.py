@@ -145,7 +145,7 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
 
     incomplete=True means a store that exists could not be scanned, so a pass with no hits
     must not be reported as clean — the same fail-closed rule the check applies at commit
-    time. A store that merely vanished between the listing and the stat is a warning: the
+    time. A store that merely vanished between the listing and the open is a warning: the
     next cycle's listing will not contain it.
     """
     cap = cads.MAX_BYTES if max_bytes is None else max_bytes
@@ -154,19 +154,18 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
     incomplete = False
     prefixes = prefilter_prefixes(cads.PATTERNS)
     for store in stores:
+        # read as the check reads it (cads.read_store()): a store that is not a regular file is never waited on
         try:
-            size = store.stat().st_size
-        except OSError as e:
-            warnings.append(f"{store}: cannot stat ({e}) — it may have been rotated away")
+            data = cads.read_store(store, cap)
+        except cads.StoreGone as e:
+            warnings.append(f"{store}: cannot open ({e}) — it may have been rotated away")
             continue
-        if size > cap:
-            warnings.append(f"{store}: {size} bytes exceeds the {cap}-byte scan cap — "
+        except cads.StoreTooBig as e:
+            warnings.append(f"{store}: exceeds the {cap}-byte scan cap ({e}) — "
                             f"unscannable, treated as incomplete rather than clean")
             incomplete = True
             continue
-        try:
-            data = store.read_bytes()
-        except OSError as e:
+        except cads.FailClosed as e:
             warnings.append(f"{store}: unreadable ({e}) — retrying next cycle, but this pass "
                             f"is incomplete because the store could hold anything")
             incomplete = True
