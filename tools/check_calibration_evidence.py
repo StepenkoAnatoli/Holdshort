@@ -3,7 +3,7 @@
 
 docs/proposals/calibration-first-onboarding.md Item 4.3. Run in the regression gate (tools/run_regression.py).
 
-usage: check_calibration_evidence.py [FOLDER ...]
+usage: check_calibration_evidence.py [--user-checkout CHECKOUT] [FOLDER ...]
 
 Default folders: every docs/evidence/*/claude-code-calibration*/ and docs/evidence/*/*-calibration-*/ directory.
 Each folder is checked under nine named rules:
@@ -34,11 +34,21 @@ relayed_operator_text) at the kit template's schema_version or later; every rule
 none of those keys and one of calibration runs 1-3's run ids (they predate the kit; the class is closed, N4); it is checked for what the folder can answer, and what it
 cannot answer prints as a limitation, never as a pass. A legacy run is refused only for an internal contradiction.
 
+Pack roots: a pack's manifest is looked for in the kit's subject-pack directory, then in each directory
+HOLDSHORT_CALIBRATION_PACK_ROOTS names (pack_roots()). A relative one is taken from the working directory; with
+--user-checkout CHECKOUT (the pre-commit gate passes the user's checkout, tools/run_regression.py) it is taken from
+CHECKOUT, as when the gate ran there, and each manifest under it is also looked up as the stash-based hook's checkout
+held it, with the commit in it: the commit's copy wherever it holds one (this checkout, under the gate, holds the
+commit; tools/user_checkout.py locate(), which refuses a link the commit holds on the way, so that copy cannot be
+read). The copies of both are candidates, and the manifest is still the one whose hash the protocol records
+(manifest_candidates()).
+
 Output, one line each:   FAIL <folder> <rule>: <text>     LIMIT <folder> <rule>: <text>
 then one summary line. Exit 0 when no folder fails (a folder with limitations and no failures passes), else 1.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -48,6 +58,24 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def _doc() -> str:
+    """This module's docstring, also when python -OO has stripped it. Never raises.
+
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
+
 
 ROOT = Path(__file__).resolve().parent.parent
 KIT = ROOT / "tools" / "calibration"
@@ -95,6 +123,7 @@ def _load(path: Path, name: str):
 # the kit's builder is the derivation: its vote, prong and review-result functions, not a copy of them
 OBS = _load(KIT / "observations.py", "calibration_observations")
 SECRETS = _load(ROOT / "tools" / "check_secrets.py", "check_secrets")
+user_checkout = _load(ROOT / "tools" / "user_checkout.py", "user_checkout")
 PRONGS = list(OBS.PRONGS)
 
 
@@ -583,12 +612,40 @@ def text_hash(raw: bytes) -> str:
     return hashlib.sha256(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
 
 
+# --user-checkout: the user's checkout, from which relative pack roots are taken (see the top of this file)
+USER_CHECKOUT: Path | None = None
+
+
 def pack_roots() -> list[Path]:
     """Where a pack's manifest is looked for: the kit's subject-pack directory, then any directory named in
     HOLDSHORT_CALIBRATION_PACK_ROOTS (os.pathsep-separated, the same <kind>/<pack>/manifest.json layout; the kit's tests
-    name their fixture pack's)."""
-    extra = os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "")
-    return [KIT / "subject-pack"] + [Path(p) for p in extra.split(os.pathsep) if p]
+    name their fixture pack's). With USER_CHECKOUT, a relative one is taken from it."""
+    extra = [p for p in os.environ.get("HOLDSHORT_CALIBRATION_PACK_ROOTS", "").split(os.pathsep) if p]
+    roots = [KIT / "subject-pack"]
+    for entry in extra:
+        roots.append(Path(entry) if USER_CHECKOUT is None else user_checkout.anchored(entry, USER_CHECKOUT))
+    return roots
+
+
+def manifest_candidates(kind: str, pack: str) -> list[tuple[Path, str]]:
+    """Every copy of a pack's manifest the check considers, with what its lookup found (tools/user_checkout.py
+    what_is_at(): "file", "missing", "dir", or what else is there):
+    <root>/<kind>/<pack>/manifest.json under each of pack_roots(); with USER_CHECKOUT, each one named in the
+    environment also as the stash-based hook's checkout held it, the commit in it (tools/user_checkout.py locate():
+    the commit's own copy; one reached through a link the commit holds cannot be read), first, unless nothing is
+    there. Only a copy that hashes to the protocol's manifest_sha256 is used; one that is there and cannot be read
+    is not absence (manifest_links())."""
+    out: list[tuple[Path, str]] = []
+    for i, root in enumerate(pack_roots()):
+        where = root / kind / pack / "manifest.json"
+        if USER_CHECKOUT is not None and i > 0:
+            loc = user_checkout.locate(where, USER_CHECKOUT, ROOT)
+            if loc.state != "missing" and all(loc.path != p for p, _ in out):
+                found = "file" if loc.state == "present" and loc.kind == "file" else user_checkout.describe(loc)
+                out.append((loc.path, found))
+        if all(where != p for p, _ in out):
+            out.append((where, user_checkout.what_is_at(where)))
+    return out
 
 
 GIT_TIMEOUT_SECONDS = 60
@@ -645,9 +702,11 @@ def manifest_links(r: Report):
 
     The manifest is a copy that hashes to the protocol's manifest_sha256 (the source hash convention): one in a pack root
     (this tree's subject-pack, or a root the environment names), else the one at the protocol's frozen revision (a pack
-    updated after the run). (None, None), no links declared, only when the pack is in no root and the revision is a
-    commit here that holds no such file. A copy that exists and does not match, or a revision this checkout cannot read
-    where no copy here matches, is a FAIL: a link check is never waived for want of the manifest."""
+    updated after the run). (None, None), no links declared, only when the pack is in no root (nothing at any copy's
+    name: manifest_candidates()) and the revision is a commit here that holds no such file. A copy that exists and does
+    not match, a copy that is there but cannot be read (a directory, a link that leads nowhere or loops, no permission),
+    or a revision this checkout cannot read, where no copy matches, is a FAIL: a link check is never waived for want of
+    the manifest."""
     sp = r.protocol.get("subject_pack")
     if not isinstance(sp, dict) or not all(isinstance(sp.get(k), str) for k in ("kind", "pack", "manifest_sha256")):
         return None, "protocol.json subject_pack does not name a pack (kind, pack, manifest_sha256)"
@@ -657,8 +716,18 @@ def manifest_links(r: Report):
         links = (json.loads(raw.decode("utf-8")).get("checkout") or {}).get("links") or []
         return (sorted(links), None) if isinstance(links, list) else (None, f"{rel} checkout.links is not a list")
 
-    here = [root / sp["kind"] / sp["pack"] / "manifest.json" for root in pack_roots()]
-    here = [p.read_bytes() for p in here if p.is_file()]
+    here: list[bytes] = []
+    unreadable: list[str] = []
+    for path, found in manifest_candidates(sp["kind"], sp["pack"]):
+        if found == "missing":
+            continue
+        if found != "file":
+            unreadable.append(f"{path} is {'a directory' if found == 'dir' else found}")
+            continue
+        try:
+            here.append(path.read_bytes())
+        except OSError as e:
+            unreadable.append(f"{path} cannot be read ({e.strerror or e})")
     for raw in here:
         if text_hash(raw) == sp["manifest_sha256"]:
             return links_of(raw)
@@ -667,6 +736,10 @@ def manifest_links(r: Report):
         return links_of(raw)
     if state == "unknown":
         return None, f"no copy of the pack's manifest here hashes to the protocol's manifest_sha256, and {why}"
+    if unreadable:
+        return None, (f"no copy of the pack's manifest here or at the protocol's revision hashes to the protocol's "
+                      f"manifest_sha256, and a copy here is there but cannot be read, so the pack is not known to "
+                      f"be absent: {'; '.join(unreadable)}")
     if here or state == "found":
         return None, (f"{rel} exists, and neither the copy here nor the one at the protocol's revision "
                       f"{r.protocol.get('revision')!r} hashes to the protocol's manifest_sha256, so its checkout links cannot be read")
@@ -1159,10 +1232,21 @@ def discover(root: Path = ROOT) -> list[Path]:
 
 
 def main(argv=None) -> int:
+    global USER_CHECKOUT
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
-        print(__doc__)
+        print(_doc())
         return 0
+    USER_CHECKOUT = None
+    if "--user-checkout" in args:
+        at = args.index("--user-checkout")
+        given = Path(args[at + 1]) if at + 1 < len(args) else None
+        if given is None or not given.is_absolute() or not given.is_dir():
+            print(f"check_calibration_evidence: --user-checkout needs an absolute path to a directory "
+                  f"(got {None if given is None else str(given)!r})")
+            return 2
+        USER_CHECKOUT = given
+        del args[at:at + 2]
     folders = [Path(a) for a in args] if args else discover()
     reports = check_folders(folders)
     n_fail = n_limit = 0

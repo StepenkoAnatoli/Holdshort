@@ -15,6 +15,79 @@ Invariants under test (each one is a real failure mode, not decoration):
       the allowlist
   A9. truncated token prefixes (the harmless `github_pat_` + 11 chars that a
       diagnostic once echoed) do NOT trip the scan — precision matters
+  A10. --committed-tree scans the commit, never the machine: <tree>/.config/freebuff-desktop
+       always (a token there refuses; none there is SKIP), whatever FREEBUFF_APP_DB_DIR,
+       USERPROFILE and HOME name; it takes no --db-dir, and only an absolute directory
+  A11. --user-checkout DIR: DIR is HOME, and a relative FREEBUFF_APP_DB_DIR is
+       taken from DIR, while the check runs elsewhere; only an absolute directory
+  A12. --committed-tree TREE --user-checkout CHECKOUT (GPT review of b8a9f7b, F1): an app
+       root FREEBUFF_APP_DB_DIR names inside CHECKOUT, relatively or not, is read at the same
+       path in TREE, whatever the working tree holds there: a store with a token refuses,
+       the commit holding that path as a file fails CLOSED, and a root outside CHECKOUT is
+       the machine run's alone
+  A13. (GPT review of c96bda5, F4 and F1) an app root FREEBUFF_APP_DB_DIR names that the commit
+       holds as a link that leads nowhere, or reaches through one, fails CLOSED: it is not
+       "absent"; and `link/../app` is looked up through a link of the checkout's own, `..` after
+       it, while through a link the commit holds it fails CLOSED (break test of a03f4bb, H2)
+  A14. (GPT review of 21880ae, F5) the default app root that is there but is not a directory
+       (a file, a link that leads nowhere, a loop) fails CLOSED, in the commit and on the
+       machine; nothing there is SKIP
+  A15. (GPT review of 21880ae, F3) each store is decided on its own: a store the commit changes
+       below an app root it does not change (a link to a file the commit holds) is scanned in
+       the commit
+  A16. (GPT's invariant on 21880ae: discovery completeness) a directory below the app root
+       that cannot be listed, or whose entries cannot be looked up, fails CLOSED, on the
+       machine and in the commit: Path.rglob() passed over it, and its stores went unscanned
+       (non-root only: root reads every directory)
+  A17. (GPT review of 25a0222, F1) a store the commit does not change is left to the run on
+       the user's checkout only where that run's own scan reads it: where the commit makes
+       another default app root the first directory (USERPROFILE's root becomes a file), or
+       FREEBUFF_APP_DB_DIR names another root, the checkout's own store at the default root
+       is scanned in the commit; where that run reads it, it is left to that run
+  A18. (GPT review of 25a0222, F2) the machine's walk fails CLOSED where the type of an entry
+       below the app root cannot be told (DirEntry.is_dir() fails): os.walk() took it for a
+       file and never descended, so a store below it went unscanned
+  A19. (GPT review of fe30970, F3) a store that is not a regular file (a FIFO, a link to a
+       device, a directory) fails CLOSED without waiting: a FIFO with no writer blocked the
+       check, and a device was read as a store. A regular store is read, also through a link
+  A20. (GPT review of 8d198f8, F1, same class) a store below a directory whose name is no
+       UTF-8 is reported, its name shown escaped, where the output is strict UTF-8: printing it
+       stopped the check with a traceback (only macOS, whose APFS takes no such name, skips it)
+  A21. (break test of 51ce402, H1) a store the commit holds is not triaged by the baseline:
+       every hit in it is new (a token triaged at rest in the machine's own store passed as
+       clean in the commit), and --update-baseline does not record it; a store the commit does
+       not change is still read against the baseline
+  A22. (GPT review of 7133cc0, R20-F1) the machine's walk and the commit's walk take a name for a store alike,
+       as Path.rglob() does on the platform: natively, on every CI platform, and with Windows' case rule
+       simulated, where the commit's walk passed over a DESKTOP-V2.DB that the machine's walk took for a store
+  A23. (GPT review of 0298984, R21-F1) a lookup user_checkout.locate() refuses as one it does not model (Windows: a
+       verbatim name, a reparse point outside the checkout) is never left to the run on the user's checkout, with
+       no entry of the commit on the way or one: at the root FREEBUFF_APP_DB_DIR names, at the default root, and at
+       a store that run's scan reads too (a link on the machine into the checkout), the commit's run fails CLOSED,
+       where it read SKIP over a store the commit holds. The refusal is injected, on every platform; A24 makes it
+       natively on Windows
+  A25. (GPT review of 0298984, R21-F2) the machine's walk and the commit's walk descend alike into a junction
+       outside the checkout, as Path.rglob() does on Windows (DirEntry.is_dir(follow_symlinks=False) is true for
+       one): a store the commit holds below a junction into the checkout is scanned in the commit, where the
+       commit's walk took the junction for a link and the run read SKIP. A real junction on Windows, with
+       Path.rglob() as the oracle; elsewhere one simulated (a link to a directory the machine's walk and
+       user_checkout take for a junction)
+  A26. (GPT review of ec2a8f0, R22-F2) a junction that leads back to a directory above it fails CLOSED in both
+       walks the first time it is met, naming the cycle, where each went on round it until the system (or
+       locate()'s MAX_LINKS) refused a lookup through too many links, 40 levels down here, and failed closed
+       there with a message that named neither; two junctions to one directory that is not above them are each
+       walked (no directory is skipped for having been seen elsewhere). Real junctions on Windows, with
+       Path.rglob() as the oracle for the aliases; elsewhere simulated, as in A25
+  A27. (break test of 08f6ac5, H1) an app root the commit holds under another case (`Data/app` where
+       FREEBUFF_APP_DB_DIR names `data/app`) fails CLOSED: the commit is looked up by exact name, and with the checkout
+       on a file system that matches names without regard to case the run read SKIP over a store the commit holds
+  A28. (break test of a03f4bb, H2) an app root or a store the commit holds as a link, or reaches through one, fails
+       CLOSED in the commit's run, even where the link resolves to a store of the commit's own, and the link's
+       target is never shown: a checkout with core.symlinks=false holds the link as a file of its target's text. A
+       link the commit holds below an app root whose name is no store's is not read, as Path.rglob() does not read
+       it, and a link of the checkout's own is still followed
+  A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
+       still said links were followed "wherever they lead"
 
 Run as part of the regression gate (tools/run_regression.py). Fixture strings
 are piece-concatenated so this tracked file never trips tools/check_secrets.py
@@ -22,15 +95,24 @@ itself, and no test ever prints a credential-shaped value.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
+import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
+import ntpath
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "check_app_db_secrets.py"
@@ -44,6 +126,19 @@ PARTIAL = "github_pat_" + "11CL4M2GQ0"          # 11 chars after prefix: sub-thr
 FAKE_ANTHROPIC = "sk-ant-" + "fake0123456789" + "abcdef0123"
 
 
+def apfs_refused(e: OSError) -> bool:
+    """Whether `e` is macOS's refusal of a name that is no UTF-8, which APFS does not take (EILSEQ, "Illegal byte
+    sequence", as macOS CI shows it): the one failure the tests that make such names allow, and then only for a
+    name that is no UTF-8. Anything else, on any system, is raised by the caller."""
+    if sys.platform != "darwin" or e.errno != errno.EILSEQ or e.filename is None:
+        return False
+    try:
+        os.fsencode(e.filename).decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
 def make_app(root: Path, payloads: dict[str, bytes]) -> Path:
     """A minimal app-store fixture where the tool expects it:
     <root>/.config/freebuff-desktop/projects/p1/<name>."""
@@ -55,6 +150,58 @@ def make_app(root: Path, payloads: dict[str, bytes]) -> Path:
     return app
 
 
+@contextlib.contextmanager
+def disk_full_on_write(nth: int = 1, keep: int = 64):
+    """Files open as usual, but the nth text-mode file opened for writing puts down only its first `keep` characters,
+    flushes them and raises ENOSPC: an offline stand-in for a disk that fills part-way through a write."""
+    real_open = io.open
+    opened = [0]
+
+    class Failing:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, text):
+            self._fh.write(text[:keep])
+            self._fh.flush()
+            raise OSError(errno.ENOSPC, "No space left on device (injected)")
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+            return False
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        fh = real_open(file, mode, *args, **kwargs)
+        if any(m in mode for m in "wax") and "b" not in mode:
+            opened[0] += 1
+            if opened[0] == nth:
+                return Failing(fh)
+        return fh
+
+    with mock.patch("builtins.open", failing_open), mock.patch("io.open", failing_open):
+        yield
+
+
+def _can_symlink() -> bool:
+    """Whether this host makes a file symlink: Windows needs a privilege (or Developer Mode) for one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+        return os.path.islink(os.path.join(d, "link"))
+
+
+NEEDS_SYMLINKS = unittest.skipUnless(_can_symlink(), "this host cannot make a symlink (Windows without the privilege "
+                                                     "or Developer Mode)")
+
+
 class AppDbSecrets(unittest.TestCase):
 
     def _env(self, **overrides) -> dict:
@@ -64,11 +211,13 @@ class AppDbSecrets(unittest.TestCase):
         return env
 
     def _run(self, app_dir: Path | None, baseline: Path, *extra: str,
-             env: dict | None = None) -> subprocess.CompletedProcess:
+             env: dict | None = None, encoding: str | None = None) -> subprocess.CompletedProcess:
+        """`encoding`: the output's, where the test sets the check's (PYTHONIOENCODING); else the locale's, as the
+        check writes it."""
         cmd = [sys.executable, str(TOOL), "--baseline", str(baseline), *extra]
         if app_dir is not None:
             cmd += ["--db-dir", str(app_dir)]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+        return subprocess.run(cmd, capture_output=True, text=True, encoding=encoding, timeout=120,
                               env=env or self._env())
 
     # A1 -------------------------------------------------------------------
@@ -140,7 +289,7 @@ class AppDbSecrets(unittest.TestCase):
             decoy_parent = Path(td) / "hook-home"
             real_app = make_app(real_parent, {"desktop-v2.db": b"x " + FAKE.encode()})
             make_app(decoy_parent, {"desktop-v2.db": b"harmless decoy"})
-            # The hook exports HOME=<repo root>; a decoy store lives there and
+            # The hook sets HOME=<the gate's checkout>; a decoy store lives there and
             # the real one is reachable only via USERPROFILE.
             r = self._run(None, Path(td) / "b.json",
                           env=self._env(USERPROFILE=str(real_parent), HOME=str(decoy_parent)))
@@ -181,6 +330,1084 @@ class AppDbSecrets(unittest.TestCase):
             self.assertIn(expected, names)
         self.assertIn("github-oauth", names)
 
+    # A10 ------------------------------------------------------------------
+    def test_a10_committed_tree_scans_only_the_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            machine = make_app(tmp / "machine", {"desktop-v2.db": b"x " + FAKE.encode()})
+            # the words as written, on a UTF-8 console in any locale (main's A30 has them on an ASCII one)
+            env = self._env(FREEBUFF_APP_DB_DIR=str(machine), USERPROFILE=str(tmp / "machine"),
+                            HOME=str(tmp / "machine"), PYTHONIOENCODING="utf-8")
+            tree = tmp / "tree"
+            tree.mkdir()
+            skip = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env, encoding="utf-8")
+            self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
+            self.assertIn(f"SKIP — the commit in {tree} holds no desktop-v2.* store", skip.stdout)
+            make_app(tree, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            hit = self._run(None, tmp / "b.json", "--committed-tree", str(tree), env=env, encoding="utf-8")
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(str(tree), hit.stdout)
+            self.assertIn("anthropic-key", hit.stdout)
+            self.assertNotIn("github-pat", hit.stdout, "the machine's store is not read")
+            refused = self._run(None, tmp / "b.json", "--committed-tree", str(tree), "--db-dir", str(machine),
+                                env=env, encoding="utf-8")
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            relative = subprocess.run([sys.executable, str(TOOL), "--committed-tree", "tree"], cwd=tmp,
+                                      capture_output=True, text=True, timeout=120, env=env, encoding="utf-8")
+            self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
+
+    # A11 ------------------------------------------------------------------
+    def test_a11_user_checkout_is_home_and_relative_paths_come_from_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            checkout, elsewhere = tmp / "checkout", tmp / "elsewhere"
+            elsewhere.mkdir()
+            make_app(checkout, {"desktop-v2.db": b"x " + FAKE.encode()})
+            env = self._env(HOME=str(elsewhere))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra, environ=env):
+                return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), *extra],
+                                      cwd=elsewhere, capture_output=True, text=True, timeout=120, env=environ)
+
+            self.assertEqual(run().returncode, 0, "precondition: HOME alone holds no store")
+            home = run("--user-checkout", str(checkout))
+            self.assertEqual(home.returncode, 1, home.stdout + home.stderr)
+            relative = run("--user-checkout", str(checkout),
+                           environ={**env, "FREEBUFF_APP_DB_DIR": ".config/freebuff-desktop"})
+            self.assertEqual(relative.returncode, 1, relative.stdout + relative.stderr)
+            self.assertIn(str(checkout / ".config" / "freebuff-desktop"), relative.stdout)
+            refused = run("--user-checkout", "checkout")
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+
+
+    # A12 ------------------------------------------------------------------
+    def test_a12_an_app_root_named_in_the_checkout_is_read_in_the_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, tree, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(app_dir: str):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            for spelled in ("data/app", str(checkout / "data" / "app")):
+                with self.subTest(app_dir=spelled):
+                    # the working tree's copy is clean; only the commit's holds a token
+                    clean_store = checkout / "data" / "app" / "projects" / "p1"
+                    clean_store.mkdir(parents=True, exist_ok=True)
+                    (clean_store / "desktop-v2.db").write_bytes(b"nothing here")
+                    store = tree / "data" / "app" / "projects" / "p1"
+                    store.mkdir(parents=True)
+                    (store / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+                    hit = committed(spelled)
+                    self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+                    self.assertIn("anthropic-key", hit.stdout)
+                    shutil.rmtree(tree / "data")
+                    (tree / "data").mkdir()
+                    (tree / "data" / "app").write_text("a file where the app root is named\n", encoding="utf-8")
+                    bad = committed(spelled)
+                    self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which in the commit is a file, not a "
+                                  "directory", bad.stdout + bad.stderr)
+                    shutil.rmtree(tree / "data")
+                    none = committed(spelled)
+                    self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
+                    self.assertIn("SKIP", none.stdout)
+            # outside the checkout: the machine's, not read here, even holding a token
+            make_app(machine, {"desktop-v2.db": b"x " + FAKE.encode()})
+            outside = committed(str(machine / ".config" / "freebuff-desktop"))
+            self.assertEqual(outside.returncode, 0, outside.stdout + outside.stderr)
+            self.assertNotIn("github-pat", outside.stdout)
+
+    def test_a13_an_app_root_that_is_there_but_no_directory_is_refused(self):
+        """GPT review of c96bda5, F4: FREEBUFF_APP_DB_DIR naming, in the commit, a link that leads nowhere (or a
+        path through one) is not "absent": the machine's run refuses it, and so does the commit's. And F1: the
+        root is looked up through links, `..` after them. Break test of a03f4bb, H2: a link the commit holds is
+        refused wherever the lookup meets it (a checkout with core.symlinks=false holds it as a file of its
+        target's text), so these name it, never its target, and `link/../app` through the commit's link fails
+        closed, where through a link of the checkout's own it is still looked up, `..` after it."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            (checkout / "data" / "app").mkdir(parents=True)       # the working tree's: a clean directory
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(tree: Path, app_dir: str = "data/app"):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            for n, (label, make, link) in enumerate((
+                    ("a link that leads nowhere", lambda t: os.symlink("nowhere-a13", t / "data" / "app"),
+                     Path("data") / "app"),
+                    ("a path through one", lambda t: (os.rmdir(t / "data"), os.symlink("nowhere-a13", t / "data")),
+                     Path("data")))):
+                with self.subTest(app_root=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / "data").mkdir(parents=True)
+                    make(tree)
+                    done = committed(tree)
+                    said = done.stdout + done.stderr
+                    self.assertEqual(done.returncode, 2, said)
+                    self.assertIn("FREEBUFF_APP_DB_DIR names data/app, which in the commit is not readable (not "
+                                  f"modeled: {checkout / link} is a link in the commit", said)
+                    self.assertNotIn("nowhere-a13", said)
+            tree = tmp / "tree-links"
+            (tree / "sub" / "deep").mkdir(parents=True)
+            os.symlink(Path("sub") / "deep", tree / "link")
+            make_app(tree / "sub" / "app", {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            (tree / "app").write_text("the name without the link\n", encoding="utf-8")
+            up = str(Path("link") / ".." / "app")
+            hit = committed(tree, up)
+            os.unlink(tree / "link")                    # the same link, the checkout's own: the commit holds none
+            os.symlink(Path("sub") / "deep", checkout / "link")
+            own = committed(tree, up)
+            if sys.platform == "win32":
+                # Windows takes `..` by name before any lookup (GetFullPathNameW; user_checkout.locate(), Windows
+                # mode): `link/../app` is `app` whatever `link` is, the file the commit holds there (the Windows CI
+                # job, 27d563d).
+                for done in (hit, own):
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn("which in the commit is a file, not a directory", done.stdout + done.stderr)
+            else:
+                said = hit.stdout + hit.stderr
+                self.assertEqual(hit.returncode, 2, said)
+                self.assertIn(f"not modeled: {checkout / 'link'} is a link in the commit", said)
+                self.assertNotIn("anthropic-key", said)
+                self.assertNotIn(str(Path("sub") / "deep"), said)
+                self.assertEqual(own.returncode, 1, own.stdout + own.stderr)
+                self.assertIn("anthropic-key", own.stdout)
+
+    def test_a14_a_default_app_root_that_is_there_but_no_directory_is_refused(self):
+        """GPT review of 21880ae, F5: the default <home>/.config/freebuff-desktop that is a file, a link that leads
+        nowhere, or a loop is not "absent", in the commit or on the machine: whether it holds a store cannot be
+        told. Nothing there at all is still SKIP. Break test of a03f4bb, H2: a link the commit holds there, one
+        that leads nowhere or a loop, is refused as a link of the commit's, before its target is read (a checkout
+        with core.symlinks=false holds it as a file of its target's text); the machine's is still followed."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            (checkout / ".config").mkdir(parents=True)
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            empty = tmp / "tree-none"
+            empty.mkdir()
+            held = f"not readable (not modeled: {checkout / '.config' / 'freebuff-desktop'} is a link in the commit"
+            makes = (("a file", lambda f: f.write_text("not a directory\n", encoding="utf-8"), "a file", "a file"),
+                     ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), held,
+                      "a link that leads nowhere"),
+                     ("a loop", lambda f: os.symlink("freebuff-desktop", f), held, "not readable"))
+            for n, (label, make, commit_says, says) in enumerate(makes):
+                with self.subTest(commit=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / ".config").mkdir(parents=True)
+                    make(tree / ".config" / "freebuff-desktop")
+                    done = run("--committed-tree", str(tree))
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn(f"the app root .config/freebuff-desktop in the commit is {commit_says}", done.stderr)
+                    self.assertEqual(run().returncode, 0, "the working tree has none: nothing on the machine")
+                with self.subTest(machine=label):
+                    make(checkout / ".config" / "freebuff-desktop")
+                    try:
+                        done = run()
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn(f"is {says}", done.stderr)
+                        self.assertIn("not a directory", done.stderr)
+                        left = run("--committed-tree", str(empty))
+                        self.assertEqual(left.returncode, 0, "the checkout's own, not the commit's: the run on "
+                                         "the user's checkout judges it\n" + left.stdout + left.stderr)
+                    finally:
+                        os.unlink(checkout / ".config" / "freebuff-desktop")
+            nothing = run("--committed-tree", str(empty))
+            self.assertEqual(nothing.returncode, 0, nothing.stdout + nothing.stderr)
+            self.assertIn("SKIP", nothing.stdout)
+            self.assertIn("SKIP", run().stdout)
+
+    def test_a15_each_store_is_decided_on_its_own(self):
+        """GPT review of 21880ae, F3: an app root the commit does not change (the checkout's own directory) can
+        hold a store the commit changes (a link to a file the commit holds, staged otherwise than the working
+        tree has it): that store is scanned in the commit, whatever its root."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (tree / "data", checkout / "data", machine):
+                d.mkdir(parents=True)
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+            app = make_app(checkout, {})
+            os.symlink(Path("..", "..", "..", "..", "data", "app.db"), app / "projects" / "p1" / "desktop-v2.db")
+            (checkout / "data" / "app.db").write_bytes(b"nothing here")
+            (tree / "data" / "app.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            hit = run("--committed-tree", str(tree))
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(str(tree / "data" / "app.db"), hit.stdout)
+            self.assertEqual(run().returncode, 0, "the working tree's copy is clean")
+            (tree / "data" / "app.db").write_bytes(b"nothing here")
+            same = run("--committed-tree", str(tree))
+            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+
+    @unittest.skipIf(sys.platform == "win32" or os.geteuid() == 0,
+                     "root reads every directory; Windows has no POSIX modes (CI's non-root steps run this)")
+    def test_a16_a_directory_below_the_app_root_that_cannot_be_listed_fails_closed(self):
+        """Discovery completeness (GPT's invariant on 21880ae): a store below a directory the check cannot list
+        (mode 000), or whose entries it cannot look up (mode 444), is neither found nor known to be absent. The
+        machine's run walked with Path.rglob(), which passes over both, and reported the app clean or SKIP; the
+        committed run passed over the second."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            machine.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+            app = make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            empty = tmp / "tree"
+            empty.mkdir()
+
+            def run(*extra):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            self.assertEqual(run().returncode, 1, "precondition: the machine's run finds the store")
+            try:
+                for mode in (0o000, 0o444):
+                    with self.subTest(mode=oct(mode)):
+                        os.chmod(app / "projects", mode)
+                        done = run()
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn("cannot be listed", done.stderr)
+                        done = run("--committed-tree", str(empty))
+                        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                        self.assertIn("cannot be", done.stderr)
+            finally:
+                os.chmod(app / "projects", 0o755)
+
+    # A17 ------------------------------------------------------------------
+    def test_a17_a_store_is_left_to_the_machine_only_where_its_scan_reads_it(self):
+        """GPT review of 25a0222, F1: the commit's run skipped every store the commit does not change, as the
+        machine's. The machine's run reads one app root: USERPROFILE's, where the working tree has it. The commit
+        holds that path as a file, so in the commit the default <checkout>/.config/freebuff-desktop is the first
+        directory, and the checkout's own store there (a token, unchanged by the commit) was read by neither."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (tree, machine, checkout / "profile" / ".config" / "freebuff-desktop"):
+                d.mkdir(parents=True)
+            env = self._env(HOME=str(machine), USERPROFILE="profile")
+            store = make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()}) / "projects" / "p1"
+            store = store / "desktop-v2.db"
+            (tree / "profile").write_text("not a directory\n", encoding="utf-8")
+
+            def run(*extra, env=env):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            mine = run()
+            self.assertEqual(mine.returncode, 0, "precondition: the machine's run reads USERPROFILE's root alone\n"
+                             + mine.stdout + mine.stderr)
+            hit = run("--committed-tree", str(tree))
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+            self.assertIn(f"{store} (not the commit's", hit.stdout)
+            self.assertIn(f"--db-dir {str(checkout / '.config' / 'freebuff-desktop')!r} --update-baseline", hit.stdout)
+            self.assertNotIn("take the store out of the commit", hit.stdout)
+            # FREEBUFF_APP_DB_DIR names another root: the default one is read in the commit, its store too
+            other = tmp / "other-app"
+            other.mkdir()
+            named = {**env, "FREEBUFF_APP_DB_DIR": str(other)}
+            self.assertEqual(run(env=named).returncode, 0, "precondition: the machine's run reads the named root")
+            bare = tmp / "bare"
+            bare.mkdir()
+            also = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(also.returncode, 1, also.stdout + also.stderr)
+            # where the machine's run reads it, it is left to that run
+            shutil.rmtree(checkout / "profile")
+            self.assertEqual(run().returncode, 1, "precondition: the machine's run reads the default root")
+            left = run("--committed-tree", str(tree))
+            self.assertEqual(left.returncode, 0, left.stdout + left.stderr)
+            self.assertIn("SKIP", left.stdout)
+
+    # A18 ------------------------------------------------------------------
+    def test_a18_an_entry_whose_type_cannot_be_told_fails_closed(self):
+        """GPT review of 25a0222, F2: where readdir() gives no type (DT_UNKNOWN), DirEntry.is_dir() looks the
+        entry up and can fail (EIO, EACCES). os.walk() took such an entry for a file, so a store below it went
+        unscanned and the run read SKIP or clean. The failure is simulated: the walk's own os.scandir() entries
+        fail is_dir() for one directory."""
+        real = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self._entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_dir(self, follow_symlinks=True):
+                if self.name == "projects":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), self.path)
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+        class Listing:
+            def __init__(self, path):
+                self._listing = real(path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._listing.close()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return Entry(next(self._listing))
+
+            def close(self):
+                self._listing.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td).resolve(), {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            self.assertEqual(len(cads.store_files(app, strict=True)), 1, "precondition: the store is found")
+            if sys.platform != "win32":     # the walk finds what Path.rglob() finds: not below a link to a directory
+                aside = make_app(Path(td).resolve() / "aside", {"desktop-v2.db": b"z"})
+                os.symlink(aside / "projects", app / "linked")
+                (app / "projects" / "desktop-v2.wal").write_bytes(b"w")
+                self.assertEqual(cads.store_files(app, strict=True), cads.store_files(app))
+                self.assertEqual(len(cads.store_files(app, strict=True)), 2)
+            with mock.patch.object(os, "scandir", Listing):
+                with self.assertRaises(cads.FailClosed) as told:
+                    cads.store_files(app, strict=True)
+                self.assertIn("cannot be looked up", str(told.exception))
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(said):
+                    done = cads.run(cads.parse_args(["--baseline", str(Path(td) / "b.json"), "--db-dir", str(app)]))
+                self.assertEqual(done, 2, said.getvalue())
+                self.assertIn("FAIL-CLOSED", said.getvalue())
+
+    # A19 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "FIFOs and device files are POSIX")
+    def test_a19_a_store_that_is_not_a_regular_file_fails_closed_without_waiting(self):
+        """GPT review of fe30970, F3: a store was read with read_bytes() after its size was checked, whatever it was.
+        A FIFO named like a store blocked the check, and so the gate, waiting for a writer that never came; a link
+        to a device was read as an empty store. Each fails closed now, at once (the run is given 60 seconds); a
+        regular store is still read, also through a link."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            app = make_app(tmp, {})
+            store = app / "projects" / "p1" / "desktop-v2.db"
+
+            def run():
+                return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--db-dir",
+                                       str(app)], capture_output=True, text=True, timeout=60, env=self._env())
+
+            for label, make in (("a FIFO", lambda: os.mkfifo(store)),
+                                ("a link to a device", lambda: os.symlink(os.devnull, store)),
+                                ("a directory", lambda: store.mkdir())):
+                with self.subTest(label):
+                    make()
+                    try:
+                        done = run()
+                    finally:
+                        if store.is_dir() and not store.is_symlink():
+                            store.rmdir()
+                        else:
+                            store.unlink()
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertIn("is not a regular file", done.stderr)
+            (tmp / "real.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+            os.symlink(tmp / "real.db", store)
+            found = run()
+            self.assertEqual(found.returncode, 1, found.stdout + found.stderr)
+            # a store over the size is refused before it is read, by the open file's size
+            with self.assertRaises(cads.StoreTooBig) as big:
+                cads.read_store(store, 8)
+            self.assertIn(f"is {len(FAKE_ANTHROPIC) + 2} bytes (> 8)", str(big.exception))
+            # read no further than the size allowed, whatever the open file's size said when it was checked
+            small = os.stat(tmp / "real.db")
+            shown = os.stat_result((small.st_mode, *small[1:6], 1, *small[7:]))
+            with mock.patch.object(cads.os, "fstat", return_value=shown):
+                with self.assertRaises(cads.StoreTooBig) as grew:
+                    cads.read_store(store, 8)
+            self.assertIn("grew past 8 bytes", str(grew.exception))
+            self.assertEqual(cads.read_store(store, 64), b"y " + FAKE_ANTHROPIC.encode())
+
+
+    # A21 ------------------------------------------------------------------
+    def test_a21_a_store_the_commit_holds_is_not_triaged_by_the_baseline(self):
+        """Break test of 51ce402, H1: the baseline is keyed by a string's digest, and it triages the string at rest
+        in the machine's own store. A store the commit holds with that string passed as clean, where the credential
+        check keeps the commit's findings apart (`commit:`). Every hit in a store the commit changes is new, and
+        --update-baseline does not record it; a store the commit does not change is still read against it."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            baseline = tmp / "b.json"
+            triaged = {hashlib.sha256(s.encode()).hexdigest(): "class=x; triaged on the machine"
+                       for s in (FAKE, FAKE_ANTHROPIC)}
+            baseline.write_text(json.dumps({"note": "t", "digests": triaged}), encoding="utf-8")
+            env = self._env(HOME=str(checkout))
+            env.pop("USERPROFILE", None)
+            store = make_app(tree, {"desktop-v2.db": b"x " + FAKE.encode()}) / "projects" / "p1" / "desktop-v2.db"
+
+            def run(*extra, env=env):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(baseline), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            held = run("--committed-tree", str(tree))
+            self.assertEqual(held.returncode, 1, held.stdout + held.stderr)
+            self.assertIn(f"{store}: github-pat", held.stdout)
+            self.assertIn("take the store out of the commit", held.stdout)
+            self.assertNotIn(FAKE, held.stdout + held.stderr)
+            update = run("--committed-tree", str(tree), "--update-baseline", "--note", "n")
+            self.assertEqual(update.returncode, 1, update.stdout + update.stderr)
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["digests"], triaged)
+            # the machine's own store, read here as the run on the user's checkout does not read it (A17), is triaged
+            bare = tmp / "bare"
+            bare.mkdir()
+            other = tmp / "other-app"
+            other.mkdir()
+            make_app(checkout, {"desktop-v2.db": b"y " + FAKE_ANTHROPIC.encode()})
+            named = {**env, "FREEBUFF_APP_DB_DIR": str(other)}
+            self.assertEqual(run(env=named).returncode, 0, "precondition: the machine's run reads the named root")
+            machines = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(machines.returncode, 0, machines.stdout + machines.stderr)
+            self.assertIn("is clean (1 store(s))", machines.stdout)
+            baseline.write_text(json.dumps({"note": "t", "digests": {}}), encoding="utf-8")
+            untriaged = run("--committed-tree", str(bare), env=named)
+            self.assertEqual(untriaged.returncode, 1, untriaged.stdout + untriaged.stderr)
+            self.assertIn("(not the commit's", untriaged.stdout)
+
+
+    # A20 ------------------------------------------------------------------
+    def test_a20_a_name_that_is_no_text_is_shown_not_fatal(self):
+        """GPT review of 8d198f8, F1 (same class): a name is bytes, and one that is no UTF-8 reaches Python as
+        os.fsdecode()'s surrogates. Where the output is strict UTF-8 (a UTF-8 locale; PYTHONIOENCODING=utf-8 here),
+        printing it stopped the check with a traceback. It is shown escaped, and the hit is reported, on the machine
+        and in the commit."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            # what os.fsdecode() gives for b"p\xff" on POSIX; on Windows (UTF-16 names) a lone surrogate is a name too
+            name = "p\udcff"
+            try:
+                for root in (tmp / "machine", tmp / "tree"):
+                    (root / ".config" / "freebuff-desktop" / "projects" / name).mkdir(parents=True)
+            except OSError as e:     # a filesystem that takes only UTF-8 names (APFS)
+                if not apfs_refused(e):
+                    raise
+                self.skipTest(f"this filesystem refuses a name that is no UTF-8 ({e})")
+            for root in (tmp / "machine", tmp / "tree"):
+                (root / ".config" / "freebuff-desktop" / "projects" / name / "desktop-v2.db").write_bytes(
+                    b"x " + FAKE_ANTHROPIC.encode())
+            env = self._env(PYTHONIOENCODING="utf-8", USERPROFILE=str(tmp / "machine"), HOME=str(tmp / "machine"))
+            for label, extra in (("the machine", ()), ("the commit", ("--committed-tree", str(tmp / "tree")))):
+                with self.subTest(label):
+                    done = self._run(None, tmp / "b.json", *extra, env=env, encoding="utf-8")
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertIn("p\\udcff", done.stdout)
+                    self.assertIn("anthropic-key", done.stdout)
+                    self.assertNotIn("Traceback", done.stderr)
+
+    # A22 ------------------------------------------------------------------
+    def test_a22_the_machine_and_the_commit_take_a_store_name_alike(self):
+        """GPT review of 7133cc0, R20-F1: the machine's walk (store_files(strict=True)) matched a name with
+        fnmatch.fnmatch(), which folds case on Windows, and the commit's walk (user_checkout.files_below()) with
+        fnmatch.fnmatchcase(), which never does. A DESKTOP-V2.DB the commit held went unscanned on Windows, where the
+        machine's walk took the same name for a store. Both walks now match as Path.rglob() does on the platform
+        (user_checkout.name_matches()). Natively, on every CI platform, the two walks and Path.rglob() find the same
+        names. With Windows' case rule simulated (user_checkout.NAMES_FOLD_CASE, and fnmatch's os.path.normcase()
+        taken from ntpath, as on Windows, which the machine's walk used before), so do the two walks, and the commit's
+        run scans the store. Each name is in a directory of its own, for file systems that fold case."""
+        uc = cads.user_checkout
+        names = ("desktop-v2.db", "Desktop-V2.db", "DESKTOP-V2.DB-wal", "desktop-v2", "other.db")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            checkout.mkdir()
+            for root in (tree, machine):
+                for i, name in enumerate(names):
+                    project = root / ".config" / "freebuff-desktop" / "projects" / f"p{i}"
+                    project.mkdir(parents=True)
+                    (project / name).write_bytes(b"x " + FAKE.encode())
+            mine = machine / ".config" / "freebuff-desktop"
+            held = checkout / ".config" / "freebuff-desktop"
+
+            def found(paths, base):
+                return sorted(Path(p).relative_to(base).as_posix() for p in paths)
+
+            def walks():
+                return (found(cads.store_files(mine, strict=True), mine),
+                        found(uc.files_below(held, checkout, tree, cads.STORE_GLOB), held))
+
+            folds = sys.platform == "win32"
+            native = [f"projects/p{i}/{n}" for i, n in enumerate(names)
+                      if (n.lower() if folds else n).startswith("desktop-v2.")]
+            machine_walk, commit_walk = walks()
+            self.assertEqual(found(cads.store_files(mine), mine), native, "Path.rglob() on this platform")
+            self.assertEqual(machine_walk, native)
+            self.assertEqual(commit_walk, machine_walk)
+            folded = [f"projects/p{i}/{n}" for i, n in enumerate(names) if n.lower().startswith("desktop-v2.")]
+            with mock.patch.object(uc, "NAMES_FOLD_CASE", True, create=True), \
+                    mock.patch.object(fnmatch, "os", types.SimpleNamespace(path=ntpath)):
+                machine_walk, commit_walk = walks()
+                self.assertEqual(machine_walk, folded, "Windows' case rule, on the machine")
+                self.assertEqual(commit_walk, machine_walk, "Windows' case rule, in the commit")
+                stores = cads.committed_stores(tree, checkout, [(held, None)], set())
+                self.assertEqual(found((path for path, _, _ in stores), tree / ".config" / "freebuff-desktop"),
+                                 folded)
+                self.assertTrue(all(changed for _, changed, _ in stores), "every store is the commit's")
+                upper = tree / ".config" / "freebuff-desktop" / "projects" / "p1" / "Desktop-V2.db"
+                self.assertEqual(len(cads.scan_store(upper)), 1, "the token in it is found")
+            # the matcher itself, against pathlib's own rule for each flavour
+            for name in (*names, "desktop-v2.", "xdesktop-v2.db", ".desktop-v2.db", "DESKTOP-V2.db.bak"):
+                for fold, flavour in ((True, PureWindowsPath), (False, PurePosixPath)):
+                    with self.subTest(name=name, fold=fold), mock.patch.object(uc, "NAMES_FOLD_CASE", fold):
+                        self.assertEqual(uc.name_matches(name, cads.STORE_GLOB),
+                                         flavour(name).match(cads.STORE_GLOB))
+            self.assertEqual(uc.NAMES_FOLD_CASE, os.path.normcase("Aa") != "Aa")
+
+    # A23 ------------------------------------------------------------------
+    def test_a23_a_lookup_not_modeled_is_never_left_to_the_user_checkout_run(self):
+        """GPT review of 0298984, R21-F1: on Windows locate() refuses a lookup it does not model as an "error" whose
+        message begins with NOT_MODELED, often with no entry of the commit on the way (used_commit False), and
+        user_checkout.changes() took that for a location the commit does not change. committed_app_dirs() skipped
+        the root, and committed_stores() left a store to the run on the user's checkout where that run's scan reads
+        the same name, so the commit's run read SKIP over a store the commit holds. What lies past a refused lookup
+        is not known: it counts as a change, and the run fails closed. The refusal is injected at
+        user_checkout.locate(), the seam both walks call (no other platform refuses a lookup): at the root
+        FREEBUFF_APP_DB_DIR names, at the default root, and at a store that is a link on the machine into the
+        checkout, whose target Windows refuses only when the link is followed (a device path, `\\\\.\\`; the
+        walk's own lookup of the link, not followed, passes). The same run without the refusal finds the token the
+        commit holds, so the refusal is what decides; A24 makes one natively on Windows."""
+        uc = cads.user_checkout
+        real = uc.locate
+        token = b"y " + FAKE_ANTHROPIC.encode()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+
+            def store(root: Path, data: bytes) -> Path:
+                (root / "projects" / "p1").mkdir(parents=True, exist_ok=True)
+                (root / "projects" / "p1" / "desktop-v2.db").write_bytes(data)
+                return root / "projects" / "p1" / "desktop-v2.db"
+
+            for n, label in enumerate(("the root FREEBUFF_APP_DB_DIR names", "the default root",
+                                       "a store on the machine that leads into the checkout")):
+                checkout, tree, machine = tmp / f"checkout-{n}", tmp / f"tree-{n}", tmp / f"machine-{n}"
+                for d in (checkout, tree, machine):
+                    d.mkdir()
+                followed_only = False
+                if n == 0:
+                    app_dir, refused = "data/app", checkout / "data" / "app"
+                    store(tree / "data" / "app", token)
+                elif n == 1:
+                    app_dir, refused = None, checkout / ".config" / "freebuff-desktop"
+                    store(tree / ".config" / "freebuff-desktop", token)
+                else:
+                    app_dir, followed_only = str(machine / "app"), True
+                    refused = store(machine / "app", b"")
+                    refused.unlink()
+                    os.symlink(checkout / "x.db", refused)
+                    (checkout / "x.db").write_bytes(b"clean")       # the working tree's copy
+                    (tree / "x.db").write_bytes(token)              # the commit's
+                asked: list[bool] = []
+
+                def locate(location, where, held, follow=True, refused=refused, followed_only=followed_only,
+                           asked=asked):
+                    if Path(uc.raw_path(location, where)) == refused and (follow or not followed_only):
+                        asked.append(follow)
+                        return uc.Location("error", refused, "machine",
+                                           error=f"{uc.NOT_MODELED}: a refusal this test injects")
+                    return real(location, where, held, follow)
+
+                def committed(refusing: bool) -> tuple[int, str]:
+                    said = io.StringIO()
+                    with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home")}), \
+                            contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), \
+                            mock.patch.object(uc, "locate", locate if refusing else real):
+                        for name in ("USERPROFILE", "FREEBUFF_APP_DB_DIR"):
+                            os.environ.pop(name, None)
+                        if app_dir is not None:
+                            os.environ["FREEBUFF_APP_DB_DIR"] = app_dir
+                        done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                         str(checkout), "--committed-tree", str(tree)]))
+                    return done, said.getvalue()
+
+                with self.subTest(refused=label):
+                    done, said = committed(refusing=False)
+                    self.assertEqual(done, 1, said)                      # control: the commit's token is found
+                    self.assertIn("anthropic-key", said)
+                    done, said = committed(refusing=True)
+                    self.assertTrue(asked, "precondition: the lookup was refused")
+                    self.assertEqual(done, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(f"not readable ({uc.NOT_MODELED}: a refusal this test injects)", said)
+
+    # A24 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform != "win32", "verbatim and device paths (\\\\?\\, \\\\.\\) are Windows' alone")
+    def test_a24_a_verbatim_app_root_fails_closed_on_windows(self):
+        """GPT review of 0298984, R21-F1, natively: FREEBUFF_APP_DB_DIR naming the checkout's data/app as a verbatim
+        (`\\\\?\\`) or device (`\\\\.\\`) path is a lookup locate() refuses, with no entry of the commit
+        on the way: the commit's run read SKIP over the commit's store there. It fails closed; the same root named
+        plainly finds the token."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            (tree / "data" / "app" / "projects" / "p1").mkdir(parents=True)
+            (tree / "data" / "app" / "projects" / "p1" / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def committed(app_dir: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120,
+                    env={**env, "FREEBUFF_APP_DB_DIR": app_dir})
+
+            plain = str(checkout / "data" / "app")
+            found = committed(plain)
+            self.assertEqual(found.returncode, 1, found.stdout + found.stderr)     # control
+            self.assertIn("anthropic-key", found.stdout)
+            for form in ("\\\\?\\", "\\\\.\\"):
+                with self.subTest(form=form):
+                    refused = committed(form + plain)
+                    self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                    self.assertIn(cads.user_checkout.NOT_MODELED, refused.stderr)
+
+    # A25 ------------------------------------------------------------------
+    def test_a25_the_machine_and_the_commit_descend_alike_into_a_junction(self):
+        """GPT review of 0298984, R21-F2: on Windows DirEntry.is_dir(follow_symlinks=False) is true for a junction
+        (Python's lstat() takes one for a directory), so Path.rglob() and the machine's walk (store_files(strict=True))
+        descend into one, where the commit's walk (user_checkout.files_below()) took a junction outside the checkout
+        for a link and did not. Below an app root on the machine, a junction into the checkout leads to what the
+        commit holds there: the commit's store went unscanned, the run on the user's checkout read the working
+        tree's copy, and the commit's run read SKIP. On Windows the junction is real and Path.rglob() is the oracle;
+        elsewhere a link to a directory stands in for one, taken for a junction by the machine's walk (its
+        DirEntry.is_dir(follow_symlinks=False)) and by user_checkout (_reparse()), the two places that tell."""
+        uc = cads.user_checkout
+        windows = sys.platform == "win32"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            for root, data in ((checkout, b"clean"), (tree, b"y " + FAKE_ANTHROPIC.encode())):
+                (root / "data" / "projects" / "p1").mkdir(parents=True)
+                (root / "data" / "projects" / "p1" / "desktop-v2.db").write_bytes(data)
+            app = machine / "app"
+            app.mkdir(parents=True)
+            (app / "desktop-v2.db").write_bytes(b"the machine's own")
+            junction = app / "linked"
+            if windows:
+                import _winapi
+                _winapi.CreateJunction(str(checkout / "data"), str(junction))
+            else:
+                os.symlink(checkout / "data", junction)
+            stand_in = os.lstat(junction)
+            real_scandir, real_reparse = os.scandir, uc._reparse
+
+            class Entry:
+                def __init__(self, entry):
+                    self._entry, self.name, self.path = entry, entry.name, entry.path
+
+                def is_dir(self, follow_symlinks=True):
+                    if not follow_symlinks and Path(self.path) == junction:
+                        return True
+                    return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+                def __getattr__(self, name):
+                    return getattr(self._entry, name)
+
+            @contextlib.contextmanager
+            def listed(path):
+                with real_scandir(path) as entries:
+                    yield (Entry(e) for e in entries)
+
+            def reparse(st):
+                if (st.st_dev, st.st_ino) == (stand_in.st_dev, stand_in.st_ino) and stat.S_ISLNK(st.st_mode):
+                    return "junction"
+                return real_reparse(st)
+
+            with contextlib.ExitStack() as simulated:
+                if not windows:
+                    simulated.enter_context(mock.patch.object(os, "scandir", listed))
+                    simulated.enter_context(mock.patch.object(uc, "_reparse", reparse))
+                self.assertEqual(uc._reparse(os.lstat(junction)), "junction", "precondition: taken for a junction")
+                machine_walk = sorted(p.relative_to(app).as_posix() for p in cads.store_files(app, strict=True))
+                commit_walk = sorted(p.relative_to(app).as_posix() for p in uc.files_below(app, checkout, tree,
+                                                                                         cads.STORE_GLOB))
+                self.assertEqual(machine_walk, ["desktop-v2.db", "linked/projects/p1/desktop-v2.db"])
+                if windows:
+                    self.assertEqual(sorted(p.relative_to(app).as_posix() for p in app.rglob(cads.STORE_GLOB)),
+                                     machine_walk, "Path.rglob() on Windows")
+                self.assertEqual(commit_walk, machine_walk)
+                stores = cads.committed_stores(tree, checkout, [(app, None)], {str(p) for p in
+                                                                             cads.store_files(app, strict=True)})
+                self.assertEqual([path for path, _, _ in stores], [tree / "data" / "projects" / "p1" / "desktop-v2.db"])
+                self.assertTrue(all(changed for _, changed, _ in stores), "the store is the commit's")
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home"), "FREEBUFF_APP_DB_DIR": str(app)}), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    os.environ.pop("USERPROFILE", None)
+                    done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                     str(checkout), "--committed-tree", str(tree)]))
+                self.assertEqual(done, 1, said.getvalue())
+                self.assertIn("anthropic-key", said.getvalue())
+
+    # A26 ------------------------------------------------------------------
+    def test_a26_a_junction_cycle_fails_closed_and_aliases_are_each_walked(self):
+        """GPT review of ec2a8f0, R22-F2: both walks descend into a junction (A25), and neither kept the directories
+        above the one it lists, so a junction that leads back to one of them was walked round and round: the
+        machine's walk (store_files(strict=True)) until the system refused a lookup through too many links, the
+        commit's (user_checkout.files_below()) until locate() met MAX_LINKS. Both walks stop at their first
+        failure, so they did fail closed, but only at the system's limit (40 levels down on Linux), with a
+        message that named neither the junction nor the cycle, and how deep that is depends on the system. A
+        directory whose identity (device, inode) is that of one above it now fails closed in both walks, the
+        first time it is met. A directory reached by
+        two junctions that is not above them is walked under each: only the walk's own ancestry counts, so no
+        store is skipped for having been seen under another name. Real junctions on Windows, with Path.rglob() as
+        the oracle for the aliases; elsewhere links to directories taken for junctions, as in A25. Each walk is
+        stopped after LIMIT listings, so a walk that does not end fails the test rather than hanging it."""
+        uc = cads.user_checkout
+        windows = sys.platform == "win32"
+        limit = 200
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, tree, machine = tmp / "checkout", tmp / "tree", tmp / "machine"
+            app, shared = machine / "app", machine / "shared"
+            for d in (checkout, tree, app, shared):
+                d.mkdir(parents=True)
+            (app / "desktop-v2.db").write_bytes(b"the machine's own")
+            (shared / "desktop-v2.db").write_bytes(b"shared")
+            junctions: set[tuple[int, int]] = set()
+
+            def junction(at: Path, to: Path) -> None:
+                if windows:
+                    import _winapi
+                    _winapi.CreateJunction(str(to), str(at))
+                else:
+                    os.symlink(to, at)
+                st = os.lstat(at)
+                junctions.add((st.st_dev, st.st_ino))
+
+            real_scandir, real_reparse, real_listing = os.scandir, uc._reparse, uc.listing
+            listings = {"machine": 0, "commit": 0}
+
+            def taken_for_junction(st) -> bool:
+                return (st.st_dev, st.st_ino) in junctions and stat.S_ISLNK(st.st_mode)
+
+            class Entry:
+                def __init__(self, entry):
+                    self._entry, self.name, self.path = entry, entry.name, entry.path
+
+                def is_dir(self, follow_symlinks=True):
+                    if not follow_symlinks and taken_for_junction(os.lstat(self.path)):
+                        return True
+                    return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+                def __getattr__(self, name):
+                    return getattr(self._entry, name)
+
+            class Listing:
+                """os.scandir()'s iterator, counted: a context manager and an iterator, as the real one is (Path.walk()
+                on Python 3.12, which Path.rglob() calls on Windows, iterates it as well as entering it)."""
+                def __init__(self, entries):
+                    self._entries = entries
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self._entries.close()
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    entry = next(self._entries)
+                    return entry if windows else Entry(entry)
+
+                def close(self):
+                    self._entries.close()
+
+            def counted_scandir(path):
+                listings["machine"] += 1
+                if listings["machine"] > limit:
+                    raise AssertionError(f"the machine's walk did not stop: {limit} listings")
+                return Listing(real_scandir(path))
+
+            def counted_listing(location, checkout, tree):
+                listings["commit"] += 1
+                if listings["commit"] > limit:
+                    raise AssertionError(f"the commit's walk did not stop: {limit} listings")
+                return real_listing(location, checkout, tree)
+
+            def reparse(st):
+                return "junction" if taken_for_junction(st) else real_reparse(st)
+
+            def walks() -> tuple[list[str], list[str]]:
+                listings.update(machine=0, commit=0)
+                machine_walk = sorted(p.relative_to(app).as_posix() for p in cads.store_files(app, strict=True))
+                commit_walk = sorted(p.relative_to(app).as_posix() for p in uc.files_below(app, checkout, tree,
+                                                                                         cads.STORE_GLOB))
+                return machine_walk, commit_walk
+
+            junction(app / "one", shared)
+            junction(app / "two", shared)
+            with contextlib.ExitStack() as simulated:
+                simulated.enter_context(mock.patch.object(os, "scandir", counted_scandir))
+                simulated.enter_context(mock.patch.object(uc, "listing", counted_listing))
+                if not windows:
+                    simulated.enter_context(mock.patch.object(uc, "_reparse", reparse))
+                self.assertEqual(uc._reparse(os.lstat(app / "one")), "junction", "precondition: taken for a junction")
+
+                # aliases: the directory both junctions name is walked under each
+                machine_walk, commit_walk = walks()
+                self.assertEqual(machine_walk, ["desktop-v2.db", "one/desktop-v2.db", "two/desktop-v2.db"])
+                self.assertEqual(commit_walk, machine_walk)
+                if windows:
+                    self.assertEqual(sorted(p.relative_to(app).as_posix() for p in app.rglob(cads.STORE_GLOB)),
+                                     machine_walk, "Path.rglob() on Windows")
+
+                # a cycle: two junctions back to the root
+                junction(app / "back", app)
+                junction(app / "again", app)
+                self.assertEqual(uc._reparse(os.lstat(app / "back")), "junction", "precondition: taken for a junction")
+                listings.update(machine=0, commit=0)
+                with self.assertRaises(cads.FailClosed) as machine_refused:
+                    cads.store_files(app, strict=True)
+                self.assertIn("leads back to", str(machine_refused.exception))
+                self.assertLessEqual(listings["machine"], 6, "fails closed the first time it meets the cycle")
+                with self.assertRaises(OSError) as commit_refused:
+                    uc.files_below(app, checkout, tree, cads.STORE_GLOB)
+                self.assertEqual(commit_refused.exception.errno, errno.ELOOP)
+                self.assertIn("leads back to", str(commit_refused.exception))
+                self.assertLessEqual(listings["commit"], 6, "fails closed the first time it meets the cycle")
+
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {"HOME": str(tmp / "caller-home"), "FREEBUFF_APP_DB_DIR": str(app)}), \
+                        contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    os.environ.pop("USERPROFILE", None)
+                    listings.update(machine=0, commit=0)
+                    done = cads.run(cads.parse_args(["--baseline", str(tmp / "b.json"), "--user-checkout",
+                                                     str(checkout), "--committed-tree", str(tree)]))
+                self.assertEqual(done, 2, said.getvalue())
+                self.assertIn("FAIL-CLOSED", said.getvalue())
+                self.assertIn("leads back to", said.getvalue())
+
+    # A27 ------------------------------------------------------------------
+    def test_a27_an_app_root_the_commit_holds_under_another_case_fails_closed(self):
+        """Break test of 08f6ac5, H1: user_checkout looks the commit up by exact name. Where the checkout's file
+        system matches names without regard to case, `data/app` there is the commit's `Data/app`, and the commit's
+        run read SKIP ("no app root") over the store it holds. Which file system folds which names is not modeled,
+        so the lookup is refused and the run fails closed; the exact name is scanned (control)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine), FREEBUFF_APP_DB_DIR="data/app")
+            env.pop("USERPROFILE", None)
+
+            def committed(held: str) -> subprocess.CompletedProcess:
+                # One tree per run, named apart from `held`: where the temporary directory's file system matches
+                # names without regard to case (Windows, macOS), `tree-data` and `tree-Data` are one directory.
+                tree = tmp / ("tree-exact" if held == "data" else "tree-other")
+                store = tree / held / "app" / "projects" / "p1"
+                store.mkdir(parents=True)
+                (store / "desktop-v2.db").write_bytes(b"y " + FAKE_ANTHROPIC.encode())
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout",
+                     str(checkout), "--committed-tree", str(tree)],
+                    cwd=machine, capture_output=True, text=True, timeout=120, env=env)
+
+            hit = committed("data")
+            self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)        # control: the store is scanned
+            self.assertNotIn(FAKE_ANTHROPIC, hit.stdout + hit.stderr)
+            refused = committed("Data")
+            said = refused.stdout + refused.stderr
+            self.assertEqual(refused.returncode, 2, said)
+            self.assertIn("FAIL-CLOSED", said)
+            self.assertIn("not modeled: the commit holds 'Data' in", said)
+            self.assertNotIn(FAKE_ANTHROPIC, said)
+
+    # A28 ------------------------------------------------------------------
+    def test_a28_an_app_store_link_the_commit_holds_is_refused(self):
+        """Break test of a03f4bb, H2: a checkout with core.symlinks=false holds a link the commit holds as a file
+        of the link's target text, so what the hook's checkout holds at an app root or a store the commit holds as
+        a link, or reaches through one, cannot be told. The commit's run fails closed there, where it followed the
+        link: even one that resolves to a store of the commit's own, read through it, and never shows the target.
+        A link the commit holds below an app root under a name that is no store's is not read, as Path.rglob()
+        does not read it, and a link of the checkout's own is still followed (the run on the user's checkout reads
+        the store it leads to)."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            checkout, machine = tmp / "checkout", tmp / "machine"
+            for d in (checkout, machine):
+                d.mkdir()
+            env = self._env(HOME=str(machine))
+            env.pop("USERPROFILE", None)
+
+            def run(*extra, **more):
+                return subprocess.run(
+                    [sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--user-checkout", str(checkout),
+                     *extra], cwd=machine, capture_output=True, text=True, timeout=120, env={**env, **more})
+
+            def store(at: Path, data: bytes) -> None:
+                at.parent.mkdir(parents=True, exist_ok=True)
+                at.write_bytes(data)
+
+            leak = b"x " + FAKE.encode()
+            p1 = Path(".config") / "freebuff-desktop" / "projects" / "p1"
+            cases = (
+                # (label, app root FREEBUFF_APP_DB_DIR names or None, the link the commit holds, its target, a store
+                # the target leads to, the message's start)
+                ("the default root, resolving", None, Path(".config") / "freebuff-desktop", "real-a28",
+                 Path(".config") / "real-a28" / "projects" / "p1" / "desktop-v2.db",
+                 "the app root .config/freebuff-desktop in the commit is not readable (not modeled: "),
+                ("a root FREEBUFF_APP_DB_DIR names, resolving", "data/app", Path("data") / "app", "real-a28",
+                 Path("data") / "real-a28" / "projects" / "p1" / "desktop-v2.db",
+                 "FREEBUFF_APP_DB_DIR names data/app, which in the commit is not readable (not modeled: "),
+                ("a link on the way to the default root", None, Path(".config"), "conf-a28",
+                 Path("conf-a28") / "freebuff-desktop" / "projects" / "p1" / "desktop-v2.db",
+                 "the app root .config/freebuff-desktop in the commit is not readable (not modeled: "),
+                ("a store, resolving", None, p1 / "desktop-v2.db", str(Path("..") / ".." / ".." / "real-a28.db"),
+                 Path(".config") / "real-a28.db",
+                 f"{p1.as_posix()}/desktop-v2.db in the commit is not readable (not modeled: "),
+                ("a store, leading nowhere", None, p1 / "desktop-v2.db", "nowhere-a28", None,
+                 f"{p1.as_posix()}/desktop-v2.db in the commit is not readable (not modeled: "),
+            )
+            for n, (label, root, link, target, leads, says) in enumerate(cases):
+                with self.subTest(link=label):
+                    tree = tmp / f"tree-{n}"
+                    (tree / link).parent.mkdir(parents=True, exist_ok=True)
+                    if leads is not None:
+                        store(tree / leads, leak)
+                    os.symlink(target, tree / link, target_is_directory=link.name != "desktop-v2.db")
+                    more = {} if root is None else {"FREEBUFF_APP_DB_DIR": root}
+                    done = run("--committed-tree", str(tree), **more)
+                    said = done.stdout + done.stderr
+                    self.assertEqual(done.returncode, 2, said)
+                    self.assertIn("FAIL-CLOSED", said)
+                    self.assertIn(says, said)
+                    self.assertIn(f"{checkout / link} is a link in the commit", said)
+                    for hidden in ("real-a28", "conf-a28", "nowhere-a28", "github-pat", FAKE):
+                        self.assertNotIn(hidden, said)
+            with self.subTest(link="no store's name, below an app root"):
+                tree = tmp / "tree-beside"
+                store(tree / p1 / "desktop-v2.db", b"nothing here")
+                os.symlink("nowhere-a28", tree / p1 / "notes-a28")
+                os.symlink("p1", tree / p1.parent / "p2", target_is_directory=True)
+                done = run("--committed-tree", str(tree))
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("is clean (1 store(s))", done.stdout)
+            with self.subTest(link="the checkout's own"):
+                elsewhere = tmp / "elsewhere-a28"
+                store(elsewhere / "projects" / "p1" / "desktop-v2.db", leak)
+                (checkout / ".config").mkdir()
+                os.symlink(elsewhere, checkout / ".config" / "freebuff-desktop", target_is_directory=True)
+                empty = tmp / "tree-none"
+                empty.mkdir()
+                mine = run()
+                self.assertEqual(mine.returncode, 1, mine.stdout + mine.stderr)
+                self.assertIn("github-pat", mine.stdout)
+                self.assertNotIn(FAKE, mine.stdout + mine.stderr)
+                left = run("--committed-tree", str(empty))
+                self.assertEqual(left.returncode, 0, "the checkout's own, read by the run on the user's checkout\n"
+                                 + left.stdout + left.stderr)
+
+
+    def test_a29_the_help_names_the_refusal_of_the_commit_s_links(self):
+        """Break test of 43b032e, H2: since a03f4bb's H2 a link the commit holds is refused wherever the lookup
+        meets it (A28), but --committed-tree's help still said the commit was looked up "links followed, wherever
+        they lead". It names the refusal."""
+        out = subprocess.run([sys.executable, str(TOOL), "--help"], capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "COLUMNS": "100"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = " ".join(out.stdout.split())
+        self.assertNotIn("wherever they lead", text)
+        self.assertIn("a link the commit holds, wherever the lookup meets it, fails closed, its target unread; "
+                      "other links followed", text)
+
+    # A30 ------------------------------------------------------------------
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): the SKIP and hit headers' em dashes raised
+    # UnicodeEncodeError out of print(). A machine with no app failed the gate (exit 1 instead of the SKIP's 0), and a
+    # planted token exited 1 with no hit named. PYTHONIOENCODING=ascii gives the child that console in any locale.
+    def test_a30_skip_and_hits_print_on_an_ascii_console(self):
+        with tempfile.TemporaryDirectory() as td:
+            empty = Path(td) / "empty"
+            empty.mkdir()
+            skip = self._run(None, Path(td) / "b.json",
+                             env=self._env(USERPROFILE=str(empty), HOME=str(empty), PYTHONIOENCODING="ascii"))
+            app = make_app(Path(td), {"desktop-v2.db": b"before " + FAKE.encode() + b" after"})
+            hit = self._run(app, Path(td) / "b.json", env=self._env(PYTHONIOENCODING="ascii"))
+        self.assertEqual(skip.returncode, 0, skip.stdout + skip.stderr)
+        self.assertIn("app_db_secrets: SKIP \\u2014 no Freebuff app dir on this machine", skip.stdout)
+        self.assertEqual(hit.returncode, 1, hit.stdout + hit.stderr)
+        self.assertIn("app_db_secrets: 1 NEW token-shaped hit(s) \\u2014 DO NOT COMMIT", hit.stdout)
+        self.assertIn(": github-pat-fine-grained @0x7 sha256=", hit.stdout)
+        self.assertNotIn(FAKE, hit.stdout + hit.stderr)
+
+
+    # A31 ------------------------------------------------------------------
+    # GPT review of #203, round 2 (the same in-place write as the live-fill sheet): --update-baseline rewrote the
+    # baseline in place, so a write that failed part-way left a truncated triage record, and every later run then
+    # failed closed on it until it was restored from git. It now goes beside the baseline and replaces it once whole.
+    def test_a31_a_failed_baseline_write_leaves_the_baseline_as_it_was(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "baseline.json"
+            cads.save_baseline(path, {"0" * 64: "class=x; triaged"}, "first")
+            before, listing = path.read_bytes(), sorted(os.listdir(td))
+            with disk_full_on_write(), self.assertRaises(OSError):
+                cads.save_baseline(path, {"0" * 64: "class=x; triaged", "second": "class=y"}, "second")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(os.listdir(td)), listing)
+            self.assertEqual(cads.load_baseline(path), {"0" * 64: "class=x; triaged"})
+
+    # A32 ------------------------------------------------------------------
+    # GPT review of #203, round 3: a symlinked baseline was read through the link but replaced at the link itself, so
+    # the real baseline kept the old triage record while --update-baseline reported success. The replace now goes to
+    # the file the link resolves to, as the in-place write it replaced did, and the link is left as it was.
+    @NEEDS_SYMLINKS
+    def test_a32_a_baseline_update_through_a_symlink_updates_the_real_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "real").mkdir()
+            target, alias = Path(td) / "real" / "baseline.json", Path(td) / "alias.json"
+            cads.save_baseline(target, {"0" * 64: "class=x; triaged"}, "first")
+            alias.symlink_to(target)
+            cads.save_baseline(alias, {"0" * 64: "class=x; triaged", "second": "class=y"}, "second")
+            self.assertTrue(alias.is_symlink(), "the alias must still be a link")
+            self.assertEqual(alias.read_bytes(), target.read_bytes())
+            self.assertEqual(cads.load_baseline(target), {"0" * 64: "class=x; triaged", "second": "class=y"})
+            self.assertEqual(os.listdir(Path(td) / "real"), ["baseline.json"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

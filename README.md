@@ -135,9 +135,30 @@ python tools/run_regression.py
 ```
 
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
-commit runs the gate against the content being committed and refuses on failure.
+`git commit` runs the gate against the content being committed and refuses on failure.
+Git runs no pre-commit hook for a merge it completes on its own, a cherry-pick, revert
+or rebase step that applies cleanly, or the step `git rebase --continue` resumes, so
+those are gated by CI only. The exceptions are an interactive rebase's `reword` step that
+applies cleanly and, with `--rebase-merges`, a `merge` step without `-C`: git runs the hook
+for them, as an amend of the commit the step has already made. A `squash` or `fixup -c`
+step writes a new message too, but runs no hook.
+A refusal stops the rebase, but `git rebase --continue` then keeps that commit as it is,
+with its old message, ungated. A step that stopped for a conflict is committed by
+`git rebase --continue` ungated too, with the step's own message (for a `reword`, the
+new one, which git asks for then).
+In a sparse checkout that leaves out `.githooks`, git finds no hook and commits without the
+gate.
+The hook runs the gate in a temporary worktree checked out from that content, so
+untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
+progress are left as they are. Content staged while the gate runs refuses the
+commit; commit again to gate it. The gate's Python sees the standard library only, no
+installed package, so that a module missing from the commit is not found elsewhere
+(Debian and Ubuntu need the `python3-venv` package for it if `import venv` fails).
 The gate includes local credential and application-store checks; an untriaged
 finding can stop a commit. Keep credentials out of tracked files.
+Keep the clone on a file system of the machine's own (a container's overlay works too): on a
+network share, or one shared into a container or VM over 9p or FUSE, the hook refuses commits
+where it cannot tell which file a name means, and says so.
 
 For the extended onboarding proof in a **clean checkout**, run:
 
@@ -186,10 +207,28 @@ reports: a state named so (in any letter case) is refused with exit `3` before
 anything is created, because another task's report could replace it. A state
 directory whose file names are limited to fewer than 34 bytes cannot hold a
 default report (`.needs-human.<16 hex>.json`) and is refused the same way,
-before the command runs, unless `--escalation-out` names the report. The package
-has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
-the stop without requesting human approval. Human involvement requires an
-explicit request through `--human-requested`.
+before the command runs, unless `--escalation-out` names the report.
+
+`--escalation-out` must name a new file or a regular one, which is replaced. A
+link, a device or a pipe (`/dev/null`, `/dev/stdout`, a shell's `>(...)`), a
+directory, this task's own state, lock, `--brief` or `--decision` file, or a
+folder that cannot be written or made is refused with exit `3` before the
+command runs. So is a `..` after a folder that does not exist yet, and, on every
+system, a name that differs from one of the task's own files only in case or
+Unicode form. A named pipe (FIFO) at that path is replaced like a file. If the
+report still cannot be written once the task has stopped, the supervisor says so
+on stderr and exits with `2` all the same; the state file holds the reason. A
+message that cannot be written (a closed pipe, a full disk) never changes an
+exit code. A stopped task that is called again with a refused `--escalation-out`
+gives `3`, not `2`: the option is checked first. `--brief` and `--decision` must
+name regular files too: one that cannot be read as JSON (a pipe such as
+`<(...)`) is named on stderr, and the package holds only its path. A supervisor
+killed while it saves can leave a `.hs-<16 hex>.tmp` file beside the state,
+which can be deleted once no supervisor runs there.
+
+The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
+It records the stop without requesting human approval. Human involvement requires
+an explicit request through `--human-requested`.
 
 A host whose command can tell a failure that justifies a repair from one
 that may have acted opts in with `--repair-exit-code N` (1 to 255, once per

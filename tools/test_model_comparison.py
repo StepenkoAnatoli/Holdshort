@@ -53,6 +53,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -232,7 +233,7 @@ class Fixture:
         doc = json.loads(cm.MANIFEST_PATH.read_text(encoding="utf-8"))
         doc.update(status="draft", frozen_at=None, schedule_sha256=None, manifest_sha256=None)
         doc["profiles"] = profiles if profiles is not None else test_profiles()
-        doc["price_sheets"] = {name: {"revision": json.loads((self.root / name).read_text())["revision"],
+        doc["price_sheets"] = {name: {"revision": json.loads((self.root / name).read_text(encoding="utf-8"))["revision"],
                                       "sha256": cp.lf_sha256((self.root / name).read_bytes())}
                                for name in ("tools/prices-2.json", *sheets)}
         doc["run_limits"] = {**doc["run_limits"], "max_calls": len(doc["profiles"]) * 2 * doc["repeats"],
@@ -271,6 +272,8 @@ class Fixture:
                   "spend_allowance_usd": None if provider == "local" else 10.0, "max_calls": 100,
                   "approved_by": "synthetic-test", "approved_at": "2026-01-01T00:00:00Z",
                   "expires_at": "2099-01-01T00:00:00Z", "notes": ["synthetic test record"]}
+        if provider == "openrouter":  # the owner's statement that no plugin default is on in the key's workspace
+            record[ct.PLUGIN_FREE_FIELD] = {"workspace_id": "ws-test", "checked_at": "2026-11-28T06:00:00Z"}
         record.update(overrides)
         (self.auth_dir / f"{provider}.json").write_text(json.dumps(record), encoding="utf-8")
 
@@ -313,6 +316,16 @@ class NoNetwork:
 
 def _no_post(*args, **kwargs):
     raise AssertionError("unexpected Anthropic request")
+
+
+DA_POST = da._post  # the adapter's own post, which reads and parses the body (Temp patches it out)
+
+
+class RaisesRecursion:
+    """An opener whose open() raises RecursionError: a fault inside the adapter's request, not its parse."""
+
+    def open(self, request, timeout=None):
+        raise RecursionError("maximum recursion depth exceeded (injected)")
 
 
 class Temp(unittest.TestCase):
@@ -789,6 +802,83 @@ class Failures(Temp):
         self.assertEqual(summary["status_counts"]["truncated"], 40)
         self.assertTrue(all(c["score"] is None and c["sent"] for c in fx.cells()))
         self.assertEqual(len(fx.records()), 40)
+
+    def test_an_adapter_document_too_deep_is_a_malformed_response_on_every_interpreter(self):
+        # Anthropic's and Gemini's documents come parsed from their adapters, which read the whole body with
+        # json.loads. One nested past MAX_JSON_DEPTH is refused as the HTTP transports' is, so the raw file's
+        # json.dumps never meets it; one too deep for json.loads here (RecursionError in the adapter) is the same
+        # malformed response, not a transport error or "malformed-usage", as it is where a bigger stack lets
+        # json.loads take it. The documents are otherwise whole, so each adapter's own checks pass on any stack.
+        def too_deep(doc) -> bytes:  # doc's JSON with an "extra" array 100000 deep, written without json.dumps
+            return json.dumps(doc)[:-1].encode() + b', "extra": ' + deep_body(100000) + b"}"
+        def one_past_the_bound(fx):  # Gemini's answer set on fx; Anthropic's returned, for anthropic_post
+            fx.http["gemini"].respond = lambda body: {**gemini_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
+            return lambda payload: {**anthropic_doc(), "extra": nested(ct.MAX_JSON_DEPTH)}
+
+        def too_deep_for_json_loads_here(fx):  # through each adapter's own read and json.loads of the body
+            fx.http["gemini"] = RawBody(too_deep(gemini_doc()))
+            return None
+        for answers in (one_past_the_bound, too_deep_for_json_loads_here):
+            with self.subTest(answers.__name__):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                respond = answers(fx)
+                with contextlib.ExitStack() as stack:
+                    if respond is None:
+                        stack.enter_context(mock.patch.object(da, "_post", DA_POST))
+                        stack.enter_context(mock.patch.object(da, "_HTTP_OPENER", RawBody(too_deep(anthropic_doc()))))
+                    else:
+                        stack.enter_context(fx.anthropic_post(respond))
+                    fx.runner().run()
+                cells = fx.cells()
+                adapters = [c for c in cells if c["provider"] in ("anthropic", "gemini")]
+                self.assertEqual(len(adapters), 20)
+                self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                    and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                    for c in adapters), sorted({(c["provider"], c["reason_code"]) for c in adapters}))
+                self.assertTrue(all(c["status"] == "completed" for c in cells if c not in adapters))
+                kept = {r["cell_id"]: r["response"] for r in
+                        (json.loads(p.read_text()) for p in fx.private.rglob("raw/*.json"))}
+                self.assertTrue(all(kept[c["cell_id"]] is None for c in adapters))
+
+    def test_a_recursion_error_not_from_the_adapters_parse_is_recorded_as_raised(self):
+        # Break test of fd17a8b (F1): the RecursionError clauses around each adapter call took any RecursionError for
+        # a body too deep for json.loads. One raised before the post (Anthropic's billing scope), or inside the request
+        # but not its parse (an opener), was recorded as a provider document nested too deep. Only one raised in the
+        # json.loads of the adapter's own body read is that now; any other is what the runner records for an
+        # exception a transport raises (transport-error, sent, reservation kept), as before this change for Gemini.
+        injected = RecursionError("maximum recursion depth exceeded (injected)")
+        for case in ("anthropic before the post", "anthropic in the request", "gemini in the request"):
+            with self.subTest(case):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)))
+                provider = case.split()[0]
+                with contextlib.ExitStack() as stack:
+                    if case == "anthropic before the post":
+                        stack.enter_context(fx.anthropic_post())
+                        stack.enter_context(mock.patch.object(da._BillingContext, "payload", side_effect=injected))
+                    elif case == "anthropic in the request":
+                        stack.enter_context(mock.patch.object(da, "_post", DA_POST))
+                        stack.enter_context(mock.patch.object(da, "_HTTP_OPENER", RaisesRecursion()))
+                    else:
+                        fx.http["gemini"] = RaisesRecursion()
+                    fx.runner().run()
+                cells = [c for c in fx.cells() if c["provider"] == provider]
+                self.assertEqual(len(cells), 10)
+                self.assertEqual(fx.anthropic_payloads, [])
+                self.assertEqual(sorted({(c["status"], c["reason_code"], c["reason"], c["sent"], c["spend"]["basis"])
+                                         for c in cells}),
+                                 [("failed", "transport-error", "transport raised RecursionError", True,
+                                   "reservation-kept-usage-unknown")])
+
+    def test_a_parsed_document_too_deep_to_write_back_does_not_end_the_run(self):
+        # newer-python (3.14), 2026-12-20: where the stack let json.loads take a 100000-deep body, the raw file's
+        # json.dumps raised RecursionError after the paid call and the run ended. The document as an adapter that
+        # parsed it hands it over:
+        fx = self.fixture()
+        with fx.anthropic_post(lambda payload: {**anthropic_doc(), "extra": nested(100000)}):
+            fx.runner().run()
+        claude = [c for c in fx.cells() if c["provider"] == "anthropic"]
+        self.assertEqual(len(claude), 10)
+        self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response" for c in claude))
 
     def test_http_errors_are_failures_with_unknown_usage_and_no_body(self):
         fx = self.fixture()
@@ -1344,6 +1434,74 @@ class RunnerReview(Temp):
         rn._GIT_CHECKED.clear()
         with self.assertRaises(rn.RunRefused):
             rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
+
+    def _work_tree_only_git_dir_names(self, raw: bytes, home_name: str = "home") -> tuple[Path, Path]:
+        """tmp/<raw>/<home_name> with a priv directory, and a bare repository whose core.worktree is that home: only
+        GIT_DIR makes it a work tree, so the guard has to ask git (`rev-parse --show-toplevel`)."""
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        try:
+            home = self.tmp / os.fsdecode(raw) / home_name
+            (home / "priv").mkdir(parents=True)
+        except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+            self.skipTest(f"this platform cannot name a directory {raw!r} ({e!r})")
+        if home_name not in os.listdir(home.parent):  # Windows drops a trailing space or dot from a name
+            self.skipTest(f"this platform does not keep the name {home_name!r} as given")
+        bare = self.tmp / "dotfiles.git"
+        clean = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+        import subprocess
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True, env=clean)
+        for name, value in (("core.bare", "false"), ("core.worktree", str(home))):
+            subprocess.run(["git", "--git-dir", str(bare), "config", name, value], check=True, env=clean)
+        # Git 2.34.1 writes a value that ends in a carriage return unquoted and reads it back without it ("home\r" reads
+        # as "home"; so do builds of 2.40.1 and 2.41.0, while Ubuntu's 1:2.43.0-1ubuntu7.4 quotes it and keeps it: it follows whether
+        # a git has the change that quotes such a value, not the version number), so its work tree is another directory
+        # and there is nothing to refuse: such a git cannot build this.
+        # Only that answer skips; any other read-back that differs fails, so the cases cannot skip on a git that keeps
+        # the name (break test of 0a24e32, F3)
+        stored = subprocess.run(["git", "--git-dir", str(bare), "config", "core.worktree"], check=True, env=clean,
+                                capture_output=True).stdout
+        want = os.fsencode(str(home)) + b"\n"
+        if stored != want:
+            if want.endswith(b"\r\n") and stored == want[:-2] + b"\n":
+                self.skipTest(f"this git drops the carriage return that ends core.worktree {str(home)!r}")
+            self.fail(f"git reads core.worktree back as {stored!r}, not {want!r}")
+        rn._GIT_CHECKED.clear()
+        return home, bare
+
+    # git writes the work tree's path as raw bytes. _git_toplevel read it with the locale codec and strict errors,
+    # so a work tree whose path is not UTF-8 (b"r\xe9po", a Latin-1 e-acute; any locale) raised UnicodeDecodeError
+    # out of guard_private_dir instead of refusing the private directory inside it.
+    def test_a_git_dir_work_tree_whose_path_is_not_utf8_refuses(self):
+        home, bare = self._work_tree_only_git_dir_names(b"r\xe9po")
+        with self.assertRaises(rn.RunRefused):
+            rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
+
+    # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 path such as
+    # "répo" is not ASCII, and the same decode crashed the guard there. The child runs in that locale whatever
+    # this one is.
+    def test_a_git_dir_work_tree_with_a_non_ascii_path_refuses_in_an_ascii_locale(self):
+        home, bare = self._work_tree_only_git_dir_names("r\u00e9po".encode("utf-8"))
+        child = ("import sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+                 "import comparison_runner as rn\n"
+                 "try:\n    rn.guard_private_dir(Path(sys.argv[2]), {'GIT_DIR': sys.argv[3]})\n"
+                 "except rn.RunRefused:\n    print('refused')\nelse:\n    print('allowed')\n")
+        env = dict(os.environ, LC_ALL="C", LANG="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        env.pop("PYTHONIOENCODING", None)
+        import subprocess
+        r = subprocess.run([sys.executable, "-c", child, str(TOOLS), str(home / "priv"), str(bare)],
+                           capture_output=True, timeout=120, env=env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, b"refused"), r.stderr)
+
+    # git ends the work tree's path with "\n" alone. _git_toplevel stripped it, which also removed the whitespace the
+    # directory's own name ends in, after text mode had turned a "\r" in it into "\n": a work tree named "home "
+    # read as "home", which does not contain "home /priv", so the private directory inside it was allowed.
+    def test_a_git_dir_work_tree_whose_name_ends_in_whitespace_refuses(self):
+        for n, home_name in enumerate(("home ", "home\t", "home\r")):
+            with self.subTest(home=home_name):
+                home, bare = self._work_tree_only_git_dir_names(f"edge{n}".encode("ascii"), home_name)
+                with self.assertRaises(rn.RunRefused):
+                    rn.guard_private_dir(home / "priv", {"GIT_DIR": str(bare)})
 
     def test_a_deleted_run_dir_rerun_is_charged_again(self):
         fx = self.openai_only()
@@ -2935,6 +3093,42 @@ class RawBody:
         return Body()
 
 
+def nested(depth: int) -> list:
+    """A JSON array `depth` containers deep (`[]` is 1 deep), the innermost empty; built without recursion."""
+    doc = []
+    for _ in range(depth - 1):
+        doc = [doc]
+    return doc
+
+
+def deep_body(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+def on_a_big_stack(fn, size: int = 256 * 1024 * 1024):
+    """fn()'s value, computed in a thread with a `size`-byte stack; an exception fn raises is raised here. From
+    Python 3.14 json's nesting limit follows the C stack, and on a big one a body too deep for the main thread's
+    parses (3.10 to 3.13 count instead, so there it changes nothing). Keep what fn returns shallow: the caller's
+    stack is the small one."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as error:  # noqa: BLE001 - raised again in the caller's thread
+            out["error"] = error
+    previous = threading.stack_size(size)
+    try:
+        thread = threading.Thread(target=run)
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
 class ResponseBodies(Temp):
     """R5: an unparsable paid body is kept privately, never exported. R6: the body size is bounded."""
 
@@ -2959,6 +3153,81 @@ class ResponseBodies(Temp):
                     self.assertTrue(all(CANARY in r["response"]["unparsed_body"] for r in raws))
                 exported = "".join(p.read_text() for p in fx.evidence.iterdir())
                 self.assertNotIn(CANARY, exported)
+
+    def test_a_body_nested_past_the_depth_bound_is_kept_unparsed_on_every_interpreter(self):
+        # Python's own json limit is no bound. To 3.13 it is a count (about 990 on 3.10, 9998 on 3.13), and json.dumps
+        # stops a little sooner than json.loads, so a body json.loads took could fail to go back into the raw file
+        # with its wrapping: RecursionError after the paid call, the run ended. From 3.14 both follow the C stack,
+        # so the same body parses on one machine and not on another (the 100000-deep body above parsed on GitHub's
+        # runner, newer-python (3.14), 2026-12-20). MAX_JSON_DEPTH is the bound everywhere.
+        depth = ct.MAX_JSON_DEPTH
+        answer = {**openai_doc(model="gpt-6-luna"), "extra": nested(depth)}  # one past it, inside an answer
+        for name, body, refused in (("an array at the bound", deep_body(depth), False),
+                                    ("an array one past it", deep_body(depth + 1), True),
+                                    ("an answer holding an array at it", json.dumps(answer).encode(), True)):
+            with self.subTest(name):
+                fx = arena_fx(self)
+                fx.http["arena"] = RawBody(body)
+                fx.runner(transport_options={"arena": {"opener": fx.http["arena"]}}).run()
+                cells, raws = fx.cells(), self.raw_files(fx)
+                self.assertEqual((len(cells), len(raws)), (10, 10))
+                if refused:
+                    self.assertTrue(all(c["status"] == "failed" and c["reason_code"] == "malformed-response"
+                                        and c["sent"] and c["spend"]["basis"] == "reservation-kept-usage-unknown"
+                                        for c in cells))
+                    self.assertTrue(all(r["response"]["unparsed_body_bytes"] == len(body) for r in raws))
+                else:
+                    self.assertTrue(all(set(r["response"]) == {"unexpected_document"} for r in raws))
+
+    def test_a_body_too_deep_for_the_main_thread_is_unparsed_on_a_big_stack_too(self):
+        # the 100000-deep body of test_an_unparsable_paid_body_is_kept_in_the_private_raw_file, where Python 3.14+
+        # parses it: it is still a malformed response kept as its bytes, not a document
+        body = deep_body(100000)
+        profile = arena_profile()
+        call = ct.arena_transport(profile["model"], profile["settings"], key="k", timeout_s=30, opener=RawBody(body))
+
+        def outcome():
+            try:
+                call("the prompt")
+            except ct.TransportFailure as failure:
+                raw = failure.raw if isinstance(failure.raw, dict) else {}
+                return failure.reason, sorted(raw), raw.get("unparsed_body_bytes")
+            return "no failure", [], None
+        self.assertEqual(on_a_big_stack(outcome),
+                         ("malformed-response", ["unparsed_body", "unparsed_body_bytes"], len(body)))
+
+    def test_an_answer_from_another_model_nested_past_the_bound_still_stops_the_profile(self):
+        # Break test of fd17a8b (H2): the depth refusal came before the top-level "model" was read, so an answer
+        # from another model nested past MAX_JSON_DEPTH carried no identity check and a direct OpenAI or Arena
+        # profile went on sending, where one with malformed usage stops at its first cell. The top level is read
+        # without recursion, so it is checked whatever the depth; a JSON array (no object) still carries none.
+        other = "another-model-2026-01-01"
+        settings = {"max_output_tokens": 10}
+        for name, build in (("openai", ct.openai_transport), ("arena", ct.arena_transport)):
+            for doc, expected in (({**openai_doc(model=other), "extra": nested(ct.MAX_JSON_DEPTH)},
+                                   ("mismatch", other)),
+                                  ({**openai_doc(model="gpt-6-luna"), "extra": nested(ct.MAX_JSON_DEPTH)},
+                                   ("exact", "gpt-6-luna")),
+                                  (nested(ct.MAX_JSON_DEPTH + 1), (None, None))):
+                with self.subTest(name=name, expected=expected):
+                    call = build("gpt-6-luna", settings, key="k", timeout_s=1, opener=FakeHTTP(lambda b, doc=doc: doc))
+                    with self.assertRaises(ct.TransportFailure) as caught:
+                        call("the prompt")
+                    failure = caught.exception
+                    self.assertEqual((failure.reason, str(failure)), ("malformed-response", ct.TOO_DEEP))
+                    self.assertEqual((failure.identity, failure.observed_model), expected)
+                    self.assertEqual(sorted(failure.raw), ["unparsed_body", "unparsed_body_bytes"])
+        fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[0]])
+        fx.http["openai"].respond = lambda b: {**openai_doc(model=other), "extra": nested(ct.MAX_JSON_DEPTH)}
+        fx.runner().run()
+        cells = sorted(fx.cells(), key=lambda c: c["sequence"])
+        first, rest = cells[0], cells[1:]
+        self.assertEqual((first["status"], first["reason_code"], first["identity_check"], first["observed_model"]),
+                         ("failed", "malformed-response", "mismatch", other))
+        self.assertEqual(first["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertTrue(rest and all(c["status"] == "refused" and c["reason_code"] == "profile-stopped"
+                                     and "identity-mismatch" in c["reason"] and not c["sent"] for c in rest))
+        self.assertEqual(len(fx.http["openai"].requests), 1)
 
     def test_a_json_document_that_is_not_an_object_is_kept(self):
         fx = arena_fx(self)
@@ -3116,9 +3385,12 @@ class KeyCharacters(Temp):
     """S3-2: a key holding whitespace, control or non-ASCII characters anywhere is a live blocker, never
     stripped and never sent."""
 
-    # (no NUL: an operating-system environment variable cannot hold one)
+    # (no NUL: an operating-system environment variable cannot hold one). The non-ASCII key is the UTF-8 bytes
+    # of "tést-arena" as the operating system hands them to Python: os.fsdecode gives "tést-arena" under a UTF-8
+    # locale and surrogate escapes under the C locale. Passed as a plain str there, no environment could hold
+    # it, and the runner's git subprocess would fail to encode it before the key check ran.
     BAD = ("test-arena\n", " test-arena", "test-arena ", "test arena", "test-arena\r", "test\x1barena",
-           "test-arena\t", "test-arena\x7f", "tést-arena")
+           "test-arena\t", "test-arena\x7f", os.fsdecode("tést-arena".encode("utf-8")))
 
     def test_a_malformed_arena_key_blocks_preflight_and_sends_nothing(self):
         for key in self.BAD:

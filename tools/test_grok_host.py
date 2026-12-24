@@ -6163,7 +6163,8 @@ sys.exit(rc)
         os.write(fd, b"[" * 60000)
         os.close(fd)
         *_, why, consumed = D.child_verify(priv / "auth.json")
-        self.assertIn("authorization unusable: RecursionError", why)
+        # Python 3.15 reads 60000 levels, and refuses the file for what it is: not JSON
+        self.assertRegex(why, "^authorization unusable: (RecursionError|JSONDecodeError)")
         self.assertFalse(consumed)
 
     def two_handoffs(self, label: str):

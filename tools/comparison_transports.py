@@ -30,11 +30,19 @@ reuse the repository's adapters instead of re-implementing them:
     (`POST https://openrouter.ai/api/v1/responses`): the OpenAI Responses
     payload plus `provider: {only: [<slug>], allow_fallbacks: false,
     require_parameters: true, data_collection: "deny"}` (and `zdr: true` for a
+    private task set; `data_collection: "allow"` only for a route that declares
+    it, listed in the authorization's `data_collection_allowed`, never with a
     private task set), with the `X-OpenRouter-Metadata: enabled` header (the
     router metadata names the serving endpoint) and `X-OpenRouter-Cache: false`
     (OpenRouter's response cache would replay one answer for identical prompts).
-    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`),
-    and `service_tier: "default"` pins the standard tier. Identity
+    The slug is the model's maker (`comparison_manifest.guard_openrouter_route`:
+    the namespace, or `xai` for `x-ai/...`),
+    and `service_tier: "default"` pins the standard tier. What is pinned is the
+    provider and its standard tier, not one endpoint: the base slug also reaches
+    the maker's non-tier siblings (`xai/zdr`), which the price sheet accepts only
+    at the standard endpoint's model, quantization and pricing (its
+    `sibling_endpoints`), and the router metadata names the serving provider,
+    not which of its endpoints served. Identity
     (`openrouter_identity`) needs all of: the observed model is the requested id
     (`exact`) or the endpoint's dated id from the route (`dated`); the router
     metadata is present and names the route's `provider_name` as its one
@@ -106,6 +114,34 @@ LOCAL_KEY_ENV = "LOCAL_LLM_API_KEY"
 # A response body larger than this is a recorded failure (`response-too-large`), never parsed or kept; its
 # usage is unknown, so the cell keeps its reservation. The packet's answers are a few kilobytes.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# The deepest a provider document may nest, in containers (`[]` is 1 deep): far above what a provider sends (its
+# documents nest under ten deep) and far below the least json limit of the interpreters this runs on (about 990 on
+# Python 3.10, less the caller's frames). Python's own limit is no bound. It differs between versions and between
+# json.loads and json.dumps, and from 3.14 it follows the C stack, so a body json.loads took could raise
+# RecursionError when the runner wrote the document back to its raw file after the paid call, and the run ended
+# (newer-python (3.14), 2026-12-20). A document nested deeper is a malformed response on every interpreter.
+MAX_JSON_DEPTH = 256
+TOO_DEEP = f"provider response nests deeper than {MAX_JSON_DEPTH} containers; usage is unknown"
+
+
+def nested_deeper_than(doc, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether parsed JSON `doc` nests its objects and arrays more than `limit` deep. It keeps one iterator per open
+    container, so it never recurses and holds at most `limit` of them, however deep or wide `doc` is."""
+    if not isinstance(doc, (dict, list)):
+        return False
+    open_containers = [iter(doc.values() if isinstance(doc, dict) else doc)]
+    while open_containers:
+        for child in open_containers[-1]:
+            if isinstance(child, (dict, list)):
+                if len(open_containers) >= limit:
+                    return True
+                open_containers.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            open_containers.pop()
+    return False
+
+
 # Sent on every request `_post_json` makes (OpenAI, Arena, local). Arena's edge refuses urllib's default
 # `Python-urllib/3.x` agent with HTTP 403 (Cloudflare error 1010), which would stop the provider at its first cell.
 USER_AGENT = "holdshort-model-comparison/1"
@@ -115,7 +151,19 @@ AUTH_FIELDS = {"schema_version", "provider", "status", "endpoint", "manifest_sha
 # (held-out) task set because it does not train on API inputs. Its only value is "approved".
 PRIVATE_SETS_FIELD = "private_task_sets"
 PRIVATE_SETS_APPROVED = "approved"
-OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD}
+# Required on an OpenRouter record, refused on any other: the owner's statement that NO plugin default (enforced or
+# not) is on in the OpenRouter workspace the run key belongs to, {"workspace_id": ..., "checked_at": <instant>}. Every
+# request disables the documented plugin ids (OPENROUTER_PLUGIN_IDS), but other plugins have no documented id, an
+# enforced default ("Prevent overrides") blocks a request's disable, and no API reads plugin settings, so only the
+# owner can state it. Run-scoped: checked_at is at most PLUGIN_STATEMENT_MAX_AGE before now and not after it. The
+# workspace is compared with the run key's own (openrouter_key_problems).
+PLUGIN_FREE_FIELD = "plugin_free_workspace"
+PLUGIN_STATEMENT_MAX_AGE = timedelta(hours=24)
+WORKSPACE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# Optional, also written at run time and never committed: the profiles whose openrouter route declares
+# data_collection "allow" that the owner lets run (a list of distinct profile ids)
+DATA_COLLECTION_FIELD = "data_collection_allowed"
+OPTIONAL_AUTH_FIELDS = {PRIVATE_SETS_FIELD, DATA_COLLECTION_FIELD, PLUGIN_FREE_FIELD}
 COUNTERS = ua.COUNTER_FIELDS
 
 
@@ -253,16 +301,23 @@ def private_sets_approved(record) -> bool:
 
 
 def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_id: str,
-                        endpoint: Optional[str], now: datetime, private_task_set: bool = False) -> dict:
+                        endpoint: Optional[str], now: datetime, private_task_set: bool = False,
+                        data_collection: str = "deny") -> dict:
     """Refuse unless the record is qualified for this provider, manifest digest and profile; for a private task set,
-    unless it also carries `private_task_sets: "approved"` (reason `private-egress`)."""
+    unless it also carries `private_task_sets: "approved"` (reason `private-egress`); for a profile whose route
+    declares data_collection "allow", unless the record lists it in `data_collection_allowed`."""
     def refuse(message):
         raise TransportFailure(message, reason="authorization", sent=False, status="refused")
     if not isinstance(record, dict) or not AUTH_FIELDS <= set(record) <= AUTH_FIELDS | OPTIONAL_AUTH_FIELDS:
         refuse(f"comparison authorization must hold exactly {sorted(AUTH_FIELDS)}, plus an optional "
-               f"{PRIVATE_SETS_FIELD}")
+               f"{PRIVATE_SETS_FIELD} and {DATA_COLLECTION_FIELD} (and, for OpenRouter, {PLUGIN_FREE_FIELD})")
     if PRIVATE_SETS_FIELD in record and record[PRIVATE_SETS_FIELD] != PRIVATE_SETS_APPROVED:
         refuse(f"comparison authorization {PRIVATE_SETS_FIELD} must be {PRIVATE_SETS_APPROVED!r} when present")
+    allowed = record.get(DATA_COLLECTION_FIELD, [])
+    if (not isinstance(allowed, list) or len(set(map(str, allowed))) != len(allowed)
+            or any(type(p) is not str or not p.strip() for p in allowed)):
+        refuse(f"comparison authorization {DATA_COLLECTION_FIELD} must be a list of distinct profile ids when "
+               "present")
     if record["schema_version"] != 1 or record["provider"] != provider:
         refuse(f"comparison authorization is not a version 1 record for {provider}")
     if record["status"] != "qualified":
@@ -291,9 +346,33 @@ def guard_authorization(provider: str, record, *, manifest_sha256: str, profile_
     expires = _instant(record["expires_at"], "expires_at")
     if not approved <= now < expires:
         refuse(f"comparison authorization for {provider} is not current (approved_at <= now < expires_at)")
+    if provider == "openrouter":
+        statement = record.get(PLUGIN_FREE_FIELD)
+        if not isinstance(statement, dict) or set(statement) != {"workspace_id", "checked_at"}:
+            refuse(f"OpenRouter comparison authorization must carry {PLUGIN_FREE_FIELD}: {{\"workspace_id\": ..., "
+                   "\"checked_at\": ...}, the owner's statement that no plugin default, enforced or not, is on in the "
+                   "workspace of the run key")
+        if type(statement["workspace_id"]) is not str or not WORKSPACE_ID.fullmatch(statement["workspace_id"]):
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.workspace_id is not a workspace id")
+        checked = _instant(statement["checked_at"], f"{PLUGIN_FREE_FIELD}.checked_at")
+        if not now - PLUGIN_STATEMENT_MAX_AGE <= checked <= now:
+            refuse(f"comparison authorization {PLUGIN_FREE_FIELD}.checked_at must be within "
+                   f"{PLUGIN_STATEMENT_MAX_AGE.total_seconds() / 3600:g} h before now (a statement for this run)")
+    elif PLUGIN_FREE_FIELD in record:
+        refuse(f"{PLUGIN_FREE_FIELD} is an OpenRouter statement; a {provider} record may not carry it")
     if private_task_set and not private_sets_approved(record):
         raise TransportFailure(private_egress_message(provider), reason="private-egress", sent=False,
                                status="refused")
+    if data_collection == "allow":
+        if private_task_set:
+            raise TransportFailure(f"profile {profile_id}: a private task set is never sent to a route that allows "
+                                   "data collection", reason="private-egress", sent=False, status="refused")
+        if profile_id not in allowed:
+            refuse(f"profile {profile_id}: its route lets the provider collect the prompt (data_collection: allow); "
+                   f"the {provider} comparison authorization must list it in {DATA_COLLECTION_FIELD} (the owner's "
+                   "run-time approval)")
+    elif data_collection != "deny":
+        refuse(f"profile {profile_id}: unknown data_collection {data_collection!r}")
     return record
 
 
@@ -342,7 +421,12 @@ def _post_json(url: str, payload: dict, headers: dict, *, timeout_s: float, open
         if len(body) > MAX_RESPONSE_BYTES:
             raise TransportFailure(f"provider response exceeds {MAX_RESPONSE_BYTES} bytes; it is not parsed or "
                                    "kept, and usage is unknown", reason="response-too-large", sent=True)
-        return json.loads(body.decode("utf-8"))
+        doc = json.loads(body.decode("utf-8"))
+        if nested_deeper_than(doc):  # paid for, so kept as its bytes, as a body json.loads refuses is
+            failure = TransportFailure(TOO_DEEP, reason="malformed-response", sent=True, raw=unparsed_body(body))
+            failure.document = doc  # for the caller's identity check of its top level (_identify_too_deep); not kept
+            raise failure
+        return doc
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
@@ -454,6 +538,30 @@ def openai_payload(model: str, prompt: str, settings: dict, *, provider: str = "
     return payload
 
 
+def _openai_identity(doc: dict, requested, expected_observed, identity_fn) -> tuple:
+    """(observed, identity, why) for a Responses document, as parse_openai checks it: the top-level model, and what
+    the profile's identity check reads. No check recurses (OpenRouter's walk of usage keeps its own stack:
+    tool_use_problem, _nonzero), so a document refused for its depth is checked too, however deep."""
+    observed = doc.get("model") if type(doc.get("model")) is str else None
+    mismatch_why = None
+    if identity_fn is not None:
+        identity, mismatch_why = identity_fn(doc, observed)
+    elif expected_observed is not None:
+        identity = router_identity_check(expected_observed, observed)
+    else:
+        identity = None if requested is None else identity_check(requested, observed)
+    return observed, identity, mismatch_why
+
+
+def _identify_too_deep(failure: TransportFailure, requested, *, expected_observed=None, identity_fn=None) -> None:
+    """A Responses document _post_json refused for its depth still gets the identity check parse_openai gives it, as
+    one with malformed usage does, so an answer from another model json.loads parsed stops its profile however deeply
+    it nests (break test of fd17a8b; for OpenRouter's tool counters, of d4d926a)."""
+    doc = failure.__dict__.pop("document", None)
+    if isinstance(doc, dict):
+        failure.observed_model, failure.identity, _ = _openai_identity(doc, requested, expected_observed, identity_fn)
+
+
 def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optional[str] = None, *,
                  expected_observed: Optional[str] = None, trace_id=None,
                  identity_fn: Optional[Callable] = None) -> CallResult:
@@ -464,14 +572,7 @@ def parse_openai(doc, requested: Optional[str] = None, requested_effort: Optiona
     if not isinstance(doc, dict):
         raise TransportFailure("provider response is not an object", reason="malformed-response", sent=True,
                                raw={"unexpected_document": doc})
-    observed = doc.get("model") if type(doc.get("model")) is str else None
-    mismatch_why = None
-    if identity_fn is not None:
-        identity, mismatch_why = identity_fn(doc, observed)
-    elif expected_observed is not None:
-        identity = router_identity_check(expected_observed, observed)
-    else:
-        identity = None if requested is None else identity_check(requested, observed)
+    observed, identity, mismatch_why = _openai_identity(doc, requested, expected_observed, identity_fn)
     echo = reasoning_echo(doc, requested_effort)
     seen = {"identity": identity, "echo": echo, "usage_extra": null_usage_extra(),
             "fingerprint": response_fingerprint(doc, trace_id)}
@@ -549,8 +650,12 @@ def _responses_transport(provider: str, endpoint: str, model: str, settings: dic
     def call(prompt: str) -> CallResult:
         payload = openai_payload(model, prompt, settings, provider=provider)
         received: dict = {}
-        doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
-                         received=received)
+        try:
+            doc = _post_json(endpoint, payload, {"authorization": f"Bearer {key}"}, timeout_s=timeout_s, opener=http,
+                             received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, expected_observed=expected_observed)
+            raise
         # a router's cost (its only price basis) is checked by the runner for every sent cell, whatever its status
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             expected_observed=expected_observed, trace_id=received.get("x-arena-trace-id"))
@@ -615,18 +720,116 @@ def _route_problem(model, route) -> Optional[str]:
     return None
 
 
+# The plugin ids OpenRouter's plugins page names (docs/guides/features/plugins): "web" in its examples and
+# "response-healing" in its multi-plugin example. PDF inputs, context compression, Alignment, Armor and the Pareto
+# router are listed there without an id, so no request can name them; the owner's statement covers them.
+OPENROUTER_PLUGIN_IDS = ("web", "response-healing")
+OPENROUTER_KEY_ENDPOINT = "https://openrouter.ai/api/v1/key"
+
+
 def openrouter_payload(model: str, prompt: str, settings: dict, route: dict, *, private_task_set: bool = False) -> dict:
-    """The OpenAI Responses payload plus OpenRouter's provider block: one first-party endpoint, no fallback, every
-    parameter honoured, no provider that collects data; ZDR endpoints only for a private task set. `service_tier:
-    "default"` pins the standard tier: without it a workspace default tier fills it in, and a provider's priority
-    endpoints of open-weight models match its base slug."""
+    """The OpenAI Responses payload plus OpenRouter's provider block: one first-party provider (its base slug), no
+    fallback, every parameter honoured, and the route's data-collection filter ("deny" unless the route declares
+    "allow"); ZDR endpoints only for a private task set, which is never sent to a route that allows data collection.
+    `service_tier: "default"` pins the standard tier: without it a workspace default tier fills it in, and a
+    provider's priority endpoints of open-weight models match its base slug. The provider and tier are pinned, not
+    the exact endpoint: the base slug also reaches the provider's non-tier siblings (`xai/zdr`), which the price
+    sheet accepts only when they match the standard endpoint (`openrouter_prices`, `sibling_endpoints`)."""
+    data_collection = cm.route_data_collection(route)
+    if private_task_set and data_collection != "deny":
+        raise TransportFailure("openrouter transport: a private task set is never sent to a route that allows data "
+                               "collection", reason="private-egress", sent=False, status="refused")
     payload = openai_payload(model, prompt, settings, provider="openrouter")
     payload["service_tier"] = "default"
     payload["provider"] = {"only": [route["only"]], "allow_fallbacks": False, "require_parameters": True,
-                           "data_collection": "deny"}
+                           "data_collection": data_collection}
     if private_task_set:
         payload["provider"]["zdr"] = True
+    # the documented per-request disable of a default plugin (docs/guides/features/plugins, "Disabling a default plugin"),
+    # for every plugin id the docs name; an enforced default, or a plugin with no documented id, is ruled out by the
+    # owner's PLUGIN_FREE_FIELD statement
+    payload["plugins"] = [{"id": plugin, "enabled": False} for plugin in OPENROUTER_PLUGIN_IDS]
     return payload
+
+
+def openrouter_key_info(key: str, *, opener=None, timeout_s: float = 30) -> dict:
+    """The run key's own record from GET /api/v1/key (docs/api-reference/limits, "Checking your limits"): its `data`
+    object. Free of model calls; the key is sent only in the Authorization header and never echoed."""
+    request = urllib.request.Request(OPENROUTER_KEY_ENDPOINT, method="GET",
+                                     headers={"authorization": f"Bearer {key}", "user-agent": USER_AGENT})
+    http = opener or dc.build_opener()
+    try:
+        with http.open(request, timeout=_timeout(timeout_s)) as response:
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        doc = json.loads(body.decode("utf-8")) if len(body) <= MAX_RESPONSE_BYTES else None
+    except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
+        raise TransportFailure(f"OpenRouter current-key read failed with status {code}", reason="key-info",
+                               sent=False, status="refused") from None
+    except (urllib.error.URLError, ValueError, UnicodeError, RecursionError, OSError, dc.DispatchRefused):
+        raise TransportFailure("OpenRouter current-key read failed", reason="key-info", sent=False,
+                               status="refused") from None
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(data, dict):
+        raise TransportFailure("OpenRouter current-key read returned no key record", reason="key-info", sent=False,
+                               status="refused")
+    return data
+
+
+class Blocker(str):
+    """A live-precondition blocker: its full text, plus `remedy`, a compact instruction. A combined refusal lists
+    the remedies first, whole, and the texts after (comparison_runner.blockers_reason)."""
+
+    def __new__(cls, remedy: str, text: str):
+        blocker = super().__new__(cls, text)
+        blocker.remedy = remedy
+        return blocker
+
+
+# compact remedies of the run-key blockers (each whole in a combined refusal)
+REMEDY_KEY_LIMIT = "set the key's credit limit <= allowance"
+REMEDY_KEY_RESET = "set the key limit to never reset"
+REMEDY_KEY_WORKSPACE = "use a key in the stated workspace"
+REMEDY_KEY_WORKSPACE_PRIVATE = "use a public set or a workspace-reporting key"
+REMEDY_KEY_READ = "make the run key readable (GET /api/v1/key)"
+KEY_CHECKS_UNVERIFIED = ("the OpenRouter run key's credit limit and workspace are unverified: they are read (GET "
+                         "/api/v1/key) only in live mode, before the first OpenRouter cell")
+
+
+def openrouter_key_problems(info: dict, record: dict, *, private_task_set: bool) -> list:
+    """Why the run key may not carry this run. Its own credit limit is a backstop, not a hard cap: OpenRouter's own
+    measured example overshot a key limit before refusing a request. The admission bound is the runner's reservation
+    of each call's worst case against the authorization's allowance before sending. The limit must still be set,
+    never reset, and be no higher than the allowance, so an overshoot is limited; and the key must be in the workspace
+    the owner's plugin statement names. The documented key record does not describe `workspace_id` (it appears in the docs' sample
+    output only): when the read carries none, a public set runs on the statement alone and a private set refuses."""
+    problems = []
+    limit, allowance = info.get("limit"), record.get("spend_allowance_usd")
+    if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+            or type(allowance) not in (int, float) or limit > allowance):
+        problems.append(Blocker(REMEDY_KEY_LIMIT,
+                                f"the OpenRouter run key must have its own credit limit, above 0 and no higher than the "
+                                f"authorization's spend_allowance_usd ({allowance!r}); its limit is "
+                                f"{_provider_token(limit)} (null is unlimited): set one in OpenRouter's key settings, "
+                                "the backstop behind the runner's reservation"))
+    if info.get("limit_reset") is not None:
+        problems.append(Blocker(REMEDY_KEY_RESET,
+                                f"the OpenRouter run key's credit limit resets "
+                                f"({_provider_token(info.get('limit_reset'))}); a resetting limit is no backstop for "
+                                "the run: set it to never reset"))
+    workspace = info.get("workspace_id")
+    stated = (record.get(PLUGIN_FREE_FIELD) or {}).get("workspace_id")
+    if workspace is None:
+        if private_task_set:
+            problems.append(Blocker(REMEDY_KEY_WORKSPACE_PRIVATE,
+                                    "the OpenRouter current-key read reports no workspace_id, so the run key cannot "
+                                    f"be shown to be in the workspace {PLUGIN_FREE_FIELD} names; a private task set "
+                                    "is refused"))
+    elif type(workspace) is not str or workspace != stated:
+        problems.append(Blocker(REMEDY_KEY_WORKSPACE, "the OpenRouter run key belongs to another workspace than the "
+                                f"one {PLUGIN_FREE_FIELD} names"))
+    return problems
 
 
 def _model_token(value) -> str:
@@ -640,7 +843,9 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
     """Why the response does not show `name` as the provider that served it, or None. The router metadata
     (`openrouter_metadata`, opted in by header) is required: exactly one endpoint with `selected` true naming `name`,
     every attempt naming `name`, attempt 1, not BYOK, and no pipeline stage (a plugin that altered the request or
-    response). The top-level `provider` field, where present, must name `name` too."""
+    response). The top-level `provider` field, where present, must name `name` too. This checks the provider's
+    display name, so it does not tell which of the provider's endpoints under the pinned slug (the standard one or a
+    non-tier sibling such as `xai/zdr`) served the request."""
     if "provider" in doc and doc["provider"] != name:
         return f"the response's provider field is {_provider_token(doc['provider'])}"
     meta = doc.get("openrouter_metadata")
@@ -667,6 +872,58 @@ def serving_provider_check(doc: dict, name: str) -> Optional[str]:
     return None
 
 
+# The output items of a plain Responses answer (the live replies show only these). Anything else is a tool or search
+# call the request never asked for (an account or workspace default can turn web search on), whose charge the price
+# row does not bound, so such a reply is not a normal result.
+PLAIN_OUTPUT_ITEMS = ("message", "reasoning")
+# usage keys that name a tool or search counter. OpenRouter documents `usage.server_tool_use_details.web_search_requests`
+# (docs/guides/features/server-tools/web-search); it is not verified against a live search reply, and provider-native
+# search may report differently, so any key containing one of these, at any depth, counts when it is nonzero
+TOOL_USAGE_MARKERS = ("web_search", "server_tool")
+
+
+def _nonzero(value) -> bool:
+    """Whether a usage value shows use: anywhere inside it, a nonzero number, or anything but a number, None or a
+    container. It keeps a stack, not the call stack, so it reads a value of any depth: a document refused for its
+    depth still gets OpenRouter's identity check (_identify_too_deep; break test of d4d926a, B2)."""
+    stack = [value]
+    while stack:
+        value = stack.pop()
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+        elif type(value) in (int, float):
+            if value != 0:
+                return True
+        else:
+            return True  # a bool, a string or anything else unreadable counts as use
+    return False
+
+
+def tool_use_problem(doc: dict) -> Optional[str]:
+    """Why the reply shows a tool or search call, or None."""
+    for item in doc.get("output") or []:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind not in PLAIN_OUTPUT_ITEMS:
+            return f"the reply has a {_provider_token(kind)} output item (a tool or search the request never asked for)"
+    stack = [doc.get("usage")]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        for key, value in node.items():
+            if type(key) is str and any(m in key for m in TOOL_USAGE_MARKERS):
+                if _nonzero(value):
+                    return (f"the reply's usage reports {_provider_token(key)} (a tool or search the request never "
+                            "asked for)")
+                continue  # all zero, so no counter inside it is nonzero: each value is read once, at any depth
+            stack.append(value)
+    return None
+
+
 def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
     """The identity check parse_openai applies to an OpenRouter document: (identity, why) with why set on a
     mismatch."""
@@ -677,10 +934,13 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
                                 f"{accepted[0]} nor its endpoint's dated id")
         identity = "exact" if observed == accepted[0] else "dated"
         if type(cache_status) is str and cache_status.strip().upper() == CACHE_REPLAY:
-            return "mismatch", "the answer is a response-cache replay, not a call to the pinned endpoint"
+            return "mismatch", "the answer is a response-cache replay, not a call to the pinned provider"
         problem = serving_provider_check(doc, route["provider_name"])
         if problem:
             return "mismatch", f"the serving provider is not {route['provider_name']}: {problem}"
+        problem = tool_use_problem(doc)
+        if problem:
+            return "mismatch", problem
         tier = doc.get("service_tier")
         if tier not in STANDARD_TIERS or type(tier) not in (str, type(None)):
             return "mismatch", f"service tier {_provider_token(tier)} is not the standard tier"
@@ -690,7 +950,8 @@ def openrouter_identity(route: dict, *, cache_status=None) -> Callable:
 
 def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, timeout_s: float, opener=None,
                          private_task_set: bool = False) -> Callable:
-    """OpenRouter's Responses endpoint, pinned to the route's first-party provider. See the module docstring."""
+    """OpenRouter's Responses endpoint, pinned to the route's first-party provider at the standard tier (not to one of
+    its endpoints). See the module docstring."""
     problem = _route_problem(model, route)
     if problem:
         raise TransportFailure(f"openrouter transport: {problem}", reason="route", sent=False, status="refused")
@@ -703,8 +964,13 @@ def openrouter_transport(model: str, settings: dict, route: dict, *, key: str, t
     def call(prompt: str) -> CallResult:
         payload = build(prompt)
         received: dict = {}
-        doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
-                         timeout_s=timeout_s, opener=http, received=received)
+        try:
+            doc = _post_json(OPENROUTER_ENDPOINT, payload, {**OPENROUTER_HEADERS, "authorization": f"Bearer {key}"},
+                             timeout_s=timeout_s, opener=http, received=received)
+        except TransportFailure as failure:
+            _identify_too_deep(failure, model, identity_fn=openrouter_identity(
+                route, cache_status=received.get("x-openrouter-cache-status")))
+            raise
         return parse_openai(doc, requested=model, requested_effort=settings.get("reasoning_effort"),
                             identity_fn=openrouter_identity(route,
                                                             cache_status=received.get("x-openrouter-cache-status")))
@@ -743,6 +1009,19 @@ def parse_anthropic(doc) -> CallResult:
     return CallResult(text, doc["model"], counters, "completed", stop, doc)
 
 
+def _from_the_parse(error: BaseException, reader) -> bool:
+    """Whether `error` was raised inside the json.loads that `reader` (the adapter function that reads the provider's
+    body: dispatch_adapter._post, gemini_adapter's wire) calls on that body. Only then is a RecursionError a body too
+    deep for this stack; one raised anywhere else in the adapter is a fault of its own (break test of fd17a8b, F1)."""
+    code = getattr(reader, "__code__", None)
+    codes = []
+    tb = error.__traceback__
+    while tb is not None:
+        codes.append(tb.tb_frame.f_code)
+        tb = tb.tb_next
+    return code is not None and any(a is code and b is json.loads.__code__ for a, b in zip(codes, codes[1:]))
+
+
 def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeout_s: float,
                         qualification_path: Path = da.QUALIFICATION_PATH, prices_path: Path = da.PRICES_PATH,
                         now_fn=None) -> Callable:
@@ -763,8 +1042,14 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
         except da.DispatchRefused as error:
             raise TransportFailure(f"dispatch_adapter refused: {error}", reason="adapter-refused",
                                    sent=True) from None
+        except RecursionError as error:  # before RuntimeError, its base
+            if not _from_the_parse(error, da._post):  # not the body's parse: recorded as the exception it is
+                raise
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
         except RuntimeError as error:  # the adapter's missing/invalid usage
             raise TransportFailure(f"dispatch_adapter: {error}", reason="malformed-usage", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         return parse_anthropic(doc)
     return call
 
@@ -809,6 +1094,12 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
             raise refused(error, {}) from None
+        except RecursionError as error:
+            if not _from_the_parse(error, wire):  # not the body's parse: recorded as the exception it is
+                raise
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True) from None
+        if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
+            raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         try:
             result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
         except ga.GeminiRefused as error:  # a received, paid-for document the adapter will not accept

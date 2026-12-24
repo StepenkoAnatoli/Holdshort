@@ -55,8 +55,18 @@ name: regression-gate
 # dispatch and schedule, so requiring it would block every pull request that
 # could never produce it.
 #
-# gate-older-toolchain runs the same gate on ubuntu-22.04 (Git 2.34, Python 3.10),
-# the toolchain a contributor may actually have; see the job's comment.
+# gate-older-toolchain runs the same gate on ubuntu-22.04 with Git 2.34.1, built in
+# the job and first on PATH, and Python 3.10: the toolchain a contributor may
+# actually have; see the job's comment.
+#
+# pre-commit-hook-macos runs the pre-commit hook's suite on macOS, under Homebrew's
+# and the system's bash and git; see the job's comment. Not a required context.
+#
+# pre-commit-hook-git-2.34 runs the same suite on Ubuntu 22.04's own Git 2.34, in a
+# container, as root and as a user without root's override. gate-older-toolchain
+# runs the whole gate on the Git 2.34.1 it builds, as the runner's user; the
+# runner's /usr/bin/git is the image's current Git (2.56.1 on 2026-12-09).
+# Not a required context.
 #
 # grader-sandbox runs the Grok grader's and run_checks.py's suites in a real
 # bubblewrap sandbox, where a missing sandbox is a failure. In the two gate jobs
@@ -69,9 +79,19 @@ name: regression-gate
 # maintainer's setting.
 #
 # Exit codes from the canary: 0 proved, 1 the probe ran and did not pass (including
-# a merge that was wrongly accepted), 2 no token, 3 the environment refuses a step
-# the probe needs — for instance a repository that forbids Actions-created pull
-# requests, where the job reports CANNOT PROBE rather than a verdict.
+# a merge that was wrongly accepted, and any cleanup failure), 2 misconfiguration
+# (no token or one that is not visible ASCII, a --timeout or --poll-interval that
+# is not finite and positive, a GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT that is not a
+# positive integer, a malformed --repo, --api-root or --run-id; nothing is
+# called, and the token, --repo, --api-root and --run-id values are not shown,
+# while a rejected --timeout, --poll-interval, GITHUB_RUN_ID or
+# GITHUB_RUN_ATTEMPT is), 3 CANNOT
+# PROBE: the throwaway branch's name is already taken, the environment refuses a
+# step the probe needs — for instance a repository that forbids Actions-created
+# pull requests — or a probe read got no
+# answer from GitHub (5xx or no response) on every retry. Cleanup lookups and the
+# diagnostic listing added to an existing failure never make it 3, and a cleanup
+# failure turns 3 into 1.
 
 on:
   push:
@@ -98,7 +118,24 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+      # HOLDSHORT_REQUIRE_ATTR_SOURCE=1 and HOLDSHORT_REQUIRE_MERGE_TREE=1: the calibration-kit grades (git 2.41+)
+      # and pr_overlap's real-merge tests (git 2.38+) must not skip here for an old git; gate-older-toolchain is where
+      # they skip
       - name: Run the full regression gate (mirror of the pre-commit hook)
+        # HOLDSHORT_REQUIRE_LATIN1: tools/test_pr_overlap.py reruns its raw-byte file name
+        # tests under a Latin-1 locale it builds with localedef, and fails here rather than
+        # skipping if it cannot; no UTF-8 or ASCII run catches a test expecting the locale's form.
+        # Like those tests it needs git 2.38+ (merge-tree): on older git it skips, except here, where
+        # HOLDSHORT_REQUIRE_MERGE_TREE=1 fails it, as does a merge-tree probe that failed.
+        env:
+          HOLDSHORT_REQUIRE_ATTR_SOURCE: "1"
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"
+          HOLDSHORT_REQUIRE_LATIN1: "1"
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here. This git has merge-tree,
+          # so only the old-git fallback test does.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
         run: python tools/run_regression.py
       - name: Onboarding proof — clone, wire hooks, prove clean-pass + leak-refusal
         if: github.event_name != 'push'
@@ -110,13 +147,36 @@ jobs:
           echo "setup proof: PASS (a fresh machine would be enforcing by default)"
 
   # Portability guard: the toolchain a contributor may actually have. Ubuntu
-  # 22.04 ships Git 2.34 and Python 3.10, which is where `git ls-tree
-  # --format=` and `git worktree list -z` (both Git 2.36+) broke the gate while
-  # ubuntu-24.04 stayed green. Not a required context: it exists so a
-  # newer-Git-only option fails on the PR instead of in a contributor's clone.
+  # 22.04's own git package is 2.34 and its Python is 3.10; Git 2.34 is where
+  # `git ls-tree --format=` and `git worktree list -z` (both Git 2.36+) broke
+  # the gate while ubuntu-24.04 stayed green. The runner image installs a much
+  # newer Git in /usr/bin (2.56.1 on 2026-12-20), so the job builds Git 2.34.1
+  # from kernel.org's tarball (sha256 pinned below), puts it first on PATH for
+  # every later step, and fails unless `git --version` says 2.34.1. The
+  # checkout step still uses the image's Git. The build has no curl, so this
+  # Git has no http(s) transport; the gate reaches only local paths as remotes
+  # (the setup proof's file:// URL is in the gate job above, on the image's Git).
+  # Tests that need a newer Git skip here: tools/test_pr_overlap.py's real
+  # merges (2.38+), every calibration-kit grade (grade.sh needs 2.41+) and
+  # tools/test_model_comparison.py's "home\r" work-tree case (this Git drops
+  # a carriage return that ends core.worktree).
+  # HOLDSHORT_REQUIRE_OLD_GIT=1 makes the tests that run only on older Git
+  # (pr_overlap's merge-tree UNKNOWN fallback, grade.sh's refusal with exit 2)
+  # fail instead of skip if a newer Git is found. A last step runs
+  # tools/test_pr_overlap.py, tools/test_calibration_kit.py and
+  # tools/test_model_comparison.py again on the image's Git (asserted not to be
+  # the 2.34.1 build), with HOLDSHORT_REQUIRE_MERGE_TREE, _ATTR_SOURCE and
+  # _LATIN1, so the tests that skip on 2.34.1 still run on Python 3.10 (no flag
+  # stops the "home\r" case from skipping on a Git that drops the CR; the
+  # image's Git keeps it).
+  # Not a required context: it exists so a newer-Git-only option fails on the
+  # PR instead of in a contributor's clone.
   gate-older-toolchain:
     name: gate-older-toolchain
     runs-on: ubuntu-22.04
+    env:
+      OLD_GIT_VERSION: "2.34.1"
+      OLD_GIT_SHA256: "3a0755dd1cfab71a24dd96df3498c29cd0acd13b04f3d08bf933e81286db802c"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,8 +184,65 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.10"
-      - name: Full regression gate on Git 2.34 / Python 3.10
+      - name: Build Git ${{ env.OLD_GIT_VERSION }} and put it first on PATH
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/git-src"
+          prefix="${RUNNER_TEMP}/git-${OLD_GIT_VERSION}"
+          mkdir -p "$src"
+          tarball="$src/git-${OLD_GIT_VERSION}.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors -o "$tarball" \
+            "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${OLD_GIT_VERSION}.tar.xz"
+          echo "${OLD_GIT_SHA256}  $tarball" | sha256sum -c -
+          tar -xJf "$tarball" -C "$src"
+          make -C "$src/git-${OLD_GIT_VERSION}" -j"$(nproc)" prefix="$prefix" \
+            NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_EXPAT=1 NO_CURL=1 \
+            install >/dev/null
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - name: Assert Git ${{ env.OLD_GIT_VERSION }} is the git on PATH
+        run: |
+          set -euo pipefail
+          command -v git
+          git --version
+          test "$(git --version)" = "git version ${OLD_GIT_VERSION}"
+          test "$(command -v git)" = "${RUNNER_TEMP}/git-${OLD_GIT_VERSION}/bin/git"
+      - name: Full regression gate on Git ${{ env.OLD_GIT_VERSION }} / Python 3.10
+        env:
+          HOLDSHORT_REQUIRE_OLD_GIT: "1"
+          HOLDSHORT_REQUIRE_LATIN1: "1"  # as in the gate job above
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here, the 21 that merge for real
+          # (this git has no merge-tree --write-tree).
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_a_commit_two_branches_only_carry_is_not_a_hot_spot,test_a_conflict_with_newer_base_is_marked_but_still_counts_for_the_pair,test_a_file_and_a_directory_of_one_name_conflict_without_a_shared_path,test_a_non_ascii_branch_found_by_glob_works_on_an_ascii_locale,test_a_pair_is_never_called_clean_when_git_reports_a_conflict,test_a_rename_on_both_sides_reports_the_new_paths_too,test_a_stack_whose_lower_branch_moved_on_is_diverged_not_double_counted,test_an_ascii_console_gets_escaped_names_and_the_right_exit_code,test_disjoint_branches_do_not_overlap,test_distinct_non_utf8_names_stay_distinct,test_glob_and_json,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_long_file_lists_are_capped_in_text_but_whole_in_json,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_path_with_spaces_and_non_ascii_letters_arrives_intact,test_raw_byte_names_hold_under_a_latin1_locale,test_same_file_different_regions_merges_cleanly,test_same_line_is_a_conflict,test_stacked_branch_overlaps_an_independent_branch_through_its_own_files,test_the_run_moves_no_ref_and_leaves_worktree_and_index_alone"
         run: python tools/run_regression.py
+      # The tests that need a newer Git skip in the step above, and the gate job runs them on Python 3.12 only, so
+      # they run here once more on Python 3.10 with the image's Git, required not to skip for want of it.
+      - name: Newer-Git tests on the image's Git / Python 3.10
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"
+          HOLDSHORT_REQUIRE_ATTR_SOURCE: "1"
+          HOLDSHORT_REQUIRE_LATIN1: "1"
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here. The image's git has
+          # merge-tree, so only the old-git fallback test does.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: |
+          set -euo pipefail
+          image_git="${RUNNER_TEMP}/image-git"
+          mkdir -p "$image_git"
+          ln -sf /usr/bin/git "$image_git/git"
+          export PATH="$image_git:$PATH"
+          command -v git
+          git --version
+          test "$(command -v git)" = "$image_git/git"
+          test "$(git --version)" != "git version ${OLD_GIT_VERSION}"
+          python --version
+          python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 10))'
+          python tools/test_pr_overlap.py
+          python tools/test_calibration_kit.py
+          python tools/test_model_comparison.py
 
   watcher-once:
     name: watcher-once-proof
@@ -153,6 +270,98 @@ jobs:
       - name: Claude Code host adapter suite (node --test)
         run: node --test hosts/claude-code/route.test.mjs
 
+  # The pre-commit hook's own suite (tools/test_pre_commit_hook.py) on macOS, where no gate job
+  # runs: it proves the hook leaves a merge, cherry-pick, revert or rebase in progress and the
+  # user's files alone, and still refuses on a failing gate. With it, the suites of what the
+  # hook's gate runs on the user's checkout and the commit (tools/test_run_regression.py,
+  # tools/test_credential_hygiene.py, tools/test_app_db_secrets.py), and of the guard that keeps
+  # SQLite from writing beside a message store, which looks a store up through links
+  # (tools/test_message_schema.py). The second step runs them
+  # under the system bash 3.2 and Apple's git, which a Mac without Homebrew has. Linux runs the
+  # suites inside the gate (regression-gate on the runner image's Git, gate-older-toolchain on
+  # the Git 2.34.1 it builds), and all but tools/test_message_schema.py on Ubuntu 22.04's own
+  # Git 2.34 in pre-commit-hook-git-2.34. Not a required context.
+  pre-commit-hook-macos:
+    name: pre-commit-hook-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Pre-commit hook suite
+        run: |
+          set -e
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; python "tools/$suite.py"; echo "::endgroup::"
+          done
+      - name: Pre-commit hook suite under the system bash and git
+        if: ${{ !cancelled() }}
+        run: |
+          set -e
+          PY="$(command -v python)"
+          export PATH="/bin:/usr/bin:$PATH"
+          command -v bash git python3
+          bash --version | head -n 1
+          git --version
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; "$PY" "tools/$suite.py"; echo "::endgroup::"
+          done
+
+  # The hook's suite on Git 2.34, the distribution Git of Ubuntu 22.04, with its
+  # Python 3.10, and with it the suites of what the hook's gate runs on the user's
+  # checkout and the commit (as on macOS above). The step fails if the Git it installs
+  # is not 2.34. Run as root, then as a user without root's file-permission override,
+  # for whom the test of a worktree that cannot be removed runs instead of skipping.
+  pre-commit-hook-git-2-34:
+    name: pre-commit-hook-git-2.34
+    runs-on: ubuntu-24.04
+    # ubuntu:22.04 as pulled by this job's first run (2026-12-09)
+    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    steps:
+      - name: Install the distribution's git and python3
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            git python3 ca-certificates
+          git --version
+          python3 --version
+          git --version | grep -q '^git version 2\.34\.' || { echo "expected Git 2.34"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pre-commit hook suite on Git 2.34 (root)
+        run: |
+          set -e
+          # The workspace belongs to the runner's user, and git refuses a repository the
+          # current user does not own ("dubious ownership") unless safe.directory names it.
+          # actions/checkout names it in the global config, which the suites replace with
+          # an empty file (tools/git_env.py), so root takes the checkout over, as the next
+          # step does for its user.
+          chown -R root:root .
+          # The suites' temporary directories (TMPDIR) go in the runner's temporary
+          # directory, which the runner mounts into the container from its own disk: the
+          # container's /tmp is on its overlay file system, whose naming the home checks
+          # do not model (tools/user_checkout.py, _MODELED_FILE_SYSTEMS; GPT review of
+          # bc185f2, R28-F4), so they refuse a lookup there beside any other name the
+          # commit holds.
+          export TMPDIR="$RUNNER_TEMP/tmp-root"
+          mkdir -p "$TMPDIR"
+          # Python takes TMPDIR only where it can make a file there, and else takes the
+          # next candidate (/tmp): the step fails unless it took this one (GPT review of
+          # 45a286d, R29-F3; C52 checks the file system, not which directory it is).
+          python3 -c 'import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))' "$TMPDIR"
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do
+            echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"
+          done
+      - name: Pre-commit hook suite on Git 2.34 (a user without root's override)
+        if: ${{ !cancelled() }}
+        run: |
+          useradd -m tester
+          chown -R tester .
+          # TMPDIR in the runner's temporary directory, as in the step above: the tester's own,
+          # checked as there to be the one Python takes.
+          install -d -o tester -m 700 "$RUNNER_TEMP/tmp-tester"
+          su tester -c 'set -e; export TMPDIR="$1"; python3 -c "import os, sys, tempfile; t = tempfile.gettempdir(); print(t); sys.exit(t != os.path.abspath(sys.argv[1]))" "$1"; for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets; do echo "::group::$suite"; python3 "tools/$suite.py"; echo "::endgroup::"; done' sh "$RUNNER_TEMP/tmp-tester"
+
   # Windows check of the git isolation the gate's tests rely on (tools/git_env.py):
   # caller and personal git config kept out, the empty stand-in config file, and a
   # test run on its own under `git -c commit.gpgsign=true`. Not the full gate, and
@@ -172,6 +381,122 @@ jobs:
         run: python tools/test_run_regression.py
       - name: A git-using test on its own
         run: python tools/test_task_ids.py
+      # tools/test_pr_overlap.py on Windows: 8 of its tests skip here, and
+      # HOLDSHORT_EXPECTED_SKIPS makes the run fail if any other does. The 3 raw-byte file
+      # name tests (the names are not UTF-8, or hold a carriage return), the 2 Latin-1
+      # tests (file names do not follow the locale), the 2 that stand a bash script in for
+      # git (POSIX only), and the old-git fallback test (this git has merge-tree).
+      - name: PR overlap tests on Windows
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
+          # Exactly these may skip here; any other skip, or one of these running, fails.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/test_pr_overlap.py
+
+  # The pre-commit hook runs on Windows too, under Git for Windows' bash (README, tools/install_hooks.py), and the
+  # checks of its gate model there how Windows and Git for Windows take a path (GPT review of 7133cc0, R20-F1 and
+  # F2). This job checks each model against Windows and Git for Windows themselves: GIT_CONFIG_SYSTEM normalized as
+  # Git for Windows normalizes it (C39, C40), and a store name taken alike by the machine's walk and the commit's
+  # (A22). The hook's suites, run whole, must pass here (since 774dbbc); among them A24, A25 and C43 make natively
+  # what other platforms inject or simulate (a verbatim or device path, a junction: GPT review of 0298984, R21-F1
+  # and F2). The last step runs the full gate and is reported, not yet required (continue-on-error): it stops at
+  # test_calibration_kit (see the step). Not a required context.
+  pre-commit-hook-windows:
+    name: pre-commit-hook-windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      # test_run_regression's HomeChecks skip on a machine whose Windows Credential Manager holds a gh entry, which the
+      # credential check lists beside their scratch home; the runner's should hold none, and this makes them fail
+      # instead of skipping if it does.
+      HOLDSHORT_REQUIRE_HOME_CHECKS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Versions
+        shell: bash
+        run: |
+          git --version
+          python --version
+          bash --version | head -n 1
+      - name: GIT_CONFIG_SYSTEM normalized as Git for Windows normalizes it (C39, C40)
+        run: >-
+          python tools/test_credential_hygiene.py
+          CredentialHygiene.test_c39_git_for_windows_normalizes_as_its_own_build_does
+          CredentialHygiene.test_c40_git_normalized_is_git_for_windows_own_normalization
+      - name: A store name taken alike by the machine's walk and the commit's (A22)
+        if: ${{ !cancelled() }}
+        run: python tools/test_app_db_secrets.py AppDbSecrets.test_a22_the_machine_and_the_commit_take_a_store_name_alike
+      # Required since 774dbbc, the first head where each passed here (GPT review of 7133cc0, section 4: the hook and
+      # the committed-tree checks, run natively on Windows)
+      - name: The hook's suites, whole
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          rc=0
+          for suite in test_pre_commit_hook test_run_regression test_credential_hygiene test_app_db_secrets test_message_schema; do
+            echo "::group::$suite"; python "tools/$suite.py" || rc=1; echo "::endgroup::"
+          done
+          exit $rc
+      - name: The full gate (reported, not yet required)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        # The temporary directory on the checkout's drive (D:, where the runner's default is C:): test_live_dispatcher
+        # T17, which predates this job, takes a path relative to the checkout to a temporary file, which Windows
+        # cannot give across drives ("path is on mount 'C:', start on mount 'D:'"), and the gate stops at its first
+        # failure (8a41240). The suites above keep the default, a checkout and a temporary directory on two drives.
+        # The gate then stops at test_calibration_kit (f660467), which also predates this job and which no job ran on
+        # Windows before: its tests start `bash` by name, and Windows finds WSL's System32\bash.exe before Git's
+        # ("Windows Subsystem for Linux has no installed distributions").
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          # Read by tools/test_pr_overlap.py only: exactly these of its tests may skip here, the 8 that the step "PR
+          # overlap tests on Windows" lists, for the reasons it gives. That step shows the list right; this gate stops
+          # before that test (above).
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_a_carriage_return_in_a_name_keeps_its_identity,test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_only_git_answering_as_before_2_38_reads_as_an_old_git,test_the_merge_tree_probe_keeps_what_the_tests_git_reads,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/run_regression.py
+
+  # The live-fill sheet and its CSV on a filesystem that folds case (macOS's APFS by default), which no Linux runner's
+  # shows: there "x.CSV" and its CSV "x.csv" are one directory entry, and pilot_close must refuse the pair before
+  # either write (tools/test_pilot_close.py). HOLDSHORT_REQUIRE_CASEFOLD makes the test fail, not skip, if this
+  # runner's temporary directory does not fold case. Not a required context.
+  case-insensitive-fs:
+    name: case-insensitive-fs (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: pilot_close refuses a sheet and CSV that one directory entry holds
+        env:
+          HOLDSHORT_REQUIRE_CASEFOLD: "1"
+        run: python tools/test_pilot_close.py -v PilotCloseSheetMode.test_with_sheet_refuses_a_csv_the_filesystem_folds_into_the_sheet
+      # tools/test_pr_overlap.py on macOS: 5 of its tests skip here, and
+      # HOLDSHORT_EXPECTED_SKIPS makes the run fail if any other does. The 2 non-UTF-8 file
+      # name tests (APFS refuses the names), the 2 Latin-1 tests (file names do not follow
+      # the locale), and the old-git fallback test (this git has merge-tree).
+      - name: PR overlap tests on macOS
+        env:
+          HOLDSHORT_REQUIRE_MERGE_TREE: "1"  # the runner's git has merge-tree; never skip for it
+          # Exactly these may skip here; any other skip, or one of these running, fails.
+          # When a new runner image, git or test makes this list wrong, the run fails and names the difference:
+          # check that each new skip is right for this step, then change the list. Never drop the variable.
+          HOLDSHORT_EXPECTED_SKIPS: "test_distinct_non_utf8_names_stay_distinct,test_one_non_utf8_name_on_both_sides_is_one_shared_path,test_latin1_rerun_ignores_the_callers_io_encoding_and_working_dir,test_raw_byte_names_hold_under_a_latin1_locale,test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/test_pr_overlap.py
 
   # host_watchdog containment on each platform it claims (tools/test_watchdog_containment.py): a timeout leaves no
   # descendant running, the watchdog returns, its memory stays bounded, and the reason states the cleanup it verified.
@@ -205,6 +530,12 @@ jobs:
       - name: Watchdog behaviour suite
         if: ${{ !cancelled() }}
         run: python tools/test_host_watchdog.py
+      - name: The watchdog under other text encodings
+        if: ${{ !cancelled() }}
+        run: python tools/test_watchdog_locale.py
+      - name: The watchdog's report path, and a stop that cannot be written down
+        if: ${{ !cancelled() }}
+        run: python tools/test_watchdog_report.py
       - name: Grok route --supervise-demo on this OS (a harmless local command under host_watchdog)
         if: ${{ !cancelled() }}
         run: python tools/test_generic_host.py GenericHostSmoke.test_grok_supervise_demo_runs_a_local_command_without_dispatching
@@ -215,6 +546,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           HOLDSHORT_REQUIRE_PIDNS: ${{ runner.os == 'Linux' && '1' || '' }}
+          HOLDSHORT_REQUIRE_SECCOMP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_watchdog_crash.py
 
   # The Grok host's grader and its acceptance checks in their real sandbox (bubblewrap). The hosted gate jobs have none
@@ -250,6 +582,53 @@ jobs:
       - name: The transport's suite (three of its tests need the sandbox)
         if: ${{ !cancelled() }}
         run: python tools/test_grok_openrouter.py
+
+  # The newest Pythons this repository supports (requires-python is 3.10 or later), which no other job runs: the
+  # other jobs run 3.12, and gate-older-toolchain 3.10. allow-prereleases takes a version's newest pre-release while it
+  # has no final release (on 2026-12-22, 3.15 resolved to the final 3.15.2). On 3.15 the
+  # crash suite runs once more with PYTHON_LAZY_IMPORTS=all, the opt-in that defers each top-level import to the first
+  # use of the name it binds: the suite's child programs check what happens at set points of their run, and a deferred
+  # import once moved into those windows (tools/test_watchdog_crash.py, SETTLE_IMPORTS). Not every process there defers
+  # its imports: those started with -E or -I (the keeper, B3's reaper, the probes) do not read the variable, and REUSE
+  # and CLEANUP_PROBE turn lazy imports off before their own imports. The watchdog the other tests start, and the
+  # host_execution it imports, keep them deferred. The pid namespace and seccomp tests are told to fail rather than
+  # skip, as in watchdog-containment. Not a required context.
+  newer-python:
+    name: newer-python (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    # 24 and 27 minutes on 2026-12-24 with the Grok suites in the gate (#190), 15 and 17 before; hosted runners vary
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Allow unprivileged user namespaces, for the pid namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Full regression gate
+        env:
+          HOLDSHORT_EXPECTED_SKIPS: "test_without_merge_tree_every_merge_is_unknown_and_fails_the_check"
+        run: python tools/run_regression.py
+      - name: A killed or doubled supervisor (ADR-0005), strict
+        if: ${{ !cancelled() }}
+        env:
+          HOLDSHORT_REQUIRE_PIDNS: "1"
+          HOLDSHORT_REQUIRE_SECCOMP: "1"
+        run: python tools/test_watchdog_crash.py
+      - name: The same with PYTHON_LAZY_IMPORTS=all in the environment
+        if: ${{ !cancelled() && matrix.python == '3.15' }}
+        env:
+          HOLDSHORT_REQUIRE_PIDNS: "1"
+          HOLDSHORT_REQUIRE_SECCOMP: "1"
+          PYTHON_LAZY_IMPORTS: all
+        run: python -c "import sys; assert sys.get_lazy_imports() == 'all', sys.get_lazy_imports()" && python tools/test_watchdog_crash.py
 
   strict-canary:
     name: strict-canary

@@ -37,6 +37,8 @@ def validate_profile(profile: Any) -> None:
     for k in ("input_rate_per_mtok", "output_rate_per_mtok"):
         if not _rate_ok(profile.get(k)):
             raise UnpriceableProfile(f"invalid {k}")
+    if "cache_write_rate_per_mtok" in profile and not _rate_ok(profile["cache_write_rate_per_mtok"]):
+        raise UnpriceableProfile("invalid cache_write_rate_per_mtok")
     lc = profile.get("long_context")
     if lc is None:
         if profile.get("input_rate_condition"):
@@ -51,6 +53,8 @@ def validate_profile(profile: Any) -> None:
     for k in ("input_rate_per_mtok", "output_rate_per_mtok"):
         if not _rate_ok(lc.get(k)):
             raise UnpriceableProfile(f"invalid long_context.{k}")
+    if "cache_write_rate_per_mtok" in lc and not _rate_ok(lc["cache_write_rate_per_mtok"]):
+        raise UnpriceableProfile("invalid long_context.cache_write_rate_per_mtok")
 
 
 def select_rates(profile: dict, in_toks: int) -> Tuple[float, float]:
@@ -65,7 +69,8 @@ def select_rates(profile: dict, in_toks: int) -> Tuple[float, float]:
 def cache_write_rate(profile: dict, in_toks: int):
     """The row's cache-write rate per MTok for a request with this prompt size, or None when the row lists none:
     above a long-context threshold the long-context block's `cache_write_rate_per_mtok` where it lists one (OpenRouter
-    sheets), else the row's own."""
+    sheets), else the row's own. A listed rate that is not a finite non-negative number is unpriceable."""
+    validate_profile(profile)
     lc = profile.get("long_context")
     if isinstance(lc, dict) and in_toks > lc["threshold_input_tokens"] and "cache_write_rate_per_mtok" in lc:
         return lc["cache_write_rate_per_mtok"]

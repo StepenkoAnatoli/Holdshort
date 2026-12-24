@@ -3,7 +3,8 @@
 Reference integrations of the Holdshort policy into a concrete host. A host is the application that
 runs the agent and connects routing decisions to model calls, permissions, billing and project state
 (README, "Use Holdshort in a coding-agent host"). Each integration here is offered as a worked
-example and a source of friction reports, not as a gate component of this repository.
+example and a source of friction reports. The regression gate and CI run their
+tests, as the table says; none of them decides anything for this repository.
 
 | Directory | Host | Language | Status |
 | --- | --- | --- | --- |

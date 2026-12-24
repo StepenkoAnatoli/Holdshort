@@ -11,21 +11,66 @@ so the next commit is refused while an untriaged token-shaped string sits in
 those stores.
 
 Exit codes (stop-the-line, matching check_secrets.py):
-  0  clean, or every hit is already in the baseline (triaged)
+  0  clean, or every hit is already in the baseline (triaged); never for a hit in a
+     store the commit changes (--committed-tree), which no baseline entry covers
   1  NEW token-shaped hit(s) — refuse the commit; remove the leak source, or
      record the digest in the baseline after triage:
      `--update-baseline --note "<why this one is known/acceptable>"`
-  2  fail-closed — the scan corpus is incomplete: a store is unreadable or
-     oversized, or the baseline file is unreadable/malformed
+  2  fail-closed — the scan corpus is incomplete: a store is unreadable,
+     oversized or not a regular file (a FIFO, a device: never waited on, read_store()),
+     or the baseline file is unreadable/malformed
 
-Path resolution — ordering matters: the pre-commit hook exports
-`HOME="$REPO_ROOT"` (`.githooks/pre-commit`), so HOME alone would resolve to
-the repo checkout and silently SKIP on every real hook run. Order:
+Path resolution — ordering matters: under the pre-commit hook HOME is the
+user's checkout (--user-checkout below, as the stash-based hook set HOME), so
+HOME alone would resolve to the checkout and silently SKIP on every real hook
+run. Order:
   1. FREEBUFF_APP_DB_DIR       explicit override (tests / other machines);
-                               if set, it must exist or the run fails closed
+                               if set, it must be a directory or the run fails closed
   2. USERPROFILE, then HOME    -> <root>/.config/freebuff-desktop
   3. Path.home()               -> same suffix
-A machine with no app directory (CI runners, fresh clones) exits 0 with SKIP.
+The first directory is scanned. A machine with no app directory (CI runners,
+fresh clones) exits 0 with SKIP. A default candidate before it that is there but
+is not a directory (a file, a link that leads nowhere) or cannot be looked up
+fails closed: it is not absent, and whether it holds a store cannot be told. So
+does a directory below the root that cannot be listed, or an entry whose type cannot
+be told: Path.rglob() and os.walk() pass over both, and a store below would go
+unscanned, so this check walks the root itself (store_files()).
+
+Where it looks (tools/run_regression.py chooses; the pre-commit hook names the
+user's checkout):
+  * default: the order above, from the environment the check was started with.
+  * --user-checkout DIR: the user's checkout, as the stash-based pre-commit hook
+    ran this check there: DIR is HOME, and relative paths in FREEBUFF_APP_DB_DIR
+    and USERPROFILE are taken from DIR. The check itself still runs where it
+    was started (tools/user_checkout.py).
+  * --committed-tree DIR [--user-checkout CHECKOUT]: the commit, in DIR, a
+    checkout of the staged tree (the stash-based hook's HOME held the staged tree
+    too). Each app-root candidate the --user-checkout run considers (resolved as it
+    resolves them, CHECKOUT defaulting to DIR; also with CHECKOUT as the home where
+    USERPROFILE names another, and without FREEBUFF_APP_DB_DIR, so the default
+    <home>/.config/freebuff-desktop is always read) is looked up as the filesystem
+    would in CHECKOUT with the commit in it (tools/user_checkout.py locate(): the
+    commit's entries, a link the commit holds refused wherever the lookup meets it, as a
+    checkout with core.symlinks=false holds it as a file of its target's text, other links
+    followed, `..` after them, CHECKOUT by any name). Every one that
+    is a directory there, whether the commit changes it or not, is listed as that
+    checkout held it (the commit's entries and the checkout's own), and each store
+    below it is decided on its own: one the commit changes (an entry of the commit on
+    its way, and the working tree's lookup does not end at the same entry) is
+    scanned, and one the commit holds as a link, or reaches through one, fails closed;
+    one it does not change is left to the
+    --user-checkout run only where that run's own scan lists it (the root it selects,
+    walked as it walks it), and is scanned here otherwise: that run may read another
+    root (the commit can make another default root the first directory, and
+    FREEBUFF_APP_DB_DIR or USERPROFILE can name another). A candidate the commit
+    changes into anything but a directory fails closed, as the machine's run does: an
+    explicit FREEBUFF_APP_DB_DIR in any such state (not there, a link that leads
+    nowhere, a file, unreadable), a default one where something is there (a file, a
+    link that leads nowhere) or the lookup fails. SKIP when no store is left to scan
+    here. A hit in a store the commit changes is new whatever the baseline holds: the
+    baseline triages a string at rest in the machine's own store, not one the commit
+    would put in the repository (the credential check keeps its `commit:` findings
+    apart alike), and --update-baseline does not record it.
 
 Matching: stores are binary; each file is decoded latin-1 (1 char == 1 byte,
 lossless) so the audited str patterns from tools/check_secrets.py can be
@@ -42,15 +87,20 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import check_secrets as cs  # noqa: E402  (reuse the audited pattern definitions)
+import user_checkout  # noqa: E402
 
 APP_DIR_ENV = "FREEBUFF_APP_DB_DIR"
+# With --user-checkout, relative paths in these are taken from the checkout.
+RELATIVE_FROM_CHECKOUT = (APP_DIR_ENV, "USERPROFILE")
 STORE_GLOB = "desktop-v2.*"
 BASELINE_DEFAULT = TOOLS / "app_db_secrets_baseline.json"
 MAX_BYTES = 512 * 1024 * 1024  # a store bigger than this is fail-closed, not skipped
@@ -77,14 +127,15 @@ class FailClosed(Exception):
     """The scan corpus is incomplete — never report this as clean."""
 
 
-def candidate_app_dirs() -> list[Path]:
-    """App-root candidates in resolution order (deduplicated)."""
+def candidate_app_dirs(env: dict | None = None) -> list[Path]:
+    """App-root candidates in resolution order (deduplicated), from `env` (default os.environ)."""
+    env = env if env is not None else os.environ
     cands: list[Path] = []
-    override = os.environ.get(APP_DIR_ENV)
+    override = env.get(APP_DIR_ENV)
     if override:
         cands.append(Path(override))
     for var in ("USERPROFILE", "HOME"):
-        root = os.environ.get(var)
+        root = env.get(var)
         if root:
             cands.append(Path(root) / ".config" / "freebuff-desktop")
     try:
@@ -101,38 +152,123 @@ def candidate_app_dirs() -> list[Path]:
     return out
 
 
+def _named(what: str) -> str:
+    """user_checkout.what_is_at()'s answer, for a message."""
+    return {"missing": "not there", "file": "a file", "dir": "a directory"}.get(what, what)
+
+
 def resolve_app_dir() -> Path | None:
-    """First existing candidate; None when the machine has no app store."""
+    """The first candidate that is a directory; None when no candidate is there (the machine has no app store).
+    FREEBUFF_APP_DB_DIR, when set, is the only candidate and must be a directory. A default candidate before the
+    first directory that is there but is not one (a file, a link that leads nowhere) or cannot be looked up fails
+    closed: whether it holds a store cannot be told, and it is not absent."""
     cands = candidate_app_dirs()
     if os.environ.get(APP_DIR_ENV):
         override = cands[0]
-        if not override.is_dir():
-            raise FailClosed(f"{APP_DIR_ENV}={override} is set but is not a directory")
+        what = user_checkout.what_is_at(override)
+        if what != "dir":
+            raise FailClosed(f"{APP_DIR_ENV}={override} is set but is not a directory "
+                             f"({_named(what)})")
         return override
     for c in cands:
-        if c.is_dir():
+        what = user_checkout.what_is_at(c)
+        if what == "dir":
             return c
+        if what != "missing":
+            raise FailClosed(f"the app root {c} is {_named(what)}, not a directory: whether it holds a store cannot be "
+                             "told; remove it or make it the app's directory")
     return None
 
 
-def store_files(app_dir: Path) -> list[Path]:
-    """Every desktop-v2.* store under the app root (sorted, deterministic)."""
-    return sorted(app_dir.rglob(STORE_GLOB))
+def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
+    """Every desktop-v2.* store under the app root (sorted, deterministic): what Path.rglob(STORE_GLOB) finds,
+    descending into directories, not into links to them, where DirEntry.is_dir(follow_symlinks=False) is true:
+    on Windows into a junction too, as the commit's walk does (user_checkout.files_below()). With `strict` (this
+    check's own run), the walk is this
+    check's own: a directory below the root that cannot be listed, or an entry in it whose type cannot be told
+    (DirEntry.is_dir() fails), fails closed. Path.rglob() and os.walk() pass over both, taking the entry for a
+    file, and a store below it would go unscanned. It takes a name for a store as Path.rglob() does
+    (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). A directory that is one
+    above it in the walk (user_checkout.cycle(): a junction back up) fails closed the first time it is met; the
+    walk went round it until the system refused a lookup through too many links (GPT review of ec2a8f0, R22-F2).
+    The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    if not strict:
+        return sorted(app_dir.rglob(STORE_GLOB))
+    found: list[Path] = []
+    todo: list[tuple[Path, dict]] = [(app_dir, {})]
+    while todo:
+        directory, above = todo.pop()
+        try:
+            here = user_checkout.walk_identity(directory)
+            looped = user_checkout.cycle(directory, here, above)
+            if looped is not None:
+                raise FailClosed(f"{looped.strerror}: whether a store is below it cannot be told")
+            with os.scandir(directory) as listed:
+                entries = list(listed)
+        except OSError as e:
+            raise FailClosed(f"{directory} below the app root cannot be listed ({e.strerror or e}): a store in it "
+                             "would go unscanned") from e
+        below = above if here is None else {**above, here: directory}
+        for entry in entries:
+            path = directory / entry.name
+            if user_checkout.name_matches(entry.name, STORE_GLOB):
+                found.append(path)
+            try:
+                into = entry.is_dir(follow_symlinks=False)
+            except OSError as e:
+                raise FailClosed(f"{path} below the app root cannot be looked up ({e.strerror or e}): whether a "
+                                 "store is below it cannot be told") from e
+            if into:
+                todo.append((path, below))
+    return sorted(found)
+
+
+class StoreGone(FailClosed):
+    """A store that is not there when it is opened: removed after it was listed."""
+
+
+class StoreTooBig(FailClosed):
+    """A store over the size this check reads."""
+
+
+def read_store(path: Path, max_bytes: int) -> bytes:
+    """The bytes of the store at `path` (links followed), read from one open file that is a regular file of at most
+    `max_bytes`. Opened without waiting (O_NONBLOCK: a FIFO with no writer, a device), then checked on the open
+    file itself (fstat), so what is checked is what is read, and read no further than `max_bytes`. Anything else
+    fails closed: not there (StoreGone), not a regular file, over the size, unreadable."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as e:
+        raise StoreGone(f"{path} cannot be opened ({e})") from e
+    except OSError as e:
+        raise FailClosed(f"{path} is unreadable ({e}) — close the app and retry") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FailClosed(f"{path} is not a regular file ({stat.filemode(st.st_mode)}): a store is a file, "
+                             "and this is not read")
+        if st.st_size > max_bytes:
+            raise StoreTooBig(f"{path} is {st.st_size} bytes (> {max_bytes}) — refusing to skip it silently")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(1 << 20, max_bytes + 1 - total))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise StoreTooBig(f"{path} grew past {max_bytes} bytes while it was read — refusing to skip it "
+                                  "silently")
+    except OSError as e:
+        raise FailClosed(f"{path} is unreadable ({e}) — close the app and retry") from e
+    finally:
+        os.close(fd)
 
 
 def scan_store(path: Path) -> list[tuple[str, int, str]]:
-    """(class, byte-offset, sha256-of-match) for one store. Value never returned."""
-    try:
-        size = path.stat().st_size
-    except OSError as e:
-        raise FailClosed(f"{path} cannot be stat'ed ({e})") from e
-    if size > MAX_BYTES:
-        raise FailClosed(f"{path} is {size} bytes (> {MAX_BYTES}) — refusing to skip it silently")
-    try:
-        data = path.read_bytes()
-    except OSError as e:
-        raise FailClosed(f"{path} is unreadable ({e}) — close the app and retry") from e
-    text = data.decode("latin-1")  # lossless bytes<->chars: offsets are byte offsets
+    """(class, byte-offset, sha256-of-match) for one store (read_store()). Value never returned."""
+    text = read_store(path, MAX_BYTES).decode("latin-1")  # lossless bytes<->chars: offsets are byte offsets
     hits: list[tuple[str, int, str]] = []
     for name, pat in PATTERNS:
         for m in pat.finditer(text):
@@ -164,7 +300,47 @@ def save_baseline(path: Path, digests: dict[str, str], note: str) -> None:
     }
     if note:
         doc["last_update_note"] = note
-    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
+    text = json.dumps(doc, indent=2) + "\n"
+    _replace_atomically(path, lambda fh: fh.write(text))
+
+
+def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. Through a symlink: the file replaced is the one path resolves to, the file
+    every reader of path sees (an in-place write followed the link too), and the link is left as it was. write(fh)
+    fills a temporary file in that file's directory (so os.replace is one rename on one filesystem); it is flushed and
+    fsynced, given the file's permission bits (a new file gets the umask's default, as open() would give it), and
+    only then moved over the file. On any failure the temporary file is removed and the file is left byte for byte as
+    it was, where writing in place had already truncated it. A file with more than one hard link is refused before
+    anything is written: replacing it would leave its other names with the old content. Text is UTF-8, and a lone
+    surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails while another process
+    holds the file open without delete sharing; it is then left as it was and the error raised."""
+    target = Path(os.path.realpath(path))
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        if st.st_nlink > 1:
+            raise OSError(f"{target} has {st.st_nlink} hard links: replacing it would leave the other names with the "
+                          "old content, so it is not written")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def parse_args(argv: list[str] | None = None):
@@ -177,21 +353,187 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--update-baseline", action="store_true",
                     help="record the digests of all current hits, then exit 0 (use after triage)")
     ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
-    return ap.parse_args(argv)
+    ap.add_argument("--user-checkout", type=Path, default=None,
+                    help="audit this checkout of the user's as the stash-based pre-commit hook "
+                         "ran this check there (HOME, and relative paths in the environment); "
+                         "the check itself runs where it was started")
+    ap.add_argument("--committed-tree", type=Path, default=None,
+                    help="scan the commit checked out in this directory: every store below each app "
+                         "root the --user-checkout run considers, looked up as that checkout (default: "
+                         "this directory) held it with this commit in it (a link the commit holds, "
+                         "wherever the lookup meets it, fails closed, its target unread; other links "
+                         "followed); a store the commit does not change is left to that run where "
+                         "that run's own scan reads it, and scanned here otherwise")
+    args = ap.parse_args(argv)
+    if args.committed_tree is not None and args.db_dir is not None:
+        ap.error("--committed-tree reads the app roots a --user-checkout run considers")
+    return args
+
+
+def committed_app_dirs(tree: Path, checkout: Path) -> list[tuple[Path, "user_checkout.Location"]]:
+    """Each app root the --user-checkout run may read that the stash-based hook's checkout held as a directory,
+    with where it is: every candidate_app_dirs() entry, for each of user_checkout.readings() (the environment as
+    adopt() left it, without USERPROFILE, and without FREEBUFF_APP_DB_DIR: the default
+    <home>/.config/freebuff-desktop is always looked at in the commit), looked up as that checkout held it
+    (user_checkout.locate()). A root is listed whether or not the commit changes it: an unchanged directory can
+    still lead to a store the commit changes, so committed_stores() decides store by store. Where
+    FREEBUFF_APP_DB_DIR is set only it is a candidate of that reading, as for the machine. A root the commit
+    changes that is not a directory fails closed: FREEBUFF_APP_DB_DIR in any such state, as the machine's run
+    does; a default root that is there but is not a directory (a file, a link that leads nowhere) or cannot be
+    looked up, as resolve_app_dir() does on the machine. A default root that is not there is skipped. A root the
+    commit does not change is the --user-checkout run's to judge."""
+    found: list[tuple[Path, user_checkout.Location]] = []
+    for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
+        cands = candidate_app_dirs(env)
+        explicit = bool(env.get(APP_DIR_ENV))
+        for cand in cands[:1] if explicit else cands:
+            loc = user_checkout.locate(cand, checkout, tree)
+            if loc.state == "present" and loc.kind == "dir":
+                if all(str(cand) != str(c) for c, _ in found):
+                    found.append((cand, loc))
+                continue
+            if not user_checkout.changes(cand, loc, checkout):
+                continue
+            if explicit:
+                raise FailClosed(f"{APP_DIR_ENV} names {user_checkout.shown(cand, checkout)}, which in the commit "
+                                 f"is {user_checkout.describe(loc)}, not a directory")
+            if loc.state != "missing":
+                raise FailClosed(f"the app root {user_checkout.shown(cand, checkout)} in the commit is "
+                                 f"{user_checkout.describe(loc)}, not a directory: whether it holds a store "
+                                 "cannot be told")
+    return found
+
+
+def machine_stores() -> set[str]:
+    """The stores the --user-checkout run scans, by the names it reads them at: store_files() of the app root
+    resolve_app_dir() selects, in the environment adopt() leaves (the same as that run's), walked as that run
+    walks it. Empty where it selects none, and where its scan cannot be established (it fails closed: its root, or
+    a directory below it, cannot be read): then no store is taken as read by that run, and every store is scanned
+    here, while that run refuses the commit on its own. A failure never makes a store count as read."""
+    try:
+        app_dir = resolve_app_dir()
+        return set() if app_dir is None else {str(s) for s in store_files(app_dir, strict=True)}
+    except FailClosed:
+        return set()
+
+
+def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "user_checkout.Location"]],
+                     machine: set[str]) -> list[tuple[Path, bool, Path]]:
+    """(where to read it, whether the commit changes it, the app root it is below) for every desktop-v2.* store below each of `app_dirs` as
+    the stash-based hook's checkout held it (user_checkout.files_below()), where its lookup ends
+    (user_checkout.locate()), decided store by store. One the commit changes (user_checkout.changes(): an entry of
+    the commit on its way, and the working tree's lookup does not end at the same entry) is scanned here, below a
+    root the commit changes or not. One it does not change is left to the --user-checkout run only where that
+    run's own scan reads it: its name is among `machine` (machine_stores()), and the working tree's lookup of that
+    name ends where this one does. Otherwise it is scanned here too: that run reads another root (the commit makes
+    another default root the first directory, or FREEBUFF_APP_DB_DIR or USERPROFILE names another), and a store
+    neither run reads would go unscanned. One to scan here that cannot be read fails closed, as scan_store()
+    does."""
+    stores: list[tuple[Path, bool, Path]] = []
+    for cand, _loc in app_dirs:
+        try:
+            names = user_checkout.files_below(cand, checkout, tree, STORE_GLOB)
+        except OSError as e:
+            raise FailClosed(f"{user_checkout.shown(cand, checkout)} in the commit cannot be listed ({e})") from e
+        for name in names:
+            loc = user_checkout.locate(name, checkout, tree)
+            changed = user_checkout.changes(name, loc, checkout)
+            if not changed and str(name) in machine:
+                continue
+            if loc.state != "present":
+                raise FailClosed(f"{user_checkout.shown(name, checkout)} in the commit is "
+                                 f"{user_checkout.describe(loc)}: the store cannot be read")
+            if all(loc.path != path for path, _, _ in stores):
+                stores.append((loc.path, changed, cand))
+            elif changed:
+                stores = [(path, mine or path == loc.path, root) for path, mine, root in stores]
+    return stores
+
+
+def run_committed(args) -> int:
+    """--committed-tree: scan every store committed_stores() finds. A store the commit changes is the commit's, and
+    every hit in it is new: a baseline entry triages a string at rest in the machine's own store, never one the
+    commit would put in the repository (as the credential check's `commit:` subjects), so --update-baseline does not
+    record one either. A store the commit does not change is the machine's, read here only because the run on the
+    user's checkout does not read it: against the baseline."""
+    tree = args.committed_tree
+    checkout = args.user_checkout if args.user_checkout is not None else tree
+    if not tree.is_absolute() or not tree.is_dir():
+        raise FailClosed(f"--committed-tree {str(tree)!r} is not an absolute path to a directory")
+    try:
+        user_checkout.adopt(checkout, RELATIVE_FROM_CHECKOUT)
+    except ValueError as e:
+        raise FailClosed(str(e)) from e
+    app_dirs = committed_app_dirs(tree, checkout)
+    stores = committed_stores(tree, checkout, app_dirs, machine_stores())
+    if not stores:
+        print(f"app_db_secrets: SKIP — the commit in {tree} holds no {STORE_GLOB} store where this "
+              f"check reads that the run on the user's checkout does not read "
+              f"({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
+        return 0
+    baseline = load_baseline(args.baseline)
+    new_hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)
+                if mine or d not in baseline]
+    if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
+        print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
+              "DO NOT COMMIT until triaged:")
+        for store, mine, _root, name, offset, digest in new_hits[:20]:
+            whose = "" if mine else " (not the commit's: the run on the user's checkout reads another app root)"
+            print(f"  {store}{whose}: {name} @0x{offset:x} sha256={digest[:16]}...")
+        if len(new_hits) > 20:
+            print(f"  ... and {len(new_hits) - 20} more")
+        if any(mine for _s, mine, *_ in new_hits):
+            print("  take the store out of the commit (a baseline entry does not cover a store the commit holds)")
+        for root in dict.fromkeys(root for _s, mine, root, *_ in new_hits if not mine):
+            print("  triage: remove the leak source; if the string is known/acceptable, run")
+            print(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "
+                  "--note \"...\"")
+        return 1
+    if args.update_baseline:
+        for _store, _mine, _root, name, _offset, digest in new_hits:
+            baseline[digest] = f"class={name}; {args.note}" if args.note else f"class={name}"
+        save_baseline(args.baseline, baseline, args.note)
+        print(f"app_db_secrets: baseline updated — {len(new_hits)} digest(s) recorded in {args.baseline}")
+        return 0
+    print(f"app_db_secrets: the commit in {tree} is clean ({len(stores)} store(s))")
+    return 0
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
 
 
 def run(args) -> int:
-    if args.db_dir is not None:
-        os.environ[APP_DIR_ENV] = str(args.db_dir)
     try:
-        app_dir = resolve_app_dir()
+        if args.committed_tree is not None:
+            return run_committed(args)
+        else:
+            if args.user_checkout is not None:
+                try:
+                    user_checkout.adopt(args.user_checkout, RELATIVE_FROM_CHECKOUT)
+                except ValueError as e:
+                    raise FailClosed(str(e)) from e
+            if args.db_dir is not None:
+                os.environ[APP_DIR_ENV] = str(args.db_dir)
+            app_dir = resolve_app_dir()
         if app_dir is None:
-            print("app_db_secrets: SKIP — no Freebuff app dir on this machine "
-                  "(expected on CI runners and fresh clones)")
+            _say("app_db_secrets: SKIP — no Freebuff app dir on this machine "
+                 "(expected on CI runners and fresh clones)")
             return 0
-        stores = store_files(app_dir)
+        stores = store_files(app_dir, strict=True)
         if not stores:
-            print(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
+            _say(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
             return 0
         baseline = load_baseline(args.baseline)
         new_hits: list[tuple[Path, str, int, str]] = []
@@ -212,20 +554,20 @@ def run(args) -> int:
                     baseline[digest] = f"{label}; {args.note}" if args.note else label
                     added += 1
             save_baseline(args.baseline, baseline, args.note)
-            print(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
+            _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
             return 0
         if new_hits:
-            print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
-                  f"until triaged (app dir: {app_dir}):")
+            _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
+                 f"until triaged (app dir: {app_dir}):")
             for store, name, offset, digest in new_hits[:20]:
-                print(f"  {store}: {name} @0x{offset:x} sha256={digest[:16]}...")
+                _say(f"  {store}: {name} @0x{offset:x} sha256={digest[:16]}...")
             if len(new_hits) > 20:
-                print(f"  ... and {len(new_hits) - 20} more")
-            print("  triage: remove the leak source; if the string is known/acceptable, run")
-            print("          python tools/check_app_db_secrets.py --update-baseline --note \"...\"")
+                _say(f"  ... and {len(new_hits) - 20} more")
+            _say("  triage: remove the leak source; if the string is known/acceptable, run")
+            _say("          python tools/check_app_db_secrets.py --update-baseline --note \"...\"")
             return 1
-        print(f"app_db_secrets: clean (0 new hits; {baselined} baselined in "
-              f"{len(stores)} store(s), app dir: {app_dir})")
+        _say(f"app_db_secrets: clean (0 new hits; {baselined} baselined in "
+             f"{len(stores)} store(s), app dir: {app_dir})")
         return 0
     except FailClosed as e:
         print(f"app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
@@ -233,6 +575,11 @@ def run(args) -> int:
 
 
 def main() -> int:
+    # A name from the filesystem or the environment can hold a byte that is no character (os.fsdecode()'s
+    # surrogates); it is shown escaped (`\udcff`), where a strict UTF-8 output would stop the check.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     return run(parse_args())
 
 
