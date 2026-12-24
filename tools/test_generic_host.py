@@ -121,6 +121,27 @@ class GenericHostSmoke(unittest.TestCase):
         self.assertNotIn("xAI API / Grok agent", readme)
         self.assertNotIn("`grok-3`", readme)
 
+    def test_grok_docs_name_both_real_routes_by_provider(self):
+        # the port of #192 onto #188 (the coordinator): Claude profiles go straight to Anthropic's API, so "real calls go
+        # only through OpenRouter" (route.py's docstring and printed line, the template's description, the README's
+        # route.py entry, all from #189) became false. Each names both routes: Grok through OpenRouter, Claude direct
+        policy = self._template_policy()
+        readme = (ROOT / "hosts" / "grok" / "README.md").read_text(encoding="utf-8")
+        entry = readme[readme.index("- `route.py`"):readme.index("- `host-policy.json`")]
+        route_src = GROK_ROUTE.read_text(encoding="utf-8")
+        route_doc = route_src[:route_src.index('"""', route_src.index('"""') + 3)]
+        printed = subprocess.run([sys.executable, str(GROK_ROUTE)], capture_output=True, text=True, timeout=60).stdout
+        printed = next(line for line in printed.splitlines() if line.startswith("No model call here"))
+        for name, text in (("description", policy["description"]), ("README route.py entry", entry),
+                           ("route.py docstring", route_doc), ("route.py's printed line", printed)):
+            with self.subTest(name):
+                flat = " ".join(text.split())
+                self.assertNotIn("go only through openrouter", flat.lower())
+                self.assertIn("OpenRouter", flat)
+                self.assertIn("api.anthropic.com", flat)
+                self.assertIn("Claude", flat)
+                self.assertIn("Grok", flat)
+
     def test_grok_template_docs_name_every_real_path_and_gate2_key(self):
         # break test of 6d27ac2 (PR #191). H1: calibrate66.py also sends paid OpenRouter calls without
         # dispatch.py, so "real calls go only through dispatch.py" was false. H2: brief_route Gate 2 also

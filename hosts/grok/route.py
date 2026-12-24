@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Grok / xAI host adapter skeleton — wiring example, not a production router.
 
-This module makes no model call. Real calls go only through OpenRouter, routed
-to xAI's endpoints (the owner's provider decision: OpenRouter only, no direct
-xAI API): task dispatch through ``hosts/grok/dispatch.py --real-openrouter`` and
-calibration runs through ``hosts/grok/calibrate66.py``. Keep the
-fail-closed posture: refuse on missing qualification, unknown usage, or an
-exhausted budget.
+This module makes no model call. Real calls take the route of the decided
+profile's provider. Grok profiles (provider xai) go through OpenRouter, routed
+to xAI's endpoints (the owner's provider decision: no direct xAI API): task
+dispatch through ``hosts/grok/dispatch.py --real-openrouter`` and calibration
+runs through ``hosts/grok/calibrate66.py``. Claude profiles (provider
+anthropic) go directly to Anthropic's API at https://api.anthropic.com, never
+through OpenRouter (the owner's routing decision of 2026-12-06): task dispatch
+only, through the same ``dispatch.py --real-openrouter`` (alias ``--real``) and
+``hosts/claude-anthropic/claude_anthropic.py``. Keep the fail-closed posture:
+refuse on missing qualification, unknown usage, or an exhausted budget.
 """
 from __future__ import annotations
 
@@ -551,8 +555,9 @@ def main(argv: list[str] | None = None) -> int:
         reconfigure(errors="backslashreplace")
 
     print("Grok / xAI host adapter skeleton.", flush=True)
-    print("No model call here; real calls go only through OpenRouter: dispatch.py --real-openrouter (tasks) "
-          "or calibrate66.py (calibration).", flush=True)
+    print("No model call here; real calls: Grok through OpenRouter (dispatch.py --real-openrouter for tasks, "
+          "calibrate66.py for calibration), Claude directly to api.anthropic.com (dispatch.py --real-openrouter).",
+          flush=True)
     print("Policy check:", flush=True)
     check_rc = run_policy_check()
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bound dispatcher for the Grok host adapter: one request to a LOOPBACK MOCK by default,
-or, only with --real-openrouter (see REAL mode below), one request to OpenRouter.
+or, only with --real-openrouter (alias --real; see REAL mode below), one request to the transport of the provider the
+decision is bound to: OpenRouter for Grok, Anthropic's API directly for Claude.
 
 It refuses, before any request leaves and before any process starts, unless:
   * --base-url is plain http on 127.0.0.1 or [::1] (there is no default; without
@@ -31,22 +32,47 @@ and requires it to equal the authorized payload (sha256), and takes the price an
 the policy, never from an argument or a file it did not verify. A direct or replayed child
 invocation therefore sends nothing.
 
-REAL mode (off by default) needs --real-openrouter, the exact base URL
-https://openrouter.ai/api/v1, a policy with "FAKE": false (exactly) whose authorization names destinations
-openrouter AND xai, and OPENROUTER_API_KEY in the environment.
-Its spend ledger and replay ledger are this user's one pair, in hosts/grok/openrouter.py state_dir()
-(<home>/.local/state/holdshort/grok/spend.jsonl and decisions-used.txt; the directory 0700, files 0600), so the
-stop-at and the replay refusal hold per user, not per path (break test of #187, BT4). --spend-ledger and --ledger
-may be left out in real mode; when given they must name those same files, and a symlink (given, or in the
-directory) is refused, before any request or process, in the parent and again in the child. --request-log defaults
-to requests.jsonl there and may be any path (it carries no guarantee).
+REAL mode (off by default) needs --real-openrouter (alias --real) and a policy with "FAKE": false (exactly). The
+transport is the one of the provider the decision is bound to: the decided profile's "provider" (the decision's
+"profile-provider", bound by its hash and decided again in the child; bound_provider()), never anything read from a
+reply (TRANSPORTS):
+  * "xai": hosts/grok/openrouter.py, the exact base URL https://openrouter.ai/api/v1, authorization destinations
+    openrouter AND xai, OPENROUTER_API_KEY in the environment;
+  * "anthropic": hosts/claude-anthropic/claude_anthropic.py, straight to Anthropic's API (no OpenRouter hop), the exact
+    base URL https://api.anthropic.com, destination anthropic, ANTHROPIC_API_KEY (or Antropic_API), and a
+    host-reviewed billing qualification (--anthropic-qualification; tools/dispatch_adapter.py refuses without one, and
+    the tracked record is unqualified). One user message and no system prompt, cache_control or other request field
+    (CLAUDE.md's cold-cache rule); a reply reporting cache usage is refused. Tested offline only (a loopback mock): real
+    mode for Claude is unproven live;
+  * any other provider is refused.
+Grok is any provider name brief_route's Gate 1 takes for xai (str.lower(): "XAI" too, as in #188); only the exact
+"anthropic" reaches the Claude transport. The first check takes the base URL of the provider the --decision file
+claims (OpenRouter's for any claimed provider but "anthropic", a Grok decision's refusal keeping #188's text; with no
+readable string claim, either base URL); the decided provider's
+base URL, destinations, key and spend ledger are checked again once the decision is verified, before any price fetch,
+reservation, authorization or process.
+Ledgers are this user's (break test of #187, BT4), in hosts/grok/openrouter.py state_dir()'s state root: one replay
+ledger, <home>/.local/state/holdshort/grok/decisions-used.txt, for every provider, and one spend ledger per account
+(the owner's decision: separate caps per account, no joint cap): grok/spend.jsonl for OpenRouter and
+anthropic/spend.jsonl beside it for Anthropic, each holding only its own account's entries (directories 0700, files
+0600). --spend-ledger and --ledger may be left out in real mode; when given they must name those same files (the spend
+ledger: the decided provider's; the other account's is refused), and a symlink (given, or in the directory) is
+refused, before any request or process, in the parent and again in the child. --request-log defaults to requests.jsonl
+beside the spend ledger and may be any path (it carries no guarantee) but a protected state file (either account's
+spend ledger files, the replay or authorization ledger).
 It keeps every check above and adds the money check: max_tokens is set so the worst case
-(conservative prompt estimate x input price + max_tokens x output price, at the dearest xAI
-endpoint) stays within the decision's reservation, and the call is refused when that worst case
-plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
-STOP_AT_USD / HARD_CAP_USD). The price snapshot must be fresh and a live price fetched just
-before dispatch must not exceed it. A reply whose model or provider is not the requested one is
-not a successful dispatch. The transport is hosts/grok/openrouter.py (key from env only).
+(conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint of the decided
+provider's model; for Claude never below the pinned tools/prices-2.json rate at the prompt's tier, and never above the
+billing qualification's max_output_tokens) stays within the decision's reservation, and the call is refused when that
+worst case plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
+STOP_AT_USD / HARD_CAP_USD, per account). For OpenRouter the price snapshot must be fresh and a live price fetched
+just before dispatch must not exceed it; for Claude the policy price must not be below the pinned rate, and the pinned
+price file is re-read just before dispatch (offline, no fetch). Both transports take the
+child's deadline and recheck and send nothing after either fails, and settle every reply at no less than what it
+proves. A reply whose model (or, for OpenRouter, provider) is not the requested one is not a successful dispatch.
+classify_real() and report_real() read a record by the decision's provider: for Claude, stop_reason end_turn is
+"completed", max_tokens "length" (INCOMPLETE), refusal "content_filtered" (final), and any other stop_reason is
+unresolved, as an unknown finish_reason is for OpenRouter. Keys from the environment only.
 """
 from __future__ import annotations
 
@@ -384,6 +410,57 @@ NEEDS["openrouter.py"] = {
 }
 
 
+# Real mode's transports, by the provider the decision is bound to (the decided profile's "provider", brief_route's
+# "profile-provider"): provider -> (module name, file relative to hosts/grok/, the name the report gives it). Any other
+# provider is refused. Each is loaded only when a decision is bound to it, and checked against its own NEEDS entry.
+CLAUDE_TRANSPORT = "../claude-anthropic/claude_anthropic.py"
+CLAUDE_BASE = "https://api.anthropic.com"  # the Claude transport's BASE_URL (tools/profiles/anthropic.json's endpoint)
+TRANSPORTS = {"xai": ("grok_openrouter", "openrouter.py", "OpenRouter"),
+              "anthropic": ("claude_anthropic", CLAUDE_TRANSPORT, "Anthropic API")}
+
+# the Claude transport (hosts/claude-anthropic/claude_anthropic.py): what dispatch.py reads from it, as for
+# openrouter.py above, plus what it alone has (the billing qualification, the request contract, its account's ledger)
+NEEDS[CLAUDE_TRANSPORT] = {
+    "BudgetError": ("an Exception subclass", _exception_type),
+    "LedgerError": ("an Exception subclass", _exception_type),
+    "RecheckRefused": ("an Exception subclass", _exception_type),
+    "CHAT_TIMEOUT_S": ("a positive number", _positive_number),
+    "STOP_AT_USD": ("a positive number", _positive_number),
+    "MICRO": ("a positive int", _positive_int),
+    "PRICE_MARGIN": ("a finite positive number", _finite_positive_margin),
+    "ACCOUNT": ("a non-empty string", _str),
+    "BASE_URL": ("a non-empty string", _str),
+    "KEY_ENV": ("a non-empty string", _str),
+    "PROVIDER": ("a non-empty string", _str),
+    "REQUEST_LOG_NAME": ("a non-empty string", _str),
+    "DESTINATIONS": ("a non-empty tuple of non-empty strings",
+                     lambda v: type(v) is tuple and len(v) > 0 and all(_str(d) for d in v)),
+    "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
+    "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
+             "recheck=, qualification_path=, beside=)",
+             _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None, deadline_at=None,
+                      recheck=None, qualification_path=None, beside=None)),
+    "content_of": ("a synchronous function of (reply)", _accepts(None)),
+    "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
+    "has_key": ("a synchronous function of ()", _accepts()),
+    "ledger_account_problem": ("a synchronous function of (ledger)", _accepts(None)),
+    "ledger_files": ("a synchronous function of (ledger)", _accepts(None)),
+    "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
+    "max_tokens_cap": ("a synchronous function of (model, qualification_path)", _accepts(None, None)),
+    "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
+    "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
+    "preflight_problem": ("a synchronous function of (body, qualification_path, price)", _accepts(None, None, None)),
+    "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
+    "request_problem": ("a synchronous function of (body)", _accepts(None)),
+    "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
+    "spend_ledger_path": ("a synchronous function of (beside=)", _accepts(beside=None)),
+    "spend_ledger_problem": ("a synchronous function of (given, beside=)", _accepts(None, beside=None)),
+    "spent_usd": ("a synchronous function of (ledger)", _accepts(None)),
+    "success": ("a synchronous function of (record)", _accepts(None)),
+    "worst_case_micro": ("a synchronous function of (prompt_est, max_tokens, price)", _accepts(None, None, None)),
+}
+
+
 _MODULES: dict = {}
 
 
@@ -409,6 +486,65 @@ def _load(name: str, file: str):
         raise OSError(f"cannot load {file}: {'; '.join(unusable)} (a version this dispatcher cannot use)")
     _MODULES[key] = module
     return module
+
+
+def transport_for(provider):
+    """The real-mode transport module for a decision's provider (TRANSPORTS), loaded and checked by _load (an OSError
+    when it cannot be used), or None for any other provider (real mode then refuses). Exact: "XAI" is not "xai"."""
+    entry = TRANSPORTS.get(provider) if type(provider) is str else None
+    return _load(entry[0], entry[1]) if entry else None
+
+
+def bound_provider(dec) -> object:
+    """The provider a real dispatch is bound to: the decision's "profile-provider" (brief_route copies the decided
+    profile's "provider"; the decision is bound by its hash and decided again in the child), never anything read from a
+    reply. A decision without the field (#188's records and tests built before the binding) is OpenRouter's "xai";
+    any other value, None included, has no transport and is refused (real_provider_problem) or left unresolved
+    (classify_real)."""
+    provider = dec["profile-provider"] if isinstance(dec, dict) and "profile-provider" in dec else "xai"
+    # Grok as brief_route's Gate 1 compares a provider with a destination (str.lower(), nothing else): any name Gate 1
+    # takes for xai ("XAI", "xAI") goes through OpenRouter, as in #188. No normalisation reaches the Claude transport:
+    # only the exact "anthropic" does, and a look-alike ("Anthropic", "anthropic ", a homoglyph) has no transport
+    if type(provider) is str and provider != "anthropic" and provider.lower() == "xai":
+        return "xai"
+    return provider
+
+
+def _claimed_provider(args):
+    """The provider the --decision file claims, read before it is verified, or None when it gives no claim. It says which
+    base URL the first check asks for, and words that refusal and the spend ledger's as #188 did for a Grok decision.
+    Not a second parser: a regular file read without blocking, up to brief_route.DECISION_MAX_BYTES (the largest
+    decision decide() writes), and plain json.loads; a decision without the field is #188's (bound_provider()).
+    Anything that does not give a plain string provider (a FIFO, a file too large, unreadable or not a JSON object, a
+    provider that is not a string) is None, and the first check then accepts either base URL: the decision's provider is
+    checked again once it is verified (real_provider_problem), so a false claim can bring a refusal forward and change its wording, and allows nothing."""
+    path = getattr(args, "decision", None)
+    if path is None:
+        return None
+    try:  # never blocking (a FIFO), a regular file only, bounded: the verified load comes later (brief_route)
+        limit = _load("grok_brief_route", "brief_route.py").DECISION_MAX_BYTES
+        fd = os.open(path, os.O_RDONLY | O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            chunks, size = [], 0
+            while size <= limit:
+                chunk = os.read(fd, min(1024 * 1024, limit + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        finally:
+            os.close(fd)
+        if size > limit:
+            return None
+        dec = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(dec, dict):
+        return None
+    provider = bound_provider(dec)
+    return provider if type(provider) is str else None
 
 
 def shown(text) -> str:
@@ -1138,31 +1274,84 @@ def _file_id(path):
     return st.st_dev, st.st_ino
 
 
-def real_paths_problem(args):
-    """Point args at this user's one spend ledger and one replay ledger, or say why not (BT4).
+def _spend_ledger_paths(OR) -> dict:
+    """{provider: this user's spend ledger for that provider's account}, computed only (nothing is created): the
+    OpenRouter ledger in openrouter.state_dir() (grok/), the Anthropic one in anthropic/ beside it, under the same
+    state root (claude_anthropic.state_dir(); real_spend_problem() checks the transport computes the same file)."""
+    grok = OR.spend_ledger_path()
+    return {"xai": grok, "anthropic": grok.parent.parent / "anthropic" / grok.name}
 
-    A given --spend-ledger or --ledger must be that same file (resolved), not a symlink; the existing ledger files
-    must not be symlinks either. Without this, a second path was a second $4.50 and a second chance to send."""
+
+def real_paths_problem(args):
+    """Point args at this user's one replay ledger, and check that a given --spend-ledger is one of this user's spend
+    ledgers, or say why not (BT4).
+
+    The replay ledger is one per user for every provider: a given --ledger must be that same file (resolved), not a
+    symlink, and the existing ledger files must not be symlinks either. Without this, a second path was a second
+    $4.50 and a second chance to send. The spend ledger is one per user and account (the owner's decision: separate
+    caps per account, no joint cap): a given --spend-ledger must be one of those files; real_spend_problem() binds it
+    to the decided provider's, once the decision is verified."""
     OR = _load("grok_openrouter", "openrouter.py")
-    spend, prob = OR.spend_ledger_problem(args.spend_ledger)
-    if prob:
-        return prob
-    used = spend.parent / REPLAY_LEDGER_NAME
+    given = args.spend_ledger
+    if given is not None:
+        if Path(given).is_symlink():
+            return f"spend ledger {given} is a symlink; real mode never uses a ledger through a symlink"
+        try:
+            canon = _spend_ledger_paths(OR)
+        except OR.LedgerError as exc:
+            return str(exc)
+        if all(os.path.realpath(given) != os.path.realpath(c) for c in canon.values()):
+            # worded for the provider the decision file claims: #188's text for a Grok decision; no claim: both files
+            claimed = _claimed_provider(args)
+            if claimed is None:
+                return ("real mode keeps one spend ledger per user and account, at "
+                        + " and ".join(f"{c} ({TRANSPORTS[p][2]})" for p, c in sorted(canon.items()))
+                        + f"; {given} is another file (pass that path or leave the option out)")
+            return OR.fixed_path_problem(given, canon["anthropic" if claimed == "anthropic" else "xai"], "spend ledger")
+    try:
+        used = OR.ensure_state_dir() / REPLAY_LEDGER_NAME
+    except OR.LedgerError as exc:
+        return str(exc)
     prob = OR.fixed_path_problem(args.ledger, used, "replay ledger")
     for f in (used, used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
               used.with_name(used.name + ".auth.lock")):
         prob = prob or OR.own_file_problem(f)
     if prob:
         return prob
-    args.spend_ledger, args.ledger = spend, used
+    args.ledger = used
+    return None
+
+
+def real_spend_problem(args, provider: str, T):
+    """Bind args.spend_ledger to this user's spend ledger for the decided provider's account (a given path must be
+    that file: the other account's ledger is refused), default the request log beside it, and refuse a request log
+    that is a protected state file, or say why not."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    if provider == "xai":
+        spend, prob = OR.spend_ledger_problem(args.spend_ledger)
+    else:
+        try:
+            grok = OR.ensure_state_dir()
+            want = _spend_ledger_paths(OR)[provider]
+        except OR.LedgerError as exc:
+            return str(exc)
+        if T.spend_ledger_path(beside=grok) != want:  # fail closed: the transport computes another file
+            return (f"the {provider} transport keeps its spend ledger at {T.spend_ledger_path(beside=grok)}, not "
+                    f"{want}; refusing")
+        spend, prob = T.spend_ledger_problem(args.spend_ledger, beside=grok)
+    if prob:
+        return prob
+    used = args.ledger
+    args.spend_ledger = spend
     if args.request_log is None:
         args.request_log = spend.parent / OR.REQUEST_LOG_NAME
     # the request log is appended to after the reservation; a protected state file there corrupts the ledger after a
     # paid call (GPT review of e0d53ff, M1). Compared resolved, so another spelling or a symlink is caught too, and by
-    # file identity (device, inode), so a hard link elsewhere is caught as well (GPT review of 166d941, P2).
-    protected = [spend, spend.with_name(spend.name + ".head"), spend.with_name(spend.name + ".lock"), used,
-                 used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
-                 used.with_name(used.name + ".auth.lock")]
+    # file identity (device, inode), so a hard link elsewhere is caught as well (GPT review of 166d941, P2). Both
+    # accounts' spend ledgers are protected, whichever provider this dispatch is bound to.
+    protected = [f for led in _spend_ledger_paths(OR).values() for f in OR.ledger_files(led)]
+    protected += [used, used.with_name(used.name + ".lock"), used.with_name(used.name + ".auth"),
+                  used.with_name(used.name + ".auth.lock")]
     log_real, log_id = os.path.realpath(args.request_log), _file_id(args.request_log)
     if any(log_real == os.path.realpath(f) or (log_id is not None and log_id == _file_id(f)) for f in protected):
         return (f"the request log {args.request_log} is a protected state file (spend ledger, head, lock, replay or "
@@ -1174,19 +1363,59 @@ def real_policy_problem(policy: dict):
     OR = _load("grok_openrouter", "openrouter.py")
     if policy.get("FAKE") is not False:
         return 'real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)'
-    auth = policy.get("authorization")
-    dests = auth.get("destinations") if isinstance(auth, dict) else None
-    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
-    missing = [d for d in ("openrouter", "xai") if d not in firsts]
-    if missing:
-        return f"real mode needs authorization destinations openrouter and xai; missing: {', '.join(missing)}"
     al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
     stop = al.get("stop-at-usd")
     if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
         return f"real mode needs allowances.stop-at-usd in (0, {OR.STOP_AT_USD}]"
-    if not OR.has_key():
-        return f"{OR.KEY_ENV} is not set"
     return None
+
+
+def real_base_problem(args) -> str | None:
+    """Real mode's first check, before any file is written: the base URL is the one of the provider the decision file
+    claims (exactly, or with one trailing slash), worded as #188 worded it for a Grok decision. Checked again once the
+    decision is verified (real_provider_problem), against the provider it is bound to."""
+    OR = _load("grok_openrouter", "openrouter.py")
+    claimed = _claimed_provider(args)
+    if claimed is None:  # no claim: either transport's base URL, as at b5dcb309; the verified checks decide
+        if args.base_url not in [b + tail for b in (OR.OPENROUTER_BASE, CLAUDE_BASE) for tail in ("", "/")]:
+            return (f"real mode accepts only the base URL {OR.OPENROUTER_BASE} (provider xai, through OpenRouter) or "
+                    f"{CLAUDE_BASE} (provider anthropic, direct)")
+        return None
+    if claimed == "anthropic":
+        if args.base_url not in (CLAUDE_BASE, CLAUDE_BASE + "/"):
+            return f"real mode for provider anthropic accepts only the base URL {CLAUDE_BASE}"
+        return None
+    if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
+        return f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
+    return None
+
+
+def real_provider_problem(policy: dict, dec: dict, args):
+    """Real mode sends only for a decision bound to a provider with a transport (TRANSPORTS; the decision's
+    profile-provider, never the reply), at that transport's base URL, to authorized destinations, with that transport's
+    key present, and with the spend ledger of that provider's account (real_spend_problem)."""
+    provider = bound_provider(dec)  # a decision without the field is #188's OpenRouter decision (never Anthropic's)
+    try:
+        T = transport_for(provider)
+    except OSError as exc:
+        return str(exc)
+    if T is None:
+        return f"real mode has no transport for provider {provider!r} (supported: {', '.join(sorted(TRANSPORTS))})"
+    base = T.OPENROUTER_BASE if provider == "xai" else T.BASE_URL
+    if provider != "xai" and base != CLAUDE_BASE:  # fail closed: real_base_problem() admitted CLAUDE_BASE
+        return f"the {provider} transport's base URL {base} is not the one real mode accepts; refusing"
+    if args.base_url not in (base, base + "/"):
+        return f"real mode for provider {provider} accepts only the base URL {base}"
+    auth = policy.get("authorization")
+    dests = auth.get("destinations") if isinstance(auth, dict) else None
+    firsts = {d.split()[0].lower() for d in dests if isinstance(d, str) and d.split()} if isinstance(dests, list) else set()
+    need = ("openrouter", "xai") if provider == "xai" else tuple(T.DESTINATIONS)
+    missing = [d for d in need if d not in firsts]
+    if missing:
+        return f"real mode needs authorization destinations {' and '.join(need)}; missing: {', '.join(missing)}"
+    if not T.has_key():
+        return f"{T.KEY_ENV} is not set"
+    return real_spend_problem(args, provider, T)
 
 
 WATCHDOG_STATE = "watchdog-state.json"
@@ -1415,10 +1644,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     route, br = _load("grok_route", "route.py"), _load("grok_brief_route", "brief_route.py")
     real = getattr(args, "real_openrouter", False)  # mock mode's callers (#185's tests) may not name it
     if real:
-        OR = _load("grok_openrouter", "openrouter.py")
-        if args.base_url.rstrip("/") != OR.OPENROUTER_BASE or args.base_url not in (OR.OPENROUTER_BASE, OR.OPENROUTER_BASE + "/"):
-            return None, None, f"real mode accepts only the base URL {OR.OPENROUTER_BASE}"
-        prob = real_paths_problem(args)
+        prob = real_base_problem(args) or real_paths_problem(args)
         if prob:
             return None, None, prob
     else:
@@ -1462,6 +1688,10 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
         return None, None, f"at the real time {stamp} the brief and policy decide blocked: Gate {f['gate']} ({f['name']}): {f['reason']}"
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
+    if real:  # the transport, base URL, destinations, key and spend ledger of the provider this decision is bound to
+        prob = real_provider_problem(policy, given, args)
+        if prob:
+            return None, None, prob
     try:
         used = _ledger_has(args.ledger, given["decision-sha256"])
     except (OSError, UnicodeError) as exc:
@@ -1504,8 +1734,13 @@ def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None
               "Work only inside the declared workspace.")
     if real:
         system += "\n" + OUTPUT_CONTRACT.format(effects=", ".join(brief["permittedEffects"]))
-    body = {"model": dec["profile-model"],
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if real and bound_provider(dec) == "anthropic":
+        # no system prompt on a Claude call (CLAUDE.md cold-cache rule; the adapter's one request shape): the same text
+        # leads the one user message
+        messages = [{"role": "user", "content": system + "\n\n" + user}]
+    else:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    body = {"model": dec["profile-model"], "messages": messages}
     if real:
         params = (profile or {}).get("request-params")
         if isinstance(params, dict):
@@ -1516,8 +1751,20 @@ def payload_for(brief: dict, dec: dict, real: bool = False, profile: dict | None
 
 
 def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
-    """(body, price, None) with max_tokens fitted to the reservation and the spend ledger, else (None, None, reason)."""
-    OR = _load("grok_openrouter", "openrouter.py")
+    """(body, price, None) with max_tokens fitted to the reservation and the spend ledger, else (None, None, reason).
+    The transport is the decision's provider's (bound_provider). For a Claude decision max_tokens is also kept within
+    the billing qualification's output ceiling, and the request contract, the adapter's preflight (the key's shape,
+    the pinned prices at the tier of this prompt's upper bound, the billing qualification) and the ledger's account are
+    checked here, before the decision is used."""
+    provider = bound_provider(dec)
+    try:
+        OR = transport_for(provider)
+    except OSError as exc:
+        return None, None, str(exc)
+    if OR is None:
+        return None, None, f"real mode has no transport for provider {provider!r}"
+    claude = provider == "anthropic"
+    qualification = getattr(args, "anthropic_qualification", None) if claude else None
     policy = args.policy_doc
     model = dec["profile-model"]
     profile = next((p for p in policy.get("profiles", []) if isinstance(p, dict) and p.get("id") == dec["profile"]), None)
@@ -1525,6 +1772,18 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
     price = prices.get(model) if isinstance(prices, dict) else None
     if profile is None or not isinstance(price, dict):
         return None, None, "no profile or price for the decided model"
+    if claude and profile.get("request-params", {}) != {}:
+        # never dropped without a word (early break test of 2c62ef46): the call has one shape, and carries none of them
+        params = profile["request-params"]
+        if isinstance(params, dict):  # only a plain name is shown: what else stands there could be a key
+            plain = sorted(k for k in params if re.fullmatch(r"[a-z_]{1,24}", k))
+            other = len(params) - len(plain)
+            named = ", ".join([*map(repr, plain[:8]), *([f"{len(plain) - 8} more"] if len(plain) > 8 else []),
+                               *([f"{other} other name{'s' * (other > 1)} (not shown)"] if other else [])])
+        else:
+            named = f"not an object but {type(params).__name__}"
+        return None, None, (f"request-params of the Claude profile: {named}; a Claude call carries model, one user message "
+                            "and max_tokens only, so none can be sent")
     prob = OR.snapshot_problem(prices, model)
     if prob:
         return None, None, prob
@@ -1538,9 +1797,18 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
     reservation = int((Decimal(str(dec["all-in-bound-usd"])) - Decimal(str(overhead))).scaleb(6).to_integral_value(rounding=ROUND_FLOOR))
     try:
         body["max_tokens"] = OR.max_tokens_within(reservation, est, price)
+        if claude:  # never above the billing qualification's output ceiling
+            cap = OR.max_tokens_cap(model, qualification)
+            if cap is not None:
+                body["max_tokens"] = min(body["max_tokens"], cap)
         if body["max_tokens"] < MIN_COMPLETION_TOKENS:
             return None, None, (f"reservation ${reservation / OR.MICRO:.6f} leaves {body['max_tokens']} completion tokens "
                                 f"after a {est}-token prompt upper bound (< {MIN_COMPLETION_TOKENS})")
+        if claude:
+            prob = (OR.request_problem(body) or OR.preflight_problem(body, qualification, price)
+                    or OR.ledger_account_problem(args.spend_ledger))
+            if prob:
+                return None, None, prob
         worst = OR.worst_case_micro(est, body["max_tokens"], price)
         rsn = body.get("reasoning")
         rmt = rsn.get("max_tokens") if isinstance(rsn, dict) else None
@@ -1631,6 +1899,9 @@ def issue(args, dec: dict, body: dict, price: dict | None = None, *, generation:
         doc.update({"price-sha256": _sha(price_bytes), "spend-ledger": str(args.spend_ledger.resolve()),
                     "request-log": str(args.request_log.resolve()),
                     "stop-at-usd": args.policy_doc["allowances"]["stop-at-usd"], "max-tokens": body["max_tokens"]})
+        if bound_provider(dec) == "anthropic":  # the billing qualification the child must use (None: the tracked one)
+            qual = getattr(args, "anthropic_qualification", None)
+            doc["anthropic-qualification"] = str(Path(qual).resolve()) if qual is not None else None
     auth_bytes = _canon(doc)
     _write_private(priv / "auth.json", auth_bytes)
     try:
@@ -1813,7 +2084,9 @@ def child_verify(auth_path: Path):
         args = argparse.Namespace(real_openrouter=real, base_url=auth["base-url"], brief=Path(auth["brief"]),
                                   policy=Path(auth["policy"]), decision=Path(auth["decision"]), ledger=ledger,
                                   spend_ledger=Path(auth["spend-ledger"]) if real else None,
-                                  request_log=Path(auth["request-log"]) if real else None)
+                                  request_log=Path(auth["request-log"]) if real else None,
+                                  anthropic_qualification=Path(auth["anthropic-qualification"])
+                                  if real and auth.get("anthropic-qualification") is not None else None)
         if _file_shas(args) != (auth["brief-file-sha256"], auth["policy-file-sha256"]):
             return (*none, "brief or policy changed after the parent verified them", consumed)
         # Gates 1-5 again at the real time, same profile, immediately before the send (gates.md binding item 3)
@@ -2071,7 +2344,16 @@ def classify_real(r: dict, dec: dict | None = None):
       timeout, a lost connection, an unrecognised finish or shape): the request may have run, and its end is unknown.
     The request id is the reply's generation id when it is a short plain token; the cost is the settled
     microdollars only when complete usage proved it (record "cost-known"), else "-": the spend ledger keeps the
-    conservative settlement, and an error is never read as a cost of zero."""
+    conservative settlement, and an error is never read as a cost of zero.
+    The branch is the provider the decision is bound to (bound_provider: its profile-provider; no decision, or one
+    without the field, is OpenRouter's), never the reply's shape: the rules above are OpenRouter's ("xai"), a Claude
+    decision's record is classified by _classify_anthropic(), and any other provider leaves the dispatch unresolved. A
+    reply in the other provider's shape is therefore not recognised, and unresolved."""
+    provider = bound_provider(dec)
+    if provider == "anthropic":
+        return _classify_anthropic(r, dec)
+    if provider != "xai":
+        return None, f"no transport for provider {str(provider)[:40]!r}: the record cannot be classified", "-", "-", "-"
     if not isinstance(r, dict) or _record_problem(r) or "refused" in r:
         return None, "the record is not a reply record", "-", "-", "-"
     rid = r.get("generation-id")
@@ -2113,6 +2395,109 @@ def classify_real(r: dict, dec: dict | None = None):
         return "content_filtered", "a complete reply stopped by a content filter (final)", "200", rid, cost
     if finish == "length":
         return "length", "a valid completion cut at its token limit", "200", rid, cost
+    if not bookkeeping_ok(r):
+        return ("unsettled", "a complete, verified reply whose local settlement or record failed (its cost unknown)",
+                "200", rid, "-")
+    return "completed", "a complete, verified reply", "200", rid, cost
+
+
+ANTHROPIC_STOPS = {"end_turn": "completed", "max_tokens": "length", "refusal": "content_filtered"}
+ANTHROPIC_SKIPPED_BLOCKS = ("thinking", "redacted_thinking")  # adaptive thinking's blocks: billed as output, not text
+
+
+def anthropic_view(reply):
+    """(stop_reason, text) of a reply in the shape of Anthropic's Messages API, or None when it is not one: a JSON
+    object of type "message" from the assistant, with no "error", whose content is a list of blocks, each a "text" block
+    with string text (joined, in order, into text) or a thinking block (skipped). Any other block (tool_use, a server
+    tool, an unknown type) or shape is not a recognised reply. stop_reason is the raw value (None when missing)."""
+    if not isinstance(reply, dict) or "error" in reply or reply.get("type") != "message" \
+            or reply.get("role") != "assistant":
+        return None
+    content = reply.get("content")
+    if not isinstance(content, list):
+        return None
+    parts = []
+    for block in content:
+        if not isinstance(block, dict):
+            return None
+        kind = block.get("type")
+        if kind == "text" and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+        elif kind not in ANTHROPIC_SKIPPED_BLOCKS:
+            return None
+    return reply.get("stop_reason"), "".join(parts)
+
+
+def _anthropic_text(reply) -> str:
+    """The text blocks of any reply that has them, joined, for the readable copy of a reply that is not a success
+    (never bound, never applied); "" otherwise."""
+    content = reply.get("content") if isinstance(reply, dict) else None
+    if not isinstance(content, list):
+        return ""
+    return "".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                   and isinstance(b.get("text"), str))
+
+
+def _anthropic_identity(r: dict, dec: dict) -> bool:
+    """The identity hosts/claude-anthropic/claude_anthropic.py's chat() checked (the adapter's model identity), and the
+    record's and the reply's model against this decision; Anthropic's API reports no provider, so none may be
+    reported."""
+    if not isinstance(dec, dict):
+        return False
+    resp = r.get("response") if isinstance(r.get("response"), dict) else {}
+    return (r.get("identity-ok") is True and r.get("model-reported") == dec.get("profile-model")
+            and resp.get("model") == dec.get("profile-model") and r.get("provider-reported") is None)
+
+
+def _classify_anthropic(r: dict, dec: dict):
+    """classify_real() for a decision bound to "anthropic", on the same terms as OpenRouter's branch:
+    - completed: HTTP 200, the reply kept whole within the request contract (the adapter's usage and identity checks,
+      prompt tokens within the bound: "contract-ok", no "contract-violation"), a recognised Messages reply
+      (anthropic_view) with stop_reason "end_turn", the decision's model, settled and no error in the record;
+    - length: the same with stop_reason "max_tokens" (the owner's decision: incomplete, never a success);
+    - content_filtered: the same with stop_reason "refusal" (final, as a filtered OpenRouter reply; the raw stop_reason
+      stays in the record);
+    - unverified: the same complete reply from another model (or one reporting a provider);
+    - unsettled: what would be completed, its bookkeeping failed;
+    - rejected: an explicit Anthropic rejection (the record's "rejection");
+    - None: anything else, as OpenRouter's branch for an unknown finish_reason: any other stop_reason (tool_use,
+      pause_turn, stop_sequence, null or missing, an unknown string, a non-string), an unrecognised shape, a reply
+      outside the contract, an error, any other status."""
+    if not isinstance(r, dict) or _record_problem(r) or "refused" in r:
+        return None, "the record is not a reply record", "-", "-", "-"
+    rid = r.get("generation-id")
+    rid = rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else "-"
+    micro = r.get("cost-micro")
+    cost = (str(micro) if r.get("cost-known") is True and type(micro) is int and 0 <= micro < 10 ** COST_DIGITS
+            else "-")
+    status, resp, rej = r.get("status"), r.get("response"), r.get("rejection")
+    if status != 200:
+        if (resp is None and isinstance(rej, dict) and rej.get("status") == status
+                and str(status) in REJECTION_STATUSES):
+            etype = rej.get("error-type")
+            return ("rejected", f"an explicit provider rejection (HTTP {status}"
+                    + (f", {etype}" if isinstance(etype, str) else "") + ")", str(status), "-", "-")
+        return None, f"HTTP {status}: not an explicit provider rejection with its whole error body", "-", "-", "-"
+    if not isinstance(resp, dict):
+        return None, f"no complete reply was kept ({r.get('error') or 'none recorded'})", "-", "-", "-"
+    view = anthropic_view(resp)
+    stop = view[0] if view is not None else None
+    if view is None or type(stop) is not str or stop not in ANTHROPIC_STOPS:
+        return (None, f"not a recognised completion (stop_reason {str(stop)[:40]!r}, or not an Anthropic message of "
+                "text blocks)", "-", "-", "-")
+    if r.get("contract-ok") is not True or r.get("contract-violation") is not None:
+        return None, "a reply outside the request contract (its usage or bound is not what was reserved)", "-", "-", "-"
+    if not _anthropic_identity(r, dec):
+        return "unverified", "a complete reply from another model", "200", rid, "-"
+    if not bookkeeping_ok(r):
+        cost = "-"
+    if r.get("settled") is True and r.get("error"):  # chat() notes an error beside a whole reply only when settling failed
+        return None, "a settled reply whose record notes an error", "-", "-", "-"
+    cls = ANTHROPIC_STOPS[stop]
+    if cls == "content_filtered":
+        return cls, "a complete reply the model refused (stop_reason refusal; final)", "200", rid, cost
+    if cls == "length":
+        return cls, "a valid completion cut at max_tokens (stop_reason max_tokens)", "200", rid, cost
     if not bookkeeping_ok(r):
         return ("unsettled", "a complete, verified reply whose local settlement or record failed (its cost unknown)",
                 "200", rid, "-")
@@ -2193,7 +2578,21 @@ def send_child(argv) -> int:
         return CLOSED_BEFORE_SEND if closed else REFUSED
     response = auth_path.parent / "response.json"
     if args.real_openrouter:
-        OR = _load("grok_openrouter", "openrouter.py")
+        provider = bound_provider(dec)
+        try:
+            OR = transport_for(provider)  # the decision's provider's transport, loaded and checked by child_verify
+        except OSError:
+            OR = None
+        if OR is None:  # cannot happen after child_verify; fail closed, before any request
+            closed = _close_consumed(consumed)
+            _report_refusal(auth_path.parent, f"no usable transport for provider {provider!r}", consumed)
+            return CLOSED_BEFORE_SEND if closed else REFUSED
+        extra = {}
+        if provider == "anthropic":
+            # the billing qualification the parent planned with, and the state root of this dispatcher's openrouter.py
+            # instance, so the Anthropic ledger is checked where the parent bound it
+            extra = {"qualification_path": args.anthropic_qualification,
+                     "beside": _load("grok_openrouter", "openrouter.py").state_dir()}
 
         def recheck():
             """The time-sensitive checks again, after chat()'s blocking steps and just before the send: Gates 1-5
@@ -2212,7 +2611,7 @@ def send_child(argv) -> int:
         try:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"],
-                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck)
+                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck, **extra)
         except OR.RecheckRefused as exc:
             # a gate, the decision, the authorization's lifetime or the deadline failed after chat()'s waits: the same
             # child refusal as at child_verify, not a budget refusal (GPT round 15, N6). Nothing was sent: the
@@ -2314,7 +2713,7 @@ def _console_safe() -> None:
 
 def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Dispatch one bound decision to a loopback MOCK endpoint (default) or, with "
-                                             "--real-openrouter, to OpenRouter.")
+                                             "--real-openrouter, to OpenRouter or Anthropic's API.")
     add = ap.add_argument
     add("--brief", type=Path, required=True)
     add("--policy", type=Path, required=True)
@@ -2327,12 +2726,17 @@ def _parser() -> argparse.ArgumentParser:
     add("--timeout", type=int, default=None,
         help=f"watchdog seconds (default {MOCK_TIMEOUT_S} for the mock; real mode defaults to, and needs at least, "
              "openrouter.CHAT_TIMEOUT_S + 30)")
-    add("--real-openrouter", action="store_true",
-        help="REAL mode: one call to https://openrouter.ai/api/v1 (off by default; see the module doc)")
+    add("--real-openrouter", "--real", dest="real_openrouter", action="store_true",
+        help="REAL mode: one paid call, to OpenRouter (provider xai) or straight to Anthropic's API (provider "
+             "anthropic), as the decision's profile is bound (off by default; see the module doc)")
     add("--spend-ledger", type=Path,
-        help="real mode: this user's one spend ledger (the default; a given path must be that file)")
+        help="real mode: this user's one spend ledger for the decided provider's account (the default; a given path "
+             "must be that file)")
     add("--request-log", type=Path,
-        help="real mode: redacted request log (JSON lines; default requests.jsonl in the state directory)")
+        help="real mode: redacted request log (JSON lines; default requests.jsonl beside the spend ledger)")
+    add("--anthropic-qualification", type=Path, default=None,
+        help="real mode, Claude profiles: the host-reviewed billing qualification record (default "
+             "tools/live_billing_qualification.json, which is unqualified and refuses)")
     return ap
 
 
@@ -2398,7 +2802,12 @@ def main(argv=None) -> int:
               else "No request sent; no process started.")
         return REFUSED
 
-    mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}" if args.real_openrouter else "MOCK only"
+    if not args.real_openrouter:
+        mode = "MOCK only"
+    elif bound_provider(dec) == "anthropic":
+        mode = f"REAL, model {dec['profile-model']}, Anthropic's API directly (no OpenRouter hop); {args.plan_note}"
+    else:
+        mode = f"REAL, model {dec['profile-model']}, provider xAI only; {args.plan_note}"
     print(shown(f"Dispatching decision {dec['decision-sha256']} for {dec['task-id']} to {args.base_url} ({mode})"),
           flush=True)
     rc = route.supervise([sys.executable, str(Path(__file__).resolve()), "--send-child", str(issued.auth)],
@@ -2880,34 +3289,56 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                 reported, unknown = report is not None, report or f"its outcome could not be recorded ({exc})"
         else:
             unknown = why
-    content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
-    content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
-    finish = finish_reason(r.get("response"))
+    # the record is read as the provider the decision is bound to replies (bound_provider; classify_real's branch),
+    # never by its shape: a reply in the other provider's shape is never a success nor INCOMPLETE
+    provider = bound_provider(dec)
+    claude = provider == "anthropic"
     settled = r["settled"]  # chat() keeps the reply when settling failed after the send (da52177); checked above
-    # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
-    # (GPT review of 7d7e519)
-    # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
-    # an error on a choice counts too (the coordinator on 5ae13ae)
-    errored = bool(r.get("error")) or reply_error(r.get("response"))
-    # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
-    identity = r.get("identity-ok") is True and (dec is None or (
-        r["model-reported"] == dec.get("profile-model")
-        and r["provider-reported"] == _load("grok_openrouter", "openrouter.py").EXPECTED_PROVIDER))
-    if (settled and not errored and r.get("status") == 200 and identity and finish == "length"
-            and choice_content(r.get("response")) is not None):  # a cut-off reply still has a message with text
+    if claude:
+        resp = r.get("response")
+        view = anthropic_view(resp)
+        content = view[1] if view is not None else _anthropic_text(resp)  # any reply shape: the call is settled
+        finish = view[0] if view is not None else None
+        # an error in the record or in the reply, never a success nor INCOMPLETE (as below)
+        errored = bool(r.get("error")) or (isinstance(resp, dict) and ("error" in resp or resp.get("type") == "error"))
+        identity = _anthropic_identity(r, dec)
+        in_contract = r.get("contract-ok") is True and r.get("contract-violation") is None
+        cut = view is not None and finish == "max_tokens" and in_contract
+        whole = view is not None and finish == "end_turn" and in_contract
+        cut_note, success_finish, label = "stop_reason max_tokens", "end_turn", "Anthropic API"
+    elif provider == "xai":
+        content = _load("grok_openrouter", "openrouter.py").content_of(r.get("response"))
+        content = content if isinstance(content, str) else ""  # any reply shape: the paid call is already settled
+        finish = finish_reason(r.get("response"))
+        # an error in the record, or an "error" object inside the reply itself, is never a success nor INCOMPLETE
+        # (GPT review of 7d7e519)
+        # an error object in the reply counts even when empty ({}), as it did in completion_problem() (GPT on 10e5671)
+        # an error on a choice counts too (the coordinator on 5ae13ae)
+        errored = bool(r.get("error")) or reply_error(r.get("response"))
+        # the identity chat() checked, and the record's reported model and provider against this decision (GPT, 11f931c)
+        identity = r.get("identity-ok") is True and (dec is None or (
+            r["model-reported"] == dec.get("profile-model")
+            and r["provider-reported"] == _load("grok_openrouter", "openrouter.py").EXPECTED_PROVIDER))
+        cut = finish == "length" and choice_content(r.get("response")) is not None  # a cut-off reply still has text
+        # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
+        # choices is UNVERIFIED, never response-content.txt
+        whole = success_content(r.get("response")) is not None
+        cut_note, success_finish, label = "finish_reason length", SUCCESS_FINISH, "OpenRouter"
+    else:  # no transport for this provider: nothing in the record can be a success (fail closed)
+        content, finish, errored, identity, cut, whole = "", None, True, False, False, False
+        cut_note, success_finish, label = "", SUCCESS_FINISH, f"provider {str(provider)[:40]!r}, no transport"
+    if settled and not errored and r.get("status") == 200 and identity and cut:
         out = _content_file(args.state_dir / INCOMPLETE_CONTENT, content)
-        print(shown(f"INCOMPLETE: the reply was cut off at max_tokens (finish_reason length); cost "
+        print(shown(f"INCOMPLETE: the reply was cut off at max_tokens ({cut_note}); cost "
                     f"${r['cost-usd']:.6f} ({r['cost-source']}) settled; tokens {r['prompt-tokens']}+"
                     f"{r['completion-tokens']}; content {len(content)} chars -> {out} (never applied)"))
         if unknown is not None:
             _not_durable(dec, unknown, reported)
         return INCOMPLETE_RC
-    # a success needs the one choice to have finished with "stop": missing, null, non-string, unknown or several
-    # choices is UNVERIFIED, never response-content.txt
-    # the record, not rc: one well-formed choice ("stop", a message object, string content), HTTP 200, the right
+    # the record, not rc: one well-formed reply (OpenRouter: one choice, "stop", a message object, string content;
+    # Anthropic: a message of text blocks, stop_reason end_turn, within the request contract), HTTP 200, the right
     # identity, and the call settled in the spend ledger
-    ok = (settled and not errored and r["status"] == 200 and identity
-          and success_content(r.get("response")) is not None)
+    ok = settled and not errored and r["status"] == 200 and identity and whole
     # never a success, nor a bundle apply_files.py could take, without the dispatch's durable outcome record: the task
     # stays blocked, and the reply stays in response.json for recovery by hand (#185's job identity)
     verified = ok
@@ -2923,7 +3354,8 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             return PUBLISH_FAILED
     # a readable copy under the shared name; never bound, never applied (apply_files.py takes only the bundle)
     out = _content_file(args.state_dir / CONTENT_FILES[0 if ok else 2], content)
-    print(shown(f"Response (REAL OpenRouter): HTTP {r['status']}, model {r['model-reported']}, provider {r['provider-reported']}, "
+    named = (r["provider-reported"] or "not reported (the Anthropic API names none)") if claude else r["provider-reported"]
+    print(shown(f"Response (REAL {label}): HTTP {r['status']}, model {r['model-reported']}, provider {named}, "
           f"identity {'ok' if r.get('identity-ok') else 'NOT the requested model/provider'}, tokens {r['prompt-tokens']}+"
           f"{r['completion-tokens']} (reasoning {r['reasoning-tokens']}), cost ${r['cost-usd']:.6f} ({r['cost-source']}); "
           f"content {len(content)} chars -> {out}"))
@@ -2932,6 +3364,8 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
                     f"--attempt {bundle.parent.name.removeprefix('dispatch-')}"))
     if r.get("error"):
         print(shown(f"Error: {r['error']}"))
+    if claude and r.get("contract-violation"):
+        print(shown(f"Contract violation: {r['contract-violation']}"))
     if not ok:
         if verified:
             print("the reply is verified, but its outcome is not durably recorded: nothing is published")
@@ -2944,12 +3378,18 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
             # final (the owner's decision of 2026-12-12), said only of a reply classify_real takes as content_filtered
             # whose outcome is durably recorded (GPT round 26 on #187, F4: the finish and identity alone were enough,
             # so an unrecognised or unrecorded reply was called final, then unknown)
-            print("the reply was stopped by a content filter: that outcome is final, and this task id is not "
+            print(("the model refused the task (stop_reason refusal)" if claude else
+                   "the reply was stopped by a content filter") + ": that outcome is final, and this task id is not "
                   "dispatched again (a deliberate retry needs a new task id)")
-        elif r.get("status") == 200 and r.get("identity-ok") is True and finish != SUCCESS_FINISH:
-            print(shown(f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
+        elif claude and r.get("status") == 200 and r.get("identity-ok") is True and finish == "refusal":
+            print("the model refused the task (stop_reason refusal): not a success")
+        elif r.get("status") == 200 and r.get("identity-ok") is True and finish != success_finish:
+            print(shown(f"stop_reason {repr(finish)[:200]} is not 'end_turn' (or the reply is not an Anthropic message of text "
+                        "blocks)" if claude else
+                        f"finish_reason {finish!r} is not 'stop' (or the reply does not have exactly one choice)"))
         elif r.get("status") == 200 and r.get("identity-ok") is True:
-            print("the reply's choice has no message object with string content")
+            print("the reply is outside the request contract" if claude else
+                  "the reply's choice has no message object with string content")
         if not settled:
             print(shown(f"NOT an authorized successful dispatch; the call went out but was NOT settled: its reservation "
                         f"is kept at its worst case (${r.get('worst-case-usd', 0):.6f}); see the spend ledger."))

@@ -11,6 +11,7 @@ example and a source of friction reports, not as a gate component of this reposi
 | `cursor/` | Cursor: a skeleton that runs the policy check; replace its model calls with Cursor's agent API | Python (stdlib) | template; imported by `tools/test_generic_host.py` |
 | `generic/` | any other coding-agent host: a route skeleton, a dry-run loop and a dry-run production adapter | Python (stdlib) | template; `tools/test_generic_host.py` runs it |
 | `grok/` | Grok / xAI: a route skeleton that runs the policy check and has a `supervise()` helper for `tools/host_watchdog.py`, plus an example policy fragment | Python (stdlib) | template |
+| `claude-anthropic/` | Claude models straight to Anthropic's API: the transport `grok/dispatch.py` uses for a profile whose provider is `anthropic` (through `tools/dispatch_adapter.py`, cold-cache contract, its own spend ledger), plus a loopback Messages API mock | Python (stdlib) | offline-tested; `tools/test_claude_anthropic.py` runs in the regression gate; no paid call made |
 
 `hosts/claude-code/` was copied from the host's own `docs/orchestration/smartrouter/` at the revision
 named in its README, and differs from it since the ADR-0003 rename (the policy's upstream block, the

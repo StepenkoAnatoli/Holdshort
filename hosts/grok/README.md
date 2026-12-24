@@ -1,23 +1,27 @@
 # Grok / xAI host adapter (template)
 
 Skeleton for integrating Holdshort into a host that routes tasks to Grok
-models. Per the owner's provider decision, real calls go only through
+models. Per the owner's provider decision, real calls to Grok go only through
 OpenRouter (model slugs such as `x-ai/grok-4.20` and `x-ai/grok-4.7`,
 requested from xAI's own endpoints only, with no fallback; a reply that
 reports another model or provider is recorded as an identity mismatch and not
 counted as a success, and the spend ledger books it at the larger of the
 reservation's worst case (computed from xAI prices) and what the reply's own
-usage proves); nothing here calls the xAI API directly.
+usage proves); nothing here calls the xAI API directly. Per the owner's routing
+decision of 2026-12-06, a decision bound to a Claude profile (provider
+`anthropic`) goes straight to Anthropic's API instead, never through
+OpenRouter (**Providers**, below).
 
 This is a starting point only. The policy and tools live in `skills/` and
 `tools/`; this adapter shows where to wire model calls, billing, and
 supervision. It never calls the xAI API directly. Live calls happen only in the
-opt-in OpenRouter real mode described below.
+opt-in real mode described below.
 
 ## Status (honest)
 
-- **Real mode (opt-in, OpenRouter only).** `dispatch.py --real-openrouter` sends one
-  chat completion to `https://openrouter.ai/api/v1` (no other real host is
+- **Real mode (opt-in; OpenRouter for Grok).** `dispatch.py --real-openrouter` sends one
+  chat completion to `https://openrouter.ai/api/v1` for a decision bound to an `xai` profile (a decision bound to
+  a Claude profile goes to `https://api.anthropic.com` instead, see **Providers** below; no other real host is
   accepted), routed to xAI's own endpoints only (`provider.only: ["xai"]`, no
   fallbacks). Every request sends `plugins: [{"id": "web", "enabled": false}]`,
   so an account or organization default cannot add a web search the
@@ -181,6 +185,66 @@ opt-in OpenRouter real mode described below.
     it), so they never touch the user's state. No flag or environment variable
     reaches it, and it only moves the per-user location: the one-ledger check
     still applies under it.
+- **Providers.** Real mode takes its transport from the provider the decision is bound to: the decided profile's
+  `provider`, which `brief_route.py` copies into the decision as `profile-provider` (bound by the decision hash and
+  decided again in the child), never from a reply. `dispatch.py` `TRANSPORTS`:
+
+  | provider | transport | base URL (`--base-url`) | destinations | key | spend ledger |
+  |---|---|---|---|---|---|
+  | `xai` | `openrouter.py` (above, unchanged) | `https://openrouter.ai/api/v1` | `openrouter`, `xai` | `OPENROUTER_API_KEY` | `<home>/.local/state/holdshort/grok/spend.jsonl` |
+  | `anthropic` | `hosts/claude-anthropic/claude_anthropic.py` | `https://api.anthropic.com` | `anthropic` | `ANTHROPIC_API_KEY`, else `Antropic_API` | `<home>/.local/state/holdshort/anthropic/spend.jsonl` |
+
+  Any other provider is refused before anything is reserved or sent. A decision without `profile-provider` (as #188
+  wrote and tested them) takes #188's OpenRouter branch everywhere (`bound_provider()`): it can never reach
+  Anthropic's base URL, its key (`ANTHROPIC_API_KEY`, `Antropic_API`) or the `anthropic/` ledger, and a decision file
+  without the field does not verify against a fresh decision anyway. Grok is any name Gate 1 (`brief_route.py`)
+  takes for `xai`: it compares a provider with a destination case-insensitively (`str.lower()`, nothing else), so
+  `XAI` or `xAI` goes through OpenRouter, as in #188 (` xai`, with a space, is not accepted by Gate 1). Only the exact
+  `anthropic` reaches the Claude transport: a look-alike (`Anthropic`, `anthropic `, a homoglyph) is refused, never
+  normalised, and so is any other value (null, `openai`), which #188 sent through OpenRouter.
+  - **Status (honest): real mode for Claude is unproven live.** It is tested offline only, against a loopback mock
+    of the Messages API (`tools/test_claude_anthropic.py`); no paid Claude call has been made through it. A real
+    Claude send is refused today: the tracked `tools/live_billing_qualification.json` is unqualified, and no Claude
+    profile has calibration evidence for Gate 2 (see `hosts/claude-anthropic/README.md`).
+  - **Checks.** `--real` is an alias of `--real-openrouter`. The first check takes the base URL of the provider the
+    `--decision` file claims (read up to `brief_route.DECISION_MAX_BYTES`, plain `json.loads`; OpenRouter's for any
+    claimed provider but `anthropic`; with no readable string claim, either base URL), and a given `--spend-ledger`
+    must be one of the two ledgers above; a refusal there is worded for that provider, so a Grok decision gets
+    #188's texts ("real mode accepts only the base URL https://openrouter.ai/api/v1", and `fixed_path_problem()`'s
+    "real mode keeps one spend ledger per user, at ..."). The claim chooses which base URL the first check asks for
+    and how those refusals are worded, so a false one can only refuse earlier: once the decision is verified, the
+    base URL, destinations, key, spend ledger and request log are checked again for the provider it is bound to. For
+    a Grok decision every refusal keeps #188's text; what moved is when the destination, key, spend-ledger and
+    request-log checks run (after the decision is verified), still before any price fetch, reservation, file write,
+    authorization or process (tested: `CheckOrder` in `tools/test_claude_anthropic.py`).
+  - **Ledgers.** One spend ledger per user and account (the owner's decision: separate caps per account, no joint
+    cap): each holds $4.50 stop-at under a $5.00 hard cap, so one user can record up to $4.50 on each. A given
+    `--spend-ledger` must be the decided provider's file; the other account's ledger, or any other path, is refused.
+    The Claude transport writes only to its account's ledger, as `openrouter.py` writes only to its own, and tags
+    every entry `"account": "anthropic-api"`. The replay ledger (`grok/decisions-used.txt`) stays one per user for
+    every provider. The default request log is `requests.jsonl` beside the decided provider's spend ledger; a
+    request log that is either account's spend ledger file, or a replay or authorization ledger file, is refused,
+    and so are spend-ledger and request-log files that clash with the supervisor's (as for OpenRouter).
+  - **Request (no prompt caching).** A Claude call carries only `model`, one user message and `max_tokens` (the
+    adapter adds `service_tier`, `inference_geo` and `stream`): the instructions lead the one user message, with no
+    system prompt, and any non-empty `request-params` of a Claude profile (`reasoning`, `temperature`, `thinking`,
+    `system`, `cache_control` or any other name) are refused before the decision is used. A reply that reports any cache read or write is
+    refused by `tools/dispatch_adapter.py` and is never a success. `max_tokens` never exceeds the billing
+    qualification's `max_output_tokens` (`--anthropic-qualification`; the default tracked record refuses).
+  - **Deadline and recheck.** The Claude transport's `chat()` takes the child's `deadline_at` and `recheck`, refuses
+    with `RecheckRefused` at the same points as `openrouter.py` (above) and sends through `openrouter.py`'s
+    deadline-tracked connections: nothing is sent after a failed recheck or a passed deadline.
+  - **Settlement.** As `openrouter.py`: never below what the reply proves. A kept reply settles at its tokens x the
+    pinned rate (`tools/prices-2.json`), truncated or refused alike; a reply the adapter refuses (another model,
+    cache usage) or an error settles at the larger of the worst case and what its readable usage proves (counts
+    above 10^12 prove nothing).
+  - **Outcomes.** `classify_real()` and `report_real()` read a record by the decision's provider. For Claude,
+    `stop_reason` `end_turn` is `completed` (exit 0), `max_tokens` is `length` (INCOMPLETE, exit 7, the owner's
+    decision), `refusal` is `content_filtered` (final, exit 5; the raw `stop_reason` stays in the record), and any
+    other value (`tool_use`, `pause_turn`, `stop_sequence`, null or missing, an unknown string, a non-string) is
+    unresolved, as an unknown `finish_reason` is for OpenRouter. A reply in the other provider's shape is not
+    recognised and stays unresolved. A reply the adapter refuses is not kept, so its outcome is unresolved and its
+    task id stays blocked (fail closed: no repair resends it).
 - **Hardening after the PR #186 review:**
   - **Child authorization.** The send child accepts only
     `--send-child <auth.json>` issued by a dispatching parent. The parent
@@ -922,8 +986,10 @@ opt-in OpenRouter real mode described below.
 
 - `route.py` — wiring skeleton. It validates the canonical skill, loads
   `host-policy.json`, and prints a fail-closed decision. It makes no model
-  call; real calls go only through OpenRouter, via `dispatch.py
-  --real-openrouter` (tasks) or `calibrate66.py` (calibration).
+  call. Real calls take the decided profile's provider's route (Providers,
+  below): Grok goes through OpenRouter, via `dispatch.py --real-openrouter`
+  (tasks) or `calibrate66.py` (calibration); Claude goes directly to
+  `https://api.anthropic.com`, via `dispatch.py --real-openrouter` (tasks only).
 - `host-policy.json` — template. `route.py` blocks it at Gate 1, and
   `dispatch.py --real-openrouter` refuses it before any gate because it does
   not say `"FAKE": false`. Its example profiles
