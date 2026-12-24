@@ -211,20 +211,26 @@ before the command runs, unless `--escalation-out` names the report.
 
 `--escalation-out` must name a new file or a regular one, which is replaced. A
 link, a device or a pipe (`/dev/null`, `/dev/stdout`, a shell's `>(...)`), a
-directory, this task's own state, lock, `--brief` or `--decision` file, or a
-folder that cannot be written or made is refused with exit `3` before the
-command runs. So is a `..` after a folder that does not exist yet, and, on every
-system, a name that differs from one of the task's own files only in case or
-Unicode form. A named pipe (FIFO) at that path is replaced like a file. If the
-report still cannot be written once the task has stopped, the supervisor says so
-on stderr and exits with `2` all the same; the state file holds the reason. A
-message that cannot be written (a closed pipe, a full disk) never changes an
-exit code. A stopped task that is called again with a refused `--escalation-out`
-gives `3`, not `2`: the option is checked first. `--brief` and `--decision` must
-name regular files too: one that cannot be read as JSON (a pipe such as
-`<(...)`) is named on stderr, and the package holds only its path. A supervisor
-killed while it saves can leave a `.hs-<16 hex>.tmp` file beside the state,
-which can be deleted once no supervisor runs there.
+directory, the state or lock of any task, this task's `--brief` or `--decision`
+file, or a folder that cannot be written or made is refused with exit `3` before
+the command runs. Names that end in `.lock` are reserved for the supervisors'
+locks (`<state>.lock`, which stays after a run): neither a report nor a state
+may have one, and a file with such a lock beside it counts as a task's state.
+Also refused is a `..` after a folder that does not exist yet, and, on every
+system, a name that differs from one of the task's own files or from `.lock`
+only in case or Unicode form. A named pipe (FIFO) at that path is replaced like
+a file. If the report still cannot be written once the task has stopped, the
+supervisor says so on stderr and exits with `2` all the same; the state file
+holds the reason. A message that cannot be written (a closed pipe, a full disk)
+never changes an exit code, and an error that the supervisor does not expect
+gives `3` when nothing was launched and `2` once the command may have run. `1`
+only ever means that one repair is granted. A stopped task that is called again
+with a refused `--escalation-out` gives `3`, not `2`: the option is checked
+first. `--brief` and `--decision` must name regular files too: one that cannot
+be read as JSON (a pipe such as `<(...)`) is named on stderr, and the package
+holds only its path. A supervisor killed while it saves can leave a `.hs-<16
+hex>.tmp` file beside the state, which can be deleted once no supervisor runs
+there.
 
 The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
 It records the stop without requesting human approval. Human involvement requires

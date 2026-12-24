@@ -9,7 +9,9 @@ A requested human gate does not waive permissions, budgets, or verification.
 
 Exit codes: 0 command succeeded; 1 one repair granted; 2 terminal stop
 (blocked by default, needs-human when requested); 3 invalid configuration.
-A message that cannot be written (a closed pipe, a full disk) never changes them.
+A message that cannot be written (a closed pipe, a full disk) never changes them,
+and no error does that this file does not expect: 3 when nothing was launched,
+2 once the command may have run. 1 is only ever a repair grant.
 The supervisor returns one attempt at a time; the host consumes the repair
 grant, collects acceptance evidence, and supplies current cash/call totals.
 
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import hashlib
 import json
 import math
@@ -35,19 +38,28 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 try:
-    from redact_text import redact
-except ImportError:
-    from tools.redact_text import redact
-try:
-    import host_execution
-except ImportError:
-    from tools import host_execution
+    try:
+        from redact_text import redact
+    except ImportError:
+        from tools.redact_text import redact
+    try:
+        import host_execution
+    except ImportError:
+        from tools import host_execution
+except Exception as _e:  # an incomplete copy of tools/: as a script never a traceback's exit 1, which grants a repair
+    if __name__ != "__main__":
+        raise
+    try:
+        os.write(2, f"host_watchdog: FAIL-CLOSED — an incomplete copy of tools/ ({_e}); nothing launched\n".encode())
+    finally:
+        os._exit(3)
 
 REPAIR_ALLOWANCE_DEFAULT = 1  # plan R01/R02/R03, tightened HITL §9.1: one total
 ACTIONS = ["Approve", "Guide", "Take over", "Abort"]
@@ -448,6 +460,9 @@ def report_write_problem(path: Path, state: Path, brief: str = "", decision: str
                       (decision, "--decision file")):
         if own and _same_place(path, Path(own)):
             return f"{path} is, or may be, this task's own {name}, which the report would replace"
+    foreign = _supervisors_file(path)
+    if foreign:
+        return foreign
     for own, name in ((state, "state file"), (_TaskLock(state).path, "lock")):  # neither may exist yet
         if any(_same_place(path, p) for p in own.parents):
             return f"{path} is, or may be, the directory of this task's own {name}"
@@ -464,6 +479,29 @@ def report_write_problem(path: Path, state: Path, brief: str = "", decision: str
     if os.name != "nt" and max(len(os.fsencode(n)) for n in new) > _name_max(entry.parent):
         return f"{path} has a name longer than {entry.parent} allows"
     return _replacing_problem(entry, "report", durable=False, folder=entry != path)
+
+
+LOCK_SUFFIX = ".lock"  # _TaskLock's name for <state>: <state>.lock, which stays in place after the run
+
+
+def _supervisors_file(path: Path) -> str | None:
+    """Why path is, or may be, the lock or the state of any task, or None. A report renamed over another task's lock put
+    a new file in its place, so a second supervisor could take the lock while the first still ran (GPT on e03523ec);
+    renamed over a state, it lost that state."""
+    if _folded(path.name).endswith(LOCK_SUFFIX):
+        return f"{path} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks"
+    if os.path.lexists(_TaskLock(path).path):
+        return f"{path} may be a task's state: a supervisor's lock is beside it ({_TaskLock(path).path.name})"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(_read_regular_text(path), object_pairs_hook=_unique_state_object)
+        _validate_state(doc, doc["task_id"])
+    except OSError as e:
+        return f"{path} cannot be read, so it may be a task's state ({e.strerror or e})"
+    except Exception:  # an older report, or anything else that no supervisor would take for a state
+        return None
+    return f"{path} is the state of task {doc['task_id']}"
 
 
 def _folded(name) -> str:
@@ -638,7 +676,7 @@ class _TaskLock:
     WINDOWS_RETRY_S = 3.0
 
     def __init__(self, state: Path):
-        self.path = state.with_name(state.name + ".lock")
+        self.path = state.with_name(state.name + LOCK_SUFFIX)
         self.error = ""
         self._file = None
 
@@ -746,7 +784,8 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--high-risk", default="")
     ap.add_argument("--escalation-out", type=Path, default=None,
                     help="where to write the terminal JSON package: a new name or a regular file, which is replaced; not "
-                         "a link, a device or a pipe such as /dev/stdout (exit 3 before anything runs)")
+                         "a link, a device, a pipe such as /dev/stdout, or any task's state or lock; names ending in "
+                         ".lock are reserved (exit 3 before anything runs)")
     ap.add_argument("--repair-exit-code", type=int, action="append", default=None,
                     help="opt in, once per code: an exit code (1-255) whose failure may be repaired; every other "
                          "failure is then terminal (owner decision 2026-12-08; hosts/grok/dispatch.py uses it). "
@@ -762,12 +801,26 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
+_launching = False  # whether this call of main() may have started the command: _script's exit code for an unexpected error
+
+
 def main(argv: list[str] | None = None) -> int:
+    global _launching
+    _launching = False
     args = parse_args(argv)
     cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not args.task_id.strip():
         _tell("host_watchdog: FAIL-CLOSED — --task-id must be nonempty")
         return 3
+    for value in (args.state, args.escalation_out or "", args.brief, args.decision, *cmd):
+        try:
+            usable = b"\0" not in os.fsencode(value)
+        except UnicodeError:
+            usable = False
+        if not usable:  # no path or argument can hold it: os calls raise ValueError, some only after the state was saved
+            _tell(f"host_watchdog: FAIL-CLOSED — {str(value)!r} holds a NUL or a character that no path or argument can; "
+                  "nothing launched")
+            return 3
     timeout_refused = timeout_problem(args.timeout)
     if timeout_refused:
         _tell(f"host_watchdog: FAIL-CLOSED — {timeout_refused}")
@@ -777,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
         if is_open:
             try:
                 os.fstat(fd)
-            except OSError:
+            except (OSError, OverflowError):  # OverflowError: no descriptor has such a number (GPT on e03523ec)
                 is_open = False
         if not is_open:
             _tell("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor (3 or above) this process "
@@ -835,6 +888,7 @@ def _interrupted_reason(flight: dict) -> str:
 
 
 def _run_locked(args, cmd: list[str]) -> int:
+    global _launching
     try:
         state = load_state(args.state, args.task_id)
     except SystemExit as e:
@@ -880,11 +934,13 @@ def _run_locked(args, cmd: list[str]) -> int:
     # timeout the whole command tree terminated, with the cleanup it could verify reported (never assumed)
     try:
         hold = {"hold_fds": tuple(args.hold_fd)} if args.hold_fd else {}  # --hold-fd: kept open by the keeper too
+        _launching = True
         result = host_execution.run(cmd, args.timeout, cleanup_on_exit=args.cleanup_on_exit, **hold)
     except host_execution.OutcomeUnknown as e:  # it may have run: never "nothing ran", never run again
         state.pop("in_flight")
         return _escalate(args, state, f"outcome unknown: {e}")
     except OSError as e:  # not found, not executable, or not containable: nothing ran, so no attempt is recorded
+        _launching = False
         state.pop("in_flight")
         if fresh:
             args.state.unlink(missing_ok=True)
@@ -1021,10 +1077,12 @@ def state_name_problem(state: Path, default_reports: bool = True) -> str | None:
     either status, even with no stem (package_path's ValueError): refused before the command runs, not after it,
     when the report is written (GPT on c5e4566, F5). The smallest limit accepted is 34 bytes, the length of
     ".needs-human.<16 hex>.json"; the state, its lock and the 24-byte sibling must fit too, and are checked where
-    they are made."""
+    they are made. A name that ends in LOCK_SUFFIX is refused for the same reason: it may be another state's lock."""
     if _REPORT_TAIL.search(_folded(state.name)):
         return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
                 "reserved for reports, which replace what is there): choose another name")
+    if _folded(state.name).endswith(LOCK_SUFFIX):  # saved by a rename too, over what may be another state's lock
+        return f"state file {state} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks: choose another name"
     if default_reports:
         for status in REPORT_STATUSES:
             try:
@@ -1062,6 +1120,10 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
                             decision_path=args.decision, reason=reason, state=state,
                             diff_ref=args.diff_ref, pr_url=args.pr_url, log_tail=log_tail,
                             human_requested=args.human_requested)
+        # again: the command, or another task, may have put something there since main() asked
+        taken = args.escalation_out and report_write_problem(args.escalation_out, args.state, args.brief, args.decision)
+        if taken:
+            raise OSError(taken)
         out = out or package_path(args.state, pkg["status"])
         out.parent.mkdir(parents=True, exist_ok=True)
         # replaced, never opened: a FIFO there would block the write, a link would be written through (GPT on 1d5ac28)
@@ -1074,13 +1136,20 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
     return 2
 
 
-def _script() -> int:
+def _script(argv: list[str] | None = None) -> int:
     """main() as a script: its code, or parse_args' (3; 0 for --help). Python flushes stdout and stderr once more at
     exit and turns a failure into exit 120, so a stream that still holds what it could not write ends in the null device."""
     try:
-        code = main()
+        code = main(argv)
     except SystemExit as e:
         code = e.code
+    except Exception as e:  # not an interruption. Python's own exit code for it is 1, a repair grant
+        code = 2 if _launching else 3
+        with contextlib.suppress(Exception):  # such as no memory left to say it
+            _tell(traceback.format_exc().rstrip("\n"))
+            _tell(f"host_watchdog: {'blocked' if _launching else 'FAIL-CLOSED'} — unexpected error ({type(e).__name__}: {e}); "
+                  + ("the command may have run, and its outcome may not be recorded: it is not to be run again" if _launching
+                     else "nothing launched"))
     for stream in (sys.stdout, sys.stderr):
         try:
             if hasattr(stream, "flush"):

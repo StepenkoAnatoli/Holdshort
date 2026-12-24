@@ -6,14 +6,17 @@ Not in tools/test_host_watchdog.py: that file is one of the two whose injected f
 and it accepts only the forms those two use (test_watchdog_locale.py is apart for the same reason)."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -133,6 +136,65 @@ class EscalationOut(unittest.TestCase):
                              str(d / "r.json"), *also, cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
             self.assertEqual(r.returncode, 2, r.stderr)  # control: a file of its own
             self.assertEqual(json.loads((d / "r.json").read_text(encoding="utf-8"))["brief"], {"a": 1})
+
+    def test_another_tasks_lock_is_refused_and_still_holds(self):
+        # GPT on e03523ec, P1: the report took the place of the lock file, and a second supervisor of that task ran
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            code = "import sys, time; print('up', flush=True); open(sys.argv[1], 'w').close(); time.sleep(20)"
+            up = d / "up"
+            other = subprocess.Popen([sys.executable, str(TOOL), "--task-id", "b", "--state", str(d / "b.json"), "--timeout", "30",
+                                      "--", sys.executable, "-c", code, str(up)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(200):
+                    if up.exists():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(up.exists())
+                for name in ("b.json.lock", "B.json.LOCK", "b.json", "no-such.lock"):
+                    r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out", str(d / name),
+                                     cmd=[sys.executable, "-c", self.RAN, str(d / "ran")])
+                    with self.subTest(name=name):
+                        self.assertEqual(r.returncode, 3, r.stderr)
+                        self.assertFalse((d / "ran").exists() or (d / "state.json").exists())
+                r = run_watchdog(d / "b.json", "b", "--timeout", "10", cmd=[sys.executable, "-c", self.RAN, str(d / "ran")])
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertIn("another supervisor is running this task", r.stderr)
+                self.assertFalse((d / "ran").exists())
+            finally:
+                other.terminate()
+                other.wait(30)
+
+    def test_any_tasks_state_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            other = d / "other.json"
+            self.assertEqual(run_watchdog(other, "b", "--timeout", "10", cmd=[sys.executable, "-c", "pass"]).returncode, 0)
+            os.link(other, d / "alias.json")  # known by what it holds
+            self.refused(d, d / "alias.json", "is the state of task b", kept=(other,))
+            self.refused(d, other, "may be a task's state", kept=(other,))
+            (d / "other.json.lock").unlink()  # a state from before the lock (ADR-0005)
+            self.refused(d, other, "is the state of task b", kept=(other,))
+            other.write_text("{", encoding="utf-8")  # one that is damaged, kept for its host
+            (d / "other.json.lock").touch()
+            self.refused(d, other, "may be a task's state", kept=(other,))
+
+    def test_a_state_that_appears_during_the_run_is_kept(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            code = ("import subprocess, sys; subprocess.run([sys.executable, sys.argv[1], '--task-id', 'b', '--state', sys.argv[2], "
+                    "'--timeout', '10', '--', sys.executable, '-c', 'pass'], check=True); sys.exit(1)")
+            r = run_watchdog(d / "state.json", "t", "--timeout", "30", "--allowance", "0", "--escalation-out", str(d / "b.json"),
+                             cmd=[sys.executable, "-c", code, str(TOOL), str(d / "b.json")])
+            self.stopped(r, d / "state.json")
+            self.assertEqual(json.loads((d / "b.json").read_text(encoding="utf-8"))["task_id"], "b")
+
+    def test_a_state_may_not_be_named_like_a_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("b.json.lock", "B.LOCK"):
+                r = run_watchdog(Path(td) / name, "t", "--timeout", "10", cmd=[sys.executable, "-c", "pass"])
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertEqual(os.listdir(td), [])
 
     @unittest.skipIf(sys.platform == "win32", "creating a symbolic link needs a privilege on Windows")
     def test_the_state_through_a_linked_folder_is_refused(self):
@@ -295,6 +357,99 @@ class Messages(unittest.TestCase):
                         doc = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
                         self.assertEqual(len(doc.get("history", [])), attempts)
                         self.assertNotIn("in_flight", doc)
+
+class OneIsARepairGrant(unittest.TestCase):
+    """GPT on e03523ec, P2, and the class behind it: an error that nobody expected ended in Python's exit 1, and that is a
+    repair grant. 3 when nothing was launched, 2 once the command may have run."""
+
+    HUGE = "9" * 21
+
+    def script(self, *argv: str, **patched) -> tuple:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for name, effect in patched.items():
+                stack.enter_context(patch.object(wd, name, side_effect=effect))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = wd._script(list(argv))
+        return code, err.getvalue()
+
+    def test_no_value_of_an_option_ends_in_1(self):
+        bad = {"--hold-fd": (self.HUGE, "-" + self.HUGE, "-1", "0", "2147483648", "9" * 5000, "1.5", ""),
+               "--timeout": ("nan", "inf", "-inf", "-1", "0", "1e400", self.HUGE, "x"),
+               "--allowance": (self.HUGE, "-1", "2"),
+               "--repair-exit-code": (self.HUGE, "-1", "0", "256"),
+               "--calls-used": ("-1", "-" + self.HUGE, "nan"), "--calls-limit": ("-1", "1e3"),
+               "--cash-spent": ("nan", "inf", "-1", "1e400"), "--cash-cap": ("nan", "-inf", "-1")}
+        for option, values in bad.items():
+            for value in values:
+                with self.subTest(option=option, value=value[:25]), tempfile.TemporaryDirectory() as td:
+                    r = run_watchdog(Path(td) / "s.json", "t", *(() if option == "--timeout" else ("--timeout", "10")),
+                                     f"{option}={value}", cmd=[sys.executable, "-c", EscalationOut.RAN, str(Path(td) / "ran")])
+                    self.assertEqual(r.returncode, 3, r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    self.assertEqual(os.listdir(td), [])
+        for option in ("--calls-used", "--calls-limit", "--cash-spent", "--cash-cap"):  # huge, and valid: no error
+            with self.subTest(huge=option), tempfile.TemporaryDirectory() as td:
+                r = run_watchdog(Path(td) / "s.json", "t", "--timeout", "10", option, self.HUGE, cmd=[sys.executable, "-c", "pass"])
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_path_or_argument_that_cannot_be_one_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = ["--task-id", "t", "--timeout", "10"]
+            state = ["--state", str(Path(td) / "s.json")]
+            for bad in ("a\0b", *(() if sys.platform == "win32" else ("a\ud800b",))):
+                for argv in ([*base, "--state", bad], *([*base, *state, option, bad] for option in (
+                        "--escalation-out", "--brief", "--decision"))):
+                    with self.subTest(argv=ascii(argv[-2:])):
+                        code, err = self.script(*argv, "--", sys.executable, "-c", "pass")
+                        self.assertEqual(code, 3, err)
+                        self.assertNotIn("Traceback", err)
+                with self.subTest(command=ascii(bad)):
+                    self.assertEqual(self.script(*base, *state, "--", sys.executable, "-c", "pass", bad)[0], 3)
+            self.assertEqual(os.listdir(td), [])
+
+    def test_a_save_that_fails_before_or_after_the_run(self):
+        full = OSError(28, "No space left on device")
+        real = wd.save_state
+        for name, effects, want in (("before", [full], 3), ("after", [None, full], 2)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                state, ran, left = Path(td) / "s.json", Path(td) / "ran", list(effects)
+
+                def save(path, doc):
+                    effect = left.pop(0)
+                    if effect:
+                        raise effect
+                    real(path, doc)
+                for child in ("pass", "import sys; sys.exit(1)"):  # a success, and a failure that may be repaired
+                    left[:] = effects
+                    state.unlink(missing_ok=True)
+                    code, err = self.script("--task-id", "t", "--state", str(state), "--timeout", "30", "--", sys.executable, "-c",
+                                            f"open({str(ran)!r}, 'w').close(); {child}", save_state=save)
+                    self.assertEqual(code, want, err)
+                    self.assertIn("unexpected error (OSError", err)
+                    self.assertEqual(ran.exists(), name == "after")
+                if name == "after":  # and the next call does not run it again
+                    ran.unlink()
+                    self.assertIn("in_flight", json.loads(state.read_text(encoding="utf-8")))
+                    r = run_watchdog(state, "t", "--timeout", "10", cmd=[sys.executable, "-c", EscalationOut.RAN, str(ran)])
+                    self.assertEqual((r.returncode, ran.exists()), (2, False), r.stderr)
+
+    def test_a_state_that_the_command_replaced_with_a_directory(self):  # the same without a patch, from outside
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "s.json"
+            r = run_watchdog(state, "t", "--timeout", "30", cmd=[
+                sys.executable, "-c", "import os, sys; os.remove(sys.argv[1]); os.mkdir(sys.argv[1]); sys.exit(1)", str(state)])
+            self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_an_incomplete_copy_of_the_tools(self):
+        with tempfile.TemporaryDirectory() as td:
+            shutil.copy(TOOL, td)
+            r = subprocess.run([sys.executable, str(Path(td) / TOOL.name), "--task-id", "t", "--state", str(Path(td) / "s.json"),
+                                "--", sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60, cwd=td)
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("incomplete copy", r.stderr)
+
 
 class ImportedStreams(unittest.TestCase):
     def test_a_stream_without_flush_is_enough_for_an_importer(self):
