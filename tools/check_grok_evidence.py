@@ -79,6 +79,15 @@ NOT_CHECKED = (
 )
 
 
+def number(text: str) -> D:
+    """A JSON number with a point or an exponent. One that no evidence has, such as 1e99999999, is refused: written out as
+    the summaries write it, it has 100 million digits."""
+    d = D(text)
+    if len(text) > 40 or not -40 < d.adjusted() < 40:
+        raise ValueError(f"the number {text[:40]} is out of any range")
+    return d
+
+
 class Evidence:
     def __init__(self, folder: Path):
         self.dir, self.problems, self.checked, self.read, self.rows, self.starts = folder, [], 0, {}, {}, None
@@ -93,7 +102,7 @@ class Evidence:
             if len(dict(pairs)) != len(pairs):  # json would keep the last and say nothing
                 raise ValueError(f"{name} names a member twice: {[k for k, _ in pairs]}"[:300])
             return dict(pairs)
-        return json.loads(self.text(name), parse_float=D, object_pairs_hook=once)
+        return json.loads(self.text(name), parse_float=number, object_pairs_hook=once)
 
     def same(self, where: str, said, want) -> None:
         """Compared as text, so never a set of more than one member: its order changes from run to run."""
@@ -449,6 +458,7 @@ def numbers(text: str) -> list:
 
 NO_UNITTEST = ("validation/green-1-attack-outcome-classes.txt", "validation/red-2-3-6-old-store-validator-runner.txt",
                "validation/red-green-4-5-overlays-and-spec-gaps.txt")  # named red or green, but no unittest log
+NO_COLOUR = (NO_UNITTEST[0], NO_UNITTEST[2])  # their rows say what they hold, not RED or GREEN
 COMMIT = r"\b(?=[a-f]*\d)[0-9a-f]{7}\b"
 
 
@@ -469,8 +479,8 @@ def index_files(ev: Evidence, index: dict) -> None:
         logs = [f.rpartition("/")[2] for f in matched]
         colour = {("red",): "RED", ("green",): "GREEN"}.get(tuple({f.split("-")[0] for f in logs}))
         said = re.match(r"(?:\d+ )?(RED|GREEN)\b", contents)
-        if colour and not set(matched) <= set(NO_UNITTEST) and not re.search(r"\d tests OK|: all OK, ", contents):
-            ev.same(f"{where}, colour", said and said[1], colour)
+        if colour and not re.search(r"\d tests OK|: all OK, ", contents):  # those rows are generated whole
+            ev.same(f"{where}, colour", said and said[1], None if set(matched) <= set(NO_COLOUR) else colour)
         ran_on = {c for f in logs for c in re.findall(COMMIT, f)}
         if key.startswith("`validation-grader") and ran_on:
             ev.same(f"{where}, commits", sorted(set(re.findall(COMMIT, contents))), sorted(ran_on))

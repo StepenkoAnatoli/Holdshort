@@ -71,6 +71,9 @@ Every paid run needs the owner's explicit go, each time.
     a prompt or content that is there (A21) settle at no less than the worst case (A1, A5), and a reply the adapter refuses (another model, cache usage) at no less than what its
     readable usage proves either (A10; counts above 10^12 prove nothing). Cache writes count as the higher of
     `cache_creation_input_tokens` and the sum of the parts in `cache_creation` (A10h).
+  - **Error bodies.** The usage in an HTTP error's body counts wherever it stands: the body is read as far as a reply is
+    (16 MiB). Only its first 12,288 bytes are used for what is shown, and only a shorter body is an explicit rejection
+    (A10d). `openrouter.py` (pinned) reads no more than those 12,288 bytes for the usage too: a follow-up.
   - **Limit.** A refused reply that reports server-tool use (such as `web_search_requests`) books no per-request fee,
     because no such price is pinned. This transport sends no tools.
 - **Strict replies.** The body is decoded strictly before the adapter reads it: a member named twice anywhere
@@ -130,7 +133,8 @@ Every paid run needs the owner's explicit go, each time.
     and the kept response headers. It loses every piece of the key 8 or more characters long, in any case. So, but for
     model output and the text of our own request in the log, no such piece reaches the ledger, the request log, the
     record or the report, even when the key straddles a cut (A13) or a text is put together from parts (A23).
-    Anthropic's own fixed words (`REPLY_WORDS`, such as `end_turn`, and `anthropic-ratelimit`) stay as they are.
+    Anthropic's own fixed words (`REPLY_WORDS`, such as `end_turn`, and in header names `anthropic-ratelimit` and
+    `request-id`) stay as they are.
   - The scrub decides nothing and loses nothing: success, stop reason, identity, usage and cost are read from the reply
     as it came, and members whose names become equal are kept as `name`, `name (2)`... (A24).
   - The `stop_reason` in the ledger, the log and the record's own field is bounded to 200 characters (A13b).

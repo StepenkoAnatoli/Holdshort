@@ -417,10 +417,12 @@ class _Capture:
             resp = self.inner.open(req, *a, **k)
         except DA.urllib.error.HTTPError as exc:
             self._keep(exc.code, dict(exc.headers.items()) if exc.headers else {})
-            # its body, bounded, before the adapter closes it: an explicit rejection is the request's end, and any
-            # usage it carries still proves cost (openrouter.py's _send reads error bodies the same way)
+            # its body, before the adapter closes it: an explicit rejection is the request's end, and any usage it carries
+            # still proves cost, wherever it stands, so it is read as far as a reply is (openrouter.py's _send stops at
+            # ERROR_READ_BYTES: a longer body settled at the worst case though its usage proved more; break test of
+            # 91900e9d). A rejection is still only a body under ERROR_READ_BYTES (_rejection)
             try:
-                raw, raw_error = OR._read_body(exc, OR.ERROR_READ_BYTES)
+                raw, raw_error = OR._read_body(exc, MAX_REPLY_BYTES + 1)
             except Exception as read_exc:  # noqa: BLE001
                 raw, raw_error = b"", read_exc
             self.error_body = raw
@@ -1099,7 +1101,9 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
     status = seen.get("http-status")
     # the reply as it arrived, when the adapter did not keep it: evidence of cost and of what answered, never a reply
     ok_status = type(status) is int and 200 <= status < 300  # its body was read as a reply's, not as an error's
-    raw = None if doc is not None or capture is None else _decoded(capture.body if ok_status else capture.error_body)
+    # (of an error's body, no more than ERROR_READ_BYTES is shown; its usage is read from all of it, below)
+    raw = None if doc is not None or capture is None else _decoded(
+        capture.body if ok_status else (capture.error_body or b"")[:OR.ERROR_READ_BYTES])
     rejection = capture.rejection if capture is not None and not call_expired else None
     if isinstance(rejection, dict) and isinstance(rejection.get("error-type"), str):  # provider-derived text too
         rejection = dict(rejection, **{"error-type": _scrub_text(rejection["error-type"], key)})

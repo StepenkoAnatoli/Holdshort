@@ -758,6 +758,27 @@ class ClaudeTransport(Base):
                     if want is not None:
                         self.assertGreater(want, self.worst())
                         self.assertIn("proves more than the worst case", r["cost-source"])
+        # break test of 91900e9d: only the first ERROR_READ_BYTES of the body were read, so usage behind a long message
+        # proved nothing. What is shown, and what counts as a rejection, is no more than before
+        cut, proven = self.CA.OR.ERROR_READ_BYTES, 20 * 2 + 10_000 * 10
+        for status, etype in ((500, "api_error"), (529, "overloaded_error"), (429, "rate_limit_error")):
+            for chars in (13_000, 3_000_000):
+                with self.subTest(long=chars, status=status):
+                    body = err(etype, input_tokens=20, output_tokens=10_000)
+                    body["error"]["message"] = "x" * chars
+                    r = self.run_chat([{"status": status, "body": dict(body, id="msg_long", model=SONNET)}])
+                    self.assertEqual((r["cost-micro"], r["cost-known"], r["ok"], r["settled"]), (proven, False, False, True))
+                    self.assertEqual(self.CA.read_ledger(self.ledger)[-1]["cost-micro"], proven)
+                    self.assertEqual((r["status"], r["rejection"], r["generation-id"], r["model-reported"]), (status, None, None, None))
+        for size, want in ((cut - 1, {"status": 429, "error-type": "rate_limit_error"}), (cut, None)):
+            with self.subTest(size=size):
+                head = b'{"type":"error","error":{"type":"rate_limit_error","message":"'
+                r = self.run_chat([{"status": 429, "raw": head + b"x" * (size - len(head) - 3) + b'"}}'}])
+                self.assertEqual((r["rejection"], r["cost-micro"]), (want, self.worst()))
+        with mock.patch.object(self.CA, "MAX_REPLY_BYTES", 20_000):  # no further than a reply is read
+            body = err("api_error", input_tokens=20, output_tokens=10_000)
+            body["error"]["message"] = "x" * 30_000
+            self.assertEqual(self.run_chat([{"status": 500, "body": body}])["cost-micro"], self.worst())
         # every status the ruling names is "rejected" in dispatch.py's classification of a Claude decision's record
         D = T.load("grok_dispatch_ca_a10d", "dispatch.py")
         dec = {"profile-provider": "anthropic", "profile-model": SONNET}

@@ -232,6 +232,11 @@ class Evidence(unittest.TestCase):
             changed("validation-grader-v7/green-test_grok_openrouter.txt", lambda t: t + "rc=0\n")
             changed("validation-grader-v5/validate_calibration_tasks-repeat3.txt", lambda t: t.replace("start=model-failure", "start=-", 1))
             changed("validation-grader-v5/validate_calibration_tasks-repeat3.txt", lambda t: t.replace(" visible start=pass ref=pass", "", 1))
+            # break test of 5beac4cd: this label was not compared
+            caught("README.md", "`validation/red-2-3-6-old-store-validator-runner.txt` | RED: ",
+                   "`validation/red-2-3-6-old-store-validator-runner.txt` | GREEN: ")
+            caught("README.md", "`validation/red-2-3-6-old-store-validator-runner.txt` | RED: ", "`validation/red-2-3-6-old-store-validator-runner.txt` | ")
+            caught("README.md", "`validation/green-1-attack-outcome-classes.txt` | Outcome", "`validation/green-1-attack-outcome-classes.txt` | RED: Outcome")
             red = "validation-grader-v8/red-S32-on-b68667e.txt"
             changed(red, lambda t: re.sub(r"(?m)^FAIL: test_\w+", "FAIL: test_another", t, count=1))
             changed(red, lambda t: re.sub(r"(?m)^FAIL: ", "ERROR: ", t, count=1).replace("failures=2", "failures=1, errors=1"))
@@ -270,6 +275,25 @@ class Evidence(unittest.TestCase):
                 code = "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import check_grok_evidence as E; E.check(pathlib.Path(sys.argv[2]))"
                 p = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools"), str(copy)], timeout=20, capture_output=True, text=True)
                 self.assertEqual((p.returncode, p.stderr), (0, ""))
+
+    def test_a_number_out_of_any_range_is_a_problem_at_once(self):
+        # break test of 5beac4cd: 1e99999999 was written out for minutes, 1e999999999999 ended in a MemoryError
+        with tempfile.TemporaryDirectory() as td:
+            copy = Path(td) / "e"
+            shutil.copytree(E.HERE, copy)
+            code = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import check_grok_evidence as E; "
+                    "print(len(E.check(pathlib.Path(sys.argv[2]), raw_unchanged=False).problems))")
+            for name, old in (("run-1/calibration-protocol.json", '"stop-at-usd": '), ("run-1/calibration-results.json", '"cost-usd": '),
+                              ("run-2/calibration-results.json", '"spent-total-usd": '), ("run-2/decision-txn-report.json", '"all-in-bound-usd": ')):
+                path, text = copy / name, (copy / name).read_text(encoding="utf-8")
+                self.assertRegex(text, re.escape(old) + r"\d")
+                for new in ("1e99999999", "1e999999999999", "1e-99999999", "1" * 5000, "0." + "1" * 5000):
+                    path.write_text(re.sub(re.escape(old) + r"[\d.]+", old + new, text, count=1), encoding="utf-8")
+                    p = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools"), str(copy)], timeout=30, capture_output=True, text=True)
+                    with self.subTest(file=name, number=new[:20]):
+                        self.assertEqual((p.returncode, p.stderr), (0, ""))
+                        self.assertGreater(int(p.stdout), 0)
+                path.write_text(text, encoding="utf-8")
 
     def test_a_checkout_with_crlf_line_ends_keeps_the_hashed_bytes(self):
         files = [p.relative_to(ROOT).as_posix() for p in E.HERE.rglob("*") if p.is_file()]
