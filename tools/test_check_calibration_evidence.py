@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1013,6 +1014,152 @@ class Provenance(unittest.TestCase):
         (out / "provenance.json").unlink()
         p = run_check(out)
         self.assertIn("provenance.json is missing", p.stdout)
+
+
+class PackRoots(unittest.TestCase):
+    """--user-checkout (GPT review of b8a9f7b, F3): under the pre-commit gate the check runs in a checkout of the commit,
+    so a relative HOLDSHORT_CALIBRATION_PACK_ROOTS entry is taken from the user's checkout, as when the gate ran there,
+    and one inside it is read at the same path in the checkout that holds the commit too. The manifest is still the copy
+    whose hash the protocol records."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.user, self.tree, self.outside = base / "user", base / "tree", base / "outside"
+        for d in (self.user, self.tree, self.outside):
+            d.mkdir()
+        self.check = load_check()
+        self.check.ROOT = self.tree
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def roots(self, *entries: str, checkout=None) -> list[Path]:
+        self.check.USER_CHECKOUT = checkout
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
+            return self.check.pack_roots()[1:]
+
+    def candidates(self, *entries: str, checkout=None) -> list[Path]:
+        self.check.USER_CHECKOUT = checkout
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": os.pathsep.join(entries)}):
+            return [path for path, _ in self.check.manifest_candidates("host", "p")[1:]]
+
+    def test_relative_and_inside_entries_are_read_in_both_checkouts_and_outside_ones_as_given(self):
+        kit = self.check.pack_roots()[0]
+        self.assertEqual(kit, KIT / "subject-pack")
+        self.assertEqual(self.roots("packs", checkout=self.user), [self.user / "packs"])
+        self.assertEqual(self.roots("packs", str(self.outside), checkout=self.user),
+                         [self.user / "packs", self.outside])
+        self.assertEqual(self.roots("packs"), [Path("packs")], "without --user-checkout, as before")
+        tail = Path("host") / "p" / "manifest.json"
+        for root in (self.tree / "packs", self.user / "a" / "packs", self.outside / "packs"):
+            (root / tail).parent.mkdir(parents=True)
+            (root / tail).write_text("{}\n", encoding="utf-8")
+        self.assertEqual(self.candidates("packs", checkout=self.user),
+                         [self.tree / "packs" / tail, self.user / "packs" / tail])
+        self.assertEqual(self.candidates(str(self.user / "a" / "packs"), checkout=self.user),
+                         [self.user / "a" / "packs" / tail], "the commit holds none there: the working tree's")
+        self.assertEqual(self.candidates(str(self.outside / "packs"), checkout=self.user),
+                         [self.outside / "packs" / tail])
+        self.assertEqual(self.candidates("packs"), [Path("packs") / tail], "without --user-checkout, as before")
+
+    def test_the_commit_s_links_are_followed_as_the_filesystem_follows_them(self):
+        """GPT review of c96bda5, F1: `link/../packs` is the parent of where a link leads, not `packs`. Break test
+        of a03f4bb, H2: through a link the commit holds, which a checkout with core.symlinks=false holds as a file
+        of its target's text, the copy cannot be read, and the link's target is not shown; through a link of the
+        checkout's own it is looked up, `..` after it."""
+        tail = Path("host") / "p" / "manifest.json"
+        (self.tree / "sub" / "deep").mkdir(parents=True)
+        os.symlink(Path("sub") / "deep", self.tree / "link")
+        for root, text in ((self.tree / "sub" / "packs", "the commit's, by its link\n"),
+                           (self.tree / "packs", "the commit's, by the name alone\n")):
+            (root / tail).parent.mkdir(parents=True)
+            (root / tail).write_text(text, encoding="utf-8")
+        up = str(Path("link") / ".." / "packs")
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": up}):
+            where, found = self.check.manifest_candidates("host", "p")[1]
+        self.assertEqual(where, self.tree / "link")
+        self.assertIn(f"not modeled: {self.user / 'link'} is a link in the commit", found)
+        self.assertNotIn(str(Path("sub") / "deep"), found)
+        os.unlink(self.tree / "link")
+        os.symlink(Path("sub") / "deep", self.user / "link")      # the checkout's own: the commit holds none
+        self.assertEqual(self.candidates(up, checkout=self.user)[0], self.tree / "sub" / "packs" / tail)
+
+    def manifest_at(self, root: Path, raw: bytes) -> None:
+        where = root / "packs" / "host" / "p" / "manifest.json"
+        where.parent.mkdir(parents=True)
+        where.write_bytes(raw)
+
+    def links(self, sha: str):
+        report = self.check.Report(Path(self.tmp.name))
+        report.protocol = {"subject_pack": {"kind": "host", "pack": "p", "manifest_sha256": sha}, "revision": "0" * 40}
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.dict(os.environ, {"HOLDSHORT_CALIBRATION_PACK_ROOTS": "packs"}):
+            return self.check.manifest_links(report)
+
+    def test_the_copy_that_matches_is_used_wherever_it_is_and_a_mismatch_alone_fails(self):
+        good = b'{"checkout": {"links": ["b", "a"]}}\n'
+        bad = b'{"checkout": {"links": ["z"]}}\n'
+        sha = self.check.text_hash(good)
+        self.manifest_at(self.tree, good)    # the commit's copy matches, the working tree's does not
+        self.manifest_at(self.user, bad)
+        self.assertEqual(self.links(sha), (["a", "b"], None))
+        shutil.rmtree(self.tree / "packs")   # only the working tree's copy, and it does not match
+        links, why = self.links(sha)
+        self.assertIsNone(links)
+        self.assertIn("no copy of the pack's manifest here hashes", why)
+        shutil.rmtree(self.user / "packs")
+        self.manifest_at(self.user, good)    # the working tree's copy matches, the commit has none
+        self.assertEqual(self.links(sha), (["a", "b"], None))
+
+    def test_a_copy_that_is_there_but_cannot_be_read_is_not_absence(self):
+        """GPT review of 21880ae, F4: "no links declared" needs the pack to be in no root. A copy of the manifest
+        that is there but cannot be read (a loop, a link that leads nowhere, a directory), in the commit or in the
+        working tree, is not absence: with no copy matching, the check fails, naming it. A matching copy elsewhere
+        is still used. Break test of a03f4bb, H2: a link the commit holds there is refused as one, before its
+        target is read."""
+        good = b'{"checkout": {"links": ["a"]}}\n'
+        sha = self.check.text_hash(good)
+        where = Path("packs") / "host" / "p" / "manifest.json"
+        absent = mock.patch.object(self.check, "manifest_at_revision", return_value=("absent", None, None))
+        with absent:
+            self.assertEqual(self.links(sha), (None, None), "precondition: nothing anywhere is absence")
+        held = f"not readable (not modeled: {self.user / where} is a link in the commit"
+        for label, make, says, commit_says in (
+                ("a loop", lambda f: os.symlink("manifest.json", f), "not readable", held),
+                ("a link that leads nowhere", lambda f: os.symlink("nowhere", f), "a link that leads nowhere", held),
+                ("a directory", lambda f: f.mkdir(), "a directory", "a directory")):
+            for side in (self.tree, self.user):
+                with self.subTest(copy=label, side=side.name):
+                    (side / where).parent.mkdir(parents=True)
+                    make(side / where)
+                    try:
+                        with absent:
+                            links, why = self.links(sha)
+                        self.assertIsNone(links)
+                        self.assertIn("cannot be read", why)
+                        self.assertIn(commit_says if side == self.tree else says, why)
+                        other = self.user if side == self.tree else self.tree
+                        (other / where).parent.mkdir(parents=True)
+                        (other / where).write_bytes(good)
+                        with absent:
+                            self.assertEqual(self.links(sha), (["a"], None), "a matching copy is used")
+                    finally:
+                        shutil.rmtree(self.tree / "packs", ignore_errors=True)
+                        shutil.rmtree(self.user / "packs", ignore_errors=True)
+
+    def test_the_option_needs_an_absolute_directory_and_does_not_outlive_its_call(self):
+        for bad in ([], ["relative"], [str(self.user / "missing")]):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(self.check.main(["--user-checkout", *bad]), 2, bad)
+            self.assertIn("--user-checkout needs an absolute path to a directory", out.getvalue())
+        self.check.USER_CHECKOUT = self.user
+        with mock.patch.object(self.check, "check_folders", return_value=[]) as folders, \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.check.main([str(self.outside)])
+        folders.assert_called_once_with([self.outside])
+        self.assertIsNone(self.check.USER_CHECKOUT)
 
 
 class LegacyRuns(unittest.TestCase):
