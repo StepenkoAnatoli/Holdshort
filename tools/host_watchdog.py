@@ -329,6 +329,10 @@ def _attempt(step) -> BaseException | None:
     return None
 
 
+def _sibling_name(path: Path) -> Path:
+    return path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
+
+
 def _new_sibling(path: Path) -> tuple[int, Path]:
     """A new file in path's directory, created exclusively (O_EXCL, never through a link) and opened for writing: the
     descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1: the fixed
@@ -337,7 +341,7 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
     limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
     never readable by others, even before the rename (GPT on a723774, F1)."""
-    tmp = path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
+    tmp = _sibling_name(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 
@@ -418,14 +422,15 @@ def state_write_problem(path: Path) -> str | None:
     return _replacing_problem(path, "state", durable=True)
 
 
-def report_write_problem(path: Path, state: Path) -> str | None:
+def report_write_problem(path: Path, state: Path, brief: str = "", decision: str = "") -> str | None:
     """Why the report cannot go to path, an explicit --escalation-out, or None: asked before the command runs, since a
     report is written by renaming a new file over path (_write_replacing) and that must not be what fails, or does
     harm, once the task has stopped. Before this check (break test of 7c3fcb0c) a device there became a regular file
     (/dev/null, as root), a symbolic link was replaced and its target kept the old report, and a pipe (/dev/fd/N, the
     shell's >(...), /dev/stdout) or a directory without write permission raised, which exited 1: "one repair granted".
-    Refused too: this task's own state or lock, under any name (the report replaced the state it had just saved), and a
-    directory that does not exist yet and could not be made (GPT on 2b4d9157).
+    Refused too: this task's own state or lock, under any name (the report replaced the state it had just saved), its
+    --brief or --decision file, which the package is made from, and a directory that does not exist yet and could not
+    be made (GPT on 2b4d9157).
     Accepted: a new name, a regular file (one with other names too: they keep their content), a FIFO (replaced, never
     opened), and a directory that _escalate can make. Not seen: what appears at path later, and a rename refused for
     another reason (a file that is itself a mount point); _escalate reports those."""
@@ -439,11 +444,17 @@ def report_write_problem(path: Path, state: Path) -> str | None:
         kind = ("a symbolic link" if stat.S_ISLNK(mode) else "a directory" if stat.S_ISDIR(mode) else
                 "a socket" if stat.S_ISSOCK(mode) else "a device")
         return f"{path} is {kind}; the report replaces what is there, so name a regular file or a new one"
-    for own, name in ((state, "state file"), (_TaskLock(state).path, "lock")):
-        if _same_place(path, own):
-            return f"{path} is this task's own {name}, which the report would replace"
+    for own, name in ((state, "state file"), (_TaskLock(state).path, "lock"), (brief, "--brief file"),
+                      (decision, "--decision file")):
+        if own and _same_place(path, Path(own)):
+            return f"{path} is, or may be, this task's own {name}, which the report would replace"
+    for own, name in ((state, "state file"), (_TaskLock(state).path, "lock")):  # neither may exist yet
+        if any(_same_place(path, p) for p in own.parents):
+            return f"{path} is, or may be, the directory of this task's own {name}"
+        if any(_same_place(p, own) for p in path.parents):
+            return f"{path} lies under this task's own {name}, which is no directory"
     # the first name on the way that does not exist: the report itself, or the directory _escalate makes in the nearest
-    # one there is. Either is a new entry there, which is what the check tries, and removes
+    # one there is. The check tries such an entry there, and removes it
     entry, new = path, [path.name]
     while not os.path.lexists(entry.parent) and entry.parent != entry:
         entry = entry.parent
@@ -452,7 +463,7 @@ def report_write_problem(path: Path, state: Path) -> str | None:
         return f"{path} has a '..' where there is no directory yet"
     if os.name != "nt" and max(len(os.fsencode(n)) for n in new) > _name_max(entry.parent):
         return f"{path} has a name longer than {entry.parent} allows"
-    return _replacing_problem(entry, "report", durable=False)
+    return _replacing_problem(entry, "report", durable=False, folder=entry != path)
 
 
 def _folded(name) -> str:
@@ -473,9 +484,11 @@ def _same_place(a: Path, b: Path) -> bool:
         one(a.parent, b.parent) or _folded(os.path.realpath(a.parent)) == _folded(os.path.realpath(b.parent)))
 
 
-def _replacing_problem(path: Path, what: str, *, durable: bool) -> str | None:
+def _replacing_problem(path: Path, what: str, *, durable: bool, folder: bool = False) -> str | None:
     """Why _write_replacing(path, ..., durable=durable) would fail, or None, for the state or the report (what). What is
-    checked, and what is not: state_write_problem's description. Without durable nothing is flushed, here as there."""
+    checked, and what is not: state_write_problem's description. Without durable nothing is flushed, here as there.
+    folder: path is a directory that does not exist yet and is to be made, so a new directory is tried beside it, not a
+    file: a user may be allowed one and not the other (C:\\ on Windows)."""
     parent = path.parent
     try:
         st_dir = os.stat(parent)
@@ -489,6 +502,16 @@ def _replacing_problem(path: Path, what: str, *, durable: bool) -> str | None:
     if (os.name != "nt" and os.geteuid() != 0 and st_dir.st_mode & stat.S_ISVTX and st_dir.st_uid != os.geteuid()
             and st_path is not None and st_path.st_uid != os.geteuid()):
         return f"{path} belongs to another user in the sticky directory {parent}; it cannot be replaced"
+    if folder:
+        tmp = _sibling_name(path)
+        try:
+            os.mkdir(tmp, 0o700)
+        except OSError as e:
+            return f"the directory {path} cannot be made ({e.strerror or e})"
+        removed = _attempt(lambda: os.rmdir(tmp))
+        if removed is not None and not isinstance(removed, OSError):
+            raise removed
+        return removed and f"{tmp} was created by this check and cannot be removed ({removed.strerror or removed})"
     try:
         fd, tmp = _new_sibling(path)
     except OSError as e:
@@ -563,7 +586,7 @@ def _tell(line: str, *, stdout: bool = False) -> None:
     stream = sys.stdout if stdout else sys.stderr
     try:
         safe_print(line, file=stream)
-        if stream is not None:
+        if hasattr(stream, "flush"):  # an importer's own stream need not have one
             stream.flush()
     except (OSError, ValueError):  # ValueError: a stream that this process has closed
         pass
@@ -783,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
                    "preserved for host reconciliation")
         return 3
     if args.escalation_out is not None:  # before the lock and the command: nothing is created or launched
-        report_refused = report_write_problem(args.escalation_out, args.state)
+        report_refused = report_write_problem(args.escalation_out, args.state, args.brief, args.decision)
         if report_refused:
             _tell(f"host_watchdog: FAIL-CLOSED — --escalation-out: {report_refused}; nothing launched")
             return 3
@@ -1060,7 +1083,7 @@ def _script() -> int:
         code = e.code
     for stream in (sys.stdout, sys.stderr):
         try:
-            if stream is not None:
+            if hasattr(stream, "flush"):
                 stream.flush()
         except (OSError, ValueError):
             try:

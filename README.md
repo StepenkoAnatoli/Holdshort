@@ -211,17 +211,20 @@ before the command runs, unless `--escalation-out` names the report.
 
 `--escalation-out` must name a new file or a regular one, which is replaced. A
 link, a device or a pipe (`/dev/null`, `/dev/stdout`, a shell's `>(...)`), a
-directory, this task's own state or lock file, or a folder that cannot be written
-or made is refused with exit `3` before the command runs. A named pipe (FIFO) at
-that path is replaced like a file. If the report still cannot be written once the
-task has stopped, the supervisor says so on stderr and exits with `2` all the same;
-the state file holds the reason. A message that cannot be written (a closed pipe, a
-full disk) never changes an exit code. A stopped task that is called again with a
-refused `--escalation-out` gives `3`, not `2`: the option is checked first. `--brief` and `--decision`
-must name regular files too: one that cannot be read as JSON (a pipe such as
+directory, this task's own state, lock, `--brief` or `--decision` file, or a
+folder that cannot be written or made is refused with exit `3` before the
+command runs. So is a `..` after a folder that does not exist yet, and, on every
+system, a name that differs from one of the task's own files only in case or
+Unicode form. A named pipe (FIFO) at that path is replaced like a file. If the
+report still cannot be written once the task has stopped, the supervisor says so
+on stderr and exits with `2` all the same; the state file holds the reason. A
+message that cannot be written (a closed pipe, a full disk) never changes an
+exit code. A stopped task that is called again with a refused `--escalation-out`
+gives `3`, not `2`: the option is checked first. `--brief` and `--decision` must
+name regular files too: one that cannot be read as JSON (a pipe such as
 `<(...)`) is named on stderr, and the package holds only its path. A supervisor
-killed while it saves can leave a `.hs-<16 hex>.tmp` file beside the state, which
-can be deleted once no supervisor runs there.
+killed while it saves can leave a `.hs-<16 hex>.tmp` file beside the state,
+which can be deleted once no supervisor runs there.
 
 The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
 It records the stop without requesting human approval. Human involvement requires

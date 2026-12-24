@@ -6,6 +6,8 @@ Not in tools/test_host_watchdog.py: that file is one of the two whose injected f
 and it accepts only the forms those two use (test_watchdog_locale.py is apart for the same reason)."""
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
 import os
 import stat
@@ -14,9 +16,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "host_watchdog.py"
+_spec = importlib.util.spec_from_file_location("hdw_report", TOOL)
+wd = importlib.util.module_from_spec(_spec)
+sys.modules["hdw_report"] = wd
+_spec.loader.exec_module(wd)
 
 
 def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str], cwd: Path = REPO) -> subprocess.CompletedProcess:
@@ -31,11 +38,11 @@ class EscalationOut(unittest.TestCase):
 
     RAN = "import sys; open(sys.argv[1], 'w').write('ran'); sys.exit(1)"
 
-    def refused(self, d: Path, out, why: str, kept: tuple = (), cwd: Path = REPO) -> None:
+    def refused(self, d: Path, out, why: str, kept: tuple = (), cwd: Path = REPO, also: tuple = ()) -> None:
         """Refused with exit 3: the command did not run, nothing was made, and what is there (kept) is as it was."""
         before = {p: p.read_bytes() if p in kept else None for p in d.rglob("*")}
         r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out", str(out),
-                         cmd=[sys.executable, "-c", self.RAN, str(d / "ran")], cwd=cwd)
+                         *also, cmd=[sys.executable, "-c", self.RAN, str(d / "ran")], cwd=cwd)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("FAIL-CLOSED", r.stderr)
         self.assertIn(why, r.stderr)
@@ -109,6 +116,24 @@ class EscalationOut(unittest.TestCase):
                 with self.subTest("there", out=str(out)):
                     self.refused(d, out, "this task's own", kept=(state,), cwd=d)
 
+    def test_the_tasks_brief_and_decision_are_refused(self):
+        # the package, which holds what they said, replaced the user's own file (the coordinator on a649c92f)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            files = (d / "brief.json", d / "decision.json")
+            for f in files:
+                f.write_text('{"a": 1}\n')
+            os.link(files[0], d / "other-name.json")
+            also = ("--brief", str(files[0]), "--decision", str(files[1]))
+            for out, option in ((files[0], "--brief"), (d / "Brief.JSON", "--brief"), (d / "other-name.json", "--brief"),
+                                (files[1], "--decision"), (Path("decision.json"), "--decision")):
+                with self.subTest(out=out.name):
+                    self.refused(d, out, f"this task's own {option} file", kept=files, cwd=d, also=also)
+            r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out",
+                             str(d / "r.json"), *also, cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
+            self.assertEqual(r.returncode, 2, r.stderr)  # control: a file of its own
+            self.assertEqual(json.loads((d / "r.json").read_text(encoding="utf-8"))["brief"], {"a": 1})
+
     @unittest.skipIf(sys.platform == "win32", "creating a symbolic link needs a privilege on Windows")
     def test_the_state_through_a_linked_folder_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -133,6 +158,39 @@ class EscalationOut(unittest.TestCase):
             for out in names:
                 with self.subTest(out=str(out)[len(td):][:40]):
                     self.refused(d, out, "--escalation-out")
+
+    def test_a_folder_may_be_made_where_a_file_may_not(self):
+        # fresh test of a649c92f, a: the check tried a file where _escalate makes a folder (a user in C:\\ on Windows)
+        real = os.open
+
+        def no_new_files(path, flags, *args, **kw):
+            if flags & os.O_CREAT:
+                raise PermissionError(13, "Permission denied")
+            return real(path, flags, *args, **kw)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state = d / "runs" / "state.json"
+            state.parent.mkdir()
+            with patch.object(wd.os, "open", no_new_files):
+                for out in (d / "new" / "r.json", d / "new" / "deep" / "r.json"):
+                    self.assertIsNone(wd.report_write_problem(out, state))
+                self.assertIn("cannot be created beside", wd.report_write_problem(d / "r.json", state))
+                with patch.object(wd.os, "mkdir", side_effect=PermissionError(13, "Permission denied")):
+                    self.assertIn("cannot be made", wd.report_write_problem(d / "new" / "r.json", state))
+            self.assertEqual([p.name for p in d.iterdir()], ["runs"])
+
+    def test_a_report_in_the_way_of_the_state_is_refused(self):
+        # fresh test of a649c92f, c: accepted while none of them existed, and then there was no package
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for state, out in (("runs/s.json", "runs"), ("a/b/s.json", "a"), ("a/b/s.json", d / "a" / "b"),
+                               ("runs/s.json", "RUNS"), ("s.json", "s.json/r.json"), ("s.json", "s.json.lock/x/r.json")):
+                with self.subTest(state=state, out=str(out)):
+                    r = run_watchdog(Path(state), "t", "--timeout", "10", "--escalation-out", str(out),
+                                     cmd=[sys.executable, "-c", self.RAN, str(d / "ran")], cwd=d)
+                    self.assertEqual(r.returncode, 3, r.stderr)
+                    self.assertIn("this task's own", r.stderr)
+                    self.assertEqual(list(d.iterdir()), [])
 
     def test_a_report_beside_the_state_or_in_another_folder_under_its_name_is_written(self):
         with tempfile.TemporaryDirectory() as td:
@@ -237,6 +295,24 @@ class Messages(unittest.TestCase):
                         doc = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
                         self.assertEqual(len(doc.get("history", [])), attempts)
                         self.assertNotIn("in_flight", doc)
+
+class ImportedStreams(unittest.TestCase):
+    def test_a_stream_without_flush_is_enough_for_an_importer(self):
+        # fresh test of a649c92f, b: main() raised AttributeError
+        class Lines:
+            def __init__(self):
+                self.text = io.StringIO()
+
+            def write(self, text):
+                return self.text.write(text)
+        out, err = Lines(), Lines()
+        with tempfile.TemporaryDirectory() as td, patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            done = wd.main(["--task-id", "t", "--state", str(Path(td) / "s.json"), "--timeout", "30", "--",
+                            sys.executable, "-c", "pass"])
+            refused = wd.main(["--task-id", " ", "--state", str(Path(td) / "s.json"), "--timeout", "30"])
+        self.assertEqual((done, refused), (0, 3))
+        self.assertIn("completed", out.text.getvalue())
+        self.assertIn("FAIL-CLOSED", err.text.getvalue())
 
 
 if __name__ == "__main__":
