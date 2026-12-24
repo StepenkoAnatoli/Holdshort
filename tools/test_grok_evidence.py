@@ -210,6 +210,31 @@ class Evidence(unittest.TestCase):
                     changed(f"run-2/{name}", lambda t: "".join(parts[:i + 1] + parts[i:]))
             for v in ("", "-grader-v3", "-grader-v8"):
                 changed(f"validation{v}/validate_calibration_tasks-repeat3.txt", lambda t: t.replace("ref=pass/pass/pass", "ref=pass/fail/pass", 1))
+            # GPT review of 136a68cd: the line that one test printed was allowed for any test_p8_ name, in any log
+            p8, printed = "test_p8_in_process_send_reserves_settles_and_writes_the_reply", (
+                "REFUSED in child: authorization already used (single use); nothing sent\n")
+            for v, module in ((5, "__main__"), (6, "__main__"), (7, "tools.test_grok_openrouter"), (8, "tools.test_grok_openrouter")):
+                name, qualified = f"validation-grader-v{v}/green-test_grok_openrouter.txt", f"({module}.RealDispatch.{p8})"
+                self.assertEqual(text_of(name).count(f"\n{p8} {qualified} ... {printed}ok\n"), 1)
+                for new in ((p8, "test_p8_another"), (qualified, qualified.replace("RealDispatch", "Another")),
+                            (qualified, qualified.replace(module, "another")), (printed, printed * 2), (printed, ""),
+                            (printed, printed.replace("already", "never"))):
+                    changed(name, lambda t: t.replace(*new))
+                changed(name, lambda t: t.replace(" ... ok\n", f" ... {printed}ok\n", 1))  # another test, beside the right one
+            changed("validation-grader-v5/green-test_calibration_tasks.txt", lambda t: re.sub(  # the right test, in another log
+                r"\Atest_\w+ \(.*\) \.\.\. ok\n", f"{p8} (__main__.RealDispatch.{p8}) ... {printed}ok\n", t))
+            # and what else was allowed more widely than was said: exit lines, starting codes, a RED log's headings
+            for name, end in E.EXIT.items():
+                if (copy / name).exists():
+                    self.assertTrue(text_of(name).endswith(f"\n{end[0]}\n"), name)
+                    changed(name, lambda t: t.removesuffix(end[0] + "\n"))
+                    changed(name, lambda t: t.replace(f"\n{end[0]}\n", {"rc=0": "\nexit=0\n", "exit=0": "\nrc=0\n"}[end[0]]))
+            changed("validation-grader-v7/green-test_grok_openrouter.txt", lambda t: t + "rc=0\n")
+            changed("validation-grader-v5/validate_calibration_tasks-repeat3.txt", lambda t: t.replace("start=model-failure", "start=-", 1))
+            changed("validation-grader-v5/validate_calibration_tasks-repeat3.txt", lambda t: t.replace(" visible start=pass ref=pass", "", 1))
+            red = "validation-grader-v8/red-S32-on-b68667e.txt"
+            changed(red, lambda t: re.sub(r"(?m)^FAIL: test_\w+", "FAIL: test_another", t, count=1))
+            changed(red, lambda t: re.sub(r"(?m)^FAIL: ", "ERROR: ", t, count=1).replace("failures=2", "failures=1, errors=1"))
             self.assertEqual(look().problems, [])
             (copy / "run-1" / "extra.txt").write_text("in no index", encoding="utf-8")
             self.assertTrue(any("run-1/extra.txt" in p for p in look().problems))

@@ -36,6 +36,14 @@ SECTIONS = {  # run 2's refusals: each file's attempts, in order
         "3. replay of the real, already-consumed authorization"],
     "guard-fake-missing.txt": [f"{what} with policy-{kind}{more}" for kind in ("no-FAKE", "FAKE-string") for what, more in (
         ("route", ""), ("dispatch --real-openrouter", " (decision: the route's if any, else the run's txn decision)"))]}
+# the one test that printed a line before its "ok": which logs have it, and the module it ran in there
+P8, PRINTED = "test_p8_in_process_send_reserves_settles_and_writes_the_reply", (
+    "REFUSED in child: authorization already used (single use); nothing sent\n")
+P8_LOGS = {f"validation-grader-v{v}/green-test_grok_openrouter.txt": module for v, module in (
+    (5, "__main__"), (6, "__main__"), (7, "tools.test_grok_openrouter"), (8, "tools.test_grok_openrouter"))}
+EXIT = {**{f"validation-grader-v{v}/{log}.txt": ["rc=0"] for v in (4, 5, 6) for log in (  # the GREEN and validators' logs that end so
+    "green-test_grading_sandbox", "green-test_calibration_tasks", "green-test_grok_openrouter", "validate_calibration_tasks-repeat3")},
+    **{f"validation/{log}.txt": ["exit=0"] for log in ("green-2-3-6-test_calibration_tasks", "validate_calibration_tasks-repeat3")}}
 HEADS = {4: "6976dc0", 5: "46e2e5f", 6: "945c00a", 7: "a6cea41", 8: "1e485e8"}  # validation-grader-vN: the grader's commit
 QUIET = "host_watchdog: after the command exited — nothing was left running, verified"
 SUMMARIES = ("README.md", "regrade/README.md", "run-1/spend-table.md", "run-1/key-usage.md", "run-2/spend-table.md",
@@ -53,25 +61,27 @@ NOT_CHECKED = (
     "and the brief and policy behind a decision were never committed)",
     "README.md outside the paid-run table, the index and the two sentences on run 1's billed amount and the AlwaysEqual "
     "probe: it describes commits, rules and graders, not results",
-    "README.md, index: the descriptions in words (what a test, review or attack is about, review numbers, labels such as S27 or F-01, "
-    "which known commit addresses a finding, 'nothing redacted'), and the order of the rows",
-    "regrade/README.md outside its two tables, the sentences on the 64 calibration answers and on the 10 unique transactions, "
-    "and the last paragraph on the later re-grade",
+    "README.md, index: the descriptions in words (what a test, review or attack is about, review numbers, labels such as S27, F-01, v3 "
+    "or #186, names in backticks, which known commit addresses a finding, 'nothing redacted'), and the order of the rows",
+    "regrade/README.md, its prose: a wrong value there passes, but in the sentences on the 64 calibration answers and on the 10 "
+    "unique transactions and in the last paragraph, on the later re-grade; its two tables are compared",
+    "regrade.json, files-applied (the files each answer wrote): a wrong value there passes, but every later re-grade has the same",
     "known only as unchanged raw files: private-manifest-summary.json but for the counts of tests, references and overlays and "
-    "the protocol version; regrade.json's files-applied; the reviews but for the reviewed commit; the attack outcome classes, "
+    "the protocol version; the reviews but for the reviewed commit; the attack outcome classes, "
     "the CI simulations, the overlay and spec-gap comparison, red-2-3-6; the probes' one-line descriptions; the regression-gate logs but for their last line; "
     "the commit a grader or probe ran on but for what a summary's head or a file's own name says",
     "the same for the routes, refusals and the guard check: only the route taken, the decision's sha256 and that each refusal "
     "refused are compared, not their reasons, gates, deadlines or paths",
     "the same for single numbers in compared lines: seconds, the validators' assertion counts, and in dispatch-txn.txt the token "
     "limit, estimate, worst case and reply length",
-    "the same for the RED and GREEN logs: which tests ran, in which class, and the text of a failure",
+    "the same for the RED and GREEN logs: which tests ran and in which class; and in a RED log every line that is no test's result, "
+    "FAIL or ERROR heading or total (the text of a failure, what a run printed, its exit line), and an ok line that stands twice",
 )
 
 
 class Evidence:
     def __init__(self, folder: Path):
-        self.dir, self.problems, self.checked, self.read, self.rows = folder, [], 0, {}, {}
+        self.dir, self.problems, self.checked, self.read, self.rows, self.starts = folder, [], 0, {}, {}, None
 
     def text(self, name: str) -> str:
         raw = (self.dir / name).read_bytes()
@@ -334,12 +344,13 @@ def readme_runs(ev: Evidence, readme: str, runs: list) -> None:
 
 def tests_run(ev: Evidence, name: str, failures: int | None = None) -> int:
     """The number of tests of a unittest log. In a green one every line up to the blank one is a test with its own "ok", and the
-    rest is generated; in a red one every test shows a result, and the FAIL, ERROR and skipped results, the FAIL and ERROR
-    headings and the last line agree; with failures: that many failures."""
+    rest is generated; in a red one every test shows a result, the FAIL and ERROR headings name the tests and subtests with that
+    result, and the last line counts them; with failures: that many failures."""
     text = ev.text(name)
-    # the one test whose code printed a line before its "ok" (validation-grader-v5 to -v8)
-    text = re.sub(r"^(test_p8_\w+ \(\S+\) \.\.\. )REFUSED in child: authorization already used \(single use\); nothing sent\nok$",
-                  r"\1ok", text, count=1, flags=re.M)
+    if name in P8_LOGS:
+        test = f"\n{P8} ({P8_LOGS[name]}.RealDispatch.{P8}) ... "
+        ev.same(f"{name}, the line that {P8} printed before its ok", text.count(f"{test}{PRINTED}ok\n"), 1)
+        text = text.replace(f"{test}{PRINTED}ok\n", f"{test}ok\n", 1)
     lines = text.removesuffix("\n").split("\n")
     if name.rpartition("/")[2].startswith("green"):
         n = lines.index("") if "" in lines else len(lines)
@@ -347,20 +358,21 @@ def tests_run(ev: Evidence, name: str, failures: int | None = None) -> int:
                 if not re.fullmatch(r"(test_\w+) \((?:\w+\.)+\1\) \.\.\. ok", line)], [])
         ev.same(f"{name}, tests named twice", n - len(set(lines[:n])), 0)
         ev.lines(f"{name}, its end", "\n".join(lines[n:]), ["", "-" * 70, f"Ran {n} tests in <n>s", "", "OK",
-                                                            *(x for x in lines[n + 5:n + 6] if x in ("rc=0", "exit=0"))])
+                                                            *EXIT.get(name, [])])
         return n
-    shown = {}  # each test: whether a line of it, or of one of its subtests, ends in a result
-    for line in lines:
-        m = re.match(r" *(test_\w+ \([\w.]+\)) ", line)
-        if m and " ... " in line:
-            result = re.match(r"(?:ok|FAIL|ERROR|skipped)\b", line.rpartition(" ... ")[2])
-            shown[m[1]] = shown.get(m[1], False) or bool(result)
+    shown, got, other = {}, [], []  # each test: whether a line of it, or of one of its subtests, ends in a result
+    for i, line in enumerate(lines, 1):
+        m = re.match(r" *((test_\w+ \([\w.]+\)).*) \.\.\. (.*)$", line)
+        if m:
+            shown[m[2]] = shown.get(m[2], False) or bool(m[3])
+            got.append((m[3].partition(" ")[0], m[1]))
+            other += [i] * (not re.fullmatch(r"ok|FAIL|ERROR|skipped '.*'|", m[3]))
     n = len(shown)
     ev.same(f"{name}, tests without a result", sorted(t for t, result in shown.items() if not result), [])
-    got = [r for r in re.findall(r"\.\.\. (ok|FAIL|ERROR|skipped)(?: .*)?$", text, re.M) if r != "ok"]
-    counts = {k: got.count(r) for k, r in (("failures", "FAIL"), ("errors", "ERROR"), ("skipped", "skipped")) if r in got}
-    heads = re.findall(r"^(FAIL|ERROR): ", text, re.M)
-    ev.same(f"{name}, FAIL and ERROR headings", (heads.count("FAIL"), heads.count("ERROR")), (got.count("FAIL"), got.count("ERROR")))
+    ev.same(f"{name}, lines whose result is none", other, [])
+    counts = {k: c for k, r in (("failures", "FAIL"), ("errors", "ERROR"), ("skipped", "skipped")) if (c := [x for x, _ in got].count(r))}
+    heads = re.findall(r"^((?:FAIL|ERROR): .*)$", text, re.M)
+    ev.same(f"{name}, FAIL and ERROR headings", sorted(heads), sorted(f"{r}: {t}" for r, t in got if r in ("FAIL", "ERROR")))
     ev.same(f"{name}, Ran and result lines", [re.sub(r" in \d+\.\d+s$", "", x) for x in lines if re.match(r"Ran \d|OK|FAILED", x)],
             [f"Ran {n} test{'s' * (n > 1)}", f"FAILED ({', '.join(f'{k}={v}' for k, v in counts.items())})"])
     ev.same(f"{name}, something failed", bool(heads), True)
@@ -380,25 +392,29 @@ def probe(ev: Evidence, name: str, tasks: list) -> str:
 
 def validator_log(ev: Evidence, name: str) -> tuple:
     """(tasks, overlays, repeats) of the validator's log, in which every reference passed every repeat, every overlay failed, no
-    starting code passed the hidden tests and the verdict is OK. A task is (set, id), an overlay id/name."""
+    starting code passed the hidden tests and the verdict is OK. A task is (set, id), an overlay id/name. Every such log is of the
+    same tasks, so their kinds and what became of their starting codes are the same in each."""
     lines = ev.text(name).removesuffix("\n").split("\n")
     rows, passes, by_set = lines[:next((i for i, x in enumerate(lines) if re.match(r"\d+ tasks", x)), 0)], set(), {}
-    tasks, overlays = [], []
+    tasks, overlays, starts = [], [], []
     for i, row in enumerate(rows, 1):
-        m = re.fullmatch(r"(\S+\.json) +(\w+) +(\S+) +asserts=\d+ ref=(\S+) start=(?:-|model-failure)(?: visible start=pass "
-                         r"ref=pass)?(?: overlays=((?:[\w-]+:FAIL,?)+))? \d+\.\d+s", row)
+        m = re.fullmatch(r"(\S+\.json) +(\w+) +(\S+) +asserts=\d+ ref=(\S+) (start=(?:-|model-failure)(?: visible start=pass "
+                         r"ref=pass)?)(?: overlays=((?:[\w-]+:FAIL,?)+))? \d+\.\d+s", row)
         ev.same(f"{name}, line {i}, a task whose reference passes and whose overlays fail", bool(m), True)
         if m:
             tasks.append((m[1], m[2]))
             passes.add(m[4])
-            overlays += [f"{m[2]}/{x.partition(':')[0]}" for x in (m[5] or "").split(",") if x]
+            overlays += [f"{m[2]}/{x.partition(':')[0]}" for x in (m[6] or "").split(",") if x]
+            starts.append(f"{m[2]} {m[3]} {m[5]}")
             kinds = by_set.setdefault(m[1], {})
             kinds[m[3]] = kinds.get(m[3], 0) + 1
+    ev.starts = ev.starts or starts
+    ev.same(f"{name}, kinds and starting codes, as in the first such log", starts, ev.starts)
     repeat = len(sorted(passes)[0].split("/"))
     ev.same(f"{name}, references", sorted(passes), ["/".join(["pass"] * repeat)])
     ev.lines(f"{name}, its end", "\n".join(lines[len(rows):]), [
         f"{len(tasks)} tasks, {len({t for _, t in tasks})} unique ids; repeat {repeat}; by set {json.dumps(by_set, sort_keys=True)}",
-        "validate_calibration_tasks: OK", *(x for x in lines[len(rows) + 2:len(rows) + 3] if x in ("rc=0", "exit=0"))])
+        "validate_calibration_tasks: OK", *EXIT.get(name, [])])
     return tasks, sorted(overlays), repeat
 
 
