@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tools/host_watchdog.py's --escalation-out, --brief and --decision with paths that are no plain files, and a terminal
-stop that cannot be written down.
+"""tools/host_watchdog.py's --escalation-out, --brief and --decision with paths that are no plain files, a terminal stop
+that cannot be written down, and messages that cannot be printed.
 
 Not in tools/test_host_watchdog.py: that file is one of the two whose injected faults tools/fault_mutants.py inventories,
 and it accepts only the forms those two use (test_watchdog_locale.py is apart for the same reason)."""
@@ -19,9 +19,9 @@ REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "host_watchdog.py"
 
 
-def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str]) -> subprocess.CompletedProcess:
+def run_watchdog(state: Path, task: str, *extra: str, cmd: list[str], cwd: Path = REPO) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(TOOL), "--task-id", task, "--state", str(state), *extra, "--", *cmd],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, cwd=REPO)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, cwd=cwd)
 
 
 class EscalationOut(unittest.TestCase):
@@ -31,14 +31,16 @@ class EscalationOut(unittest.TestCase):
 
     RAN = "import sys; open(sys.argv[1], 'w').write('ran'); sys.exit(1)"
 
-    def refused(self, d: Path, out, why: str) -> None:
+    def refused(self, d: Path, out, why: str, kept: tuple = (), cwd: Path = REPO) -> None:
+        """Refused with exit 3: the command did not run, nothing was made, and what is there (kept) is as it was."""
+        before = {p: p.read_bytes() if p in kept else None for p in d.rglob("*")}
         r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out", str(out),
-                         cmd=[sys.executable, "-c", self.RAN, str(d / "ran")])
+                         cmd=[sys.executable, "-c", self.RAN, str(d / "ran")], cwd=cwd)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("FAIL-CLOSED", r.stderr)
         self.assertIn(why, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertEqual([n for n in ("ran", "state.json", "state.json.lock") if (d / n).exists()], [])
+        self.assertEqual({p: p.read_bytes() if p in kept else None for p in d.rglob("*")}, before)
 
     def stopped(self, r, state: Path) -> None:
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -89,6 +91,61 @@ class EscalationOut(unittest.TestCase):
             d = Path(td)
             (d / "closed").mkdir(mode=0o555)
             self.refused(d, d / "closed" / "r.json", "cannot be created beside")
+
+    def test_the_tasks_own_state_and_lock_are_refused(self):
+        # GPT on 2b4d9157: the package replaced the state just saved, so the next call found an invalid state
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state, lock = d / "state.json", d / "state.json.lock"
+            (d / "sub").mkdir()
+            names = [state, lock, d / "sub" / ".." / "state.json", d / "STATE.json", Path("state.json"), Path("State.Json.LOCK")]
+            for out in names:  # neither exists yet
+                with self.subTest("new", out=str(out)):
+                    self.refused(d, out, "this task's own", cwd=d)
+            r = run_watchdog(state, "t", "--timeout", "10", cmd=[sys.executable, "-c", "pass"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            os.link(state, d / "other-name.json")
+            for out in [*names, d / "other-name.json"]:
+                with self.subTest("there", out=str(out)):
+                    self.refused(d, out, "this task's own", kept=(state,), cwd=d)
+
+    @unittest.skipIf(sys.platform == "win32", "creating a symbolic link needs a privilege on Windows")
+    def test_the_state_through_a_linked_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            os.symlink(".", d / "here")
+            self.refused(d, d / "here" / "state.json", "this task's own")
+            self.refused(d, d / "here" / "new" / ".." / "state.json", "this task's own")
+
+    def test_a_folder_that_cannot_be_made_is_refused(self):
+        # GPT on 2b4d9157: the command ran, and the report was lost
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "file").write_text("x")
+            names = [d / "file" / "r.json", d / "file" / "new" / "deep" / "r.json"]
+            if sys.platform != "win32":
+                (d / "closed").mkdir(mode=0o555)
+                os.symlink("nothing", d / "dangling")
+                names += [d / "dangling" / "r.json", d / "dangling" / "new" / "r.json", d / "new" / ("n" * 300) / "r.json",
+                          d / "new" / ("n" * 300), d / "new" / ".."]
+                if os.geteuid() != 0:  # permission bits do not bind root
+                    names += [d / "closed" / "new" / "r.json", d / "closed" / "new" / "deep" / "r.json"]
+            for out in names:
+                with self.subTest(out=str(out)[len(td):][:40]):
+                    self.refused(d, out, "--escalation-out")
+
+    def test_a_report_beside_the_state_or_in_another_folder_under_its_name_is_written(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "sub").mkdir()
+            for n, out in enumerate((d / "sub" / "state.json", d / "made" / "state.json", d / "state2.json")):
+                with self.subTest(out=out.name, n=n):
+                    (d / "state.json").unlink(missing_ok=True)
+                    r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out",
+                                     str(out), cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+                    self.assertIn("terminal_reason", json.loads((d / "state.json").read_text(encoding="utf-8")))
 
     def test_a_new_folder_is_made_for_the_report(self):
         with tempfile.TemporaryDirectory() as td:
@@ -141,6 +198,45 @@ class EscalationOut(unittest.TestCase):
             for option in ("brief", "decision"):
                 self.assertEqual(r.stderr.count(f"--{option} {d / option} could not be read as JSON"), 1, r.stderr)
             self.assertNotIn("SECRET-LOOKING", r.stderr)
+
+
+@unittest.skipIf(sys.platform == "win32", "a pipe whose reader is gone, as POSIX has it")
+class Messages(unittest.TestCase):
+    """Break test of 2b4d9157, 3: a message that could not be written changed the exit code: a traceback's 1 (one repair
+    granted) for a success, a stop or a refusal, or 120 where only Python's flush at exit met the error; and with
+    --cleanup-on-exit it came before the attempt was recorded."""
+
+    # exit code: options, command, attempts recorded
+    CASES = {"success": (0, [], "", 1), "repair granted": (1, [], "sys.exit(1)", 1),
+             "stopped": (2, ["--allowance", "0"], "sys.exit(1)", 1), "refused": (3, ["--escalation-out", "."], "", 0),
+             "usage error": (3, ["--no-such-option"], "", 0), "help": (0, ["--help"], "", 0)}
+
+    def test_no_message_changes_the_exit_code_or_the_record(self):
+        for streams in (("stderr",), ("stdout",), ("stdout", "stderr")):
+            for unbuffered in (False, True):  # buffered, stdout meets the error only when Python flushes it at exit
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+                if unbuffered:
+                    env["PYTHONUNBUFFERED"] = "1"
+                for name, (code, options, does, attempts) in self.CASES.items():
+                    with self.subTest(name, closed=streams, unbuffered=unbuffered), tempfile.TemporaryDirectory() as td:
+                        state = Path(td) / "state.json"
+                        # it leaves a process behind, so that --cleanup-on-exit has something to say
+                        leaves = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; "
+                                  "time.sleep(60)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                                  "stderr=subprocess.DEVNULL); " + does)
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        try:
+                            to = {s: writer if s in streams else subprocess.DEVNULL for s in ("stdout", "stderr")}
+                            r = subprocess.run([sys.executable, str(TOOL), "--task-id", "t", "--state", str(state),
+                                                "--timeout", "30", "--cleanup-on-exit", *options, "--", sys.executable,
+                                                "-c", leaves], env=env, timeout=60, **to)
+                        finally:
+                            os.close(writer)
+                        self.assertEqual(r.returncode, code)
+                        doc = json.loads(state.read_text(encoding="utf-8")) if state.exists() else {}
+                        self.assertEqual(len(doc.get("history", [])), attempts)
+                        self.assertNotIn("in_flight", doc)
 
 
 if __name__ == "__main__":

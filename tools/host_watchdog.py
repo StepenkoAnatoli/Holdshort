@@ -9,6 +9,7 @@ A requested human gate does not waive permissions, budgets, or verification.
 
 Exit codes: 0 command succeeded; 1 one repair granted; 2 terminal stop
 (blocked by default, needs-human when requested); 3 invalid configuration.
+A message that cannot be written (a closed pipe, a full disk) never changes them.
 The supervisor returns one attempt at a time; the host consumes the repair
 grant, collects acceptance evidence, and supplies current cash/call totals.
 
@@ -417,15 +418,17 @@ def state_write_problem(path: Path) -> str | None:
     return _replacing_problem(path, "state", durable=True)
 
 
-def report_write_problem(path: Path) -> str | None:
+def report_write_problem(path: Path, state: Path) -> str | None:
     """Why the report cannot go to path, an explicit --escalation-out, or None: asked before the command runs, since a
     report is written by renaming a new file over path (_write_replacing) and that must not be what fails, or does
     harm, once the task has stopped. Before this check (break test of 7c3fcb0c) a device there became a regular file
     (/dev/null, as root), a symbolic link was replaced and its target kept the old report, and a pipe (/dev/fd/N, the
     shell's >(...), /dev/stdout) or a directory without write permission raised, which exited 1: "one repair granted".
+    Refused too: this task's own state or lock, under any name (the report replaced the state it had just saved), and a
+    directory that does not exist yet and could not be made (GPT on 2b4d9157).
     Accepted: a new name, a regular file (one with other names too: they keep their content), a FIFO (replaced, never
-    opened), and a directory that does not exist yet, which _escalate makes. Not seen: what appears at path later, and
-    a rename refused for another reason (a file that is itself a mount point); _escalate reports those."""
+    opened), and a directory that _escalate can make. Not seen: what appears at path later, and a rename refused for
+    another reason (a file that is itself a mount point); _escalate reports those."""
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
@@ -436,9 +439,38 @@ def report_write_problem(path: Path) -> str | None:
         kind = ("a symbolic link" if stat.S_ISLNK(mode) else "a directory" if stat.S_ISDIR(mode) else
                 "a socket" if stat.S_ISSOCK(mode) else "a device")
         return f"{path} is {kind}; the report replaces what is there, so name a regular file or a new one"
-    if not os.path.lexists(path.parent):
-        return None
-    return _replacing_problem(path, "report", durable=False)
+    for own, name in ((state, "state file"), (_TaskLock(state).path, "lock")):
+        if _same_place(path, own):
+            return f"{path} is this task's own {name}, which the report would replace"
+    # the first name on the way that does not exist: the report itself, or the directory _escalate makes in the nearest
+    # one there is. Either is a new entry there, which is what the check tries, and removes
+    entry, new = path, [path.name]
+    while not os.path.lexists(entry.parent) and entry.parent != entry:
+        entry = entry.parent
+        new.append(entry.name)
+    if ".." in new:
+        return f"{path} has a '..' where there is no directory yet"
+    if os.name != "nt" and max(len(os.fsencode(n)) for n in new) > _name_max(entry.parent):
+        return f"{path} has a name longer than {entry.parent} allows"
+    return _replacing_problem(entry, "report", durable=False)
+
+
+def _folded(name) -> str:
+    """name as a case-insensitive filesystem compares it: NFD normalized and case folded, also where the filesystem
+    tells such names apart (a name too many is refused there, never one too few)."""
+    return unicodedata.normalize("NFD", str(name)).casefold()
+
+
+def _same_place(a: Path, b: Path) -> bool:
+    """Whether a and b name the same file, or would: one file (a hard link, a link, another spelling), or one name in
+    one directory, of which either may not exist yet."""
+    def one(x, y) -> bool:
+        try:
+            return os.path.samefile(x, y)
+        except OSError:  # one of them does not exist
+            return False
+    return one(a, b) or _folded(a.name) == _folded(b.name) and (
+        one(a.parent, b.parent) or _folded(os.path.realpath(a.parent)) == _folded(os.path.realpath(b.parent)))
 
 
 def _replacing_problem(path: Path, what: str, *, durable: bool) -> str | None:
@@ -523,12 +555,17 @@ def diff_hash_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
-def _tell(line: str) -> None:
-    """safe_print to stderr where the exit code must stand: a stderr nobody can write to (a closed pipe, a full disk)
-    is no reason to leave with a traceback's exit 1, which grants a repair."""
+def _tell(line: str, *, stdout: bool = False) -> None:
+    """Every message of the supervisor: safe_print to stderr (or stdout), flushed. No message may change the
+    exit code, which is what a host acts on: a stream that cannot be written (a closed pipe, a full disk) raised, and a
+    traceback's exit 1 is a repair grant, for a success or a refusal too, and before the attempt was recorded
+    (break tests of 7c3fcb0c and 2b4d9157). What the stream did not take is lost; _script sees to the flush at exit."""
+    stream = sys.stdout if stdout else sys.stderr
     try:
-        safe_print(line, file=sys.stderr)
-    except OSError:
+        safe_print(line, file=stream)
+        if stream is not None:
+            stream.flush()
+    except (OSError, ValueError):  # ValueError: a stream that this process has closed
         pass
 
 
@@ -654,8 +691,12 @@ class _Parser(argparse.ArgumentParser):
 
     def error(self, message):
         self.print_usage(sys.stderr)
-        safe_print(f"host_watchdog: FAIL-CLOSED — invalid arguments ({message})", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — invalid arguments ({message})")
         sys.exit(3)
+
+    def _print_message(self, message, file=None):  # the usage and --help
+        if message:
+            _tell(message.rstrip("\n"), stdout=file is sys.stdout)
 
 
 def parse_args(argv: list[str] | None = None):
@@ -702,11 +743,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not args.task_id.strip():
-        safe_print("host_watchdog: FAIL-CLOSED — --task-id must be nonempty", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — --task-id must be nonempty")
         return 3
     timeout_refused = timeout_problem(args.timeout)
     if timeout_refused:
-        safe_print(f"host_watchdog: FAIL-CLOSED — {timeout_refused}", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — {timeout_refused}")
         return 3
     for fd in args.hold_fd:  # before any state or descriptor of this process exists (GPT on 2211eb2)
         is_open = fd >= 3  # 0-2 are the command's stdin, stdout and stderr, never a held descriptor
@@ -716,46 +757,44 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 is_open = False
         if not is_open:
-            safe_print("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor (3 or above) this process "
-                       "inherited open",
-                       file=sys.stderr)
+            _tell("host_watchdog: FAIL-CLOSED — --hold-fd must name a descriptor (3 or above) this process "
+                       "inherited open")
             return 3
     if args.allowance not in (0, REPAIR_ALLOWANCE_DEFAULT):
-        safe_print("host_watchdog: FAIL-CLOSED — --allowance must be 0 or 1 (R01/R02/R03)", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — --allowance must be 0 or 1 (R01/R02/R03)")
         return 3
     if not _nonnegative_integer(args.calls_used) or (
             args.calls_limit is not None and not _nonnegative_integer(args.calls_limit)):
-        safe_print("host_watchdog: FAIL-CLOSED — call counters must be nonnegative integers", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — call counters must be nonnegative integers")
         return 3
     if not _nonnegative_finite(args.cash_spent) or (
             args.cash_cap is not None and not _nonnegative_finite(args.cash_cap)):
-        safe_print("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — cash values must be finite and nonnegative")
         return 3
     name_refused = state_name_problem(args.state, default_reports=args.escalation_out is None)
     if name_refused:  # refused before the lock, so nothing is created
-        safe_print(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — {name_refused}; nothing launched")
         return 3
     if args.repair_exit_code is not None and not all(1 <= c <= 255 for c in args.repair_exit_code):
-        safe_print("host_watchdog: FAIL-CLOSED — --repair-exit-code must be 1 to 255", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — --repair-exit-code must be 1 to 255")
         return 3
     if args.state.is_dir():  # refused before the lock, so nothing is created beside a directory
-        safe_print(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
-                   "preserved for host reconciliation", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — state file {args.state} invalid (it is a directory); "
+                   "preserved for host reconciliation")
         return 3
     if args.escalation_out is not None:  # before the lock and the command: nothing is created or launched
-        report_refused = report_write_problem(args.escalation_out)
+        report_refused = report_write_problem(args.escalation_out, args.state)
         if report_refused:
-            safe_print(f"host_watchdog: FAIL-CLOSED — --escalation-out: {report_refused}; nothing launched",
-                       file=sys.stderr)
+            _tell(f"host_watchdog: FAIL-CLOSED — --escalation-out: {report_refused}; nothing launched")
             return 3
     lock = _TaskLock(args.state)
     held = lock.acquire()
     if held == _TaskLock.BUSY:
-        safe_print(f"host_watchdog: FAIL-CLOSED — another supervisor is running this task ({lock.path} is locked); "
-                   "nothing launched", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — another supervisor is running this task ({lock.path} is locked); "
+                   "nothing launched")
         return 3
     if held != _TaskLock.OK:
-        safe_print(f"host_watchdog: FAIL-CLOSED — cannot lock {lock.path} ({lock.error}); nothing launched", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — cannot lock {lock.path} ({lock.error}); nothing launched")
         return 3
     try:
         return _run_locked(args, cmd)
@@ -776,7 +815,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     try:
         state = load_state(args.state, args.task_id)
     except SystemExit as e:
-        safe_print(str(e), file=sys.stderr)
+        _tell(str(e))
         return 3
     fresh = not args.state.exists()
 
@@ -799,7 +838,7 @@ def _run_locked(args, cmd: list[str]) -> int:
     if args.high_risk:
         return _escalate(args, state, f"high-risk signal: {args.high_risk}")
     if not cmd:
-        safe_print("host_watchdog: FAIL-CLOSED — no command to run", file=sys.stderr)
+        _tell("host_watchdog: FAIL-CLOSED — no command to run")
         return 3
 
     # A repair grant is consumed once. Repeated invocations after a terminal
@@ -829,13 +868,13 @@ def _run_locked(args, cmd: list[str]) -> int:
         else:
             save_state(args.state, state)
         what = "command not found" if isinstance(e, FileNotFoundError) else "command could not be launched"
-        safe_print(f"host_watchdog: FAIL-CLOSED — {what} ({e})", file=sys.stderr)
+        _tell(f"host_watchdog: FAIL-CLOSED — {what} ({e})")
         return 3
     state.pop("in_flight")
     if result.note:  # beside the outcome, never instead of it (Windows: kill-on-close could not be cleared)
-        safe_print(f"host_watchdog: note — {result.note}", file=sys.stderr)
+        _tell(f"host_watchdog: note — {result.note}")
     if result.exit_cleanup:  # --cleanup-on-exit after a normal exit, beside the outcome (ADR-0006)
-        safe_print(f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}", file=sys.stderr)
+        _tell(f"host_watchdog: after the command exited — {result.exit_cleanup_summary()}")
     proc = subprocess.CompletedProcess(cmd, result.returncode, sanitize(result.stdout), sanitize(result.stderr))
     elapsed = result.elapsed
 
@@ -854,8 +893,8 @@ def _run_locked(args, cmd: list[str]) -> int:
                                  "elapsed_s": round(elapsed, 2),
                                  "log_tail": ((proc.stdout or "")[-1000:])})
         save_state(args.state, state)
-        safe_print(f"host_watchdog: task {args.task_id} completed in {elapsed:.1f}s "
-              f"(attempt {state['attempts']})")
+        _tell(f"host_watchdog: task {args.task_id} completed in {elapsed:.1f}s "
+              f"(attempt {state['attempts']})", stdout=True)
         return 0
 
     # Failed attempt. Opted in (--repair-exit-code), only the named code shows the command sent nothing; any other
@@ -902,9 +941,8 @@ def _run_locked(args, cmd: list[str]) -> int:
     # hosts/grok/dispatch.py admits a repair only when its ledger holds a valid terminal outcome for the earlier nonce)
     conditional = ("; conditional: the caller admits the repair only if its own record holds a valid terminal outcome "
                    "for this attempt") if args.repair_exit_code is not None else ""
-    safe_print(f"host_watchdog: attempt failed ({reason}); repair "
-          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once{conditional}",
-          file=sys.stderr)
+    _tell(f"host_watchdog: attempt failed ({reason}); repair "
+          f"{state['repairs_used']}/{args.allowance} consumed — caller may retry once{conditional}")
     return 1
 
 
@@ -961,7 +999,7 @@ def state_name_problem(state: Path, default_reports: bool = True) -> str | None:
     when the report is written (GPT on c5e4566, F5). The smallest limit accepted is 34 bytes, the length of
     ".needs-human.<16 hex>.json"; the state, its lock and the 24-byte sibling must fit too, and are checked where
     they are made."""
-    if _REPORT_TAIL.search(unicodedata.normalize("NFD", state.name).casefold()):
+    if _REPORT_TAIL.search(_folded(state.name)):
         return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
                 "reserved for reports, which replace what is there): choose another name")
     if default_reports:
@@ -1013,5 +1051,26 @@ def _escalate(args, state: dict, reason: str, log_tail: str = "") -> int:
     return 2
 
 
+def _script() -> int:
+    """main() as a script: its code, or parse_args' (3; 0 for --help). Python flushes stdout and stderr once more at
+    exit and turns a failure into exit 120, so a stream that still holds what it could not write ends in the null device."""
+    try:
+        code = main()
+    except SystemExit as e:
+        code = e.code
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except (OSError, ValueError):
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, stream.fileno())
+                os.close(null)
+            except (OSError, ValueError):
+                pass
+    return code
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_script())
