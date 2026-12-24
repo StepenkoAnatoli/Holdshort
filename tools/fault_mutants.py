@@ -204,7 +204,7 @@ IMPORT_ALLOWLIST = frozenset({
     ("from", "unittest", "mock"), ("from", "unittest.mock", "patch"),
     *(("import", m) for m in (
         "builtins", "contextlib", "copy", "errno", "fcntl", "functools", "hashlib", "holdshort_bt742_no_such_module",
-        "http.server", "importlib.util", "io", "itertools", "json", "math", "os", "re", "select", "shutil",
+        "http.server", "importlib.util", "io", "itertools", "json", "locale", "math", "os", "re", "select", "shutil",
         "signal", "socket", "stat", "subprocess", "sys", "tempfile", "threading", "time", "tracemalloc", "unittest",
         "urllib.error", "urllib.request"))})
 IMPORTED_MODULES = frozenset(form[1] for form in IMPORT_ALLOWLIST if form[0] == "import")
@@ -7714,7 +7714,7 @@ def prove(acts_: list[Act], base: Path, jobs: int, timeout: int, only: list[str]
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description="Fault-injection inventory and its per-case mutants (GPT on 680fb49 and 8f6150e: close the class by design).")
     ap.add_argument("--inventory", action="store_true")
     ap.add_argument("--harness")
     ap.add_argument("--trace-dir")

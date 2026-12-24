@@ -8,11 +8,30 @@ Missing counters remain null; cached input is a subset of input, not extra input
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sys
+
+
+def _doc() -> str:
+    """This module's docstring, also when python -OO has stripped it. Never raises.
+
+    globals().get, not __doc__: cProfile and trace run this file without that global, and
+    the bare name then finds the builtins' own docstring. compile(optimize=0), not
+    ast.parse: from Python 3.14 ast.parse follows -OO and drops the docstring as well."""
+    doc = globals().get("__doc__")
+    if doc is None:
+        try:
+            doc = ast.get_docstring(compile(
+                Path(__file__).read_text(encoding="utf-8"), __file__, "exec",
+                ast.PyCF_ONLY_AST, dont_inherit=True, optimize=0), clean=False)
+        except Exception:  # whatever is wrong with __file__, a help text must never stop a tool
+            pass
+    return doc or "No help text.\n\nPython -OO stripped it, and the source could not be read."
+
 
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
           "output_tokens", "reasoning_output_tokens", "total_tokens")
@@ -75,7 +94,7 @@ def snapshot(path: Path) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=_doc())
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)

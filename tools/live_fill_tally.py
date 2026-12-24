@@ -21,6 +21,10 @@ from __future__ import annotations
 import argparse
 import json
 import hashlib
+import os
+import stat
+import sys
+import tempfile
 from pathlib import Path
 from typing import Dict
 
@@ -28,6 +32,44 @@ NOT_MEASURED = "not_measured"
 UNKNOWN_LATENCY = "not_measured_transport_latency"
 MEASURED_REQUIRED = ("ts", "profile_dispatched", "input_tokens", "output_tokens",
                      "cost_usd", "latency_s", "outcome", "task_id")
+
+
+def replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. Through a symlink: the file replaced is the one path resolves to, the file
+    every reader of path sees (an in-place write followed the link too), and the link is left as it was. write(fh)
+    fills a temporary file in that file's directory (so os.replace is one rename on one filesystem); it is flushed and
+    fsynced, given the file's permission bits (a new file gets the umask's default, as open() would give it), and
+    only then moved over the file. On any failure the temporary file is removed and the file is left byte for byte as
+    it was, where writing in place had already truncated it. A file with more than one hard link is refused before
+    anything is written: replacing it would leave its other names with the old content. Text is UTF-8, and a lone
+    surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails while another process
+    holds the file open without delete sharing; it is then left as it was and the error raised."""
+    target = Path(os.path.realpath(path))
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        if st.st_nlink > 1:
+            raise OSError(f"{target} has {st.st_nlink} hard links: replacing it would leave the other names with the "
+                          "old content, so it is not written")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_prices():
@@ -130,7 +172,7 @@ def check_integrity(sheet: dict, prices=None, *, recorded_counts=None) -> list:
                 return ["sheet evaluation plan differs from the frozen pool"]
         except (ValueError, OSError):
             return ["frozen evaluation pool cannot be validated"]
-    from gen_live_fill_sheet import ARMS, TASKS, OBS_PER_ARM, REPEATS_PER_TASK, PROFILE_BY_ARM
+    from gen_live_fill_sheet import ARMS, TASKS, OBS_PER_ARM, REPEATS_PER_TASK, PROFILE_BY_ARM, OBS_RENDERED_FIELDS
     if (set(sheet["arms"]) != set(ARMS) or set(sheet["cells"]) != {f"{arm}|{task}" for arm in ARMS for task in TASKS}
             or sheet["observations_per_arm_target"] < OBS_PER_ARM
             or type(sheet.get("repeats_per_task")) is not int
@@ -164,6 +206,13 @@ def check_integrity(sheet: dict, prices=None, *, recorded_counts=None) -> list:
         task_counts = {}
         assignment_by_task = {}
         for obs in observations:
+            # The sheet's CSV renders these keys of every observation, and the checks below do not need all of them
+            # (an empty one is matched with .get, a recorded one's fingerprint leaves some out): without this a sheet
+            # the tally accepted could not have its CSV written.
+            missing = [key for key in OBS_RENDERED_FIELDS if key not in obs] if isinstance(obs, dict) else []
+            if missing:
+                problems.append(f"{cell_id}: observation lacks {', '.join(missing)}, which its CSV row needs")
+                continue
             if empty_observation(obs):
                 if c["filled"]:
                     problems.append(f"{cell_id}: cell says filled but an observation is not measured")
@@ -488,6 +537,21 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
     return findings
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Tally live-fill sheet vs §8 plan")
     ap.add_argument("--sheet", default=str(Path(__file__).resolve().parent / "live_fill_sheet.json"))
@@ -522,16 +586,20 @@ def main(argv=None) -> int:
         amap = json.loads(Path(args.assignments).read_text(encoding="utf-8"))
         findings = import_from_ledger(sheet, entries, amap)
         import_findings = findings
-        sheet_p.write_text(json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + chr(10),
-                           encoding="utf-8", newline=chr(10))
+        # replace_atomically: written beside the sheet and moved over it only once complete, so a failed write leaves
+        # the evidence as it was. Its backslashreplace writes a lone surrogate (a task id the dispatcher took from an
+        # ASCII locale's argv arrives in the ledger as a \udcXX JSON escape) as that same JSON escape, so the sheet
+        # reloads to the identical value; real Unicode stays UTF-8.
+        text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + chr(10)
+        replace_atomically(sheet_p, lambda fh: fh.write(text), newline=chr(10))
         if findings:
             print("live_fill_tally --import: FINDINGS (re-derivable, nothing silently dropped):",
                   file=__import__("sys").stderr)
             for f in findings:
                 print("  -", f, file=__import__("sys").stderr)
         n_filled = sum(1 for c in sheet["cells"].values() if c.get("filled"))
-        print(f"import done: sheet written to {sheet_p}; findings: {len(findings)}; "
-              f"cells marked filled: {n_filled}")
+        _say(f"import done: sheet written to {sheet_p}; findings: {len(findings)}; "
+             f"cells marked filled: {n_filled}")
         if getattr(args, "mode", "full") != "gate":
             # fall through to the normal tally print so the same invocation tallies
             pass
@@ -541,7 +609,7 @@ def main(argv=None) -> int:
     p = Path(args.sheet)
     if not p.is_file():
         if getattr(args, "mode", "full") == "gate":
-            print("live_fill_tally(gate): no sheet present — no live session state to audit; PASS")
+            _say("live_fill_tally(gate): no sheet present — no live session state to audit; PASS")
             return 0
         print(f"live_fill_tally: sheet missing at {p} — run gen_live_fill_sheet.py", file=__import__("sys").stderr)
         return 2
@@ -559,22 +627,22 @@ def main(argv=None) -> int:
 
     per_arm: Dict[str, int] = {arm: 0 for arm in sheet["arms"]}
     cells_filled = 0
-    print(f"{'cell':6} {'recorded':>8} {'planned':>8} {'filled':>6}")
+    _say(f"{'cell':6} {'recorded':>8} {'planned':>8} {'filled':>6}")
     for cell_id in sorted(sheet["cells"]):
         c = sheet["cells"][cell_id]
         n = summary["per_cell"][cell_id]["recorded"]
         per_arm[c["arm"]] += n
         tag = "yes" if c.get("filled") else "no"
         cells_filled += 1 if c.get("filled") else 0
-        print(f"{cell_id:6} {n:>8} {c['planned_observations']:>8} {tag:>6}")
+        _say(f"{cell_id:6} {n:>8} {c['planned_observations']:>8} {tag:>6}")
     recorded = sum(per_arm.values())
-    print()
+    _say()
     for arm, n in per_arm.items():
         target = sheet["observations_per_arm_target"]
         status = "OK" if n >= target else f"{target - n} to go"
-        print(f"arm {arm}: {n}/{target} observations ({status})")
-    print(f"\ncells filled: {cells_filled}/{len(sheet['cells'])} · "
-          f"observations recorded: {recorded}/{target * len(per_arm)}")
+        _say(f"arm {arm}: {n}/{target} observations ({status})")
+    _say(f"\ncells filled: {cells_filled}/{len(sheet['cells'])} · "
+         f"observations recorded: {recorded}/{target * len(per_arm)}")
 
     if problems or import_findings:
         print("\nINTEGRITY VIOLATIONS:", file=__import__("sys").stderr)

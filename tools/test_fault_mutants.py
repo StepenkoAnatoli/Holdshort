@@ -9025,5 +9025,13 @@ class Matcher(unittest.TestCase):
         self.assertTrue(any("a child ran -m json.tool" in p for p in got), got)
 
 
+def setUpModule():
+    # tools/fault_mutants.py reads the text of the two host suites, and accepts only what it knows of Python's grammar,
+    # scope analysis and module names. It is pinned to those of 3.10 to 3.13; what it says of the suites on one of them
+    # holds on every other, and 3.14 (t-strings) and 3.15 (lazy imports) have forms that it does not judge
+    if sys.version_info >= (3, 14):
+        raise unittest.SkipTest("the fault inventory is pinned to the grammar of Python 3.10 to 3.13")
+
+
 if __name__ == "__main__":
     unittest.main()

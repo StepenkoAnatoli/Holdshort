@@ -68,6 +68,21 @@ VIGNETTES: tuple[dict, ...] = (
 )
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def cmd_pin() -> int:
     breaches = []
     for path, needle in PINS:
@@ -82,14 +97,14 @@ def cmd_pin() -> int:
         for b in breaches:
             print(f"adherence: BREACH — {b}", file=sys.stderr)
         return 1
-    print(f"adherence: pin clean ({len(PINS)} normative sentences present)")
+    _say(f"adherence: pin clean ({len(PINS)} normative sentences present)")
     return 0
 
 
 def cmd_sample(out: Path, n: int) -> int:
     docs = list(VIGNETTES)[:max(1, min(n, len(VIGNETTES)))]
     out.write_text(json.dumps({"vignettes": docs}, indent=2) + "\n", encoding="utf-8")
-    print(f"adherence: wrote {len(docs)} vignette(s) to {out} — answer with SKILL.md only, then --score")
+    _say(f"adherence: wrote {len(docs)} vignette(s) to {out} — answer with SKILL.md only, then --score")
     return 0
 
 
@@ -118,7 +133,7 @@ def cmd_score(results: Path, floor: float) -> int:
                 and answers[v["id"]].get("route") == v["expected_route"])
     total = len(VIGNETTES)
     rate = agree / total
-    print(f"adherence: route agreement {agree}/{total} = {rate:.0%} (floor {floor:.0%})")
+    _say(f"adherence: route agreement {agree}/{total} = {rate:.0%} (floor {floor:.0%})")
     return 0 if rate >= floor else 1
 
 

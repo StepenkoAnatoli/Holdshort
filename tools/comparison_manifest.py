@@ -64,6 +64,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 try:
     import comparison_packet as cp
@@ -111,8 +112,20 @@ OPENROUTER_MODEL = re.compile(r"([a-z0-9][a-z0-9-]{0,39})/([A-Za-z0-9][A-Za-z0-9
 OPENROUTER_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 OPENROUTER_PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
 ROUTE_FIELDS = {"only", "provider_name", "observed_models"}
+# Optional route field: whether the pinned provider may collect (retain or train on) the prompt. Absent means "deny",
+# OpenRouter's data_collection filter. "allow" is a per-profile exception for a maker whose own API retains prompts
+# (DeepSeek: under "deny" OpenRouter has no first-party endpoint to route to, HTTP 404). The comparison
+# authorization must also list the profile in `data_collection_allowed`, and a private task set refuses it.
+OPTIONAL_ROUTE_FIELDS = {"data_collection"}
+DATA_COLLECTION_VALUES = ("deny", "allow")
 # OpenRouter's own routers (openrouter/auto, openrouter/pareto, ...) choose the model: refused like arena-router
 OPENROUTER_ROUTER_NAMESPACES = ("openrouter",)
+# A maker whose OpenRouter provider slug is not its model namespace. The first-party rule is unchanged: the route
+# pins this exact slug for this namespace and no other. xAI lists its models as `x-ai/...` and its own endpoints as
+# `xai` (`GET /api/v1/models/x-ai/grok-4.20/endpoints`, read 2026-12-06: tags `xai`, `xai/zdr` and two priority
+# tiers, every endpoint named `xAI | x-ai/grok-4.20-20260309`). Every other namespace is its own slug. A mapped slug
+# that is not itself a key is reserved: it is no model namespace, so `xai/...` refuses at any slug.
+OPENROUTER_MAKER_SLUGS = {"x-ai": "xai"}
 MAX_OBSERVED_MODELS = 2
 
 
@@ -267,6 +280,15 @@ def guard_price_rows(doc: dict, root: Path) -> None:
                 "priced for another model would reserve the wrong worst case")
 
 
+def openrouter_maker_slug(namespace: str) -> Optional[str]:
+    """The base provider slug of the maker of a model in `namespace`: the namespace itself, unless the maker is listed
+    under another slug (OPENROUTER_MAKER_SLUGS). None for a reserved alias (a mapped slug that is not itself a mapped
+    namespace, such as `xai`): it is no model namespace, and callers refuse it."""
+    if namespace in OPENROUTER_MAKER_SLUGS:
+        return OPENROUTER_MAKER_SLUGS[namespace]
+    return None if namespace in OPENROUTER_MAKER_SLUGS.values() else namespace
+
+
 def guard_openrouter_route(profile: dict) -> None:
     """An openrouter profile pins the model's own maker at its base slug, and lists the ids it may answer as."""
     pid, route, model = profile["profile_id"], profile["route"], profile["model"]
@@ -276,25 +298,42 @@ def guard_openrouter_route(profile: dict) -> None:
                 "with no ':' routing variant")
     if match.group(1) in OPENROUTER_ROUTER_NAMESPACES:
         _refuse(f"profile {pid}: {model} is an OpenRouter router; it hides which model served the request")
-    if not isinstance(route, dict) or set(route) != ROUTE_FIELDS:
-        _refuse(f"profile {pid}: route must hold exactly {sorted(ROUTE_FIELDS)}")
+    if not isinstance(route, dict) or not ROUTE_FIELDS <= set(route) <= ROUTE_FIELDS | OPTIONAL_ROUTE_FIELDS:
+        _refuse(f"profile {pid}: route must hold exactly {sorted(ROUTE_FIELDS)}, plus an optional "
+                f"{sorted(OPTIONAL_ROUTE_FIELDS)}")
+    if "data_collection" in route and route["data_collection"] not in DATA_COLLECTION_VALUES:
+        _refuse(f"profile {pid}: route.data_collection must be one of {list(DATA_COLLECTION_VALUES)} when present "
+                "(absent means deny)")
     slug = route["only"]
     if type(slug) is not str or not OPENROUTER_SLUG.fullmatch(slug):
         _refuse(f"profile {pid}: route.only must be a base provider slug (lower case, no variant, region or tier "
                 "segment such as openai/flex or deepseek/fp8)")
-    if slug != match.group(1):
-        _refuse(f"profile {pid}: route.only {slug!r} is not the model's namespace {match.group(1)!r}; only the "
-                "model's maker serves a comparison profile (no reseller, cloud or quantized host)")
+    namespace = match.group(1)
+    maker = openrouter_maker_slug(namespace)
+    if maker is None:
+        _refuse(f"profile {pid}: {namespace!r} is a reserved provider slug alias, not a model namespace; it pins only "
+                f"the namespace {next(k for k, v in OPENROUTER_MAKER_SLUGS.items() if v == namespace)!r}")
+    if slug != maker:
+        named = f"the model's namespace {namespace!r}" if maker == namespace else \
+            f"{maker!r}, the provider slug of the maker of namespace {namespace!r}"
+        _refuse(f"profile {pid}: route.only {slug!r} is not {named}; only the model's maker serves a comparison "
+                "profile (no reseller, cloud or quantized host)")
     name = route["provider_name"]
     if type(name) is not str or not OPENROUTER_PROVIDER_NAME.fullmatch(name):
         _refuse(f"profile {pid}: route.provider_name must be the provider's display name as OpenRouter reports it")
     observed = route["observed_models"]
     if (not isinstance(observed, list) or not 1 <= len(observed) <= MAX_OBSERVED_MODELS or observed[0] != model
             or len(set(map(str, observed))) != len(observed)
-            or any(type(o) is not str or not OPENROUTER_MODEL.fullmatch(o) or not o.startswith(slug + "/")
+            or any(type(o) is not str or not OPENROUTER_MODEL.fullmatch(o) or not o.startswith(namespace + "/")
                    for o in observed[1:])):
         _refuse(f"profile {pid}: route.observed_models must list the requested id first, then at most the "
                 "endpoint's dated id in the same namespace, with no repeats")
+
+
+def route_data_collection(route) -> str:
+    """The route's OpenRouter data_collection filter: "deny" unless the route declares "allow"."""
+    value = route.get("data_collection", "deny") if isinstance(route, dict) else "deny"
+    return value if value in DATA_COLLECTION_VALUES else "deny"
 
 
 def guard_openrouter_price_row(profile: dict, row: dict) -> None:

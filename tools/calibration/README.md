@@ -302,7 +302,7 @@ compared), and no other file may be there that the base's `.gitignore` rules do 
 holds counts even when ignored, and even when it is no longer on disk: HEAD is read against the base tree, so an
 ignored file committed and then unstaged still counts). The checkout is read as files by a git of the grade's own, not the candidate's: a fresh repository
 outside the checkout whose objects are the pack repository's, whose index is the base tree, whose attributes are the
-base tree's (`--attr-source`, so git 2.40+ is needed) and whose config is the host's. What the candidate committed and
+base tree's (`--attr-source`, so git 2.41+ is needed) and whose config is the host's. What the candidate committed and
 staged is read by a second git of the grade's own, with no alternates: its objects are the base tree's trees and
 blobs from the pack repository, then a copy of the candidate's loose objects and packs (never what its
 `objects/info/alternates` names), each filed by `git index-pack` under the id git computes from its content, so an
@@ -366,8 +366,8 @@ null when the protocol has no review case and `scores.json` grades no review cel
 - The evidence check in the regression gate and the qualification table (proposal Items 4.3 and 4.4) are separate
   units; this kit defines the pack format and the results layout they rely on. The shared pack (Item 2) is
   `subject-pack/shared/`, version 1, and qualifies the T1 shape only.
-- Python 3.12 is the repository's CI version; the kit uses nothing newer than 3.11. `grade.sh` needs git 2.40+
-  (`--attr-source`) and refuses to grade without it.
+- Python 3.12 is the repository's CI version; the kit uses nothing newer than 3.11. `grade.sh` needs git 2.41+
+  (`--attr-source`, which git 2.40 has only as `git check-attr --source`) and refuses to grade without it.
 - The linked trees (`checkout.links`) are read against the host's seal before the first command and after the last,
   not between commands, and only as files: every command runs the candidate's code (its tests, its source), which can
   change what a command reports while it runs and undo a change to a linked tree before the last read. The seal grades

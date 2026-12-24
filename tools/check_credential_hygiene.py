@@ -25,7 +25,7 @@ Classes (each a real observed state on this machine, 2026-10-12):
   * stale-git-credential — a stored `git:<url>` target whose effective credential-helper
     chain for <url> contains no OS-store helper (`manager`, i.e. Git Credential
     Manager, which owns `git:` targets): git will never read that entry again. The
-    helper chain is computed from `git config --list --show-origin` in file order with
+    helper chain is computed from `git config --list --show-origin -z` in file order with
     gitcredentials(7) reset semantics (an empty `helper` value clears the accumulated
     list) — the same rule `gh auth setup-git` relies on.
   * stale-hosts-entry — a hosts.yml host with no stored `gh:` token and no inline
@@ -38,19 +38,81 @@ Classes (each a real observed state on this machine, 2026-10-12):
     readable by every process running as the user. Flagged by NAME ONLY — contents are
     never read, so triaging cannot echo a key (same output discipline as everything else
     here: target names, hosts, usernames and helper names only — never a secret).
+  * committed-credential — a credential the commit itself holds where this check reads
+    (--committed-tree below): a .git-credentials line, an inline hosts.yml oauth_token, or
+    a .secrets/holdshort entry. Its subject starts `commit:`, so a baseline entry triaging
+    the machine's own copy never silences one in the repository, and no baseline entry
+    covers one at all: --update-baseline records none, as the baseline the hook's gate reads
+    is the commit's own.
 
 Surfaces and resolution (each overridable for tests, matching the app_db precedent):
   * OS store: `cmdkey /list` on Windows. On other platforms the surface does not exist
     (POSIX has no Windows Credential Manager) and is reported as N/A — CI runners must
     not fail on that; a `store_available=False` machine also skips token-presence
     judgements rather than guessing.
-  * gh config dir, single resolution exactly as gh does it: GH_CONFIG_DIR, else
-    %APPDATA%/GitHub CLI, else $XDG_CONFIG_HOME/gh, else <home>/.config/gh.
+  * gh config dir, single resolution exactly as gh does it (go-gh pkg/config ConfigDir()):
+    GH_CONFIG_DIR, else $XDG_CONFIG_HOME/gh, else %APPDATA%/GitHub CLI on Windows only, else
+    <home>/.config/gh.
   * git's plaintext store: <home>/.git-credentials.
   * loose secret files: <home>/.secrets/holdshort (top-level entry names only; contents never read).
-  * user home for git config: USERPROFILE wins over HOME, because the pre-commit hook
-    exports HOME=<repo root> and a machine config read through that HOME would silently
-    miss the user's real credential config.
+  * user home for git config: USERPROFILE wins over HOME, because under the pre-commit hook
+    HOME is the user's checkout (--user-checkout below, as the stash-based hook set HOME) and a
+    machine config read through that HOME would silently miss the user's real credential
+    config.
+
+Where it looks (tools/run_regression.py chooses; the pre-commit hook names the user's checkout):
+  * default: this machine, from the working directory and environment the check was started
+    with (CI, and a run by hand).
+  * --user-checkout DIR: the user's checkout, as the stash-based pre-commit hook ran this check
+    there. DIR is the home (HOME; USERPROFILE still wins where it is set), relative paths in
+    USERPROFILE, APPDATA, XDG_CONFIG_HOME, GH_CONFIG_DIR and GIT_CONFIG_GLOBAL are taken from
+    DIR (joined as strings: a trailing slash or a last `.` stays), and git config is read as git
+    reads it in DIR (`git -C DIR config`): its local config, and an includeIf "onbranch:" or
+    "gitdir:", apply as to the user's own git. GIT_CONFIG_SYSTEM is left as it is: git normalizes
+    it before it takes a relative one from DIR (`sub/..` names no file; taken from DIR first, it
+    would name DIR), and every git this check starts there runs in DIR. The check itself still
+    runs where it was started: its own files, the programs PATH finds, Python's setup
+    (tools/user_checkout.py).
+  * --committed-tree DIR [--user-checkout CHECKOUT]: the commit, in DIR, a checkout of the
+    staged tree (the stash-based hook's HOME held the staged tree too). Every location the
+    --user-checkout run reads (resolved exactly as it resolves them, CHECKOUT defaulting to
+    DIR; also with CHECKOUT as the home where USERPROFILE names another (Windows), and each at
+    its default place in that home whatever the environment names, so a variable can add places
+    but never take the commit's default ones out: user_checkout.readings()) is looked up as the
+    filesystem would in CHECKOUT with the commit in it (user_checkout.locate(): the commit's
+    entries, a link the commit holds on the way or at the end refused, as a checkout with
+    core.symlinks=false holds it as a file of its target's text, other links followed, `..`
+    after them, CHECKOUT by any name), and read where the commit changes
+    what is there: an entry of the commit is on the way, and the working tree's own lookup does
+    not succeed and end at the same file or directory (user_checkout.changes()). The rest is the
+    machine's, which the --user-checkout run reads; the OS store is not read. Read in the
+    commit: the legacy custody folder, in any form, fails closed; .git-credentials lines, inline
+    hosts.yml tokens and .secrets/holdshort entry names are committed-credential findings,
+    whatever helper is configured; a .git-credentials, hosts.yml or .secrets/holdshort the
+    commit holds as the wrong kind of entry, or as a link or through one, fails closed (its
+    target never read nor shown), while one that is not there (missing, or a link of the
+    machine's that leads nowhere) is not read, as git and gh do not read it. Every git config
+    file git reads in CHECKOUT (the global, XDG and system files as git chooses them,
+    GIT_CONFIG_NOSYSTEM read as git reads a boolean; the system file git is built with, at the
+    path git names for it whatever the machine's copy holds, empty or not there included (where
+    git's message may not show that name as it is, `git var` names it, or the check fails
+    closed); the
+    repository's own config, from its git and common directories as git names them, read
+    whatever the names hold; a CHECKOUT git finds no repository in fails closed) and every file
+    their include.path and includeIf.*.path entries name, followed as git follows them, is
+    looked up the same way: one the commit changes, or that one the commit changes includes,
+    fails closed where git would refuse it (not a file, not parseable, includes nested too
+    deep, a remote URL below an includeIf where an includeIf hasconfig:remote.*.url: is read).
+    Stricter than the stash-based hook: every includeIf condition is taken as met, and a
+    location the commit leads outside what it holds (a directory the working tree has as
+    something else), where the working tree does not lead, fails closed
+    (user_checkout.elsewhere()): what is there cannot be judged as the commit's. A git config
+    file the commit holds that git reads by its path in CHECKOUT, not through HOME (the
+    repository's config and what it includes by a relative path, an absolute, ~user/ or
+    %(prefix)/ include, a file a variable names), fails closed where the working tree holds it
+    differently or not at all: git in the hook's checkout of the commit, another directory,
+    reads the working tree's file there, so the gate did not run on the commit's. Staging only
+    part of such a file is refused so.
 
 Output discipline: target names, hosts, usernames and helper names only — never a
 secret. hosts.yml `oauth_token` is inspected only as "present or placeholder", the
@@ -61,26 +123,33 @@ check cannot prompt for or emit a credential).
 Exit codes (stop-the-line, matching check_secrets.py / check_app_db_secrets.py):
   0  clean, or every finding is already in the baseline (triaged)
   1  NEW finding(s) — refuse the commit; clean the store, or record the subject in the
-     baseline after triage: `--update-baseline --note "<why this one is known>"`
+     baseline after triage: `--update-baseline --note "<why this one is known>"` (not a
+     committed-credential: no baseline entry covers one, so take it out of the commit)
   2  fail-closed — a surface could not be read or parsed, or the baseline is malformed;
      an unreadable hosts.yml could be hiding an orphan, so it is never "clean". Also while
      the pre-rename custody folder <home>/.secrets/smart-router exists (ADR-0003), with or
      without --secrets-dir; <home> is USERPROFILE, else HOME, so under the pre-commit hook
-     (HOME=<repo>) only Windows still sees the real home
+     (--user-checkout) only Windows still sees the real home; with --committed-tree, while
+     the commit holds it
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+import user_checkout  # noqa: E402
 BASELINE_DEFAULT = TOOLS / "credential_hygiene_baseline.json"
 GH_CONFIG_ENV = "GH_CONFIG_DIR"
 CREDENTIALS_FILE_NAME = ".git-credentials"
@@ -88,6 +157,14 @@ SECRETS_DIR_NAME = ".secrets/holdshort"
 # ADR-0003: the custody folder's name before the rename. A machine that still has it has not
 # migrated, and its keys would sit outside this check, so its presence fails closed. Never read.
 LEGACY_SECRETS_DIR_NAME = ".secrets/smart-router"
+# The variables that move a place this check reads (user_checkout.readings() also reads each
+# place without them). With --user-checkout, relative paths in all but GIT_CONFIG_SYSTEM are taken
+# from the checkout, as when this check ran there (ADOPTED_FROM_CHECKOUT). GIT_CONFIG_SYSTEM is
+# git's own to resolve: git normalizes it first (git_normalized()), then takes a relative result
+# from its working directory, the checkout (`git -C`); committed_git_config() does the same.
+RELATIVE_FROM_CHECKOUT = ("USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", GH_CONFIG_ENV,
+                          "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+ADOPTED_FROM_CHECKOUT = tuple(n for n in RELATIVE_FROM_CHECKOUT if n != "GIT_CONFIG_SYSTEM")
 
 # Helpers that read from a store this check can see. Matching is by the family name a
 # helper is written as (`manager`, a path to git-credential-manager, `!`-commands, ...).
@@ -131,6 +208,30 @@ def decode(raw: bytes) -> str:
             if "\x00" not in text:
                 return text
     return raw.decode("latin-1")
+
+
+# Git for Windows takes every name as UTF-8 and prints it so (it converts each to UTF-16 to open it)
+GIT_NAMES_ARE_UTF8 = sys.platform == "win32"
+
+
+def git_path(raw: bytes) -> str:
+    """A name git printed, as the name git opens: on POSIX os.fsdecode()'s, which keeps every byte, so it is opened
+    as the bytes git opens; with Git for Windows (GIT_NAMES_ARE_UTF8) strict UTF-8, whatever Python's file system
+    encoding is. That one need not be UTF-8 (PYTHONLEGACYWINDOWSFSENCODING makes it the ANSI code page's, with
+    `replace`), and its UTF-8 one passes an encoded surrogate (`surrogatepass`): either way a name was read as
+    another than git opens, and an include of the commit's file, in a checkout whose path is no ASCII, missed
+    (GPT review of eb1f342, R34-F1). UnicodeDecodeError where it is no UTF-8."""
+    return raw.decode("utf-8") if GIT_NAMES_ARE_UTF8 else os.fsdecode(raw)
+
+
+def git_named(raw: bytes, what: str) -> str:
+    """git_path(), where git names a file of its own (its system config file, the repository's directories): one
+    that is no UTF-8 fails closed, as which file Git for Windows opens then is not modeled."""
+    try:
+        return git_path(raw)
+    except UnicodeDecodeError as e:
+        raise FailClosed(f"{what} {decode(raw)!r}, a name that is no UTF-8: which file Git for Windows opens "
+                         "then is not modeled") from e
 
 
 # ---------------------------------------------------------------- OS store
@@ -188,17 +289,19 @@ class HostInfo:
     inline_token: bool = False      # a real oauth_token value sits in hosts.yml
 
 
-def resolve_gh_config_dir(override: Path | None) -> Path | None:
-    """gh's own single-resolution order (GH_CONFIG_DIR, %APPDATA%, XDG, ~/.config)."""
+def resolve_gh_config_dir(override: Path | None, env: dict | None = None,
+                          platform: str | None = None) -> Path | None:
+    """gh's own single-resolution order, go-gh pkg/config ConfigDir(): GH_CONFIG_DIR, then
+    $XDG_CONFIG_HOME/gh, then %APPDATA%/GitHub CLI on Windows only, then <home>/.config/gh."""
     if override is not None:
         return override
-    env = os.environ
+    env = env if env is not None else os.environ
     if env.get(GH_CONFIG_ENV):
         return Path(env[GH_CONFIG_ENV])
-    if env.get("APPDATA"):
-        return Path(env["APPDATA"]) / "GitHub CLI"
     if env.get("XDG_CONFIG_HOME"):
         return Path(env["XDG_CONFIG_HOME"]) / "gh"
+    if (platform or os.name) == "nt" and env.get("APPDATA"):
+        return Path(env["APPDATA"]) / "GitHub CLI"
     for var in ("USERPROFILE", "HOME"):
         if env.get(var):
             return Path(env[var]) / ".config" / "gh"
@@ -253,13 +356,28 @@ def read_hosts(config_dir: Path | None) -> tuple[dict[str, HostInfo] | None, str
     if config_dir is None:
         return None, "no gh config dir resolvable"
     hosts_file = config_dir / "hosts.yml"
-    if not hosts_file.is_file():
+    if not readable_file(hosts_file, "gh's hosts.yml"):
         return None, f"no hosts.yml at {config_dir} (no persisted gh session)"
     try:
         text = decode(hosts_file.read_bytes())
     except OSError as e:
         raise FailClosed(f"{hosts_file} is unreadable ({e})") from e
     return parse_hosts(text), f"{hosts_file}"
+
+
+def readable_file(path: Path, what: str) -> bool:
+    """True when `path` is a file to read. False when it is not there: missing, or a link that leads nowhere,
+    which gh and git take as no file. Fail closed on anything else, a directory, a socket, an error: the
+    program that reads it would refuse it too, and an unreadable file could hide a credential."""
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        raise FailClosed(f"{path} ({what}) cannot be looked up ({e.strerror})") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise FailClosed(f"{path} ({what}) is there but is not a file, so it cannot be read")
+    return True
 
 
 # ---------------------------------------------------------------- git config
@@ -272,7 +390,8 @@ class ConfigEntry:
 
 
 def user_home(env: dict | None = None) -> Path | None:
-    """The real user home: USERPROFILE wins over HOME (the hook exports HOME=<repo>)."""
+    """The real user home: USERPROFILE wins over HOME (under the hook HOME is the user's
+    checkout, --user-checkout)."""
     env = env if env is not None else os.environ
     for var in ("USERPROFILE", "HOME"):
         if env.get(var):
@@ -283,20 +402,457 @@ def user_home(env: dict | None = None) -> Path | None:
         return None
 
 
-def git_env() -> dict:
-    """os.environ with HOME pinned to the real user home, so a hook-exported HOME
-    cannot hide the user's credential config from the chain computation."""
-    env = dict(os.environ)
+def git_env(environ: dict | None = None) -> dict:
+    """os.environ (or `environ`) with HOME pinned to the real user home, so the HOME the check
+    runs with (under the pre-commit hook, the user's checkout) cannot hide the user's
+    credential config from the chain computation where USERPROFILE names the real one."""
+    env = dict(environ if environ is not None else os.environ)
     home = user_home(env)
     if home is not None:
         env["HOME"] = str(home)
     return env
 
 
-def config_entries(env: dict) -> list[ConfigEntry]:
-    """All git config entries in file order (`--show-origin`), for chain computation."""
+GIT_INT_MAX = 2 ** 31 - 1
+GIT_INT_RE = re.compile(r"[ \t\n\v\f\r]*([-+]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)")
+GIT_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
+def git_bool(name: str, value: str) -> bool:
+    """`value` as git reads a boolean environment variable (config.c git_env_bool(), git_parse_maybe_bool()):
+    "" and false/no/off are false, true/yes/on true (any case), else an int as strtoimax() reads it, with a
+    k/m/g suffix, nonzero being true. Anything else makes every git command die, so it fails closed."""
+    lowered = value.lower()
+    if lowered in ("", "false", "no", "off"):
+        return False
+    if lowered in ("true", "yes", "on"):
+        return True
+    m = GIT_INT_RE.fullmatch(value)
+    if m:
+        digits = m.group(2)
+        number = int(digits, 16 if digits[:2].lower() == "0x" else 8 if digits[0] == "0" else 10)
+        if number * GIT_UNITS[m.group(3).lower()] <= GIT_INT_MAX:
+            return number != 0
+    raise FailClosed(f"{name}={value!r} is not a boolean git accepts: every git command refuses to run")
+
+
+def git_config_files(env: dict) -> list[str]:
+    """The config files git reads besides the repository's own and the system file it is built with, as git
+    chooses them from `env` (git_env(); config.c git_system_config(), git_global_config()): GIT_CONFIG_SYSTEM,
+    normalized as git normalizes it (git_normalized()), unless GIT_CONFIG_NOSYSTEM is true as git reads it
+    (git_bool()); then GIT_CONFIG_GLOBAL wherever it is set (set and empty: no global file at all), or else the XDG
+    file ($XDG_CONFIG_HOME, or <home>/.config, then git/config) and <home>/.gitconfig. Each is the string git
+    reads: a trailing slash, or a last `.`, requires a directory there (user_checkout.locate()), where pathlib
+    would drop it. A relative one is git's working directory's, the checkout's (committed_git_config())."""
+    system = git_system_file(env)
+    files: list[str] = [system] if system is not None else []
+    if "GIT_CONFIG_GLOBAL" in env:
+        if env["GIT_CONFIG_GLOBAL"]:
+            files.append(env["GIT_CONFIG_GLOBAL"])
+        return files
+    home = env.get("HOME")
+    if env.get("XDG_CONFIG_HOME"):
+        files.append(env["XDG_CONFIG_HOME"] + "/git/config")
+    elif home is not None:
+        files.append(home + "/.config/git/config")
+    if home is not None:
+        files.append(home + "/.gitconfig")
+    return files
+
+
+def git_system_file(env: dict) -> str | None:
+    """The system file GIT_CONFIG_SYSTEM names in `env`, as git reads it (git_config_files() lists it first), or
+    None where it names none git reads: unset or empty, normalized to nothing, or GIT_CONFIG_NOSYSTEM true."""
+    nosystem = "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])
+    if env.get("GIT_CONFIG_SYSTEM") and not nosystem and git_normalized(env["GIT_CONFIG_SYSTEM"]):
+        return git_normalized(env["GIT_CONFIG_SYSTEM"])
+    return None
+
+
+def git_normalized(path: str, windows: bool | None = None) -> str:
+    """`path` as git_system_config() (config.c) leaves GIT_CONFIG_SYSTEM before git opens it: normalized in place by
+    normalize_path_copy() (path.c, the same from git 2.34 to now), ported here step for step, on the bytes git is
+    given, not on characters. Two builds, as git has them (`windows`: Git for Windows' where this runs on Windows):
+      * POSIX: `/` the only separator (is_dir_sep()), and a leading `/` the root (offset_1st_component()). The bytes
+        are os.fsencode()'s, as the environment and every open() take the string.
+      * Git for Windows (compat/win32/path-utils.[ch], v2.43.0.windows.1): `/` and `\\` both separators, each written
+        as `/`; the root (win32_offset_1st_component()) a drive prefix (`C:`, or any first character of up to four
+        UTF-8 bytes and `:`, win32_has_dos_drive_prefix()) and the separator after it if there is one, or, with no
+        drive prefix, a UNC root `//server/share/` (two leading separators and a server with no separator after it:
+        no root at all), or else one leading separator. The bytes are UTF-8, as Git for Windows takes its
+        environment. A value that is no Unicode text, or a result that is no UTF-8 (a character split where the
+        normalization fails), is refused (FailClosed): which file Git for Windows opens then is not modeled.
+    Repeated separators and `.` components dropped, `x/..` taken out, lexically; a trailing separator kept, and one left
+    where the last component was `.` or `..` (`x/.` is `x/`, a directory). "" where nothing is left (`.`, `x/..`): git
+    opens no such file. Where the path climbs above its root (`../x`, `a/../../b`, `/..`, `C:/..`), git's normalization
+    fails and git ignores that, opening what the copy left in its buffer: the path itself, or a part of it already
+    rewritten in place, byte by byte (`./x/../../b` is left as `x/x/../../b`, and `./é/../../b` as `é/` and then the
+    last byte of `é`'s two, `/../../b`). That is returned too, for the filesystem to resolve as git's open does;
+    os.fsdecode() keeps a byte that is no character (surrogateescape), so on POSIX the name opened is the bytes git
+    opens."""
+    if windows is None:
+        windows = sys.platform == "win32"
+    if windows:
+        try:
+            raw = path.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise FailClosed(f"GIT_CONFIG_SYSTEM={path!r} is no Unicode text: which file Git for Windows reads from "
+                             "it is not modeled") from e
+    else:
+        raw = os.fsencode(path)
+    buf = bytearray(raw) + b"\0"
+    slash, backslash, dot, end = ord("/"), ord("\\"), ord("."), 0
+    seps = (slash, backslash) if windows else (slash,)
+    src = dst = _first_component(buf, windows)
+    for i in range(src):                    # the root, copied in place: each separator in it written as '/'
+        if buf[i] in seps:
+            buf[i] = slash
+    dst0 = dst
+    while buf[src] in seps:
+        src += 1
+    while True:
+        up = False
+        if buf[src] == dot:
+            if buf[src + 1] == end:         # (1) "." and ends: ignore it and end
+                src += 1
+            elif buf[src + 1] in seps:      # (2) "./": ignore it, eat the separators and go on
+                src += 2
+                while buf[src] in seps:
+                    src += 1
+                continue
+            elif buf[src + 1] == dot:
+                if buf[src + 2] == end:     # (3) ".." and ends: strip one and end
+                    src += 2
+                    up = True
+                elif buf[src + 2] in seps:  # (4) "../": strip one, eat the separators and go on
+                    src += 3
+                    while buf[src] in seps:
+                        src += 1
+                    up = True
+        if up:
+            dst -= 1                        # to the trailing '/'
+            if dst <= dst0:
+                return _git_named(bytes(buf[:len(raw)]), windows, path)   # failed: git opens what is in the buffer
+            while dst0 < dst and buf[dst - 1] != slash:
+                dst -= 1
+            continue
+        # copy up to the next separator, write it as '/', and eat all separators
+        c = buf[src]
+        src += 1
+        while c != end and c not in seps:
+            buf[dst] = c
+            dst += 1
+            c = buf[src]
+            src += 1
+        if c in seps:
+            buf[dst] = slash
+            dst += 1
+            while c in seps:
+                c = buf[src]
+                src += 1
+            src -= 1
+        else:
+            break
+    return _git_named(bytes(buf[:dst]), windows, path)
+
+
+def _first_component(buf: bytearray, windows: bool) -> int:
+    """offset_1st_component() of the NUL-ended `buf`: the length of its root (git_normalized())."""
+    slash, backslash, colon = ord("/"), ord("\\"), ord(":")
+    if not windows:
+        return 1 if buf[0] == slash else 0
+    seps = (slash, backslash)
+    if not buf[0] & 0x80:                   # win32_has_dos_drive_prefix()
+        pos = 2 if buf[0] and buf[1] == colon else 0
+    else:
+        i = 1
+        while i < 4 and buf[i] & 0x80:      # skip the first UTF-8 character
+            i += 1
+        pos = i + 1 if buf[i] == colon else 0
+    if not pos and buf[0] in seps and buf[1] in seps:   # a UNC path
+        server_end = next((i for i in range(2, len(buf) - 1) if buf[i] in seps), None)   # strpbrk(pos + 2, "\\/")
+        if server_end is None:
+            return 0                        # malformed: no root
+        pos = server_end + 1
+        while buf[pos] and buf[pos] not in seps:
+            pos += 1
+    return pos + (1 if buf[pos] in seps else 0)
+
+
+def _git_named(name: bytes, windows: bool, path: str) -> str:
+    """The name git_normalized() leaves, as a string: os.fsdecode()'s on POSIX; on Windows, UTF-8, or refused."""
+    if not windows:
+        return os.fsdecode(name)
     try:
-        proc = subprocess.run(["git", "config", "--list", "--show-origin"], env=env,
+        return name.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise FailClosed(f"GIT_CONFIG_SYSTEM={path!r} normalizes, as Git for Windows normalizes it, to a name that is no "
+                         f"UTF-8 ({name!r}): which file Git for Windows opens then is not modeled") from e
+
+
+def builtin_system_config(env: dict) -> str | None:
+    """Where git reads the system config file it is built with ($(prefix)/etc/gitconfig) from `env`: its path, as
+    git names it, whether anything is there or not and whatever it holds, so that the commit's view looks it up
+    as well (a link from it into the checkout leads to what the commit holds there). None only where git reads no
+    such file from `env`: GIT_CONFIG_SYSTEM names the file instead (git_config_files() has it), or
+    GIT_CONFIG_NOSYSTEM is true. The path is asked of git, never guessed, and apart from what is there:
+    `git config --system --list` names the file as the origin of its entries (_system_config_listed(), the name
+    as it is), or, where it cannot read it, in its message, where a name may not be shown as it is
+    (_system_config_unread(): then `git var GIT_CONFIG_SYSTEM` names it, git 2.42 and later); a file there with
+    no entries is named by git var (_system_config_var(): git 2.42 and later). Any other answer fails closed: a file there that git cannot read
+    (unreadable, malformed, a directory), an answer this check does not recognize, a file an older git cannot
+    name. Only a path is kept for the next call, as git names it (a string: nothing dropped from it); a failure
+    is asked again."""
+    if env.get("GIT_CONFIG_SYSTEM") is not None or (
+            "GIT_CONFIG_NOSYSTEM" in env and git_bool("GIT_CONFIG_NOSYSTEM", env["GIT_CONFIG_NOSYSTEM"])):
+        return None
+    if not _BUILTIN_SYSTEM:
+        # git's own messages: an unread file is recognized by git's words, then looked at here
+        quiet = git_words_env({k: v for k, v in env.items() if k not in ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")})
+        proc = _ask_git(["config", "--system", "--list", "--show-origin", "--no-includes", "-z"], quiet)
+        if proc.returncode == 0 and proc.stdout:
+            path = _system_config_listed(proc.stdout)
+        elif proc.returncode == 0:
+            path = _system_config_var(quiet)
+        else:
+            unread = UNREAD_CONFIG.match(proc.stderr) if proc.returncode == 128 else None
+            path = _system_config_unread(unread.group(1), proc.stderr, quiet) if unread is not None else None
+            if path is None or not _not_there(path):
+                raise FailClosed(f"git cannot list its system config file (exit {proc.returncode}): "
+                                 f"{decode(proc.stderr)[:200]}")
+        _BUILTIN_SYSTEM.append(path)
+    return _BUILTIN_SYSTEM[0]
+
+
+def git_words_env(env: dict) -> dict:
+    """`env` for a git whose messages this check tells by their words: untranslated (LC_ALL=C, no LANGUAGE), and
+    with nothing traced to stderr before them. Every GIT_TRACE* variable is dropped, and trace2's three targets are
+    set off (GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF as 0, which git takes over a trace2.*Target in its
+    config). With GIT_TRACE=1 (or trace2 on in the config) a trace line came before git's words, which were then not
+    told: the check failed closed where git reads its config, and the whole gate failed (break test of 43b032e,
+    H4)."""
+    words = {k: v for k, v in env.items() if k.upper() != "LANGUAGE" and not k.upper().startswith("GIT_TRACE")}
+    words.update(LC_ALL="C", GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
+    return words
+
+
+def git_shown(text: bytes) -> bytes:
+    """`text` as git shows it in a message (usage.c vreportf(), the same from git 2.34 to now): each control byte
+    (0x00-0x1F and 0x7F) but TAB and LF shown as `?`. Bytes 0x80 and above are shown as they are."""
+    return bytes(b if b >= 0x20 and b != 0x7F or b in (0x09, 0x0A) else 0x3F for b in text)
+
+
+def _system_config_unread(named: bytes, message: bytes, quiet: dict) -> str:
+    """The system config file git could not read, which git's message names as git shows a name (git_shown()), in
+    a message cut at GIT_MESSAGE_MAX bytes. Where the name holds no `?` and the message is shorter, the name is the
+    one git opened, byte for byte. Otherwise it may not be (a `?` may stand for a control byte, or the name may be
+    cut): the name is asked of `git var GIT_CONFIG_SYSTEM` (git 2.42 and later), which prints it as it is. That
+    name is taken only where git shows it as its message did and it is already normal, an absolute path with no
+    `.` or `..` component and no repeated `/`. git var normalizes the name a second time, which leaves a normal
+    one as it is, so that is the name git opened. An older git cannot name the file: that fails closed, with what
+    to do."""
+    if b"?" not in named and len(message) < GIT_MESSAGE_MAX:
+        return git_named(named, "git names its system config file")
+    path = _git_var_system(quiet)
+    if path is None:
+        raise FailClosed(f"git names its system config file only as {decode(named)!r} where it cannot read it: a "
+                         "`?` there may stand for another byte (git shows each control byte as `?`), or the name "
+                         "may be cut, and this git cannot name it otherwise (`git var GIT_CONFIG_SYSTEM` needs git "
+                         "2.42 or later). Set GIT_CONFIG_SYSTEM to that file's path, or use git 2.42 or later")
+    parts = path.split(b"/")
+    if git_shown(path) != named or not path.startswith(b"/") or b"" in parts[1:-1] \
+            or any(p in (b".", b"..") for p in parts):
+        raise FailClosed(f"git var names {decode(path)!r} as its system config file, which is not the name git "
+                         f"could not read ({decode(named)!r} as git shows it), or not a normal path")
+    return git_named(path, "git var names its system config file")
+
+
+def _ask_git(args: list[str], env: dict) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", *args], env=env, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise FailClosed(f"git could not run to name its system config file ({e})") from e
+
+
+def _system_config_listed(out: bytes) -> str:
+    """The file `git config --system --list --show-origin --no-includes -z` names as the origin of every entry it
+    printed (`file:<path>` NUL `<key>` [LF `<value>`] NUL, for each, as listed_records() reads them). Anything
+    else fails closed, without showing what git printed."""
+    what = "git config --system --list"
+    records = listed_records(out, what)
+    origins = {origin for origin, _ in records}
+    if len(origins) != 1 or not next(iter(origins)).startswith(b"file:"):
+        raise FailClosed(f"{what} printed {len(records)} entries from {len(origins)} origins, where this check "
+                         "expects entries from one file: what it printed is not shown here, as a config key or "
+                         f"value can hold a credential (run `{what} --show-origin -z` to see it)")
+    return git_named(records[0][0][len(b"file:"):], "git names its system config file")
+
+
+def _system_config_var(quiet: dict) -> str:
+    """The system config file git just read and found no entries in, as `git var GIT_CONFIG_SYSTEM` names it
+    (git 2.42 and later; the path git reads, normalized as git normalizes it). No global config is read for it
+    (GIT_CONFIG_GLOBAL is the null device): what is asked is the system file's path. An older git cannot name
+    the file, so whether the commit changes what is read there cannot be told: that fails closed, with what to
+    do. A path that is not there is not the file git just read: that fails closed too."""
+    path = _git_var_system(quiet)
+    if path is None:
+        raise FailClosed("git's system config file holds no entries, and this git cannot name it (`git var "
+                         "GIT_CONFIG_SYSTEM` needs git 2.42 or later): whether the commit changes what git reads "
+                         "there cannot be told. Set GIT_CONFIG_SYSTEM to that file's path, remove the empty file, "
+                         "or use git 2.42 or later")
+    name = git_named(path, "git var names its system config file")
+    if _not_there(name):
+        raise FailClosed(f"git var names {decode(path)!r} as its system config file, but nothing is there, "
+                         "where git has just read that file")
+    return name
+
+
+def _git_var_system(quiet: dict) -> bytes | None:
+    """The system config file's path as `git var GIT_CONFIG_SYSTEM` prints it (git 2.42 and later): the bytes git
+    printed, its own line ending off, nothing else. None where git is older and has no such variable. No global
+    config is read for it (GIT_CONFIG_GLOBAL is the null device): what is asked is the system file's path. Any
+    other answer, or a path that is not absolute, fails closed."""
+    proc = _ask_git(["var", "GIT_CONFIG_SYSTEM"], {**quiet, "GIT_CONFIG_GLOBAL": os.devnull})
+    if proc.returncode == 129 and proc.stderr.startswith(b"usage: git var"):
+        return None
+    path = proc.stdout[:-1]
+    if proc.returncode != 0 or not proc.stdout.endswith(b"\n") \
+            or not os.path.isabs(git_named(path, "git var names its system config file")):
+        raise FailClosed(f"git cannot name its system config file (git var exit {proc.returncode}): "
+                         f"{decode(proc.stdout + proc.stderr)[:200]!r}")
+    return path
+
+
+def _not_there(path: str) -> bool:
+    """Whether nothing is at `path`, links followed (ENOENT, or ENOTDIR on the way): what git skips. What is there
+    and cannot be looked up is there."""
+    try:
+        os.stat(path)
+    except OSError as e:
+        return e.errno in (errno.ENOENT, errno.ENOTDIR)
+    return False
+
+
+# A key as `git config --list` prints one (config.c get_base_var(), get_extended_base_var(), get_value(), and
+# git_config_parse_key() for a command line's): before its last `.`, something, and the name after it, lowercased, a
+# letter then letters, digits and `-`. What comes before is a section, lowercased (letters, digits, `-`), alone, or
+# a section, perhaps empty, then `.` and anything but LF and NUL: a subsection as written, or the rest of an old
+# `[section.sub]` form, lowercased. git prints an empty section before a subsection (`[ "Sub"]` is `.Sub.<name>`,
+# `-c .Sub.k=v` is `.Sub.k`), and never a key with nothing before its last `.`. A corrupt file can make git print
+# one that is none of these: a NUL in a quoted subsection cuts the key there (`[s "Ab<NUL>c"]` lists `s.Ab`, and
+# `[s "<NUL>"]` lists `s.`). Such a key fails closed, stricter than git on purpose; a cut key that is still in this
+# form (`[s "a<NUL>b"]` lists `s.a`) is read as git lists it.
+LISTED_KEY = re.compile(rb"(?:[a-z0-9-]+|[a-z0-9-]*\.[^\n\0]*)\.[a-z][a-z0-9-]*")
+_BUILTIN_SYSTEM: list[str] = []     # the path is fixed when git is built: a path is kept
+# git config's whole answer, untranslated, where it cannot read the file it lists (builtin/config.c die_errno(),
+# exit 128); the name in it as git shows it (git_shown())
+UNREAD_CONFIG = re.compile(rb"fatal: unable to read config file '(.*)': [^\n]*\n?\Z", re.S)
+# the most git writes of one message, its LF included (usage.c vreportf(): msg[4096], cut at 4095 bytes)
+GIT_MESSAGE_MAX = 4096
+# the origins `git config --show-origin` names (config.c, the same from git 2.34 to now), each then `:`
+CONFIG_ORIGINS = (b"blob", b"file", b"standard input", b"submodule-blob", b"command line")
+# the origins git always names a file or blob for, after the `:` (a command line or standard input has none)
+NAMED_ORIGINS = (b"blob", b"file", b"submodule-blob")
+
+
+def listed_records(out: bytes, what: str) -> list[tuple[bytes, bytes]]:
+    """The records of a `git config --list --show-origin -z` answer, as git writes each (config.c
+    show_config_origin(), show_all_config(), the same from git 2.34 to now): `<type>:<name>` NUL `<key>`
+    [LF `<value>`] NUL, the type one git names (CONFIG_ORIGINS), a name where git always gives one
+    (NAMED_ORIGINS) and none where it never does (a command line, standard input), the key as git prints one
+    (LISTED_KEY). An answer not in that form fails closed, and the
+    refusal names the record by its place, never what is in it: a config key (`url.<url>.insteadOf`) or value
+    can hold a credential, and this message is printed."""
+    fields = out.split(b"\0")
+    origins, entries = fields[0:-1:2], fields[1:-1:2]
+    if fields[-1] or len(origins) != len(entries):
+        raise FailClosed(f"{what} printed an answer that does not end as git ends one (an origin, NUL, an entry, "
+                         f"NUL, for each): it is not shown here, as a config key or value can hold a credential "
+                         f"(run `{what} --show-origin -z` to see it)")
+    for place, (origin, entry) in enumerate(zip(origins, entries), 1):
+        kind, colon, name = origin.partition(b":")
+        if not colon or kind not in CONFIG_ORIGINS or (kind in NAMED_ORIGINS) != bool(name) \
+                or not LISTED_KEY.fullmatch(entry.partition(b"\n")[0]):
+            raise FailClosed(f"{what} printed {len(origins)} entries, and entry {place} is not one as git writes "
+                             "it (`<origin>:<name>` NUL `<key>` [LF `<value>`] NUL, the origin one git names, the "
+                             "key a section, `.`, a name): it is not shown here, as a config key or value can "
+                             f"hold a credential (run `{what} --show-origin -z` to see it)")
+    return list(zip(origins, entries))
+
+
+def repository_path(checkout: Path, env: dict, option: str) -> str:
+    """The path `git rev-parse <option>` prints in `checkout`, as git names it (a relative one is relative to
+    `checkout`). The output is read as bytes and only git's own line ending comes off, as
+    tools/run_regression.py's _git_path() reads it: a path may hold or end in a newline, a carriage return or
+    spaces. Fails closed where git finds no repository there or prints no path: then the files git reads there
+    cannot be listed."""
+    try:
+        proc = subprocess.run(["git", "-C", str(checkout), "rev-parse", option], env=env, capture_output=True,
+                              timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise FailClosed(f"git rev-parse could not run ({e})") from e
+    if proc.returncode != 0:
+        raise FailClosed(f"git finds no repository in {checkout} (rev-parse {option}: exit {proc.returncode}), so "
+                         f"the repository's config files cannot be listed: {decode(proc.stderr)[:200]}")
+    out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else b""
+    if sys.platform == "win32" and out.endswith(b"\r"):
+        out = out[:-1]  # no Windows path ends in a carriage return
+    if not out:
+        raise FailClosed(f"git rev-parse {option} in {checkout} printed no path ({proc.stdout[:200]!r})")
+    return git_named(out, f"git rev-parse {option} in {checkout} prints")
+
+
+def repository_config_files(checkout: Path, env: dict) -> list[str]:
+    """The repository's own config files where git reads them in `checkout`, as git names them: <common dir>/config
+    and <git dir>/config.worktree (read only with extensions.worktreeConfig, worktree_config_read(); listed either
+    way, and read as a file git leaves unread where git does not read it). A relative name is
+    relative to `checkout`, as git's own. Each directory is asked for on its own (repository_path()); where git
+    finds no repository in `checkout` this fails closed, as the --user-checkout run is a run in a checkout."""
+    git_dir = repository_path(checkout, env, "--git-dir")
+    common_dir = repository_path(checkout, env, "--git-common-dir")
+    return [common_dir + "/config", git_dir + "/config.worktree"]
+
+
+def worktree_config_read(common_config: str, checkout: Path) -> bool:
+    """Whether git reads <git dir>/config.worktree in `checkout`: only where the repository's common config file,
+    `common_config` as repository_config_files() names it, itself sets extensions.worktreeConfig true and sets
+    core.repositoryformatversion, other than -1, each its last value winning (setup.c check_repo_format() and
+    handle_extension_v0() read that file alone, with no includes; read_repository_format() clears the format, the
+    extension with it, where the version is -1 or not set). Shown with git 2.43: set in an include, the global file,
+    -c or GIT_CONFIG_COUNT, the extension leaves config.worktree unread, and so it does with the version not set or
+    -1 (GPT review of 4c257ce, R42-F1); a version above 1 leaves the repository unread. Asked of git's own parser,
+    which reads the one file so (`git config --file <it> --no-includes --type=int|bool --get`, which -c does not
+    reach either): the version not set (exit 1, nothing printed) or -1, or the extension `false` or not set, is
+    unread. Any other answer, a value git refuses (which stops git in the checkout) or git not running, is taken as
+    read, the stricter (GPT review of 14aef33, R41-F1)."""
+    def ask(key: str, kind: str) -> bytes | None:
+        """The key's last value as git reads it as `kind`, b"" where it is not set, None for any other answer."""
+        try:
+            proc = subprocess.run(["git", "-C", str(checkout), "config", "--file",
+                                   user_checkout.raw_path(common_config, checkout), "--no-includes",
+                                   f"--type={kind}", "--get", key], env=git_env(), capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode == 1 and not proc.stdout:
+            return b""
+        value = proc.stdout.rstrip(b"\r\n")
+        return value if proc.returncode == 0 and value else None
+
+    if ask("core.repositoryformatversion", "int") in (b"", b"-1"):
+        return False
+    return ask("extensions.worktreeConfig", "bool") not in (b"", b"false")
+
+
+def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]:
+    """All git config entries in file order (`--show-origin`), for chain computation, as git
+    reads them in `checkout` (default: the working directory). Read as git writes them with -z
+    (`<origin>` NUL `<key>` [LF `<value>`] NUL), each as it is: without -z a value holding a
+    newline reads as more entries, and a key whose subsection holds `=` is cut there. A key
+    with no value (`[credential] helper`, no `=`) is no value and is left out, as before.
+    An answer that is not in that form fails closed (listed_records())."""
+    where = ["-C", str(checkout)] if checkout is not None else []
+    try:
+        proc = subprocess.run(["git", *where, "config", "--list", "--show-origin", "-z"], env=env,
                               capture_output=True, timeout=60)
     except OSError as e:
         raise FailClosed(f"git config could not run ({e})") from e
@@ -304,12 +860,10 @@ def config_entries(env: dict) -> list[ConfigEntry]:
         raise FailClosed(f"git config --list failed (exit {proc.returncode}): "
                          f"{decode(proc.stderr)[:200]}")
     out: list[ConfigEntry] = []
-    for line in decode(proc.stdout).splitlines():
-        if "\t" not in line or "=" not in line:
-            continue
-        origin, rest = line.split("\t", 1)
-        key, value = rest.split("=", 1)
-        out.append(ConfigEntry(origin.strip(), key.strip(), value))
+    for origin, entry in listed_records(proc.stdout, "git config --list"):
+        key, newline, value = entry.partition(b"\n")
+        if newline:
+            out.append(ConfigEntry(decode(origin), decode(key), decode(value)))
     return out
 
 
@@ -411,12 +965,36 @@ def resolve_secrets_dir(override: Path | None) -> Path | None:
     return home / SECRETS_DIR_NAME
 
 
+def surface_locations(env: dict | None = None) -> dict[str, Path | None]:
+    """Where each file surface is read, resolved from `env` (default os.environ) as inspect()
+    reads it: gh's config dir, the store file, the secrets dir and the legacy folder."""
+    env = env if env is not None else os.environ
+    home = user_home(env)
+    return {
+        "gh config dir": resolve_gh_config_dir(None, env),
+        "credentials file": home / CREDENTIALS_FILE_NAME if home else None,
+        "secrets dir": home / SECRETS_DIR_NAME if home else None,
+        "legacy custody folder": home / LEGACY_SECRETS_DIR_NAME if home else None,
+    }
+
+
 def refuse_legacy_secrets_dir(home: Path | None) -> None:
-    """Fail closed while <home>/.secrets/smart-router exists (ADR-0003). Nothing in it is read."""
+    """Fail closed while <home>/.secrets/smart-router exists (ADR-0003), or whether it exists cannot be told (its
+    lookup fails otherwise than with nothing there: a loop, no permission; os.path.lexists() took that for no
+    folder). Nothing there is taken only where what is above it can be looked up (user_checkout.unresolved()):
+    Windows reports a folder below a link loop as nothing there. Nothing in it is read."""
     if home is None:
         return
     legacy = home / LEGACY_SECRETS_DIR_NAME
-    if legacy.exists():
+    try:
+        os.lstat(legacy)            # in any form: a link to it, even one that leads nowhere, is the old name
+    except OSError as e:
+        why = user_checkout.unresolved(legacy, e)
+        if why is None:
+            return
+        raise FailClosed(f"whether the legacy custody folder {legacy} is there cannot be told "
+                         f"({user_checkout.why_unknown(e, why)})") from e
+    else:
         raise FailClosed(f"legacy custody folder {legacy} is present; rename it to "
                          f"{home / SECRETS_DIR_NAME}, or move its files into that folder if it "
                          "already exists (ADR-0003, CHANGELOG migration)")
@@ -425,16 +1003,20 @@ def refuse_legacy_secrets_dir(home: Path | None) -> None:
 def plaintext_names(secrets_dir: Path | None) -> tuple[list[str], str]:
     """Top-level entry names under the secrets dir. Contents are NEVER read.
 
-    Returns (names, description). A missing dir is clean; a present-but-unlistable
-    dir (or an override that is not a directory) is fail-closed — an unreadable
-    dir could be hiding key files.
+    Returns (names, description). A missing dir (or a link that leads nowhere) is
+    clean; a present-but-unlistable dir, one that cannot be looked up (a link loop,
+    no permission), or an override that is not a directory is fail-closed — an
+    unreadable dir could be hiding key files, and is not absent.
     """
     if secrets_dir is None:
         return [], "no user home resolvable"
-    if not secrets_dir.exists():
+    what = user_checkout.what_is_at(secrets_dir)
+    if what in ("missing", "a link that leads nowhere"):
         return [], f"no {SECRETS_DIR_NAME} dir at {secrets_dir}"
-    if not secrets_dir.is_dir():
+    if what == "file" or what.startswith("neither"):
         raise FailClosed(f"{secrets_dir} exists but is not a directory")
+    if what != "dir":
+        raise FailClosed(f"{secrets_dir} cannot be looked up ({what})")
     try:
         names = sorted(e.name for e in secrets_dir.iterdir())
     except OSError as e:
@@ -549,6 +1131,521 @@ def hygiene_findings(entries: list[StoreEntry], store_available: bool,
     return findings, info, other
 
 
+def committed_locations(tree: Path, checkout: Path) -> dict[str, list[tuple[Path, "user_checkout.Location"]]]:
+    """Where the commit changes what this check reads: each location a --user-checkout run on `checkout`
+    reads (surface_locations(); gh's config dir by its hosts.yml), from each of user_checkout.readings(),
+    with what the stash-based hook's checkout held there (user_checkout.committed()). A location where the
+    commit changes nothing, outside the checkout or where the working tree leads to the same entry, is the
+    --user-checkout run's, and is not listed."""
+    out: dict[str, list[tuple[Path, user_checkout.Location]]] = {}
+    seen: set[tuple[str, str]] = set()
+    for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
+        for role, where in surface_locations(env).items():
+            if where is None:
+                continue
+            if role == "gh config dir":
+                role, where = "gh hosts file", where / "hosts.yml"
+            if (role, str(where)) in seen:
+                continue
+            seen.add((role, str(where)))
+            loc = user_checkout.committed(where, checkout, tree)
+            if loc is not None:
+                out.setdefault(role, []).append((where, loc))
+    return out
+
+
+MAX_INCLUDE_DEPTH = 10      # git config.c: nested includes git follows before it refuses to run
+# git's words, untranslated and with no trace before them (git_words_env()), where it will not expand a ~user/ path,
+# which it shows as git_shown() does (config.c git_config_pathname() die()s so, interpolate_path() having found no such
+# user): its whole stderr then, at exit 128. Seen so with git 2.43; C63 asks each git CI runs, whose refusal must be
+# told by these words. Matched exactly, and never loosened to match more: a refusal whose words differ is none this
+# check saw git make, and the include fails closed, not skipped (GPT review of 43b032e, R40-F1). So it is where git
+# 2.43 cuts its message, at 4096 bytes, for a path near that long (C67, which follows each git CI runs); and it
+# would be with a git that ends the line with CRLF, or words or an encoding of the path other than these
+UNEXPANDED_USER = b"fatal: failed to expand user dir in: '%s'\n"
+
+
+def git_expanded(value: str, refused: list[str] | None = None) -> str | None:
+    """`value`, an include path that begins with %(prefix)/ or ~user/, as the git that runs expands it, asked of
+    git itself (`git config --type=path --default`, reading /dev/null, an absolute path, which Git for Windows
+    opens as its `nul`). %(prefix)/: the directory git is installed in joined with the rest, or the rest alone
+    where it is absolute (path.c interpolate_path(), exec-cmd.c system_path()), so `%(prefix)/../..` and
+    `%(prefix)//` lead anywhere, the checkout too; `value` unchanged where this git does not expand %(prefix)/
+    (include_target() then takes it from the including file's directory, as that git does). ~user/: that user's
+    home as git looks the user up (getpwnam()), which Python's pwd module may not see as git does (break test of
+    a03f4bb, H4). None where git cannot expand it, or cannot run: the include is then refused in every file
+    (committed_git_config()), as where it leads cannot be told, but for a ~user/ one git would not expand in a file
+    the commit does not change. `refused`, where given, then gets what git said, and only for that answer: exit 128,
+    nothing printed, and git's own words (git_words_env()), naming this path (UNEXPANDED_USER). Any other failure
+    (another exit, another message, a warning before it, a signal) is no refusal of the path that git was seen to
+    make, and leaves `refused` empty, so that the include fails closed in every file: a failure was taken for git's
+    refusal and so skipped (GPT review of f536b68, R39-F1)."""
+    quiet = git_words_env(git_env())        # git's own words: its refusal is told by them
+    try:
+        proc = subprocess.run(["git", "config", "--file", "/dev/null", "--type=path", "--default", value, "-z",
+                               "--get", "holdshort.include"], env=quiet, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        if refused is not None and names_a_user(value) and proc.returncode == 128 and not proc.stdout:
+            try:
+                named = value.encode("utf-8") if GIT_NAMES_ARE_UTF8 else os.fsencode(value)
+            except UnicodeEncodeError:
+                named = None
+            if named is not None and proc.stderr == UNEXPANDED_USER % git_shown(named):
+                refused.append(f"exit {proc.returncode}: {decode(proc.stderr).strip()[:200]}")
+        return None
+    if not proc.stdout.endswith(b"\0"):
+        return None
+    try:
+        return git_path(proc.stdout[:-1])
+    except UnicodeDecodeError:
+        return None
+
+
+def names_a_user(value: str) -> bool:
+    """True for an include path that begins with ~user (git expands ~ alone and ~/ from HOME)."""
+    return value.startswith("~") and value[1:2] not in ("", "/")
+
+
+def include_target(value: str, including: str, home: str | None, refused: list[str] | None = None) -> str | None:
+    """Where git looks for the file an include.path or includeIf.*.path `value` names, in the file git names
+    `including` (config.c handle_path_include(), path.c interpolate_path()): ~/ is HOME, ~user/ that user's
+    home, %(prefix)/ the directory git is installed in, both as git expands them (git_expanded()), a relative path is
+    taken from the including file's directory as git names it, and one that begins with a separator is kept as it
+    is, on every Python version (git takes it for absolute). None where git cannot expand it (`refused` then gets
+    what git said, where git ran and would not: git_expanded()). %(prefix)/ was taken for a place no checkout
+    holds and its include left unread, where `%(prefix)/../..` or `%(prefix)//` leads anywhere: a commit's
+    .gitconfig that included the commit's own file so, one git cannot read, passed clean (break test of a7ec5f9,
+    H1)."""
+    if value.startswith("%(prefix)/") or names_a_user(value):
+        # a ~user/ include was expanded with Python's pwd module, and skipped in a file the commit does not change
+        # where pwd could not name the user, though git, which looks the user up itself, followed it to the
+        # commit's own malformed file (break test of a03f4bb, H4)
+        expanded = git_expanded(value, refused)
+        if expanded is None:
+            return None
+        value = expanded
+    elif value.startswith("~"):
+        if home is None:
+            return None
+        value = home + value[1:]
+    # git takes a path that begins with a separator for an absolute one (is_absolute_path()). On Windows, Python 3.13
+    # and later no longer take one with no drive for absolute (ntpath.isabs("/x") is False), and the value was joined
+    # below the including file's directory, where git does not look, while 3.10 to 3.12 kept it (break test of
+    # 4b9b2dc). Kept, it is taken from the checkout's drive (raw_path() on 3.13), or refused as rooted on the current
+    # drive (windows_full(), where os.path.isabs() takes it for absolute).
+    if os.path.isabs(value) or value[:1] in (os.sep, os.altsep or os.sep):
+        return value
+    cut = max(including.rfind("/"), including.rfind(os.sep))
+    return including[:cut + 1] + value
+
+
+def access_refused(path: Path) -> bool:
+    """Whether git's access(path, R_OK) fails with EACCES there (wrapper.c access_or_die()): this user may not
+    read the file, or search a directory on the way. git skips a global or XDG file it finds so
+    (ACCESS_EACCES_OK, config.c do_git_config_sequence()). os.access() asks git's question, for the same (real)
+    user; where it says no, an open() tells EACCES from any other failure, which is left to the read that
+    follows (config_list()) to judge, as git dies there."""
+    if os.access(path, os.R_OK):
+        return False
+    try:
+        os.close(os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)))
+    except PermissionError as e:
+        return e.errno == errno.EACCES
+    except OSError:
+        return False
+    return False
+
+
+def config_list(path: Path, checkout: Path) -> subprocess.CompletedProcess:
+    """`git config --file path --no-includes --list -z`, as git reads one file: its entries, includes unread."""
+    try:
+        return subprocess.run(["git", "-C", str(checkout), "config", "--file", str(path), "--no-includes",
+                               "--list", "-z"], env=git_env(), capture_output=True, timeout=60)
+    except OSError as e:
+        raise FailClosed(f"git config could not run ({e})") from e
+
+
+def committed_git_config(tree: Path, checkout: Path) -> list[str]:
+    """Every git config file the commit changes where git reads in `checkout`, checked as git reads it; returns
+    what was read. The files are those git reads there, for each of user_checkout.readings() (git_config_files(),
+    the system file git is built with, the repository's own config), and every file their include.path and
+    includeIf.*.path entries name, followed as git follows them (include_target(); every condition taken as
+    met), each looked up as the stash-based hook's checkout held it (user_checkout.locate()). A file the commit
+    changes (user_checkout.changes()), or that a file the commit changes includes, fails closed where git would
+    refuse it: a directory or anything else but a file, a file git cannot parse, an include git cannot expand,
+    a lookup error, includes nested deeper than git follows, a remote.<name>.url in a file an includeIf includes
+    (directly or not) where any file read has an includeIf hasconfig:remote.*.url: key, one of the two the commit's
+    (over every reading, as every condition is taken as met). A %(prefix)/ or ~user/ include whose expansion cannot
+    be asked of git (git_expanded()), and on Windows an include path that is no UTF-8, fail closed in any file,
+    changed or not; a ~user/ include git would not expand is skipped in a file the commit does not change that git
+    may leave unread (an includeIf on the way to it, its own entry's or one that includes the file, a file this
+    check's own git does not read, or a config.worktree git does not read, worktree_config_read()), as git leaves
+    it unread there and cannot run where it reads it; elsewhere it
+    fails closed, as that git read it, and git's words then tell of a lookup that failed. One that
+    is not there is skipped, as git skips it, and so is a global or XDG file this user may not read (EACCES,
+    access_refused()), but not one the commit's tree holds, whose refusal is the tree's; git reads the system file,
+    the repository's and every include with no such allowance, and dies, so there EACCES fails closed. A file the
+    commit holds that git reads by its path in the checkout, not through HOME (visit()'s `literal`), fails closed,
+    once the rest has passed, where the working tree holds it differently or not at all (working_tree_differs()):
+    git in the hook's checkout of the commit, another directory with HOME at its root, reads that path in the
+    working tree, so the gate ran with the working tree's file and never read the commit's. The two are compared
+    once, when this check runs, while the gate's git reads the working tree's file at its own times: a change to it
+    while the gate runs is not seen, and a file that held the commit's bytes for this one read and good values for
+    every other let a value git refuses at use through (break test of c89759a, H4). The rest is the machine's: the
+    --user-checkout run's git reads it."""
+    read: list[str] = []
+    done: set[tuple[str, str | None, bool, int, bool, bool, bool]] = set()
+
+    # git (2.36 and later), meeting a key under an includeIf hasconfig:remote.*.url: condition, reads the whole
+    # configuration again for its remote URLs, every hasconfig condition taken as met and the others as they hold,
+    # and dies on a remote.<name>.url in any file an includeIf includes there, directly or not (config.c
+    # include_by_remote_url(), forbid_remote_url()): (where, judged) of each file with such a key, and (where, key,
+    # judged) of each remote URL below an includeIf
+    remote_ifs: list[tuple[str, bool]] = []
+    urls_below_if: list[tuple[str, str, bool]] = []
+    # (label, how) of each file the commit holds that git reads by a path into the checkout, not through HOME, where
+    # the working tree holds it differently or not at all (working_tree_differs())
+    unseen: list[tuple[str, str]] = []
+
+    def visit(name: str, home: str | None, depth: int, via: str | None, eacces_ok: bool, unread_maybe: bool,
+              below_if: bool = False, literal: bool = True) -> None:
+        # the name as git reads it, the lookup's and the visit's identity: a trailing slash or a last `.` requires a
+        # directory, where Path drops both (`plain.txt/` is not there where plain.txt is a file); `where` is shown.
+        # `unread_maybe`: git may leave this file unread, an includeIf lying on the way to it, the file one this
+        # check reads where its own git, which ran, does not (another of readings()), or a config.worktree git does
+        # not read (worktree_config_read()), or a file such a file includes. `below_if`: an includeIf lies
+        # on the way to it. `literal`: git reaches it by a path into the checkout, not through HOME (the hook's
+        # checkout of the commit is HOME there, and holds the commit's file): the repository's config and what it
+        # includes by a relative path, an absolute, ~user/ or %(prefix)/ include, a file a variable names
+        raw = user_checkout.raw_path(name, checkout)
+        where = Path(raw)
+        if (raw, home, via is not None, depth, unread_maybe, below_if, literal) in done:
+            return
+        done.add((raw, home, via is not None, depth, unread_maybe, below_if, literal))
+        loc = user_checkout.locate(raw, checkout, tree)
+        judged = via is not None or user_checkout.changes(raw, loc, checkout)
+        label = user_checkout.shown(where, checkout)
+        if loc.holder == "commit":
+            label += " in the commit"
+        elif loc.state == "present" and loc.path != where:
+            label += f" (read at {loc.path})"
+        if via is not None:
+            label += f", which {via} includes,"
+        if loc.state in ("missing", "dangling"):
+            return
+        if loc.state == "error":
+            if judged and not (eacces_ok and loc.error == os.strerror(errno.EACCES)):
+                raise FailClosed(f"{label} cannot be read by git ({loc.error})")
+            return
+        if eacces_ok and access_refused(loc.path):
+            if loc.holder == "commit":
+                # git skips a global or XDG file this user may not read where it reads it, with the commit in the
+                # checkout; the commit's tree is this check's own copy, whose refusal says nothing of that file, and
+                # the commit's malformed .gitconfig so passed clean (GPT review of 7e8cebe, R32-F2)
+                raise FailClosed(f"{label} cannot be read in the commit's tree at {loc.path} "
+                                 f"({os.strerror(errno.EACCES)}): whether git could read it with the commit in the "
+                                 "checkout cannot be told")
+            return
+        if depth > MAX_INCLUDE_DEPTH:
+            if judged:
+                raise FailClosed(f"{label} is included {depth} levels deep: git follows {MAX_INCLUDE_DEPTH} "
+                                 "and then refuses to run")
+            return
+        if loc.kind != "file":
+            if judged:
+                raise FailClosed(f"{label} is {user_checkout.describe(loc)}: git cannot read it as config")
+            return
+        proc = config_list(loc.path, checkout)
+        if proc.returncode != 0:
+            if judged:
+                raise FailClosed(f"{label} cannot be read as git config (exit {proc.returncode}): "
+                                 f"{decode(proc.stderr)[:200]}")
+            return
+        if judged:
+            read.append(label.rstrip(","))
+        if literal and loc.holder == "commit":
+            # git in the hook's checkout of the commit, another directory, reads this path in the working tree: the
+            # gate's checks ran with the working tree's file, and the commit's, which git there never read, passed
+            # whatever its values (a core.abbrev git refuses at use), and broke git once checked out (break test of
+            # 43b032e, the semantic values the reviewer named)
+            how = working_tree_differs(loc.path, raw)
+            if how is not None:
+                unseen.append((label, how))
+        for entry in proc.stdout.split(b"\0"):
+            # On the bytes: an entry is any bytes git read, and a name is UTF-8 alone with Git for Windows
+            # (git_path()), so a byte that is no UTF-8 anywhere in a file (a Latin-1 user.name) stopped the check
+            # there with a traceback.
+            key, newline, raw_value = entry.partition(b"\n")
+            # this check read each file alone and passed a remote URL there clean (break test of 43b032e, H1)
+            if key.startswith(b"includeif.hasconfig:remote.*.url:"):
+                remote_ifs.append((label, judged))
+            if below_if and key.startswith(b"remote.") and key.endswith(b".url") and len(key) > len(b"remote.url"):
+                urls_below_if.append((label, decode(key), judged))
+            if_key = key.startswith(b"includeif.") and key.endswith(b".path")
+            if not (key == b"include.path" or if_key):
+                continue
+            if not newline:
+                if judged:
+                    raise FailClosed(f"{label} has {decode(key)} with no value: git refuses it")
+                continue
+            try:
+                value = git_path(raw_value)         # POSIX keeps every byte; Windows takes UTF-8 alone
+            except UnicodeDecodeError:
+                # Windows alone: Git for Windows takes such a byte for the character of that code point
+                # (xutftowcsn()) and may open a file of the commit there, which this check cannot name, in a file the
+                # commit changes or not: an unchanged file's include of the commit's malformed one so passed clean
+                # (GPT review of 6654efa, R33-F1)
+                raise FailClosed(f"{label} includes {decode(raw_value)!r}, a path that is no UTF-8, which this "
+                                 "check does not model on Windows: whether it names a file of the commit cannot "
+                                 "be told") from None
+            # ~ and ~/ are HOME's; ~user/, %(prefix)/ and an absolute or rooted path are no HOME's; a relative path is
+            # the including file's, as git takes it from that file's directory
+            if names_a_user(value) or value.startswith("%(prefix)/"):
+                by_path = True
+            elif value.startswith("~"):
+                by_path = False
+            elif os.path.isabs(value) or value[:1] in (os.sep, os.altsep or os.sep):
+                by_path = True
+            else:
+                by_path = literal
+            refused: list[str] = []
+            target = include_target(value, name, home, refused)
+            if target is None:
+                if value.startswith("%(prefix)/"):
+                    # git expands it, where this check could not ask git how (git_expanded()): whether it names a
+                    # file of the commit cannot be told, in a file the commit changes or not, and an unchanged
+                    # file's include of the commit's own malformed one passed clean (GPT review of 7e8cebe, R32-F1)
+                    raise FailClosed(f"{label} includes {value!r}, which git expands from the directory it is "
+                                     "installed in, and how could not be asked of git: whether it names a file "
+                                     "of the commit cannot be told")
+                if names_a_user(value) and refused and not judged and (unread_maybe or if_key):
+                    # git said it would not expand it (any other failure leaves `refused` empty, R39-F1), in a file
+                    # the commit does not change that git may leave unread (an includeIf, this entry's or one on the
+                    # way, or a file this check's own git does not read): git leaves the include unread where that
+                    # condition does not hold, and where it reads it git cannot run at all, this check's own git in
+                    # the checkout included. Refused, an include under a condition that does not hold failed every
+                    # commit closed, though git reads the file (break test of a03f4bb, H4's fix). Where git reads
+                    # the include wherever it reads the file, and this check's own git, which ran, reads that file,
+                    # that git did expand it: git's words then tell of a lookup that failed (getpwnam() finds no
+                    # entry, also where the name service errs), not of no such user, and it fails closed below
+                    # (break test of 43b032e, H3)
+                    continue
+                if names_a_user(value):
+                    # the same for that user's home: git did not name it here (no such user to git, in a file the
+                    # commit changes, or git could not be asked), and git, which then refuses the file, may run
+                    # where it can (break test of a03f4bb, H4)
+                    raise FailClosed(f"{label} includes {value!r}, which git expands from that user's home, and "
+                                     "git did not expand it here: whether it names a file of the commit cannot be "
+                                     "told")
+                if judged:
+                    raise FailClosed(f"{label} includes {value!r}, which git cannot expand")
+                continue
+            visit(target, home, depth + 1, label.rstrip(",") if judged else None, False, unread_maybe or if_key,
+                  below_if or if_key, by_path)
+
+    repository = repository_config_files(checkout, git_env())
+    # git reads <git dir>/config.worktree only where the common config sets extensions.worktreeConfig: otherwise
+    # it is read here as a file git leaves unread, as an include under a condition that does not hold is. Taken
+    # for one git always reads, a ~user/ include git will not expand there refused the commit where git, leaving
+    # the file unread, runs (GPT review of 14aef33, R41-F1)
+    unread_worktree = {name for name in repository[1:] if not worktree_config_read(repository[0], checkout)}
+    # the files this check's own git, which has just run in the checkout, reads (git_env(), as the first of
+    # readings()); one that only another reading names may be left unread by git
+    own = git_env()
+    own_builtin = builtin_system_config(own)
+    own_files = {*git_config_files(own), *(set(repository) - unread_worktree),
+                 *([own_builtin] if own_builtin is not None else [])}
+    for env in user_checkout.readings(RELATIVE_FROM_CHECKOUT):
+        genv = git_env(env)
+        home = genv.get("HOME")
+        # in git's order, the system file first: git reads it (GIT_CONFIG_SYSTEM's or the one git is built with)
+        # with no EACCES allowance, so an EACCES there stops every git command, and the global and XDG files with
+        # ACCESS_EACCES_OK (config.c do_git_config_sequence(); system_gently is set only for the early and
+        # protected reads). A name is visited once (visit()), so where the system file is also named as a global
+        # one, the system file's visit is the one kept, as git dies there first.
+        builtin = builtin_system_config(genv)
+        if builtin is not None:
+            visit(builtin, home, 0, None, False, builtin not in own_files)
+        system = git_system_file(genv)
+        # the global and XDG files at their default places in HOME, which the hook's checkout of the commit is;
+        # a file a variable names (GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME, GIT_CONFIG_SYSTEM) is read by its path
+        in_home = set()
+        if "GIT_CONFIG_GLOBAL" not in genv and home is not None:
+            in_home.add(home + "/.gitconfig")
+            if not genv.get("XDG_CONFIG_HOME"):
+                in_home.add(home + "/.config/git/config")
+        for name in git_config_files(genv):
+            visit(name, home, 0, None, name != system, name not in own_files, False,
+                  name == system or name not in in_home)
+        for name in repository:
+            visit(name, home, 0, None, False, name in unread_worktree)
+    judged_ifs = [where for where, judged in remote_ifs if judged]
+    judged_urls = [(where, key) for where, key, judged in urls_below_if if judged]
+    if remote_ifs and urls_below_if and (judged_ifs or judged_urls):
+        where, key = judged_urls[0] if judged_urls else urls_below_if[0][:2]
+        raise FailClosed(f"{where} sets {key}, where an includeIf includes it, and "
+                         f"{judged_ifs[0] if judged_ifs else remote_ifs[0][0]} has an includeIf "
+                         "hasconfig:remote.*.url: key: git then refuses a remote URL there and does not run")
+    if unseen:
+        where, how = unseen[0]
+        raise FailClosed(f"{where} is read by git by its path in the checkout, not through HOME, and the working "
+                         f"tree {how}: git in the hook's checkout of the commit, another directory, reads the "
+                         "working tree's file there, so the checks did not run on the commit's; stage it as the "
+                         "working tree has it, or make the working tree hold what the commit does")
+    return read
+
+
+def working_tree_differs(committed: Path, raw: str) -> str | None:
+    """How the working tree's file at `raw`, the one git reads by that path, differs from the commit's at
+    `committed`: None where both are regular files of the same bytes, each CRLF taken for LF. A lookup that fails,
+    or ends at anything but a regular file (opened without blocking, so a FIFO there stops nothing), holds no file
+    there for git to read as the commit's; a read that fails cannot tell, and is taken as a difference.
+
+    git's config reader reads CRLF as LF before anything else (config.c get_next_char(); the same `git config
+    --list` of either, shown with git 2.43), so the same bytes but for that are the same file to git. Under
+    core.autocrlf=true (Git for Windows' default) a working tree holds a text file's lines ending in CRLF where the
+    hook, which checks the commit out with core.autocrlf=false and core.eol=lf, holds LF: compared byte for byte,
+    every commit of such a checkout whose .git/config includes a tracked config file was refused, and neither
+    staging the file (which takes the CRLF off again) nor checking it out (which puts it back) could meet the
+    refusal (break test of 4ef0c36, H1). An eol=crlf attribute can end the two copies' lines differently too,
+    whichever attributes the two checkouts read: the hook writes its copy under the commit's .gitattributes and
+    those both read (.git/info/attributes, core.attributesFile), so a commit that adds one ends the hook's copy in
+    CRLF (break test of c89759a, H2); but the working tree's copy holds what last wrote it, which neither `git add`
+    nor a change to the attributes rewrites, so an editor that wrote LF, or a checkout made before the attribute,
+    leaves LF there under one both read too (break test of 46390f2, H3). Any other difference still fails closed,
+    the stricter, even where git reads the same."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(raw, flags)
+    except OSError:
+        return "holds no file there"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "holds no file there"
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            here = f.read()
+        there = committed.read_bytes()
+    except OSError as e:
+        return f"could not be compared with the commit ({e.strerror or e})"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None if here.replace(b"\r\n", b"\n") == there.replace(b"\r\n", b"\n") \
+        else "holds it differently from the commit"
+
+
+def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[str]]:
+    """(findings, what was read) for the commit checked out in `tree`, at committed_locations() and
+    committed_git_config(). Fail-closed on the legacy custody folder, on a file this check or git cannot read,
+    and where the commit leads a location to a place outside it that the working tree does not lead to
+    (user_checkout.elsewhere()). Every credential the commit holds is a committed-credential finding: a
+    credential in the repository, whatever helper is configured."""
+    places = committed_locations(tree, checkout)
+    findings: list[Finding] = []
+    read: list[str] = []
+
+    def held(loc) -> str:
+        return loc.path.relative_to(tree).as_posix()
+
+    def named(where: Path, loc) -> str:
+        name = user_checkout.shown(where, checkout)
+        return name if loc.holder != "commit" or held(loc) == name else f"{name} (the commit's {held(loc)})"
+
+    def the_file(where: Path, loc, what: str) -> bool:
+        """True when the commit holds a file to read at `where`; False when there is none there."""
+        if loc.state in ("missing", "dangling"):
+            return False
+        if loc.state == "error":
+            raise FailClosed(f"{named(where, loc)} in the commit cannot be looked up ({loc.error})")
+        if loc.holder != "commit":
+            raise FailClosed(user_checkout.elsewhere(where, loc, checkout))
+        if loc.kind != "file":
+            raise FailClosed(f"{named(where, loc)} in the commit is {user_checkout.describe(loc)}, not a file "
+                             f"{what} can read")
+        return True
+
+    for where, loc in places.get("legacy custody folder", []):
+        if loc.state == "error":
+            raise FailClosed(f"{named(where, loc)} in the commit cannot be looked up ({loc.error})")
+        if loc.state in ("present", "dangling"):
+            if loc.holder != "commit":
+                raise FailClosed(user_checkout.elsewhere(where, loc, checkout))
+            raise FailClosed(f"legacy custody folder {named(where, loc)} is in the commit (ADR-0003); take "
+                             f"it out of the commit (`git rm -r --cached {held(loc)}`)")
+    for where, loc in places.get("credentials file", []):
+        if not the_file(where, loc, "git's credential store"):
+            continue
+        try:
+            creds, malformed = parse_credentials_file(decode(loc.path.read_bytes()))
+        except OSError as e:
+            raise FailClosed(f"{named(where, loc)} in the commit is unreadable ({e})") from e
+        read.append(named(where, loc))
+        for entry in creds:
+            findings.append(Finding(
+                "committed-credential", f"commit:store-file:{entry.host}",
+                f"{named(where, loc)} line {entry.line} in the commit holds a credential for "
+                f"{entry.host}: a plaintext credential in the repository",
+                f"take {held(loc)} out of the commit (`git rm --cached {held(loc)}`)"))
+        for bad in malformed:
+            findings.append(Finding(
+                "committed-credential", f"commit:store-file:line-{bad.line}",
+                f"{named(where, loc)} line {bad.line} in the commit is not a usable entry ({bad.reason})",
+                f"take {held(loc)} out of the commit"))
+    for where, loc in places.get("secrets dir", []):
+        if loc.state in ("missing", "dangling"):
+            continue
+        if loc.state == "error":
+            raise FailClosed(f"{named(where, loc)} in the commit cannot be looked up ({loc.error})")
+        if loc.holder != "commit" and loc.kind == "dir":
+            raise FailClosed(user_checkout.elsewhere(where, loc, checkout))
+        if loc.kind != "dir":
+            raise FailClosed(f"{named(where, loc)} in the commit exists but is not a directory")
+        try:
+            names = user_checkout.listing(where, checkout, tree)
+        except OSError as e:
+            raise FailClosed(f"{named(where, loc)} in the commit cannot be listed ({e})") from e
+        # whose each entry is (the commit's, or the working tree's own) is asked only of a lookup that succeeded: a
+        # failed one names a holder too (a short 8.3 name is refused as the checkout's, whoever holds
+        # it), and an entry left out of the commit's was taken for the working tree's (GPT review of ec2a8f0, R22-F1)
+        mine = []
+        for name in names:
+            entry = user_checkout.locate(where / name, checkout, tree, follow=False)
+            if entry.state != "present":
+                raise FailClosed(f"{user_checkout.shown(where / name, checkout)} in the commit is "
+                                 f"{user_checkout.describe(entry)}: whose entry it is cannot be told")
+            if entry.holder == "commit":
+                mine.append(name)
+        if len(mine) < len(names) and not user_checkout.same_place(where, loc, checkout, tree):
+            raise FailClosed(user_checkout.elsewhere(where, loc, checkout))
+        read.append(f"{named(where, loc)} ({len(mine)} entr(ies), names only)")
+        for name in mine:
+            findings.append(Finding(
+                "committed-credential", f"commit:plaintext-file:{name}",
+                f"{held(loc)}/{name} is in the commit: key material in the repository "
+                "(flagged by name only — contents were never read)",
+                f"take {held(loc)}/{name} out of the commit"))
+    for where, loc in places.get("gh hosts file", []):
+        if not the_file(where, loc, "gh"):
+            continue
+        try:
+            hosts = parse_hosts(decode(loc.path.read_bytes()))
+        except OSError as e:
+            raise FailClosed(f"{named(where, loc)} in the commit is unreadable ({e})") from e
+        read.append(f"{named(where, loc)} ({len(hosts)} host(s))")
+        for host, info in sorted(hosts.items()):
+            if info.inline_token:
+                findings.append(Finding(
+                    "committed-credential", f"commit:hosts-token:{host}",
+                    f"{named(where, loc)} in the commit holds an inline oauth_token for "
+                    f"{host}: a plaintext credential in the repository",
+                    f"take {held(loc)} out of the commit"))
+    read += committed_git_config(tree, checkout)
+    return findings, read
+
+
 # ---------------------------------------------------------------- baseline
 
 def load_baseline(path: Path) -> dict[str, str]:
@@ -574,7 +1671,47 @@ def save_baseline(path: Path, entries: dict[str, str], note: str) -> None:
     }
     if note:
         doc["last_update_note"] = note
-    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
+    text = json.dumps(doc, indent=2) + "\n"
+    _replace_atomically(path, lambda fh: fh.write(text))
+
+
+def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
+    """Replace path whole or not at all. Through a symlink: the file replaced is the one path resolves to, the file
+    every reader of path sees (an in-place write followed the link too), and the link is left as it was. write(fh)
+    fills a temporary file in that file's directory (so os.replace is one rename on one filesystem); it is flushed and
+    fsynced, given the file's permission bits (a new file gets the umask's default, as open() would give it), and
+    only then moved over the file. On any failure the temporary file is removed and the file is left byte for byte as
+    it was, where writing in place had already truncated it. A file with more than one hard link is refused before
+    anything is written: replacing it would leave its other names with the old content. Text is UTF-8, and a lone
+    surrogate is written as its \\udcXX escape (backslashreplace). On Windows os.replace fails while another process
+    holds the file open without delete sharing; it is then left as it was and the error raised."""
+    target = Path(os.path.realpath(path))
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        if st.st_nlink > 1:
+            raise OSError(f"{target} has {st.st_nlink} hard links: replacing it would leave the other names with the "
+                          "old content, so it is not written")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with open(fd, "w", encoding="utf-8", errors="backslashreplace", newline=newline) as fh:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- run
@@ -600,34 +1737,52 @@ def parse_args(argv: list[str] | None = None):
                     help="record the subjects of all current findings, then exit 0 "
                          "(use after triage)")
     ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
-    return ap.parse_args(argv)
+    ap.add_argument("--user-checkout", type=Path, default=None,
+                    help="audit this checkout of the user's as the stash-based pre-commit hook "
+                         "ran this check there: it is the home (USERPROFILE still wins), relative "
+                         "paths in the environment are taken from it, git config is read there; "
+                         "the check itself runs where it was started")
+    ap.add_argument("--committed-tree", type=Path, default=None,
+                    help="audit the commit checked out in this directory: every location the "
+                         "--user-checkout run reads, looked up as that checkout (default: this "
+                         "directory) held it with this commit in it (a link the commit holds, at a "
+                         "location or on the way to one, fails closed, its target unread; other "
+                         "links followed); a location the commit does not change is left to that "
+                         "run. No baseline entry covers a credential the commit holds")
+    args = ap.parse_args(argv)
+    if args.committed_tree is not None and any(
+            v is not None for v in (args.store_listing, args.gh_config_dir, args.credentials_file,
+                                    args.secrets_dir)):
+        ap.error("--committed-tree reads the locations a --user-checkout run reads; it takes no "
+                 "other surface")
+    return args
 
 
 def inspect(store_path: Path | None = None, gh_config_override: Path | None = None,
             credentials_file: Path | None = None, platform: str | None = None,
             config: list[ConfigEntry] | None = None,
-            secrets_dir: Path | None = None):
+            secrets_dir: Path | None = None, config_checkout: Path | None = None):
     """Gather every surface once, for the CLI and for tests.
     Returns (entries, store_desc, store_available, hosts, hosts_desc, creds, malformed,
     config, secret_names, secrets_desc). Pass secrets_dir=None to use <home>/.secrets/holdshort;
-    tests may pass an explicit dir."""
+    tests may pass an explicit dir. Git config is read in config_checkout, if given."""
     entries, store_desc = store_listing(store_path, platform)
     store_available = (store_path is not None) or (platform or os.name) == "nt"
-    config_dir = resolve_gh_config_dir(gh_config_override)
+    places = surface_locations()
+    config_dir = gh_config_override if gh_config_override is not None else places["gh config dir"]
     hosts, hosts_desc = read_hosts(config_dir)
     home = user_home()
-    creds_path = credentials_file if credentials_file is not None else (
-        home / CREDENTIALS_FILE_NAME if home else None)
+    creds_path = credentials_file if credentials_file is not None else places["credentials file"]
     creds: list[CredentialFileEntry] = []
     malformed: list[MalformedCredentialLine] = []
-    if creds_path is not None and creds_path.is_file():
+    if creds_path is not None and readable_file(creds_path, "git's credential store"):
         try:
             creds, malformed = parse_credentials_file(decode(creds_path.read_bytes()))
         except OSError as e:
             raise FailClosed(f"{creds_path} is unreadable ({e})") from e
     if config is None:
-        config = config_entries(git_env())
-    secrets_path = secrets_dir if secrets_dir is not None else resolve_secrets_dir(None)
+        config = config_entries(git_env(), config_checkout)
+    secrets_path = secrets_dir if secrets_dir is not None else places["secrets dir"]
     # with an explicit --secrets-dir too: the old folder's keys sit outside the check either way
     refuse_legacy_secrets_dir(home)
     secret_names, secrets_desc = plaintext_names(secrets_path)
@@ -635,12 +1790,71 @@ def inspect(store_path: Path | None = None, gh_config_override: Path | None = No
             config, secret_names, secrets_desc)
 
 
+def run_committed(args) -> int:
+    """--committed-tree: the findings of committed_findings(), each one new whatever the baseline holds. Every one is
+    the commit's (a `commit:` subject): a baseline entry triages the machine's own copy of a credential, never one the
+    commit would put in the repository, so none silences one and --update-baseline records none, as
+    check_app_db_secrets.py does for a store the commit holds. Under the hook the baseline read here is the commit's
+    own, and an entry it added beside the credential passed it."""
+    tree = args.committed_tree
+    checkout = args.user_checkout if args.user_checkout is not None else tree
+    if not tree.is_absolute() or not tree.is_dir():
+        raise FailClosed(f"--committed-tree {str(tree)!r} is not an absolute path to a directory")
+    try:
+        user_checkout.adopt(checkout, ADOPTED_FROM_CHECKOUT)
+    except ValueError as e:
+        raise FailClosed(str(e)) from e
+    findings, read = committed_findings(tree, checkout)
+    baseline = load_baseline(args.baseline)
+    if findings:
+        print(f"credential_hygiene: {len(findings)} NEW finding(s) in the committed tree {tree} — "
+              "DO NOT COMMIT until triaged:")
+        for f in findings:
+            for line in f.render():
+                print(line)
+        print("  take each out of the commit (a baseline entry does not cover a credential the commit holds)")
+        return 1
+    if args.update_baseline:
+        save_baseline(args.baseline, baseline, args.note)
+        print(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
+        return 0
+    # a file name the commit chose (one its .gitconfig includes) may hold a line end, which put a line of its own in
+    # this report: control characters are shown escaped
+    names = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], ", ".join(read))
+    print(f"credential_hygiene: committed tree {tree} clean (0 findings; "
+          f"read: {names or 'nothing the commit holds where this check reads'})")
+    return 0
+
+
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def run(args) -> int:
     try:
+        if args.committed_tree is not None:
+            return run_committed(args)
+        if args.user_checkout is not None:
+            try:
+                user_checkout.adopt(args.user_checkout, ADOPTED_FROM_CHECKOUT)
+            except ValueError as e:
+                raise FailClosed(str(e)) from e
         (entries, store_desc, store_available, hosts, hosts_desc,
          creds, malformed, config, secret_names, secrets_desc) = inspect(
             store_path=args.store_listing, gh_config_override=args.gh_config_dir,
-            credentials_file=args.credentials_file, secrets_dir=args.secrets_dir)
+            credentials_file=args.credentials_file, secrets_dir=args.secrets_dir,
+            config_checkout=args.user_checkout)
         baseline = load_baseline(args.baseline)
         findings, info, other = hygiene_findings(
             entries, store_available, hosts, creds, malformed, config, secret_names)
@@ -654,28 +1868,28 @@ def run(args) -> int:
                                            else f"class={f.cls}")
                     added += 1
             save_baseline(args.baseline, baseline, args.note)
-            print(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
-                  f"{args.baseline}")
+            _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
+                 f"{args.baseline}")
             return 0
         if new:
-            print(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
-                  f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
+            _say(f"credential_hygiene: {len(new)} NEW finding(s) — DO NOT COMMIT until "
+                 f"triaged (store: {store_desc}; gh config: {hosts_desc}):")
             for f in new:
                 for line in f.render():
-                    print(line)
-            print("  triage: delete/adopt the entry; if it is known and acceptable, run")
-            print("          python tools/check_credential_hygiene.py --update-baseline "
-                  "--note \"...\"")
+                    _say(line)
+            _say("  triage: delete/adopt the entry; if it is known and acceptable, run")
+            _say("          python tools/check_credential_hygiene.py --update-baseline "
+                 "--note \"...\"")
             return 1
         summary = (f"credential_hygiene: clean (0 new findings; {len(known)} baselined; "
                    f"store: {store_desc}; gh config: {hosts_desc}; secrets: {secrets_desc})")
-        print(summary)
+        _say(summary)
         for line in info:
-            print(f"  info: {line}")
+            _say(f"  info: {line}")
         if other:
             shown = ", ".join(other[:3]) + (" ..." if len(other) > 3 else "")
-            print(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
-                  f"targets): {shown}")
+            _say(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
+                 f"targets): {shown}")
         return 0
     except FailClosed as e:
         print(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)
@@ -683,6 +1897,11 @@ def run(args) -> int:
 
 
 def main() -> int:
+    # A name from the filesystem or the environment can hold a byte that is no character (os.fsdecode()'s
+    # surrogates); it is shown escaped (`\udcff`), where a strict UTF-8 output would stop the check.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     return run(parse_args())
 
 

@@ -145,7 +145,7 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
 
     incomplete=True means a store that exists could not be scanned, so a pass with no hits
     must not be reported as clean — the same fail-closed rule the check applies at commit
-    time. A store that merely vanished between the listing and the stat is a warning: the
+    time. A store that merely vanished between the listing and the open is a warning: the
     next cycle's listing will not contain it.
     """
     cap = cads.MAX_BYTES if max_bytes is None else max_bytes
@@ -154,19 +154,18 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
     incomplete = False
     prefixes = prefilter_prefixes(cads.PATTERNS)
     for store in stores:
+        # read as the check reads it (cads.read_store()): a store that is not a regular file is never waited on
         try:
-            size = store.stat().st_size
-        except OSError as e:
-            warnings.append(f"{store}: cannot stat ({e}) — it may have been rotated away")
+            data = cads.read_store(store, cap)
+        except cads.StoreGone as e:
+            warnings.append(f"{store}: cannot open ({e}) — it may have been rotated away")
             continue
-        if size > cap:
-            warnings.append(f"{store}: {size} bytes exceeds the {cap}-byte scan cap — "
+        except cads.StoreTooBig as e:
+            warnings.append(f"{store}: exceeds the {cap}-byte scan cap ({e}) — "
                             f"unscannable, treated as incomplete rather than clean")
             incomplete = True
             continue
-        try:
-            data = store.read_bytes()
-        except OSError as e:
+        except cads.FailClosed as e:
             warnings.append(f"{store}: unreadable ({e}) — retrying next cycle, but this pass "
                             f"is incomplete because the store could hold anything")
             incomplete = True
@@ -274,6 +273,21 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
+def _say(text: str = "", **kw) -> None:
+    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
+    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
+    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    stream = kw.get("file") or sys.stdout
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(stream, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text, **kw)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.db_dir is not None:
@@ -282,10 +296,16 @@ def main(argv: list[str] | None = None) -> int:
     log = None
     if args.log is not None:
         args.log.parent.mkdir(parents=True, exist_ok=True)
-        log = args.log.open("a", encoding="utf-8")
+        # backslashreplace: the log stays valid UTF-8 with real Unicode, and a path the OS handed over as surrogate
+        # escapes (an ASCII locale, or bytes that are not UTF-8) is written as \udcXX, the same escape json.dumps writes
+        # in the state file. Strict UTF-8 raised on it: the startup line, a WARN or an alert ended the watch before
+        # the alert was recorded or its --on-new notifier ran.
+        log = args.log.open("a", encoding="utf-8", errors="backslashreplace")
 
     def emit(line: str) -> None:
-        print(line, flush=True)
+        # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log
+        # line, the digest's record and the --on-new notifier, and the exception ended the watch
+        _say(line, flush=True)
         if log is not None:
             log.write(line + "\n")
             log.flush()

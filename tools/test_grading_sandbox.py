@@ -7292,6 +7292,8 @@ class S91_FaultsOfTheHost(unittest.TestCase):
             try:
                 os.chdir("/")
                 if os.getuid() == 0:
+                    # as the grader resolves it, but while its folder can still be read: the hook's Python is in one of mode 0700
+                    sys.executable = os.path.realpath(sys.executable)
                     os.setgroups([])
                     os.setgid(65534)
                     os.setuid(65534)

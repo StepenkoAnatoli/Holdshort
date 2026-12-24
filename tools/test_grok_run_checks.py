@@ -1344,10 +1344,12 @@ class ChecksRunOnACopy(Base):
 
     def host_runs(self):
         """Whether git on the host runs what the check has planted, in the workspace or a folder of it. (`touch owned` as a hook or
-        as fsmonitor; the commit is one of an empty index, for the hooks.)"""
+        as fsmonitor; the commit is one of an empty index, for the hooks.) It is a user's own git, so it does not get the
+        setting with which the gate turns core.fsmonitor off for its own (git_env.py's CONFIG_PARAMETERS)."""
+        env = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG_PARAMETERS"}
         for where in [self.ws, *(p for p in self.ws.rglob("*") if p.is_dir() and ".git" not in p.relative_to(self.ws).parts)]:
             for args in (("status",), ("commit", "--allow-empty", "-qm", "x")):
-                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, capture_output=True, timeout=30)
+                subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.invalid", *args], cwd=where, env=env, capture_output=True, timeout=30)
         return any(self.dir.rglob("owned"))
 
     @staticmethod

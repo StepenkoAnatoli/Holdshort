@@ -2,8 +2,14 @@
 """Schema-version guard: every repo-owned `messages` table must carry the redaction triggers.
 
 Fails the gate (exit 1) when a `messages` table exists WITHOUT both triggers
-(e.g. the table was recreated bare) or with a wrong schema version. A missing
-store file is clean (exit 0): there is nothing unprotected. Trigger stubs are
+(e.g. the table was recreated bare) or with a wrong schema version. Nothing at
+the store's name is clean (exit 0): there is nothing unprotected. A link there that
+leads nowhere is not nothing, and fails, as does anything but a regular file. The
+guard reads a store without changing anything beside it: it reads the rollback-journal
+stores open_store() makes (SQLite's default journal), and fails a store in WAL mode
+unread, where a read-only open makes the store's -wal and -shm files, as it fails a store
+with a -wal file beside it (SQLite may open a store in WAL mode where a -wal beside it holds
+data, whatever the store's header says, and then make or remove files beside it). Trigger stubs are
 not enough — each trigger's SQL must contain RAISE plus one shape marker per
 audited class, so a neutered trigger still fails.
 
@@ -15,13 +21,17 @@ Run as part of the regression gate (folded into tools/run_regression.py).
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
+import stat
 import sys
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import message_store as ms
+import user_checkout
 
 DEFAULT_STORE = REPO / ".local" / "messages.db"
 
@@ -29,13 +39,83 @@ DEFAULT_STORE = REPO / ".local" / "messages.db"
 MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
            "sk-ant-", "sk-proj-", "sk-")
 
+SQLITE_MAGIC = b"SQLite format 3\x00"   # the first 16 bytes of every SQLite database file
+
 
 def check_store(path: Path) -> list[str]:
     findings: list[str] = []
-    if not path.exists():
-        return findings
+    # Clean only where nothing is at the name. Path.exists() follows a link, so a link that leads
+    # nowhere read as no store (GPT review of 7133cc0, R20-F3), though a writer opening the store by
+    # its name follows the link and makes the store where it leads. Nothing is at the name only where
+    # what is above it can be looked up (user_checkout.unresolved()): Windows reports a name below a
+    # link loop as nothing there, where POSIX reports the loop.
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        os.lstat(path)
+    except OSError as e:
+        why = user_checkout.unresolved(path, e)
+        if why is None:
+            return findings
+        return [f"{path}: cannot be looked up ({why})"]
+    # SQLite opens a store by its name and waits on a FIFO that has no writer, which hung the guard and
+    # the gate (break test of d8f143e): anything but a regular file fails here, unread. A FIFO put at
+    # the name between this look and SQLite's open still waits, as SQLite opens it by name.
+    try:
+        regular = stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError:
+        return [f"{path}: a link that leads nowhere, so not read"]
+    except OSError as e:
+        return [f"{path}: cannot be looked up ({e})"]
+    if not regular:
+        return [f"{path}: not a regular file, so not read"]
+    # mode=ro does not keep SQLite from writing beside a store in WAL mode: it makes the store's -wal and
+    # -shm files there and leaves them (GPT review of 7133cc0, R20-F4). A rollback-journal store (DELETE,
+    # TRUNCATE, PERSIST: what open_store() makes) a read-only open leaves as it was, and a hot journal it
+    # does not roll back but fails on. So the store's header is read first, from a descriptor whose file
+    # is checked once more (opened without waiting, so a FIFO put at the name meanwhile fails here), and
+    # a store in WAL mode (bytes 18 and 19 of the header: 1 for a rollback journal, 2 for WAL) fails
+    # unread. A store put in WAL mode between this read and SQLite's open is opened as before.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except OSError as e:
+        return [f"{path}: unreadable ({e})"]
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return [f"{path}: not a regular file, so not read"]
+        header = os.read(fd, 100)
+    except OSError as e:
+        return [f"{path}: unreadable ({e})"]
+    finally:
+        os.close(fd)
+    if header.startswith(SQLITE_MAGIC) and 2 in header[18:20]:
+        return [f"{path}: in WAL mode, which this guard cannot read without making files beside it, so not"
+                " read (open_store() makes rollback-journal stores: PRAGMA journal_mode=DELETE)"]
+    # SQLite may open a store in WAL mode where a -wal file that holds data is beside it, whatever its header says (it
+    # did with SQLite 3.53.1 for a valid -wal and for 10 bytes of junk; an empty one it took for none): a read-only open
+    # of a rollback-journal store with such a -wal beside it made and left the store's -shm file, and beside a store of
+    # 0 bytes it deleted the -wal, and the guard passed (break test of 4b9b2dc). Where the store is a link, SQLite takes
+    # the -wal beside the file the link leads to (seen on Linux) and the guard reads both names. Anything at either
+    # fails here, unread: an empty -wal too, which a writer in WAL mode may hold and fill before SQLite's open, and the
+    # message says why it is not read without saying SQLite would open it (break test of 0387eb7); a link; a directory.
+    # A -wal put there between this look and SQLite's open is opened as before.
+    for wal in dict.fromkeys((os.fspath(path) + "-wal", os.path.realpath(path) + "-wal")):
+        try:
+            os.lstat(wal)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return [f"{path}: whether a -wal file is beside it cannot be told ({e}), so not read"]
+        return [f"{path}: a -wal file is beside it ({wal}), so not read: where that file holds data, SQLite may open "
+                "the store in WAL mode and make or remove files beside it (open_store() makes rollback-journal stores, "
+                "which have no -wal)"]
+    try:
+        # A URI of the path itself: SQLite reads `?` in a URI as the start of its query, `#` as its
+        # fragment and `%` as an escape, so `file:{path}` for a path under `C#/` opened, and created
+        # read-write (the query was lost), a file named `C` beside it, and passed (break test of d8f143e).
+        # Every byte of the path is escaped, `/` and `\` too: SQLite takes the bytes back, and nothing
+        # after `file:` starts with `//`, which SQLite would read as an authority (a UNC path's server,
+        # which it refuses, where Path.as_uri() would give one).
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(path), safe="") + "?mode=ro",
+                               uri=True)
     except sqlite3.Error as e:
         return [f"{path}: unreadable ({e})"]
     try:

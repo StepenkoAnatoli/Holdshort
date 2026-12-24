@@ -12,7 +12,11 @@ Pins the contract that makes "fresh clone enforces by default" true:
      because the tracked gate is a bash script that cannot run without it,
   6. the hook runs the gate on a machine where only `python3` exists (no bare
      `python`), and refuses the commit — rather than passing it — when no
-     interpreter is present at all.
+     interpreter is present at all,
+  7. a global core.hooksPath, or a clone path, whose bytes are not UTF-8 is
+     reported, not crashed on (git's output is read as the OS names paths),
+  8. an effective core.hooksPath that only strips to ".githooks" (".githooks ")
+     is refused: git looks for hooks in that other directory.
 
 Run as part of the regression gate (tools/run_regression.py). Uses a throwaway
 git clone + isolated env so the developer's own repo/global config is never
@@ -29,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -86,11 +90,20 @@ class OnboardingPath(unittest.TestCase):
             orig = ih.REPO_ROOT
             ih.REPO_ROOT = c["dst"]
             ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            said = io.StringIO()
             try:
-                rc = ih.main()
+                with redirect_stdout(said):
+                    rc = ih.main()
             finally:
                 ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
             self.assertEqual(rc, 0, "install_hooks must succeed on a fresh clone")
+            # GPT review of bfbd312, R26-F4: the message says what a refused rebase step and one that stopped for
+            # a conflict keep, as the README and the hook's header do.
+            said = " ".join(said.getvalue().split())
+            self.assertIn("`git rebase --continue` then keeps that commit as it is, with its old message, ungated",
+                          said)
+            self.assertIn("a step that stopped for a conflict is committed by `git rebase --continue` ungated too, "
+                          "with the step's own message", said)
             configured = subprocess.run(
                 ["git", "config", "--get", "core.hooksPath"],
                 cwd=c["dst"], env=c["env"], capture_output=True, text=True, check=True
@@ -173,6 +186,117 @@ class OnboardingPath(unittest.TestCase):
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 
+    # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): with a global core.hooksPath set, the
+    # NOTE line's em dash raised UnicodeEncodeError out of print() after the hook was wired, so the wiring that had
+    # worked reported a crash (and setup_machine.sh died at "install_hooks")
+    def test_a_global_hooks_path_note_prints_on_an_ascii_console(self):
+        c = _fresh_clone(self.bare)
+        try:
+            global_cfg = c["tmp"] / "global-gitconfig"
+            global_cfg.write_text("[core]\n\thooksPath = /machine/hooks\n", encoding="utf-8")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            buf = io.BytesIO()
+            console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+            try:
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}), redirect_stdout(console):
+                    rc = ih.main()
+                    console.flush()
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn(b"install_hooks: NOTE \\u2014 global core.hooksPath is '/machine/hooks'; this repo now "
+                          b"overrides it with .githooks (repo-local wins).\n", buf.getvalue())
+            self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    # git writes a config value as raw bytes. install_hooks read `git config --global core.hooksPath` with the
+    # locale codec and strict errors, so a machine whose global hooks path is not ASCII (LC_ALL=C with PYTHONUTF8=0)
+    # or not UTF-8 (any locale; here b"h\xe9oks", a Latin-1 e-acute) raised UnicodeDecodeError after the hook was
+    # wired: wiring that worked reported a crash. A config value is no file name, so this runs on every platform.
+    def test_a_global_hooks_path_that_is_not_utf8_is_noted_not_crashed(self):
+        c = _fresh_clone(self.bare)
+        try:
+            global_cfg = c["tmp"] / "global-gitconfig"
+            global_cfg.write_bytes(b"[core]\n\thooksPath = /machine/h\xe9oks\n")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            buf = io.BytesIO()
+            console = io.TextIOWrapper(buf, encoding="ascii", errors="strict", newline="\n")
+            try:
+                with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(global_cfg)}), redirect_stdout(console):
+                    rc = ih.main()
+                    console.flush()
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn(b"install_hooks: NOTE \\u2014 global core.hooksPath is '/machine/h\\udce9oks'; this repo "
+                          b"now overrides it with .githooks (repo-local wins).\n", buf.getvalue())
+            self.assertIn(b"install_hooks: pre-commit gate wired", buf.getvalue())
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    # `bash -n` names the hook by its path in a syntax error, and install_hooks read that stderr with the locale
+    # codec and strict errors: in a clone whose path is not UTF-8 (b"r\xe9po"; any locale) the refusal of a broken
+    # hook became a UnicodeDecodeError traceback instead of the exit-1 refusal that names the hook.
+    def test_an_unparseable_hook_in_a_clone_whose_path_is_not_utf8_is_refused_cleanly(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            try:
+                dst = tmp / os.fsdecode(b"r\xe9po")
+                dst.mkdir()
+            except (UnicodeError, OSError) as e:  # APFS refuses bytes that are not UTF-8; Windows cannot name them
+                self.skipTest(f"this platform cannot name a directory b'r\\xe9po' ({e!r})")
+            subprocess.run(["git", "clone", "-q", str(self.bare), str(dst)], check=True)
+            hook = dst / ".githooks" / "pre-commit"
+            hook.write_text("fi fi ( ( syntax garbage", encoding="utf-8")
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT, ih.HOOK = dst, hook
+            err = io.StringIO()
+            try:
+                with redirect_stderr(err):
+                    rc = ih.main()
+            finally:
+                ih.REPO_ROOT = orig
+            self.assertEqual(rc, 1, err.getvalue())
+            self.assertIn("install_hooks: hook script syntax check failed:", err.getvalue())
+            self.assertIn(str(hook), err.getvalue(), "bash names the hook by the same path the tool holds")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # git ends the value it prints with "\n" alone. install_hooks stripped the effective core.hooksPath, which also
+    # removed the whitespace it ends in, after text mode had turned a "\r" in it into "\n": with ".githooks " in
+    # effect (here from the environment's command-line config, which outranks the repo-local value just set) it
+    # claimed the gate was wired, while git looks for hooks in ".githooks " and runs no gate at all.
+    def test_an_effective_hooks_path_that_only_strips_to_githooks_is_refused(self):
+        c = _fresh_clone(self.bare)
+        try:
+            ih = _load_module()
+            orig = ih.REPO_ROOT
+            ih.REPO_ROOT = c["dst"]
+            ih.HOOK = c["dst"] / ".githooks" / "pre-commit"
+            try:
+                for value in (".githooks ", ".githooks\t", ".githooks\r"):
+                    with self.subTest(value=value):
+                        err = io.StringIO()
+                        override = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                                    "GIT_CONFIG_VALUE_0": value}
+                        with mock.patch.dict(os.environ, override), redirect_stderr(err):
+                            rc = ih.main()
+                        self.assertEqual(rc, 1, err.getvalue())
+                        self.assertIn(f"install_hooks: effective hooksPath is {value!r}, not .githooks",
+                                      err.getvalue())
+            finally:
+                ih.REPO_ROOT, ih.HOOK = orig, ih.HOOK
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
 
 class SetupMachineSafety(unittest.TestCase):
     """Setup failures must preserve the checkout and the user's Git identity."""
@@ -211,8 +335,8 @@ class SetupMachineSafety(unittest.TestCase):
                               "-Dest", "destination"])
         for command in launchers:
             with self.subTest(launcher=command[0]):
-                done = subprocess.run(command, cwd=self.root, env=self.env,
-                                      capture_output=True, text=True, timeout=60)
+                done = subprocess.run(command, cwd=self.root, env=self.env,  # the script's text is UTF-8
+                                      capture_output=True, text=True, encoding="utf-8", timeout=60)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("clone of missing-repository", done.stdout + done.stderr)
                 self.assertNotIn("wiring core.hooksPath", done.stdout + done.stderr)
@@ -238,7 +362,7 @@ class SetupMachineSafety(unittest.TestCase):
             "if '--check' in sys.argv: sys.exit(1)\n"
             "print('[REDACTED-github-pat-fine-grained]')\n", encoding="utf-8")
         done = subprocess.run(["bash", str(TOOLS / "setup_machine.sh")], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=60)
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("hook did not allow a clean commit", done.stdout + done.stderr)
         self.assert_preserved()
@@ -303,7 +427,7 @@ class SetupMachineProofCause(unittest.TestCase):
         (self.root / "tools" / "install_hooks.py").write_text(
             "import pathlib, subprocess\n"
             "p = pathlib.Path('.git/hooks/pre-commit')\n"
-            f"p.write_text({hook!r})\n"
+            f"p.write_text({hook!r}, encoding='utf-8')\n"
             "p.chmod(0o755)\n"
             "subprocess.run(['git', 'config', 'core.hooksPath', '.git/hooks'], check=True)\n",
             encoding="utf-8")
@@ -311,7 +435,7 @@ class SetupMachineProofCause(unittest.TestCase):
         self.run_git("-c", "commit.gpgsign=false", "commit", "-qm", "stub hook", "--no-verify")
         self.head = self.run_git("rev-parse", "HEAD").stdout
         done = subprocess.run(["bash", str(TOOLS / "setup_machine.sh")], cwd=self.root,
-                              env=self.env, capture_output=True, text=True, timeout=120)
+                              env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=120)
         return done.returncode, done.stdout + done.stderr
 
     def assert_checkout_untouched(self):
@@ -364,17 +488,24 @@ class HookInterpreter(unittest.TestCase):
         shutil.copy2(REPO / ".githooks" / "pre-commit", repo / ".githooks" / "pre-commit")
         os.chmod(repo / ".githooks" / "pre-commit", 0o755)
         # The stub gate records that it ran, so the test proves the hook executed it
-        # without paying for the real gate's full run.
+        # without paying for the real gate's full run. It runs in the hook's temporary
+        # worktree, so it records outside it.
         (repo / "tools" / "run_regression.py").write_text(
             "import pathlib, sys\n"
-            "pathlib.Path('gate-ran').write_text('ran', encoding='utf-8')\n"
+            f"pathlib.Path({str(tmp / 'gate-ran')!r}).write_text('ran', encoding='utf-8')\n"
             "sys.exit(0)\n", encoding="utf-8")
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
-        needed = ("bash", "sh", "git", "python3", "cat", "rm", "mkdir", "uname",
+        needed = ("bash", "sh", "git", "python3", "cat", "rm", "mkdir", "mktemp", "uname",
                   "sed", "grep", "dirname", "basename", "env", "chmod", "cp", "mv")
         for name in needed:
-            found = shutil.which(name)
+            # The system's own tool where there is one: a wrapper first on PATH (some hosted
+            # shells put an rm guard there) can rely on a later PATH entry this PATH lacks.
+            # python3 and git are the tools under test, taken from PATH: CI's
+            # gate-older-toolchain job puts the Git it builds first on PATH, and /usr/bin's
+            # is the image's newer one (break test of 403d915, H3).
+            found = (None if name in ("python3", "git") else shutil.which(name, path="/usr/bin:/bin")) \
+                or shutil.which(name)
             if found:
                 (bin_dir / name).symlink_to(found)
         env = dict(os.environ)
@@ -388,6 +519,23 @@ class HookInterpreter(unittest.TestCase):
         subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=repo, env=env, check=True)
         return {"tmp": tmp, "repo": repo, "env": env, "bin": bin_dir}
 
+    def test_the_hook_runs_the_git_first_on_path(self):
+        """Break test of 403d915, H3: the git these tests commit through, and the hook's own
+        git, was /usr/bin's wherever there was one, not the git first on PATH: in CI's
+        gate-older-toolchain job, the image's newer Git, not the 2.34.1 the job builds and runs
+        the gate on. This fails if the shim PATH's git is not PATH's."""
+        if sys.platform == "win32":
+            self.skipTest("the hook is a bash script; Windows CI does not commit through it")
+        found = shutil.which("git")
+        self.assertIsNotNone(found)
+        first = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, first, True)
+        (first / "git").symlink_to(found)
+        with mock.patch.dict(os.environ, {"PATH": str(first) + os.pathsep + os.environ["PATH"]}):
+            c = self._repo_with_shim_path()
+        self.addCleanup(shutil.rmtree, c["tmp"], True)
+        self.assertEqual(os.readlink(c["bin"] / "git"), str(first / "git"))
+
     def test_runs_the_gate_where_only_python3_exists(self):
         if sys.platform == "win32":
             self.skipTest("the hook is a bash script; Windows CI does not commit through it")
@@ -395,10 +543,10 @@ class HookInterpreter(unittest.TestCase):
         try:
             (c["repo"] / "f.txt").write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=c["repo"], env=c["env"], check=True)
-            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],
-                                  capture_output=True, text=True)
+            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],  # the hook's text is UTF-8
+                                  capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertTrue((c["repo"] / "gate-ran").is_file(),
+            self.assertTrue((c["tmp"] / "gate-ran").is_file(),
                             "the hook must run the gate where only python3 exists")
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
@@ -411,11 +559,11 @@ class HookInterpreter(unittest.TestCase):
             (c["bin"] / "python3").unlink()
             (c["repo"] / "f.txt").write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "add", "-A"], cwd=c["repo"], env=c["env"], check=True)
-            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],
-                                  capture_output=True, text=True)
+            done = subprocess.run(["git", "commit", "-m", "t"], cwd=c["repo"], env=c["env"],  # the hook's text is UTF-8
+                                  capture_output=True, text=True, encoding="utf-8")
             self.assertNotEqual(done.returncode, 0, "a missing interpreter must refuse the commit")
             self.assertIn("no python3 on PATH", done.stdout + done.stderr)
-            self.assertFalse((c["repo"] / "gate-ran").exists())
+            self.assertFalse((c["tmp"] / "gate-ran").exists())
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 
