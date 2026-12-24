@@ -6,7 +6,7 @@ Every fresh clone must run this once (done automatically by
 
 What it does:
   1. Sets the REPO-LOCAL core.hooksPath to `.githooks` (the tracked, canonical
-     hook: stashes worktree-only state, runs the full gate on HEAD+index,
+     hook: runs the full gate on HEAD+index in a temporary worktree,
      fail-closed). No global git config is touched.
   2. Verifies a conflicting GLOBAL core.hooksPath does not silently win —
      repo-local config always overrides global, but we still warn explicitly
@@ -103,7 +103,15 @@ def main() -> int:
         return 1
 
     _say("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
-         "Every commit now runs the full regression gate on this clone.")
+         "Every `git commit` now runs the full regression gate on this clone. A merge git "
+         "completes on its own, a cherry-pick, revert or rebase step that applies cleanly, and "
+         "the step `git rebase --continue` resumes run no pre-commit hook; CI gates those. The "
+         "exceptions: an interactive rebase's `reword` step that applies cleanly and, with "
+         "--rebase-merges, a `merge` step without -C run it (a `squash` or `fixup -c` step, "
+         "which writes a new message too, runs none). A refusal there stops the rebase, but "
+         "`git rebase --continue` then keeps that commit as it is, with its old message, ungated; "
+         "a step that stopped for a conflict is committed by `git rebase --continue` ungated too, "
+         "with the step's own message (README.md, section 3, Enable contributor checks).")
     return 0
 
 

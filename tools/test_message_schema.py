@@ -12,16 +12,37 @@ Invariants:
   T6. a wrong schema version fails the guard.
   T7. a missing store is clean (nothing unprotected).
   T8. a healthy store passes the guard (exit 0).
+  T9. (break test of d8f143e) a store whose path holds `#`, `%` or `?` is the store inspected,
+      read-only: a bare table there fails the guard, and nothing is made beside it.
+  T10. (break test of d8f143e) a store that is not a regular file (a FIFO, which SQLite waited
+      on, or a directory) fails the guard, unread; so does (GPT review of 7133cc0, R20-F3) a link
+      that leads nowhere, which read as no store, while nothing at the name is clean (T7).
+  T11. (GPT review of 7133cc0, R20-F4) the guard changes nothing beside a store: a store in WAL
+      mode, where a read-only open made and left its -wal and -shm files, fails unread, and a
+      rollback-journal store in each of SQLite's modes (DELETE, TRUNCATE, PERSIST) is read and
+      leaves its directory as it was.
+  T12. (GPT review of 7133cc0, section 4: SQLite URI drive-letter and UNC handling) on Windows a store
+      named by a drive letter, by the `\\\\?\\` prefix and by a UNC path is the store inspected, and
+      nothing is made beside it.
+  T13. (the Windows CI job on 4e857cb, C32's class) a store below a link loop fails the guard: it
+      is not "nothing at the name", which Windows reports for a name below a loop (ENOENT), where
+      POSIX reports the loop. Natively, and with os.lstat() answering as Windows does.
+  T14. (break test of 4b9b2dc) a store with a -wal file beside it fails unread, whatever its header
+      says (SQLite 3.53.1 opened it in WAL mode, making a -shm file, or deleting the -wal beside a store
+      of 0 bytes), and nothing is made or removed beside it; so does a link to a store with a -wal
+      beside the file it leads to. A -shm or a -journal file alone is read and left as it was.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
 
 from contextlib import closing
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -41,6 +62,13 @@ RAW = {
     "openai-style-key": "sk-proj-" + "Abcdef0123456789" + "XYZ",
     "generic-sk-key": "sk-" + "Z" * 24,
 }
+
+
+def windows_link_refused(e: OSError) -> bool:
+    """Whether `e`, raised by os.symlink(), is Windows refusing this account a link (ERROR_PRIVILEGE_NOT_HELD,
+    1314): the one failure the tests that need a link skip on. Any other failure, and any failure elsewhere, is
+    raised by the caller (GPT review of 4c257ce, R42-F2: a skip on any OSError hid other failures)."""
+    return sys.platform == "win32" and getattr(e, "winerror", None) == 1314
 
 
 def fresh_db(td: Path) -> Path:
@@ -149,6 +177,244 @@ class MessageSchema(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             r = self._guard(fresh_db(Path(td)))
             self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_t9_a_path_holding_uri_characters_is_the_store_inspected(self):
+        # Break test of d8f143e: the guard opened `file:{path}?mode=ro`, where SQLite reads `#` as a
+        # fragment, `?` as a query and `%` as an escape: under `C#x/` it opened, and created read-write,
+        # a file `C` beside it and passed a bare table; under `p%41q/` it looked for `pAq/`.
+        names = ["C#x", "p%41q"] + ([] if sys.platform == "win32" else ["w?y"])
+        for name in names:
+            with self.subTest(directory=name), tempfile.TemporaryDirectory() as td:
+                where = Path(td) / name
+                where.mkdir()
+                healthy = fresh_db(where)
+                r = self._guard(healthy)
+                self.assertEqual(r.returncode, 0, r.stdout)
+                bare = where / "bare.db"
+                conn = sqlite3.connect(str(bare))
+                conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.commit()
+                conn.close()
+                r = self._guard(bare)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{bare}: messages table missing trigger", r.stdout)
+                self.assertEqual(sorted(p.name for p in Path(td).iterdir()), [name],
+                                 "nothing is made beside the store's directory")
+                self.assertEqual(sorted(p.name for p in where.iterdir()), ["bare.db", "m.db"],
+                                 "no other file is made there")
+
+    def test_t10_a_store_that_is_no_regular_file_fails_unread(self):
+        # Break test of d8f143e: SQLite waited on a FIFO with no writer, and the guard, the gate and the
+        # commit with them; the guard is run with a timeout here, so a wait fails the test, not the suite.
+        with tempfile.TemporaryDirectory() as td:
+            kinds = {"a directory": Path(td) / "dir.db"}
+            kinds["a directory"].mkdir()
+            if hasattr(os, "mkfifo"):
+                kinds["a FIFO"] = Path(td) / "fifo.db"
+                os.mkfifo(kinds["a FIFO"])
+            for kind, path in kinds.items():
+                with self.subTest(kind=kind):
+                    r = self._guard(path)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{path}: not a regular file, so not read", r.stdout)
+            # GPT review of 7133cc0, R20-F3: Path.exists() follows a link, so the guard took one that leads
+            # nowhere for no store and passed; a writer opening the store by name would make it there.
+            nowhere = Path(td) / "nowhere.db"
+            try:
+                os.symlink(Path(td) / "elsewhere.db", nowhere)
+            except OSError as e:
+                if not windows_link_refused(e):
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
+            with self.subTest(kind="a link that leads nowhere"):
+                r = self._guard(nowhere)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{nowhere}: a link that leads nowhere, so not read", r.stdout)
+                self.assertFalse(os.path.lexists(Path(td) / "elsewhere.db"), "nothing is made where it leads")
+
+    def test_t13_a_store_below_a_link_loop_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            loop = Path(td).resolve() / "loop"
+            # both halves need the loop: Windows' answer is emulated below a real one (GPT review of 4ef0c36,
+            # R43-F1: T10 and T14 skip where Windows refuses this account a link, and T13 raised)
+            try:
+                os.symlink("loop", loop)
+            except OSError as e:
+                if not windows_link_refused(e):
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
+            store = loop / "messages.db"
+            r = self._guard(store)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(f"{store}: cannot be looked up", r.stdout)
+            real_lstat = os.lstat
+
+            def windows(path, *args, **kwargs):
+                if Path(os.fspath(path)) == store:
+                    raise FileNotFoundError(2, "The system cannot find the file specified", os.fspath(path))
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(os, "lstat", windows):
+                found = guard.check_store(store)
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith(f"{store}: cannot be looked up"), found)
+                self.assertEqual(guard.check_store(Path(td).resolve() / "absent" / "messages.db"), [])
+
+    def test_t11_the_guard_makes_nothing_beside_a_store(self):
+        # GPT review of 7133cc0, R20-F4: mode=ro does not keep SQLite from writing beside a WAL store; it made
+        # the store's -wal and -shm files and left them, and the guard passed the store.
+        with tempfile.TemporaryDirectory() as td:
+            for mode in ("delete", "truncate", "persist", "wal"):
+                with self.subTest(journal_mode=mode):
+                    where = Path(td) / mode
+                    where.mkdir()
+                    p = fresh_db(where)
+                    with closing(sqlite3.connect(str(p))) as conn:
+                        self.assertEqual(conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0], mode)
+                        ms.add_message(conn, "a write in this mode")
+                    before = sorted(e.name for e in where.iterdir())
+                    if mode == "wal":
+                        self.assertEqual(before, ["m.db"], "precondition: SQLite removed the sidecars on close")
+                    r = self._guard(p)
+                    if mode == "wal":
+                        self.assertEqual(r.returncode, 1, r.stdout)
+                        self.assertIn(f"{p}: in WAL mode, which this guard cannot read", r.stdout)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stdout)
+                    self.assertEqual(sorted(e.name for e in where.iterdir()), before, "nothing is made beside it")
+
+    def test_t12_a_windows_store_named_in_each_form_is_the_store_inspected(self):
+        # GPT review of 7133cc0, section 4 (SQLite URI drive-letter and UNC handling): the guard's URI escapes every
+        # byte of the path, `\\` and `:` too, and SQLite takes the bytes back. A drive letter is no URI scheme, and
+        # `\\\\` at the start no URI authority, so each name is the file Windows opens by it.
+        if sys.platform != "win32":
+            self.skipTest("drive letters, the \\\\?\\ prefix and UNC paths are Windows names")
+        with tempfile.TemporaryDirectory() as td:
+            where = Path(td).resolve()
+            fresh_db(where)
+            bare = where / "bare.db"
+            with closing(sqlite3.connect(str(bare))) as conn:
+                conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+                conn.commit()
+            drive, rest = os.path.splitdrive(str(where))
+            self.assertRegex(drive, r"^[A-Za-z]:$", "precondition: the temporary directory is on a drive letter")
+            share = f"\\\\localhost\\{drive[0]}$" + rest
+            forms = [("a drive letter", str(where)), ("the \\\\?\\ prefix", "\\\\?\\" + str(where)),
+                     ("a UNC path, the administrative share", share)]
+            for label, named in forms:
+                with self.subTest(label):
+                    if label.startswith("a UNC") and not os.path.isdir(share):
+                        self.skipTest(f"this machine serves no administrative share ({share} is not there)")
+                    r = self._guard(Path(named) / "m.db")
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    r = self._guard(Path(named) / "bare.db")
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn(f"{Path(named) / 'bare.db'}: messages table missing trigger", r.stdout)
+                    self.assertEqual(sorted(e.name for e in where.iterdir()), ["bare.db", "m.db"],
+                                     "nothing is made beside the store")
+
+    def test_t14_a_store_with_a_wal_file_beside_it_fails_unread(self):
+        # Break test of 4b9b2dc: SQLite opens a store in WAL mode wherever a -wal file that holds data is beside it,
+        # whatever the store's header says. The guard read the header alone: beside a rollback-journal store, a
+        # read-only open made and left the -shm file; beside a store of 0 bytes it deleted the -wal; the guard passed
+        # both. An empty -wal (SQLite takes it for none) fails too, and the message does not say SQLite would open it
+        # (break test of 0387eb7).
+        def wal_bytes(where: Path) -> bytes:
+            """A -wal file holding a committed transaction, taken while its writer still has it open."""
+            with closing(sqlite3.connect(str(where / "w.db"))) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("CREATE TABLE t(x)")
+                conn.commit()
+                return (where / "w.db-wal").read_bytes()
+
+        def files(where: Path) -> dict:
+            return {e.name: (e.read_bytes() if e.is_file() and not e.is_symlink() else os.readlink(e))
+                    for e in where.iterdir()}
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            wal = wal_bytes(src)
+            self.assertTrue(wal, "precondition: the -wal holds the transaction")
+            cases = {"a rollback-journal store": lambda p: fresh_db(p.parent),
+                     "a store of 0 bytes": lambda p: p.write_bytes(b"")}
+            for kind, make in cases.items():
+                with self.subTest(store=kind):
+                    where = Path(td) / kind.replace(" ", "-")
+                    where.mkdir()
+                    p = where / "m.db"
+                    make(p)
+                    Path(f"{p}-wal").write_bytes(wal)
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{p}: a -wal file is beside it ({p}-wal)", r.stdout)
+                    self.assertEqual(files(where), before, "nothing is made or removed beside the store")
+            for kind, make in cases.items():
+                with self.subTest(store=kind, wal="an empty one"):
+                    where = Path(td) / ("empty-wal-" + kind.replace(" ", "-"))
+                    where.mkdir()
+                    p = where / "m.db"
+                    make(p)
+                    Path(f"{p}-wal").write_bytes(b"")
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"{p}: a -wal file is beside it ({p}-wal), so not read: where that file holds data",
+                                  r.stdout)
+                    self.assertNotIn("SQLite would open", r.stdout)
+                    # GPT review of 08f6ac5, R25-F4: what SQLite does with a -wal that holds data is what it may do
+                    self.assertIn("SQLite may open the store in WAL mode and make or remove files beside it", r.stdout)
+                    self.assertEqual(files(where), before, "nothing is made or removed beside the store")
+            # controls: a -shm or a -journal file alone beside a rollback-journal store is read and left as it was
+            for sidecar in ("-shm", "-journal"):
+                with self.subTest(control=sidecar):
+                    where = Path(td) / f"control{sidecar}"
+                    where.mkdir()
+                    p = fresh_db(where)
+                    Path(f"{p}{sidecar}").write_bytes(b"")
+                    before = files(where)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 0, r.stdout)
+                    self.assertEqual(files(where), before)
+            # a -wal name that is a link leading nowhere is something there; a link to a store has SQLite take the
+            # -wal beside the file it leads to (seen on Linux), so that one counts as well
+            linked = Path(td) / "linked"
+            linked.mkdir()
+            real = fresh_db(linked)
+            try:
+                os.symlink(Path(td) / "nowhere-wal", Path(f"{real}-wal"))
+            except OSError as e:
+                if not windows_link_refused(e):
+                    raise
+                self.skipTest(f"this Windows account may not make a link: {e}")
+            with self.subTest(wal="a link that leads nowhere"):
+                r = self._guard(real)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{real}: a -wal file is beside it", r.stdout)
+            os.unlink(f"{real}-wal")
+            Path(f"{real}-wal").write_bytes(wal)
+            at = Path(td) / "link-to-store"
+            at.mkdir()
+            os.symlink(real, at / "m.db")
+            with self.subTest(store="a link to a store with a -wal beside the file it leads to"):
+                before = files(linked), files(at)
+                r = self._guard(at / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{at / 'm.db'}: a -wal file is beside it ({os.path.realpath(at / 'm.db')}-wal)",
+                              r.stdout)
+                self.assertEqual((files(linked), files(at)), before, "nothing is made beside either")
+            # a store reached through a link to its directory: the -wal beside it is found through the same link
+            # (GPT review of 0387eb7, R24-F2)
+            via = Path(td) / "via-a-directory-link"
+            os.symlink(linked, via, target_is_directory=True)
+            with self.subTest(store="a store reached through a link to its directory"):
+                before = files(linked)
+                r = self._guard(via / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"{via / 'm.db'}: a -wal file is beside it", r.stdout)
+                self.assertEqual(files(linked), before, "nothing is made beside the store")
 
 
 if __name__ == "__main__":
