@@ -311,13 +311,17 @@ def load_state(path: Path, task_id: str) -> dict[str, Any]:
     return doc
 
 
-def _read_regular_text(path) -> str:
+def _read_regular_text(path, max_bytes: int | None = None) -> str:
     """The text of the regular file at path, as read_text reads it, but opened without blocking and checked through
-    the descriptor it opened: a FIFO there is an OSError, not a wait for a writer (GPT on 1d5ac28, F3)."""
+    the descriptor it opened: a FIFO there is an OSError, not a wait for a writer (GPT on 1d5ac28, F3). A file larger than
+    max_bytes is a ValueError, unread."""
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
             raise OSError(f"{path} is not a regular file")
+        if max_bytes is not None and found.st_size > max_bytes:
+            raise ValueError(f"{path} is larger than {max_bytes} bytes")
         f = os.fdopen(fd, "r", encoding="utf-8")
     except BaseException:
         os.close(fd)
@@ -482,25 +486,43 @@ def report_write_problem(path: Path, state: Path, brief: str = "", decision: str
 
 
 LOCK_SUFFIX = ".lock"  # _TaskLock's name for <state>: <state>.lock, which stays in place after the run
+# _supervisors_file parses no larger file: 1 GB took 2 GB of memory. A state holds the caller's texts of at most two failed
+# attempts, a reason and the task's id: eight arguments of 128 KiB (Linux) at most, times eight as JSON, so 8 MiB. Each
+# success adds up to 12 KB, and their number has no limit: a state that outgrows this has its lock beside it, seen first
+STATE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _named_like_a_lock(path: Path) -> bool:
+    """Whether path's name is reserved for a supervisor's lock. Windows drops dots and spaces at a name's end."""
+    return _folded(path.name).rstrip(". ").endswith(LOCK_SUFFIX)
+
+
+def _lies_under_a_lock_or_state(path: Path) -> str | None:
+    """Why making path's missing directories would keep another task from its lock or state, or None. A directory that is
+    there is no task's file, whatever its name. For the report and for the state itself (fresh test of 4be74aab)."""
+    for parent in path.parents:
+        if not parent.name or os.path.isdir(parent):
+            break
+        if _named_like_a_lock(parent) or os.path.lexists(_TaskLock(parent).path):
+            return f"{path} lies under {parent}, which is, or may be, a task's lock or state"
+    return None
 
 
 def _supervisors_file(path: Path) -> str | None:
     """Why path is, or may be, the lock or the state of any task, or None. A report renamed over another task's lock put
     a new file in its place, so a second supervisor could take the lock while the first still ran (GPT on e03523ec);
     renamed over a state, it lost that state."""
-    if _folded(path.name).endswith(LOCK_SUFFIX):
+    if _named_like_a_lock(path):
         return f"{path} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks"
     if os.path.lexists(_TaskLock(path).path):
         return f"{path} may be a task's state: a supervisor's lock is beside it ({_TaskLock(path).path.name})"
-    for parent in path.parents:  # those that _escalate would make: a directory there keeps that task from its lock or state
-        if parent.is_dir():
-            break
-        if _folded(parent.name).endswith(LOCK_SUFFIX) or os.path.lexists(_TaskLock(parent).path):
-            return f"{path} lies under {parent}, which is, or may be, a task's lock or state"
+    under = _lies_under_a_lock_or_state(path)
+    if under:
+        return under
     if not path.is_file():
         return None
     try:
-        doc = json.loads(_read_regular_text(path), object_pairs_hook=_unique_state_object)
+        doc = json.loads(_read_regular_text(path, STATE_MAX_BYTES), object_pairs_hook=_unique_state_object)
         _validate_state(doc, doc["task_id"])
     except OSError as e:
         return f"{path} cannot be read, so it may be a task's state ({e.strerror or e})"
@@ -1082,12 +1104,16 @@ def state_name_problem(state: Path, default_reports: bool = True) -> str | None:
     either status, even with no stem (package_path's ValueError): refused before the command runs, not after it,
     when the report is written (GPT on c5e4566, F5). The smallest limit accepted is 34 bytes, the length of
     ".needs-human.<16 hex>.json"; the state, its lock and the 24-byte sibling must fit too, and are checked where
-    they are made. A name that ends in LOCK_SUFFIX is refused for the same reason: it may be another state's lock."""
+    they are made. A name that ends in LOCK_SUFFIX is refused for the same reason: it may be another state's lock. So is a
+    state in a directory that would first be made where another task's lock or state goes."""
     if _REPORT_TAIL.search(_folded(state.name)):
         return (f"state file {state} is named like a default escalation report (<stem>.<status>.<16 hex>.json, "
                 "reserved for reports, which replace what is there): choose another name")
-    if _folded(state.name).endswith(LOCK_SUFFIX):  # saved by a rename too, over what may be another state's lock
+    if _named_like_a_lock(state):  # saved by a rename too, over what may be another state's lock
         return f"state file {state} ends in {LOCK_SUFFIX}, a name reserved for the supervisors' locks: choose another name"
+    under = _lies_under_a_lock_or_state(state)
+    if under:
+        return f"state file {under}: choose another place"
     if default_reports:
         for status in REPORT_STATUSES:
             try:

@@ -215,11 +215,13 @@ directory, the state or lock of any task, this task's `--brief` or `--decision`
 file, or a folder that cannot be written or made is refused with exit `3` before
 the command runs. Names that end in `.lock` are reserved for the supervisors'
 locks (`<state>.lock`, which stays after a run): neither a report nor a state
-may have one, and a file with such a lock beside it counts as a task's state. A
-place under one of them, and an existing report that this user cannot read, are
-refused too. Also refused is a `..` after a folder that does not exist yet, and,
-on every system, a name that differs from one of the task's own files or from
-`.lock` only in case or Unicode form. A named pipe (FIFO) at that path is
+may have one, and a file with such a lock beside it counts as a task's state.
+Neither may lie in a folder that would first have to be made under such a name; a
+folder that already exists is accepted, whatever its name. An existing report that
+this user cannot read is refused too. Also refused is a `..` after a folder that
+does not exist yet, and, on every system, a name that differs from one of the
+task's own files or from `.lock` only in case or Unicode form, or from `.lock` by
+dots or spaces at its end. A named pipe (FIFO) at that path is
 replaced like a file. If the report still cannot be written once the task has
 stopped, the supervisor says so on stderr and exits with `2` all the same; the
 state file holds the reason. A message that cannot be written (a closed pipe, a

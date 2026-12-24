@@ -208,6 +208,46 @@ class EscalationOut(unittest.TestCase):
                                      cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
                     self.assertEqual((r.returncode, (d / out).is_file()), (2, True), r.stderr)
 
+    def test_a_state_under_another_tasks_lock_or_state_is_refused(self):
+        # fresh test of 4be74aab, 1: the same for the state, whose folder kept the other task from its lock
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "gone.json.lock").touch()
+            for state in ("a.json.lock/x.json", "A.LOCK/new/x.json", "new/a.json.lock/x.json", "gone.json/x.json",
+                          "a.json.lock./x.json", "a.json.lock /x.json", "a.json.lock. "):  # the last three: a.json.lock on Windows
+                with self.subTest(state=state):
+                    r = run_watchdog(d / state, "x", "--timeout", "10", cmd=[sys.executable, "-c", self.RAN, str(d / "ran")])
+                    self.assertEqual(r.returncode, 3, r.stderr)
+                    self.assertIn("lock", r.stderr)
+                    self.assertEqual(os.listdir(d), ["gone.json.lock"])
+            for out in ("a.json.lock.", "a.json.lock /r.json"):
+                with self.subTest(out=out):
+                    self.refused(d, d / out, "lock")
+            (d / "old.lock").mkdir()  # controls, as for a report
+            (d / "dir").mkdir()
+            (d / "dir.lock").touch()
+            for state in ("old.lock/x.json", "dir/new/x.json", "new/deep/x.json"):
+                with self.subTest(state=state):
+                    r = run_watchdog(d / state, "x", "--timeout", "10", cmd=[sys.executable, "-c", "pass"])
+                    self.assertEqual((r.returncode, (d / state).is_file()), (0, True), r.stderr)
+
+    def test_a_large_report_is_replaced_and_not_parsed(self):
+        # fresh test of 4be74aab, 2: 1 GB at --escalation-out took 2 GB of memory, before and after the run
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state = json.dumps({"task_id": "b", "attempts": 0, "repairs_used": 0, "history": []})
+            out = d / "r.json"
+            out.write_text(state.ljust(wd.STATE_MAX_BYTES), encoding="utf-8")  # the largest that is looked into
+            self.refused(d, out, "is the state of task b", kept=(out,))
+            out.write_text(state.ljust(wd.STATE_MAX_BYTES + 1), encoding="utf-8")
+            (d / "r.json.lock").touch()  # a real state of any size has its lock beside it
+            self.refused(d, out, "may be a task's state", kept=(out,))
+            (d / "r.json.lock").unlink()
+            r = run_watchdog(d / "state.json", "t", "--timeout", "10", "--allowance", "0", "--escalation-out", str(out),
+                             cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["status"], "blocked")
+
     def test_a_state_may_not_be_named_like_a_lock(self):
         with tempfile.TemporaryDirectory() as td:
             for name in ("b.json.lock", "B.LOCK"):
