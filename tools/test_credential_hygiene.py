@@ -4933,12 +4933,19 @@ class CredentialHygiene(unittest.TestCase):
                 self.assertNotIn(FAKE_PAT, held)
 
     def test_c86_a_persons_name_is_an_account(self):
-        """The break test of 358087e1: a user name with a space or an apostrophe was taken for a password, so the
-        triaged entry for it was dropped with its note and none could be made again. Its key is the name as it is, as
-        before #329. What else may be a password stays hidden, and the message says that it may be one."""
+        """The break tests of 358087e1 and 7a7c36d3: a user name with a space, then one such as `'t Hooft`, was taken
+        for a password, so the triaged entry for it was dropped with its note and none could be made again. Its key is
+        the name as it is, as before #329. No list of characters tells a name: a `:` before the last `@` tells a
+        password, and what may hold one stays hidden, which the message says."""
         for name in ("O'Brien", "O\u2019Brien", "Jane Doe", "Jane van der Doe", "Personal Access Token",
                      "o'brien%40corp.com", "o'brien@corp.com", "CORP\\Jane Doe", "CORP\\O'Brien", "J\u00fcrgen D'Arc",
-                     "plain.name", "jane@corp.com", "O%27Brien", "Jane%20Doe"):
+                     "plain.name", "jane@corp.com", "O%27Brien", "Jane%20Doe", "van 't Hoff", "'t Hooft", "Doe, Jane",
+                     "Jane Doe (Work)", "Jane  Doe", " Jane ", "Jane~Doe!=$&*;", "CORP\\jane@corp.com",
+                     "jane@localhost",
+                     "\u0930\u093e\u0939\u0941\u0932", "Jose\u0301", "\u0645\u062d\u0645\u062f \u0639\u0644\u064a",
+                     "\u0645\u06cc\u200c\u0646\u0627", "\u200f\u05d3\u05d5\u05d3\u200e", "\uae40\ubbfc\uc218",
+                     "\u0e2a\u0e21\u0e0a\u0e32\u0e22 \u0e43\u0e08\u0e14\u0e35", "\u674e\u3000\u5c0f\u9f8d",
+                     "Zo\u00eb \U0001f469\u200d\U0001f4bb", "\u0930\u093e@\u092d\u093e\u0930\u0924.example"):
             for before in ("git:https://", "git:"):
                 target = f"{before}{name}@git.example.com"
                 with self.subTest(target), tempfile.TemporaryDirectory() as td:
@@ -4957,9 +4964,10 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(code, 0, said)
                     self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["entries"], entries)
         word = "Zq7rTx"
-        for name in (f"me:{word} 9wVb2", f"Jane Doe:{word}", f"p@{word} word", f"O'Brien:{word}'s", f"Jane  {word}",
-                     f" {word}", f"{word} ", f"'{word}", f"{word}'", f"Jane '{word}", f"Jane\t{word}", f"Jane~{word}",
-                     f"{word}!", f"Jane {word}=", f"CORP\\ {word}", f"CORP\\Jane\\{word}", f"Jane Doe@{word} x.y"):
+        for name in (f"me:{word} 9wVb2", f"me:{word}", f"me:p@{word}", f"me:p@{word}.x y", f"Jane Doe:{word}",
+                     f"O'Brien:{word}'s", f"CORP\\Jane Doe:{word}", f"jane@corp.com:{word}", f":{word}",
+                     f"p@{word} word", f"Jane\t{word}", f"Jane\x85{word}", f"Jane/{word}",
+                     f"CORP\\Jane\\{word}", f"Jane@x@{word}"):
             for before in ("git:https://", "git:"):
                 with self.subTest(before + name):
                     self.assertEqual(cch.shown_key(f"{before}{name}@h.example"), f"{before}***@h.example")
@@ -4970,6 +4978,32 @@ class CredentialHygiene(unittest.TestCase):
                     self.assertEqual(code, 1, said)
                     self.assertNotIn(FAKE_PAT[4:], said)
                     self.assertIn("its name may hold a password or a token", said)
+        # a `://`, `git:` or `gh:` in a password begins no name
+        for mark in ("://", "git:", "gh:", "git:https://", "gh:h:", " git:", " gh:", " https://"):
+            for before in ("git:https://", "git:", "gh:github.com:", "https://", ""):
+                target = f"{before}Jane Doe:{word}{mark}9wVb2 x@h.example"
+                with self.subTest(target):
+                    self.assertEqual(cch.shown_key(target), f"{before}***@h.example")
+                    if before:
+                        note = f"see {before}me:{word}{mark}9wVb2'x@h.example"
+                        self.assertEqual(cch.noted(note), f"see {before}***@h.example")
+                        self.assertEqual(cch.printed(note), f"see {before}***@h.example")
+        for said in ("https://h.example:8443 is known, ask jane@corp.com", "at https://h.example:8443/a: jane@corp.com",
+                     "(https://h.example:8443), gh:github.com:me: jane@corp.com", "git:git@h.example:me/a j@corp.com",
+                     "not git:/gh: targets, https://[::1]:8443 and https://h.example: jane@corp.com"):
+            self.assertEqual(cch.noted(said), said)
+            self.assertEqual(cch.printed(said), said)
+            self.assertEqual(cch.noted(f"{said} {FAKE_PAT}"), f"{said} ***")
+        self.assertEqual(cch.printed(f"a gh:h:me:{word} b@c https://9wVb2 d@h.x#x e"), "a gh:h:***@h.x#*** e")
+        self.assertEqual(cch.printed(f"a git:me:{word} b?9wVb2 d@h.example e"), "a git:*** e")
+        for key in ("git:https://Jane Doe@github.com/@scope/a", "gh:https://O'Brien@h.example", "url.https://' '@h.x"):
+            self.assertEqual(cch.shown_key(key), key)
+        for said in ("digit:https://O'Brien@h.example", "high:https://O'Brien@h.example"):
+            self.assertEqual(cch.printed(said), said)
+        for host in ("\u0930\u093e\u091c.example", "%e0%a4%b0%e0%a4%be.example", "Jose\u0301.example"):
+            self.assertEqual(cch.shown_key(f"store-file:{host}"), f"store-file:{host}")
+            entry, = cch.parse_credentials_file(f"https://me:x@{host}/a")[0]
+            self.assertTrue(entry.named, host)
 
     def test_c81_the_verdict_is_that_of_the_keys_as_they_are(self):
         """For random sets of ordinary entries and baselines, exactly those are new whose name, as the entry has it, the
