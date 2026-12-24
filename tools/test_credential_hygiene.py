@@ -4761,42 +4761,95 @@ class CredentialHygiene(unittest.TestCase):
                               r.stdout)
 
     def test_c85_the_helper_chain_is_the_one_git_asks(self):
-        """The break test of 19bfc002: with one URL spelled with and without a trailing slash in the configuration,
-        the longer spelling's helpers alone were taken, where git takes each section that matches, in order. Here git
-        asks each helper of a random configuration, and helper_chain() names the same ones."""
+        """The break test of 19bfc002 (each section that matches counts, not the longest URL's alone) and GPT's review
+        of 55d49f63 (`https://h/Repo` was taken for `https://h/repo`). Git is asked: each helper of a configuration
+        writes its number when git asks it, and helper_chain() names the same ones in the same order. No answer is
+        written down here, as it is this git's. A host with an `_`, where git's versions differ, is not among them."""
         rng = random.Random(85)
-        urls = [f"{scheme}://{host}{port}{path}" for scheme in ("https", "http") for host in ("h.example", "H.example")
-                for port in ("", ":443", ":80", ":8443") for path in ("", "/", "/a", "/a/")]
+        pick = rng.choice
+        segments = ("a", "A", "b", "%61", "%41", "ab", "%2e", ".", "..", "%2E%2e", "", "a%2Fb", "a%2fb", "x%20y", "x y",
+                    "%c3%bc", "\u00fc", "a:b", "a%3ab", "%zz", "a@b", "a%26b", "a&b", "a.git", "*")
+        ports = ("", "", "", "", ":8443", ":08443", ":443", ":80", ":", ":0", ":99999", ":8x")
+        hosts = ("h.example", "h.example", "H.Example", "git.h.example", "h", "h.example.", "[::1]", "[::ab]", "[::AB]",
+                 "%68.example", "127.0.0.1")
+        wild = ("*.example", "*.h.example", "*", "*.*", "g*.h.example", "h.*")
+
+        def path() -> str:
+            return "".join(f"/{pick(segments)}" for _ in range(rng.randint(0, 3))) + pick(("", "", "/", "?q", "#f"))
+
+        def request() -> str:
+            return pick(("https://", "https://", "http://", "HTTPS://", "smtp://")) + pick(
+                ("", "", "me@", "Me@", "m%65@", "me%3a@", "@")) + pick(hosts) + pick(ports) + path()
+
+        def section(url: str) -> str:
+            scheme, _, rest = url.partition("://")
+            return pick((lambda: url, lambda: url.swapcase(), lambda: url + "/", lambda: url + "/a", lambda: rest,
+                         lambda: rest.split("/")[0], lambda: rest.split("@")[-1], lambda: url.rpartition("/")[0],
+                         lambda: url.replace("a", "%61"), lambda: f"https://{rest}", lambda: f"{scheme}://me@{rest}",
+                         lambda: "https://" + pick(wild) + pick(ports) + path(),
+                         lambda: pick(hosts) + pick(ports) + path(),
+                         lambda: pick(("https://", "/a", "me@", "", "https:///a", "//h.example", "h.example:8443/a",
+                                       "https://h.example/a%0ab")),
+                         request, request))()
+        told = {      # a request and sections for it, without their `https://`: what random ones seldom reach
+            "h.example/privaterepo": ("h.example/PrivateRepo", "h.example/privaterepo", "h.example/PRIVATEREPO/"),
+            "user@h.example": ("User@h.example", "user@h.example", "u%73er:x@h.example", "@h.example", "h.example"),
+            "h.example/a": ("h.example/a//", "h.example/%61", "h.example/./a", "h.example/a/.", "h.example/b/../a"),
+            "H.Example//a": ("h.example/a", "h.example//a", "H.EXAMPLE", "h.example.", "*.EXAMPLE", "h.*/a/"),
+            "git.h.example": ("*.h.example", "git", "*", "*.example", "*.*.*", "git.*.example", "g*.h.example"),
+            "h.example/a%00b": ("h.example/a%00b", "h.example/a", "h.example/a%00"),
+            "h.example/%252Fa": ("h.example/%2fa", "h.example/%252fa", "h.example/%252Fa/"),
+            "h.example:65536/a/b": ("h.example:65536/a", "h.example:65536/a/b", "h.example:65536"),
+            "h.example:8x/a/b": ("h.example:8x/a", "h.example:8x/a/b", "h.example:8x", "h.example"),
+            ":8443/a/b": (":8443/a", ":8443/a/b", ":8443"), "h.example/a%2Fb": ("h.example/a", "h.example/a%2fb"),
+            "h.example:0443/x y": ("h.example/x%20y", "h.example:443", "h.example:", "h.example:0")}
+        rounds = [(f"https://{url}", [kind + of for of in sections for kind in ("https://", "")])
+                  for url, sections in told.items()]
+        asked = left = 0
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             log = tmp / "asked"
-            told = 0
-            for n in range(40):
-                protocol, port, path = rng.choice(("https", "http")), rng.choice(("", ":8443")), rng.choice(("", "a/b"))
-                url = f"{protocol}://h.example{port}" + (f"/{path}" if path else "")
-                near = [u for u in urls if cch._subsection_matches(u, url)]
+            for n in range(80):
+                url = rounds[n][0] if n < len(rounds) else request()
+                sections = rounds[n][1] if n < len(rounds) else [section(url) for _ in range(25)]
                 entries = [cch.ConfigEntry("f", "credential.helper", "")]
-                for i in range(rng.randint(2, 5)):
-                    of = rng.choice([f"credential.{rng.choice(near)}.helper", f"credential.{rng.choice(urls)}.helper",
-                                     "credential.helper"])
-                    value = f"!echo {i} >>'{log.as_posix()}';:" if rng.random() < 0.7 else ""
-                    entries.append(cch.ConfigEntry("f", of, value))
-                config = "[credential]\n\tuseHttpPath = true\n"
+                for i, of in enumerate(sections):
+                    asks = f"!echo {i} >>'{log.as_posix()}';:"
+                    what = "helper" if n < len(rounds) or rng.random() < 0.9 else "username"
+                    value = asks if n < len(rounds) else pick(("me", "Me")) if what == "username" else \
+                        asks if rng.random() < 0.9 else ""
+                    entries.append(cch.ConfigEntry("f", f"credential.{of}.{what}", value))
+                    if rng.random() < 0.05:
+                        entries.append(cch.ConfigEntry("f", "credential.helper", asks))
+                config = ""
                 for e in entries:
-                    sub = e.key[len("credential."):-len(".helper")]
-                    config += f'[credential "{sub}"]\n' if sub else "[credential]\n"
-                    config += f'\thelper = "{e.value}"\n'
+                    of, dot, what = e.key.removeprefix("credential.").rpartition(".")
+                    quoted = of.replace("\\", "\\\\").replace('"', '\\"')
+                    config += (f'[credential "{quoted}"]' if dot else "[credential]") + f'\n\t{what} = "{e.value}"\n'
                 log.write_text("", encoding="utf-8")
                 env = {**env_for(tmp, home_dir=tmp, gitconfig_path=gitconfig(tmp, config)),
                        "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
-                asked = f"protocol={protocol}\nhost=h.example{port}\n" + (f"path={path}\n" if path else "")
-                r = subprocess.run(["git", "credential", "fill"], input=asked.encode(), env=env, capture_output=True,
-                                   timeout=60, cwd=tmp)
+                r = subprocess.run(["git", "credential", "fill"], input=f"url={url}\n".encode(), env=env,
+                                   capture_output=True, timeout=60, cwd=tmp)
+                chain = cch.helper_chain(url, entries)
                 self.assertIn(b"terminal prompts disabled", r.stderr, "precondition: git asked every helper")
                 want = [f"!echo {i} >>'{log.as_posix()}';:" for i in log.read_text(encoding="utf-8").split()]
-                self.assertEqual(cch.helper_chain(url, entries), want, f"{url}\n{config}")
-                told += len(want) > 1
-            self.assertGreater(told, 5, "precondition: the rounds reach chains of more than one helper")
+                self.assertEqual(chain, want, f"{url}\n{config}")
+                asked += len(want)
+                left += len(sections) - len(want)
+        self.assertGreater(min(asked, left), 100, "precondition: git asks some and leaves some")
+        host = [cch.ConfigEntry("f", "credential.https://my_host.helper", "x")]
+        self.assertEqual(cch.helper_chain("https://my_host/a", host), ["x"])
+        # nor is one with an encoded `/` in it: 2.43 reads a host and a path there, later versions do not
+        encoded = "https://h.example%2fa%3a8443"
+        host = [cch.ConfigEntry("f", "credential.https://h.example.helper", "x")]
+        self.assertEqual(cch.helper_chain(encoded, host), [])
+        entry, = cch.parse_credentials_file(encoded.replace("://", "://me:x@"))[0]
+        self.assertEqual(cch._url_parts(entry.url.encode()), (b"https", None, b"h.example/a:8443", None))
+        for refused in ("h.example", "https://h.example/a%0ab"):    # git is asked for no such URL
+            entries = [cch.ConfigEntry("f", f"credential.{of}helper", "x") for of in (f"{refused}.", "h.example.", ".")]
+            entries.append(cch.ConfigEntry("f", "credential.helper", "y"))
+            self.assertEqual(cch.helper_chain(refused, entries), ["y"])
 
     def test_c79_a_store_target_ends_at_a_line_end_alone(self):
         """cmdkey writes in the console's code page: in code page 850 an `\u00e0` is the byte 0x85, U+0085 where the

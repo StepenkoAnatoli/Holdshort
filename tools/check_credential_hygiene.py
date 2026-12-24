@@ -146,7 +146,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
@@ -1033,27 +1033,96 @@ def config_entries(env: dict, checkout: Path | None = None) -> list[ConfigEntry]
     return out
 
 
-def _normalize_url(url: str) -> str:
-    url = url.strip().rstrip("/").lower()
-    return re.sub(r"^(https(?=://[^/]*:443(?:/|$))|http(?=://[^/]*:80(?:/|$)))(://[^/]*):\d+", r"\1\2", url)
+# How git finds the sections `[credential "<URL>"]` for a request, as its source has it (credential.c, urlmatch.c and
+# url.c, 2.34 to 2.54) and as git itself answers (C85). These versions differ for a host name with a character other
+# than a letter, a digit or one of `.-:[]`. One with an `_` is taken as 2.43 takes it, for a name as any other, where
+# 2.34 takes a URL's path for that path alone, and from 2.48 on no full URL names it. One with any other is named by no
+# full URL.
+
+def _url_parts(url: bytes) -> tuple[bytes | None, ...] | None:
+    """The protocol, user, host (with its port) and path that `url`, or a part of one, has, decoded, and None for each
+    it has not (credential_from_url_1()). None for one with a line end in it, which git does not take."""
+    def decoded(part: bytes) -> bytes:      # url_decode_mem() leaves what is before a `:` as it is
+        kept = max(part.find(b":"), 0)
+        return part[:kept] + re.sub(b"%(?!00)([0-9A-Fa-f]{2})", lambda m: bytes.fromhex(m[1].decode()), part[kept:])
+    protocol, _, rest = url.partition(b"://") if b"://" in url else (b"", b"", url)
+    authority = re.match(b"[^/?#]*", rest)[0]
+    login, at, host = authority.partition(b"@") if b"@" in authority else (b"", b"", authority)
+    user, _, password = login.partition(b":")
+    path = decoded(rest[len(authority):].lstrip(b"/"))
+    parts = (protocol or None, decoded(user) if at else None, decoded(host) or None,
+             path[:1] + path[1:].rstrip(b"/") or None)
+    return None if any(b"\n" in part for part in (*parts, decoded(password)) if part) else parts
 
 
-def _subsection_matches(subsection: str, url: str) -> bool:
-    sub, u = _normalize_url(subsection), _normalize_url(url)
-    return bool(sub) and (u == sub or u.startswith(sub + "/"))
+def _normal_url(url: bytes, wildcard: bytes = b"") -> tuple[bytes, bytes | None, list[bytes], bytes, bytes] | None:
+    """The scheme, user, host's labels, port and path of a full URL as git compares them (url_normalize_1()): scheme and
+    host in lower case, no default port, a %XX only for a `%` or a delimiter, no `.` or `..` in the path. None for a URL
+    git does not take: another character in its host, a port that is none, a `%` with no two hex digits, a `..` too
+    many."""
+    def escaped(part: bytes) -> bytes:
+        def one(m: re.Match) -> bytes:
+            char = bytes.fromhex(m[1].decode())
+            return m[0].upper() if char in b"%:/?#[]@!$&'()*+,;=" else char
+        return re.sub(b"%([0-9A-Fa-f]{2})", one, part)
+    m = re.fullmatch(b"(?s)([A-Za-z][A-Za-z0-9+.-]*)://(?:([^/?#@]*)@)?([^/?#]*)(?:/([^?#]*))?(.*)", url)
+    host = m and re.fullmatch(b"(?!:)([][A-Za-z0-9._:" + wildcard + b"-]+?)(?::([^]:]*))?", m[3])
+    if not host or re.search(b"%(?![0-9A-Fa-f]{2})", url):
+        return None
+    scheme, port = m[1].lower(), (host[2] or b"").lstrip(b"0")
+    if host[2] and not (re.fullmatch(b"[0-9]{1,5}", port) and int(port) < 65536):
+        return None
+    path: list[bytes] = []
+    for part in map(escaped, (m[4] or b"").split(b"/")):
+        if part == b"..":
+            if not path:
+                return None
+            path.pop()
+        elif part != b".":
+            path.append(part)
+    return (scheme, None if m[2] is None else escaped(m[2]).partition(b":")[0],
+            host[1].lower().removesuffix(b".").split(b"."),
+            b"" if (scheme, port) in ((b"http", b"80"), (b"https", b"443")) else port,
+            b"/" + b"/".join(path) + escaped(m[5]))
+
+
+def _section_matches(section: bytes, asked: tuple[bytes | None, ...], sent: tuple | None) -> bool:
+    """Whether git takes `[credential "<section>"]` for a request: `asked`, its _url_parts(), and `sent`, its
+    _normal_url(). A full URL matches as in match_urls(): a `*` is any one label of the host, no user is any, and a path
+    holds all below it. Any other section, as `example.com`, matches by the parts it has, each as it is written
+    (match_partial_url())."""
+    full = _normal_url(section, b"*")
+    if full is None:
+        parts = _url_parts(section)
+        return parts is not None and all(part in (None, of) for part, of in zip(parts, asked))
+    return (sent is not None and full[0] == sent[0] and full[1] in (None, sent[1]) and full[3] == sent[3]
+            and len(full[2]) == len(sent[2]) and all(label in (b"*", of) for label, of in zip(full[2], sent[2]))
+            and (sent[4] + b"/").startswith(full[4].removesuffix(b"/") + b"/"))
 
 
 def helper_chain(url: str, entries: list[ConfigEntry]) -> list[str]:
-    """Effective credential helper list for `url`: each `credential.helper` and `credential.<URL>.helper` whose URL
-    matches, in config file order, as git takes them (C85 asks it), not those of the longest URL alone; an empty value
-    clears the list so far (gitcredentials(7))."""
+    """The credential helpers git asks for `url`, in order, worked out and not run: each `credential.helper`, and each
+    `credential.<section>.helper` whose section matches (_section_matches()), in config file order; an empty value
+    clears the list so far (gitcredentials(7)). A `credential.username` is the user of a request without one for the
+    sections after it that are no full URL. No section matches a `url` git cannot be asked for."""
+    asked = _url_parts(url.encode("utf-8", "surrogatepass"))
+    if asked is None or asked[0] is None:
+        asked = sent = None
+    else:
+        protocol, user, host, path = asked = (asked[0], asked[1], asked[2] or b"", asked[3])
+        sent = None if re.search(b"[/?#@]", host) else _normal_url(
+            protocol + b"://" + (quote(user, safe="").encode() + b"@" if user else b"") + host
+            + (b"/" + quote(path).encode() if path else b""))
     chain: list[str] = []
     for e in entries:
-        if e.key != "credential.helper" and not (e.key.startswith("credential.") and e.key.endswith(".helper")
-                                                 and _subsection_matches(e.key[len("credential."):-len(".helper")],
-                                                                         url)):
+        section, dot, name = e.key.removeprefix("credential.").rpartition(".")
+        if not e.key.startswith("credential.") or name not in ("helper", "username") or dot and not (
+                asked and _section_matches(section.encode("utf-8", "surrogatepass"), asked, sent)):
             continue
-        if e.value.strip():
+        if name == "username":
+            if asked and not user:
+                asked = (asked[0], e.value.encode("utf-8", "surrogatepass"), *asked[2:])
+        elif e.value.strip():
             chain.append(e.value.strip())
         else:
             chain = []          # the documented reset
@@ -1093,9 +1162,8 @@ class CredentialFileEntry:
 
     @property
     def url(self) -> str:
-        """What git asks its configuration for: with the entry's own scheme, whose default port it leaves out."""
-        default = {"http": "80", "https": "443"}.get(self.scheme.lower())
-        return f"{self.scheme}://{self.host}" + (f":{self.port}" if self.port not in ("", default) else "")
+        """The URL git reads the entry for: its host and port are written so that helper_chain() reads them back."""
+        return f"{self.scheme}://" + quote(self.host + (f":{self.port}" if self.port else ""), safe="")
 
 
 @dataclass(frozen=True)
