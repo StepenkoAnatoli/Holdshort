@@ -66,7 +66,10 @@ class Coverage(unittest.TestCase):
                              f"{name} value leaked (sha256={digest16(sample)}...)")
             self.assertEqual(len(findings), 1, name)
             self.assertEqual(findings[0]["class"], name)
-            matched = dict(redaction.PATTERNS)[name].search(sample)[0]
+            # by the whole of it where what the pattern matches can be the same for two
+            whole = name in ("private-key", "github-app-jwt")
+            match = dict(redaction.PATTERNS)[name].search(sample)
+            matched = sample if whole else sample[match.start():] if name in cs._ASSIGNED else match[0]
             self.assertEqual(findings[0]["digest"], hashlib.sha256(matched.encode("utf-8")).hexdigest(), name)
             self.assertIn(digest16(matched), out)  # triage handle is kept
 
@@ -230,10 +233,13 @@ class NothingIsLeft(unittest.TestCase):
 
     def test_a_key_cut_off_in_a_docker_log_goes(self):
         lines = private_key("RSA ").split("\n")[:4] + ["after 1", "after 2", "after 3"]
-        wrap = '{{"log":"{}\\n","stream":"stdout","time":"2026-12-25T10:00:00Z"}}'
-        out, _ = redaction.redact_text("\n".join(map(wrap.format, lines)))
-        self.assertFalse(MIXED in out, "a line of the key is left")
-        self.assertEqual([x for x in lines[4:] if x not in out], [])
+        for fields in ([], ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC," + "0A" * 16, ""], ["Version: 1", "Comment: x", ""], [""],
+                       ["Charset: utf-8", "MessageID: x1", ""]):
+            for wrap in ('{{"log":"{}\\n","stream":"stdout","time":"2026-12-25T10:00:00Z"}}', 'key += "{}\\n"', "INFO {}\\n"):
+                with self.subTest(fields=len(fields), wrap=wrap[:6]):
+                    out, _ = redaction.redact_text("\n".join(map(wrap.format, [lines[0], *fields, *lines[1:]])))
+                    self.assertFalse(MIXED in out, "a line of the key is left")
+                    self.assertEqual([x for x in lines[4:] if x not in out], [])
 
     def test_a_whole_key_goes_however_its_lines_are_wrapped(self):
         body = "\n".join([MIXED * 6 + "Zz9/"] * 12 + ["Qq8+" * 5 + "=="])
@@ -274,6 +280,20 @@ class NothingIsLeft(unittest.TestCase):
         self.assertTrue(out["tokens"] == MIXED * 3)
         self.assertEqual(scanner_hits(json.dumps(out)), [])
 
+    def test_a_named_value_goes_whole_though_a_part_of_it_is_a_credential_too(self):
+        # GPT review of 3436ef8e, 2
+        aws, word = SAMPLES["aws-access-key-id"], "hunter2-Longvalue99-Qz"
+        for value in (f"{word} {aws}", f"{aws} {word}"):
+            out, findings = redaction.redact_obj({"password": value, "n": {"client_secret": value + MIXED * 2}})
+            self.assertFalse(any(x in json.dumps(out) for x in (word, aws, MIXED)), "a part of the value is left")
+            self.assertIn("key-assignment", [f["class"] for f in findings])
+            self.assertIn("aws-access-key-id", [f["class"] for f in findings])
+        for value in (SAMPLES["private-key"] + " " + word, f"x {word} {aws}", f"\u00e9 {word} {aws}"):
+            self.assertRegex(redaction.redact_obj({"password": value})[0]["password"], r"^\[REDACTED:[^\]]*\]\Z")
+        # a value that is one credential keeps its class, and one that no key names keeps the rest
+        self.assertIn("[REDACTED:aws-access-key-id:", redaction.redact_obj({"password": aws})[0]["password"])
+        self.assertTrue(redaction.redact_obj({"note": f"{word} {aws}"})[0]["note"].startswith(word + " [REDACTED:"))
+
     def test_ordinary_text_stays(self):
         for text in ORDINARY:
             with self.subTest(text=text):
@@ -283,7 +303,9 @@ class NothingIsLeft(unittest.TestCase):
         head = "-----BEGIN " + "PRIVATE " + "KEY-----\n"
         began = time.monotonic()
         for text in (head + "1" * 60_000, head + "1" * 60_000 + "!", head + "+" * 60_000 + "-----", (head + "A" * 50 + "\n") * 5_000,
-                     head + "x " * 30_000 + head.replace("BEGIN", "END")):
+                     # GPT review of 3436ef8e, 3: _KEY_LINES reads each of these in one way only
+                     head + "A" * 16 * 4_000 + "-", head + ("A" * 15 + "/") * 4_000 + ".", head + ("A" * 16 + "+") * 4_000 + "_",
+                     head + ("A" * 16 + "\n") * 4_000 + "-", head + "x " * 30_000 + head.replace("BEGIN", "END")):
             redaction.redact_text(text)
         self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30):

@@ -30,7 +30,7 @@ SAMPLES = {
     "google-api-key": "AIza" + MIXED * 3 + "Zz_-9",
     "google-auth-key": "AQ." + "Ab8" + MIXED * 5,
     "google-client-key": "GOCSPX-" + MIXED * 2 + "Zz_-9Yy8",
-    "google-oauth-access": "ya29." + "a0" + MIXED * 5,
+    "google-oauth-access": "ya29." + "c." + "b0" + MIXED * 5,
     "slack-key": "xoxb-" + "1234567890-" * 2 + MIXED * 2,
     "slack-app-key": "xapp-" + "1-" + "A0123456789-1234567890-" + MIXED * 4,
     "slack-webhook": "hooks.slack" + ".com/services/T0123ABCD/B0123ABCD/" + MIXED * 2,

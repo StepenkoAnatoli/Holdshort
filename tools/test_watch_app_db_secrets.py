@@ -187,6 +187,17 @@ class Watcher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("NEW", r.stdout)
 
+    def test_w4b_the_watcher_tells_two_private_keys_apart_as_the_check_does(self):
+        known = SAMPLES["private-key"]
+        other = known.replace("A1b2", "B2a1")
+        prefixes = watch.prefilter_prefixes(cads.PATTERNS)
+        digests = [{d for n, _, d in watch.scan_text(f"x {key} y", prefixes)} for key in (known, other)]
+        self.assertTrue(digests[0] and not digests[0] & digests[1])
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": f"x {known} y".encode()})
+            self.assertEqual(cads.scan_store(app / "projects" / "p1" / "desktop-v2.db"),
+                             watch.scan_text(f"x {known} y", prefixes))
+
     # W5 -------------------------------------------------------------------
     def test_w5_store_change_triggers_the_scan(self):
         with tempfile.TemporaryDirectory() as td:

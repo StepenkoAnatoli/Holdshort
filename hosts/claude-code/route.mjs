@@ -444,7 +444,7 @@ export const SECRET_PATTERNS = [
   ['google-api-key', 'AIza[A-Za-z0-9_\\-]{35}'],
   ['google-auth-key', 'AQ\\.Ab[A-Za-z0-9_\\-]{40,}'],
   ['google-client-key', 'GOCSPX-[A-Za-z0-9_\\-]{28}'],
-  ['google-oauth-access', 'ya29\\.[A-Za-z0-9_\\-]{20,}'],
+  ['google-oauth-access', 'ya29\\.(?:[a-z]\\.)?[A-Za-z0-9_\\-]{20,}'],
   ['slack-key', 'xox[a-z]-[A-Za-z0-9\\-]{10,}'],
   ['slack-app-key', 'xapp-[0-9]-[A-Za-z0-9\\-]{20,}'],
   ['slack-webhook', 'hooks\\.slack\\.com/(?:services|workflows|triggers)/[A-Za-z0-9/]{20,}'],
@@ -518,6 +518,10 @@ export function redactText(s) {
 // a JSON value with every finding of secretFindings redacted: a scalar whose line with its key is credential-shaped is
 // replaced whole, and a redacted key takes the first of '<text>', '<text> #2', ... that no other key holds, so two keys
 // that redact alike both stay and no entry is lost (break test of #193: H14)
+// where a value held a credential already, its key's name alone decides: PROBE is a value that every such name makes one
+const PROBE = 'A1b2C3d4E5F6g7H8i9J0';
+const namedClassesOf = (k, x) => (isScalar(x) ? SECRET_PATTERNS.filter((p) => ASSIGNED_CLASSES.includes(p.name)
+  && (p.re.exec(`${JSON.stringify(k)}: ${JSON.stringify(x)}`)?.index ?? Infinity) < JSON.stringify(k).length).map((p) => p.name) : []);
 function redactDeep(v) {
   if (typeof v === 'string') return redactText(v);
   if (Array.isArray(v)) return v.map(redactDeep);
@@ -533,7 +537,8 @@ function redactDeep(v) {
         taken.add(key);
       }
       const value = redactDeep(x);
-      const pair = pairClassesOf(key, value);
+      // the value its key names is judged as it was given: what was redacted in it may be that value's start
+      const pair = typeof value === 'string' && /^\[redacted[^\]]*\]$/.test(value) ? [] : [...new Set([...namedClassesOf(key, x), ...(typeof x === 'string' && value !== x ? namedClassesOf(key, PROBE) : []), ...pairClassesOf(key, value)])];
       return [key, pair.length ? `[redacted: ${pair.join(', ')}]` : value];
     }));
   }

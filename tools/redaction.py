@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, List, Tuple
@@ -57,9 +58,9 @@ MARKER = "[REDACTED:{cls}:sha256={digest}]"
 
 
 def _digest(value: str) -> str:
-    # Of what the pattern matched, not of the longer text that is stripped: a key then has the digest that
-    # check_app_db_secrets.py gives it (the matched strings are ASCII there, so utf-8 == latin-1).
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    # Of what tells the credential (check_secrets.credential_spans()): a key then has the digest that
+    # check_app_db_secrets.py gives it. A private key's text can hold any character, a lone surrogate too.
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def redact_text(text: str) -> Tuple[str, List[dict]]:
@@ -108,13 +109,18 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
     return prefix + redacted.encode(encoding), findings
 
 
-def _redact_named(key: str, value: str) -> Tuple[str, List[dict]]:
+_PROBE = "A1b2C3d4E5F6g7H8i9J0"      # a value that every name of a credential makes one
+
+
+def _redact_named(key: str, value: str, held: bool) -> Tuple[str, List[dict]]:
     """A value that is no credential by itself, but is one beside its key, as the scanner reads the two on one line of
-    JSON (`"password": "..."`)."""
-    for start, end, name, matched in cs.credential_spans(f'"{key}": {json.dumps(value)}'):
-        if start <= len(key) + 1 and end > len(key) + 4:
-            digest = _digest(matched)
-            return MARKER.format(cls=name, digest=digest[:16]), [{"class": name, "digest": digest}]
+    JSON (`"password": "..."`). Where the value `held` a credential already, the name alone decides: what stands around
+    that one is the named value's too."""
+    for judged in (value, _PROBE) if held else (value,):
+        for start, end, name, matched in cs.credential_spans(f'"{key}": {json.dumps(judged)}'):
+            if start <= len(key) + 1 and end > len(key) + 4:
+                digest = _digest(matched if judged is value else value)
+                return MARKER.format(cls=name, digest=digest[:16]), [{"class": name, "digest": digest}]
     return value, []
 
 
@@ -128,8 +134,12 @@ def redact_obj(obj: Any) -> Tuple[Any, List[dict]]:
         for k, v in obj.items():
             rk, fk = redact_text(k) if isinstance(k, str) else (k, [])
             rv, fv = redact_obj(v)
-            if isinstance(k, str) and isinstance(v, str) and not fv:
-                rv, fv = _redact_named(k, v)
+            # judged as it was given: what was stripped from it may be the start of the value its key names. A value
+            # that is one credential and nothing else keeps that one's class
+            if isinstance(k, str) and isinstance(v, str) and not re.fullmatch(r"\[REDACTED:[^\]]*\]", rv):
+                named, fn = _redact_named(k, v, bool(fv))
+                if fn:
+                    rv, fv = named, fn + fv
             out[rk] = rv
             findings.extend(fk)
             findings.extend(fv)

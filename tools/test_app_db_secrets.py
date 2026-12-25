@@ -90,6 +90,8 @@ Invariants under test (each one is a real failure mode, not decoration):
        before
   A34. (same) a row that is not whole (no expiry, a text as rows were, a note that names a digest) fails CLOSED
   A36. (test of 17a97f39, F5) --update-baseline changes no row that is there; --row triages the one it names
+  A37. (GPT review of 3436ef8e) a row passes one private key or app token, not every one with the same header
+  A38. (same) an expired row is named where there is no store to read too
   A35. (same) the tracked baseline is whole
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
@@ -125,6 +127,7 @@ TOOL = REPO / "tools" / "check_app_db_secrets.py"
 spec = importlib.util.spec_from_file_location("cads", TOOL)
 cads = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cads)
+from credential_samples import private_key  # noqa: E402  (tools/ is on the path: the check puts it there)
 
 # Two pieces, so the literal in this file is never itself a full token shape.
 FAKE = "github_pat_" + "A1b2C3d4E5" * 6
@@ -323,6 +326,61 @@ class AppDbSecrets(unittest.TestCase):
             code, said = self._on("2026-03-02", app, baseline)
             self.assertEqual((code, named in said, f"sha256={other[:16]}" in said), (1, True, True), said)
             (app / "projects" / "p1" / "desktop-v2.db-wal").unlink()
+
+    def test_a37_a_row_passes_one_key_not_every_key_of_its_kind(self):
+        """GPT review of 3436ef8e, 1: the pattern matches a private key's header, or an app token up to its JWT's header,
+        and the digest was of the match: the same for two credentials."""
+        body = "\n".join(["A1b2C3d4E5" * 6 + "Zz9/"] * 3 + ["Qq8+" * 5 + "=="])
+        one = private_key("RSA ")
+        jwt = "ghs_" + "123456_" + "eyJ" + "A1b2C3d4E5" * 3 + ".eyJ" + "Zz9y" * 9 + "."
+        header = one.split("\n")[0]
+        pairs = {"another body": (one, one.replace("A1b2", "B2a1")), "the last line only": (one, one.replace("Qq8+", "Qq9+")),
+                 "JSON-escaped": tuple(json.dumps(k) for k in (one, one.replace("A1b2", "B2a1"))),
+                 "cut off": tuple(k[:120] for k in (one, one.replace("A1b2", "B2a1"))),
+                 "a header alone, then a key": (f"looks for {header}.", one),
+                 "a header alone, then a short-wrapped key": (f"see {header}.", header + "\nINFO " + "\nINFO ".join(["A1b2C3d4E5" * 3] * 4)),
+                 "wrapped at 12 behind a prefix": tuple(header + ("\nINFO " + x) * 90 + "\n" + one.split("\n")[-1]
+                                                        for x in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")),
+                 "a header alone, then key text apart from it": (f"looks for {header}.", header + "\nx y z\n" * 9 + body),
+                 "an app token's signature": (jwt + "Sig1" * 9, jwt + "Sig2" * 9)}
+        self.assertIn(body, one, "precondition")
+        for label, (known, other) in pairs.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                app = make_app(Path(td), {"desktop-v2.db": f"x {known} y".encode()})
+                store, baseline = app / "projects" / "p1" / "desktop-v2.db", Path(td) / "b.json"
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
+                self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, "the string that was triaged")
+                store.write_bytes(f"x {other} y".encode())
+                self.assertEqual(self._on("2026-05-01", app, baseline)[0], 1, "another one")
+        # a header alone stands for itself, wherever it is quoted
+        for text in (f"looks for {header}.", f"a pattern: `{header}`, no key", header + "\nnext",
+                     f"looks for {header}.\n a\n b\n c\n see /home/user/projects/holdshort/tools/checksecretsandmore/abc 1"):
+            self.assertEqual([what for _, _, what in cads.cs.credential_matches(text, cads.PATTERNS)], [header])
+
+        # and a cut-off key is the same key whatever stands after it
+        cut = one[:one.rindex("Qq8+")].rsplit("\n", 1)[0]
+        self.assertEqual(*({w for _, _, w in cads.cs.credential_matches(cut + after, cads.PATTERNS)} for after in ("\nnext", "\nother")))
+
+    def test_a38_an_expired_row_is_named_where_there_is_no_store_to_read(self):
+        """GPT review of 3436ef8e, 4: every early return was silent."""
+        row = {**ROW, "status": "unproven", "expires": "2026-03-01"}
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            baseline, empty, tree = tmp / "b.json", tmp / "app", tmp / "tree"
+            baseline.write_text(json.dumps({"digests": {"0" * 64: row}}), encoding="utf-8")
+            empty.mkdir()
+            tree.mkdir()
+            home = {"HOME": str(tmp / "nobody")}
+            for label, args in {"no app directory": [], "no store in it": ["--db-dir", str(empty)],
+                                "a commit without one": ["--committed-tree", str(tree)]}.items():
+                out = io.StringIO()
+                with self.subTest(label), mock.patch.dict(os.environ, home), contextlib.redirect_stdout(out), \
+                        mock.patch.object(cads, "_today", return_value=datetime.date(2026, 3, 2)):
+                    for name in ("USERPROFILE", "FREEBUFF_APP_DB_DIR"):
+                        os.environ.pop(name, None)
+                    code = cads.run(cads.parse_args(["--baseline", str(baseline), *args]))
+                    self.assertEqual((code, out.getvalue().count("EXPIRED ROW 00000000")), (0, 1), out.getvalue())
+                    self.assertIn("SKIP", out.getvalue())
 
     def test_a36_triage_changes_only_the_row_it_names(self):
         digest, other = (hashlib.sha256(v.encode()).hexdigest() for v in (FAKE, FAKE_ANTHROPIC))

@@ -4456,6 +4456,22 @@ test('Gate 1: the rest of a credential is not stored or printed either - a priva
   }
 });
 
+// GPT review of 3436ef8e, 2 (the Python redactor's; the same here): the value a key names was judged after a credential
+// in it had been redacted, so what stood beside that one stayed
+test('Gate 1: a value its key names is redacted whole though a part of it is a credential of its own', () => {
+  const aws = ['AK', 'IA', 'Q2W3E4R5'.repeat(2)].join('');
+  const word = 'hunter2-Longvalue99-Qz';
+  const trace = tmp();
+  // the last begins as no value does; and a key named toString is a key like any other
+  [`${word} ${aws}`, `${aws} ${word}`, `x ${word} ${aws}`].forEach((value, i) => {
+    const r = cli(['decide', writeJson(req({ taskId: `pair-${i}`, password: value, odd: [{ toString: 'x' }], extra: { toString: 1, client_secret: `${value} ${'A1b2'.repeat(5)}` } })), '--trace', trace]);
+    const file = join(trace, 'decisions', `pair-${i}-1.json`);
+    const text = r.stdout + r.stderr + (existsSync(file) ? readFileSync(file, 'utf8') : '');
+    assert.ok(existsSync(file), r.stderr);
+    for (const part of [word, aws, 'A1b2A1b2']) assert.ok(!text.includes(part), `${part} is left`);
+  });
+});
+
 // GPT review of #193, finding 1: the translation is checked over every code point, not a corpus. Each piece a pattern is
 // built from (a class, \s, a letter under (?i)) matches every code point Python's re matches with it, and \b's word
 // characters lie between the adapter's sure and possible sets, so no Python of any Unicode version flags what this misses

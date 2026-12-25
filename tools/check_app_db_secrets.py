@@ -259,14 +259,10 @@ def read_store(path: Path, max_bytes: int) -> bytes:
 
 
 def scan_store(path: Path) -> list[tuple[str, int, str]]:
-    """(class, byte-offset, sha256-of-match) for one store (read_store()). Value never returned."""
+    """(class, byte offset, sha256 of what tells the credential, check_secrets.credential_matches()) for one store (read_store()). Value never returned."""
     text = read_store(path, MAX_BYTES).decode("latin-1")  # lossless bytes<->chars: offsets are byte offsets
-    hits: list[tuple[str, int, str]] = []
-    for name, pat in PATTERNS:
-        for m in pat.finditer(text):
-            digest = hashlib.sha256(m.group(0).encode("latin-1")).hexdigest()
-            hits.append((name, m.start(), digest))
-    return hits
+    return [(name, start, hashlib.sha256(what.encode("latin-1")).hexdigest())
+            for name, start, what in cs.credential_matches(text, PATTERNS)]
 
 
 # A row of the baseline passes one exact string, wherever it stands in a store of the machine: its key is the digest of
@@ -323,7 +319,7 @@ def new_row(name: str, status: str, note: str) -> dict[str, str]:
 
 
 def load_baseline(path: Path) -> dict[str, dict[str, str]]:
-    """Every row of the baseline, expired ones too: a date never refuses a commit (_say_rows()). A row that is not whole
+    """Every row of the baseline, expired ones too: a date never refuses a commit (_say_expired()). A row that is not whole
     fails closed, as a baseline that cannot be read does."""
     if not path.is_file():
         return {}
@@ -353,13 +349,17 @@ def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
     _replace_atomically(path, lambda fh: fh.write(text))
 
 
-def _say_rows(baseline: dict[str, dict[str, str]], met: set[str]) -> None:
-    """What the baseline still asks for, on every run that reads a store; the exit code does not change. Every expired
-    row, by the start of its digest, and how many unproven strings are among those `met` in the stores."""
+def _say_unproven(baseline: dict[str, dict[str, str]], met: set[str]) -> None:
+    """How many unproven strings are among those `met` in the stores; the exit code does not change."""
     unproven = [baseline[d] for d in met & set(baseline) if baseline[d]["status"] == "unproven"]
     if unproven:
         _say(f"app_db_secrets: WARNING — {len(unproven)} baselined string(s) in these stores may be valid credentials (no "
              "record that they were revoked). Revoke them: docs/STORE_CLEANUP_AFTER_ROTATION.md")
+
+
+def _say_expired(baseline: dict[str, dict[str, str]]) -> None:
+    """Every expired row, by the start of its digest, on every run, with a store to read or none; the exit code does not
+    change."""
     for digest, row in sorted(baseline.items()):
         if _expired(row):
             what = "not proven revoked" if row["status"] == "unproven" else f"recorded as {row['status']}, not looked at"
@@ -549,6 +549,7 @@ def triage_rows(args) -> int:
     save_baseline(args.baseline, {**baseline, **done})
     for digest, row in sorted(done.items()):
         _say(f"app_db_secrets: row {digest[:8]} ({row['class']}) triaged: {row['status']} until {row['expires']}")
+    _say_expired({**baseline, **done})
     return 0
 
 
@@ -566,6 +567,8 @@ def run_committed(args) -> int:
         user_checkout.adopt(checkout, RELATIVE_FROM_CHECKOUT)
     except ValueError as e:
         raise FailClosed(str(e)) from e
+    baseline = load_baseline(args.baseline)
+    _say_expired(baseline)
     app_dirs = committed_app_dirs(tree, checkout)
     stores = committed_stores(tree, checkout, app_dirs, machine_stores())
     if not stores:
@@ -573,11 +576,10 @@ def run_committed(args) -> int:
               f"check reads that the run on the user's checkout does not read "
               f"({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
         return 0
-    baseline = load_baseline(args.baseline)
     hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)]
     new_hits = [h for h in hits if h[1] or h[5] not in baseline]
     if not args.update_baseline:
-        _say_rows(baseline, {h[5] for h in hits if not h[1]})
+        _say_unproven(baseline, {h[5] for h in hits if not h[1]})
     if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
         print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
@@ -630,6 +632,8 @@ def run(args) -> int:
                     raise FailClosed(str(e)) from e
             if args.db_dir is not None:
                 os.environ[APP_DIR_ENV] = str(args.db_dir)
+            baseline = load_baseline(args.baseline)
+            _say_expired(baseline)
             app_dir = resolve_app_dir()
         if app_dir is None:
             _say("app_db_secrets: SKIP — no Freebuff app dir on this machine "
@@ -639,7 +643,6 @@ def run(args) -> int:
         if not stores:
             _say(f"app_db_secrets: SKIP — {app_dir} has no {STORE_GLOB} stores")
             return 0
-        baseline = load_baseline(args.baseline)
         new_hits: list[tuple[Path, str, int, str]] = []
         baselined = 0
         met: list[tuple[str, str]] = []
@@ -651,7 +654,7 @@ def run(args) -> int:
                 else:
                     new_hits.append((store, name, offset, digest))
         if args.update_baseline:
-            _say_rows(baseline, {digest for _, digest in met})
+            _say_unproven(baseline, {digest for _, digest in met})
             added = record(args, baseline, met)
             _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
             left = len({digest for _, digest in met}) - added
@@ -659,7 +662,7 @@ def run(args) -> int:
                 _say(f"app_db_secrets: {left} string(s) that have a row already were left as they were; triage one with "
                      "--row (docs/STORE_CLEANUP_AFTER_ROTATION.md)")
             return 0
-        _say_rows(baseline, {digest for _, digest in met})
+        _say_unproven(baseline, {digest for _, digest in met})
         if new_hits:
             _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
                  f"until triaged (app dir: {app_dir}):")

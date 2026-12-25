@@ -78,7 +78,7 @@ PROVIDER_PATTERNS = GITHUB_PATTERNS + [
     ("google-api-key", re.compile(r"AIza[A-Za-z0-9_\-]{35}")),
     ("google-auth-key", re.compile(r"AQ\.Ab[A-Za-z0-9_\-]{40,}")),
     ("google-client-key", re.compile(r"GOCSPX-[A-Za-z0-9_\-]{28}")),
-    ("google-oauth-access", re.compile(r"ya29\.[A-Za-z0-9_\-]{20,}")),
+    ("google-oauth-access", re.compile(r"ya29\.(?:[a-z]\.)?[A-Za-z0-9_\-]{20,}")),
     ("slack-key", re.compile(r"xox[a-z]-[A-Za-z0-9\-]{10,}")),
     ("slack-app-key", re.compile(r"xapp-[0-9]-[A-Za-z0-9\-]{20,}")),
     ("slack-webhook", re.compile(r"hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/]{20,}")),
@@ -133,25 +133,30 @@ _KEY_MAX = 1 << 16
 # no "+" here or in _KEY_BARE: it is a character of base64, and a run of it would be read in every way there is
 _KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
 _KEY_LINE = r"[A-Za-z0-9+/]{16,}=*(?![A-Za-z0-9_.\-])"
-_KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash): [^\n\\]*))+")
+_KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\n\\]*))+")
 _KEY_LAST_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]+=*")
 _KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)[^\n\\]{0,80}[^A-Za-z0-9+/=\n\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
 _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
 _KEY_BREAK = re.compile(r"\n|\\n")
-_KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
+_KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}=*")
 _KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
-_KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash): "
+_KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
+
+
+def _key_runs(line: str) -> list[re.Match[str]]:
+    """The runs of a line that are a key's text: 40 characters of base64 that are no hex digest."""
+    return [run for run in _KEY_RUN.finditer(line) if not re.fullmatch(r"[0-9a-fA-F]+", run[0])]
 
 
 def _holds_key_text(line: str) -> bool:
-    """A line of a key's body, whatever stands before or after it: 40 characters of base64 that are no hex digest."""
-    return any(not re.fullmatch(r"[0-9a-fA-F]+", run[0]) for run in _KEY_RUN.finditer(line))
+    """A line of a key's body, whatever stands before or after it."""
+    return bool(_key_runs(line))
 
 
-def _holds_short_key_text(line: str) -> bool:
+def _short_key_runs(line: str) -> list[str]:
     """The same where a key is wrapped short: 16 characters, with a small letter, a capital and a digit."""
-    return any(all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
-               for run in re.finditer(r"[A-Za-z0-9+/]{16,}", line))
+    return [run[0] for run in re.finditer(r"[A-Za-z0-9+/]{16,}", line)
+            if all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9]"))]
 
 
 class _KeyMarks:
@@ -176,7 +181,7 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
         others, found, bare = 0, False, True
         for line in _KEY_BREAK.split(text[end:marks.ends[at][0]]):
             bare = bare and bool(_KEY_BARE.fullmatch(line))
-            if _holds_key_text(line) or _holds_short_key_text(line) or re.search(_KEY_FIELD, line):
+            if _holds_key_text(line) or _short_key_runs(line) or re.search(_KEY_FIELD, line):
                 others, found = 0, True
             else:
                 others += 1
@@ -187,18 +192,21 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
                 return marks.ends[at][1]
     lines = _KEY_LINES.match(text, end, stop)
     cut = lines.end() if lines else end
-    # the same for lines that _KEY_LINES does not know: two others before each (what a wrapper adds), five where one of
-    # them is a field
+    # the same for lines that _KEY_LINES does not know: two others before each, five after a field. A key on one line
+    # (JSON) is broken by "\\n"; elsewhere that belongs to the line it stands in
+    line_end = text.find("\n", end, stop)
+    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n")
     pos, others, most = end, 0, 2
     while pos < stop and others <= most:
-        brk = _KEY_BREAK.search(text, pos, stop)
+        brk = breaks.search(text, pos, stop)
         line = text[pos:brk.start() if brk else stop]
-        if _holds_key_text(line):
-            cut, others, most = max(cut, pos + len(line)), 0, 2
+        runs = _key_runs(line)
+        if runs:
+            cut, others, most = max(cut, pos + runs[-1].end()), 0, 2
         else:
-            others += 1
+            others += pos > end
             if re.search(_KEY_FIELD, line):
-                most = 5
+                others, most = 0, 5
         pos = brk.end() if brk else stop
     if cut == end:
         last = _KEY_ONLY_LINE.match(text, end, stop)
@@ -228,10 +236,44 @@ def _credential_end(name: str, m: re.Match[str], marks: _KeyMarks) -> int:
     return (closed or _BARE_REST.match(text, end)).end()
 
 
+_JWT_REST = re.compile(r"[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+){0,2}")
+
+
+def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = None) -> str:
+    """What tells the credential that `m`, a match of the pattern `name`, begins from every other: what a digest is taken
+    of. That is the match, but where that can be the same for two credentials. A private key's is its header: the key is
+    told by all up to its END line, or, where it is cut off, by the header and the runs of key text behind it, and a
+    header with none stands for itself, whatever the text around it says. An app token's goes no further than its JWT's
+    header: it is told by all its parts. A value told by its name is told by the whole of it, to `end`."""
+    text, begin = m.string, m.end()
+    if name == "private-key":
+        at = bisect.bisect_left(marks.begins, begin)
+        stop = marks.begins[at] if at < len(marks.begins) else len(text)
+        at = bisect.bisect_left(marks.ends, (begin, 0))
+        if at < len(marks.ends) and marks.ends[at][0] <= min(stop, begin + _KEY_MAX):
+            return text[m.start():marks.ends[at][1]]
+        end = max(_key_end(text, begin, marks), min(begin + 1024, stop))
+        return "\n".join([m[0], *_short_key_runs(text[begin:end])])
+    if name == "github-app-jwt":
+        return text[m.start():_JWT_REST.match(text, begin).end()]
+    return text[m.start():end] if name in _ASSIGNED and end is not None else m[0]
+
+
+def credential_matches(text: str, patterns) -> list[tuple[str, int, str]]:
+    """(class, start, _identity()) for every match in `text`, those that overlap too."""
+    marks: _KeyMarks | None = None
+    found = []
+    for name, pat in patterns:
+        for m in pat.finditer(text):
+            marks = marks or _KeyMarks(text)
+            found.append((name, m.start(), _identity(name, m, marks)))
+    return found
+
+
 def credential_spans(text: str, patterns=None) -> list[tuple[int, int, str, str]]:
-    """(start, end, class, what the pattern matched) for each credential in `text`, in order and apart from each other,
-    whole to its end. Of the matches that overlap, the first, longest and most specific gives the class, and the span
-    covers them all."""
+    """(start, end, class, _identity()) for each credential in `text`, in order and apart from each other, whole to its
+    end. Of the matches that overlap, the first, longest and most specific gives the class, and the span covers them
+    all."""
     found = []
     marks: _KeyMarks | None = None
     for rank, (name, pat) in enumerate(PATTERNS if patterns is None else patterns):
@@ -240,14 +282,14 @@ def credential_spans(text: str, patterns=None) -> list[tuple[int, int, str, str]
             marks = marks or _KeyMarks(text)
             if m.end() > end:   # else inside the credential before it, which is read to its end once
                 end = _credential_end(name, m, marks)
-            found.append((m.start(), -m.end(), rank, end, name, m[0]))
+            found.append((m.start(), -m.end(), rank, end, name, m))
     spans: list[tuple[int, int, str, str]] = []
-    for start, _, _, end, name, matched in sorted(found):
+    for start, _, _, end, name, m in sorted(found, key=lambda f: f[:3]):
         if spans and start < spans[-1][1]:
             first = spans[-1]
             spans[-1] = (first[0], max(first[1], end), *first[2:])
         else:
-            spans.append((start, end, name, matched))
+            spans.append((start, end, name, _identity(name, m, marks, end)))
     return spans
 
 
