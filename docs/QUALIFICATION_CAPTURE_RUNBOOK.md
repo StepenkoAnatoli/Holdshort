@@ -24,4 +24,6 @@ reviews real provider evidence. This runbook describes the minimum process.
 ## Synthetic records
 
 For CI/tests only: `python tools/qualify_billing.py synthetic <outdir>`.
-Synthetic records are never provider evidence.
+Synthetic records are never provider evidence. They carry `"synthetic": true` and
+qualify the reserved endpoint `https://synthetic.invalid`, so `validate` and the real
+adapter both refuse them.

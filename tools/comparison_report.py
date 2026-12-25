@@ -87,13 +87,12 @@ def wilson(correct: int, total: int, z: float = 1.96):
 # Student t 0.975 quantiles by degrees of freedom (a case-clustered interval has n_cases - 1)
 T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
         11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
-        20: 2.086, 25: 2.060, 30: 2.042}
+        20: 2.086, 25: 2.060, 30: 2.042, 40: 2.021, 60: 2.000, 120: 1.980}
 
 
 def t_quantile(df: int) -> float:
-    """The 0.975 quantile, rounded up to the nearest tabled df below (conservative); 1.96 beyond 30."""
-    if df > 30:
-        return 1.96
+    """The 0.975 quantile, that of the nearest tabled df at or below it, so never too small: the normal 1.96 is the
+    limit, below every finite df's quantile."""
     return T975[max(d for d in T975 if d <= df)]
 
 

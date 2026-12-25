@@ -99,6 +99,21 @@ class LiveFill(unittest.TestCase):
             self.assertEqual(cell["planned_observations"], 4)
         self.assertTrue(tally.tally_summary(sheet)["integrity_ok"])
 
+    def test_a_dry_run_is_never_an_observation(self):
+        dry = entry(decision="simulated", dry_run=True, reservation_id="r", transport_started_at=None)
+        reserved = entry(decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None,
+                         reservation_id="r")
+        unmarked = {**dry, "decision": "dispatched"}
+        del unmarked["dry_run"]  # as versions before the marker wrote it
+        for row in (dry, unmarked, entry(decision="blocked-gate4", dry_run=True, input_tokens=0, output_tokens=0,
+                                         cost_usd=0)):
+            with self.subTest(row=row["decision"]):
+                sheet = self.sheet()
+                rows = [row] if row["decision"] == "blocked-gate4" else [reserved, row]
+                findings = tally.import_from_ledger(sheet, rows, self.assignments(), PRICES)
+                self.assertEqual([f["kind"] for f in findings], ["dry-run"])
+                self.assertEqual(tally.tally_summary(sheet, PRICES)["observations_recorded"], 0)
+
     def test_csv_headers_are_unique_and_preserve_planned_task(self):
         self.assertEqual(len(gen.CSV_FIELDS), len(set(gen.CSV_FIELDS)))
         stream = io.StringIO()

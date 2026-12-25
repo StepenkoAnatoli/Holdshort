@@ -20,6 +20,8 @@ Covers the §5 cap surface and the Gate-4 fail-closed contract:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -71,12 +73,13 @@ with tempfile.TemporaryDirectory() as td:
     d = new(tmp)
     e = d.attempt("T1", "cloud-C", "req", work_bound=0.05, review_bound=0.05,
                   expected_in=200_000, expected_out=20_000)
-    check("T1 dispatched", e.decision == "dispatched", e.reason)
+    check("T1 dry run settles as simulated", (e.decision, e.usage_status, e.dry_run) == ("simulated", "simulated", True),
+          f"{e.decision} {e.usage_status}")
     # 200k prompt tokens > 100k threshold: Haiku 5.5 long-context tier, $0.50 in / $2.50 out
     check("T1 cost model", abs(e.cost_usd - (0.50 * 0.2 + 2.50 * 0.02)) < 1e-9, f"{e.cost_usd}")
     es = entries(ledger(tmp))
     check("T1 reservation then settlement written", len(es) == 2 and es[0]["task_id"] == "T1"
-          and es[0]["decision"] == "dispatch-reserved" and es[1]["decision"] == "dispatched", str(len(es)))
+          and es[0]["decision"] == "dispatch-reserved" and es[1]["decision"] == "simulated", str(len(es)))
 
 # T2 attempt cap -----------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -138,8 +141,8 @@ with tempfile.TemporaryDirectory() as td:
     d.now_fn = lambda: t0 + 300.0
     e3 = d.attempt("T6", "local-L", "req", work_bound=0.0, review_bound=0.0,
                    expected_in=1_000, expected_out=1_000)
-    check("T6 dispatched under deadline", e1.decision == "dispatched", e1.reason)
-    check("T6 just-under passes", e2.decision == "dispatched", e2.reason)
+    check("T6 dispatched under deadline", e1.decision == "simulated", e1.reason)
+    check("T6 just-under passes", e2.decision == "simulated", e2.reason)
     check("T6 equality expires", e3.decision == "blocked-deadline", e3.reason)
 
 # T7 repair allowance (1 per task) ---------------------------------------------------
@@ -156,7 +159,7 @@ with tempfile.TemporaryDirectory() as td:
     # profile switch does NOT count as repair (plan: differently-qualified profile consumes escalation)
     e2 = d.attempt("T7-alt", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=10_000, expected_out=1_000)
-    check("T7 profile switch not a repair", e2.decision == "dispatched", e2.reason)
+    check("T7 profile switch not a repair", e2.decision == "simulated", e2.reason)
 
 # T8 pilot cap --------------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -174,7 +177,7 @@ with tempfile.TemporaryDirectory() as td:
     check("T8 pilot spend stays <= cap", d.pilot_spent <= 20.0, str(d.pilot_spent))
     e2 = d.attempt("T8b2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=1_000, expected_out=1_000)   # $0.0006 still fits
-    check("T8 pilot cap is spend-based, not blanket", e2.decision == "dispatched", e2.reason)
+    check("T8 pilot cap is spend-based, not blanket", e2.decision == "simulated", e2.reason)
 
 # T9 ledger append-only -------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -206,10 +209,80 @@ with tempfile.TemporaryDirectory() as td:
     check("T10 no egress without consent", calls == [], str(calls))
 
     d2 = new(tmp, dispatch_fn=fake_dispatch, confirm_egress=True)
+    e = d2.attempt("T10x", "cloud-C", "req", work_bound=0.01, review_bound=0.01, expected_in=10_000)
+    check("T10 a real send refuses a dry-run ledger", e.decision == "blocked:budget-state" and calls == []
+          and not any(x["task_id"] == "T10x" for x in entries(ledger(tmp))), e.reason)
+
+    (tmp / "live").mkdir()
+    d2 = new(tmp / "live", dispatch_fn=fake_dispatch, confirm_egress=True)
     e = d2.attempt("T10e", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=10_000)
     check("T10 egress consent dispatches", e.decision == "dispatched", e.reason)
     check("T10 dispatch_fn was called", calls == ["cloud-C"], str(calls))
+
+    # B8: a dry run must not debit a pilot's ledger, whichever instance asks
+    before = ledger(tmp / "live").read_bytes()
+    spent = d2.pilot_spent
+    e = new(tmp / "live").attempt("T10d", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
+                                  expected_in=10_000, expected_out=1_000)
+    check("T10 a dry run refuses a real ledger", e.decision == "blocked:budget-state" and e.cost_usd is None, e.reason)
+    check("T10 the refused dry run changed nothing", ledger(tmp / "live").read_bytes() == before
+          and d2.pilot_spent == spent)
+
+# T10 (cont.) ledgers written before dry runs were marked ------------------------------------
+with tempfile.TemporaryDirectory() as td:
+    for name, egress, null_start in (("dry", False, True), ("real", True, False)):
+        folder = Path(td) / name
+        folder.mkdir()
+        d = new(folder, dispatch_fn=fake_dispatch, confirm_egress=egress)
+        d.attempt("old", "cloud-C", "req", work_bound=0.01, review_bound=0.01, expected_in=10_000, expected_out=1_000)
+        with d.budget.transaction() as doc:  # as an older version wrote it
+            del doc["dry_run"]
+            for event in doc["events"]:
+                del event["dry_run"]
+                if event["decision"] == "simulated":
+                    event.update(decision="dispatched", usage_status="observed")
+        ledger(folder).unlink()
+        for other, allowed in ((egress, True), (not egress, False)):
+            e = new(folder, dispatch_fn=fake_dispatch, confirm_egress=other).attempt(
+                "new", "cloud-S", "req", work_bound=0.01, review_bound=0.01, expected_in=1_000, expected_out=1_000)
+            check(f"T10 an unmarked {name} ledger {'accepts' if allowed else 'refuses'} egress={other}",
+                  (e.decision != "blocked:budget-state") is allowed, e.reason)
+
+# T10 (cont.) an interrupted dry run does not stop its ledger for good -----------------------
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    bounds = dict(work_bound=0.01, review_bound=0.01, expected_in=1_000, expected_out=1_000)
+    with patch.object(ld.LiveDispatcher, "_settle_receipt", side_effect=KeyboardInterrupt):
+        try:
+            new(tmp).attempt("cut", "cloud-C", "req", **bounds)
+        except KeyboardInterrupt:
+            pass
+    check("T10 the interruption left a reservation", entries(ledger(tmp))[-1]["decision"] == "dispatch-reserved")
+    d = new(tmp)
+    e = d.attempt("next", "cloud-C", "req", **bounds)
+    cut = [x for x in entries(ledger(tmp)) if x["task_id"] == "cut"][-1]
+    check("T10 an interrupted dry run settles at zero and the ledger goes on", e.decision == "simulated"
+          and (cut["decision"], cut["cost_usd"], cut["attempt_no"]) == ("simulated", 0.0, 1), f"{e.decision} {cut}")
+    check("T10 its task can be closed", d.abandon_task("cut", evidence_ref="local").decision == "task-abandoned")
+
+# T10 (cont.) the command line never opens the pilot's ledger for a dry run ------------------
+with tempfile.TemporaryDirectory() as td:
+    opened = []
+
+    class Recorder(ld.LiveDispatcher):
+        def __init__(self, prices, ledger_path, **kw):
+            opened.append(Path(ledger_path))
+            super().__init__(prices, Path(td) / Path(ledger_path).name, **kw)
+    argv = ["--profile", "cloud-C", "--task-id", "cli", "--request", "x", "--work-bound", "0.01",
+            "--review-bound", "0.01", "--expected-in-tokens", "1000", "--expected-out-tokens", "500"]
+    with patch.object(ld, "LiveDispatcher", Recorder), contextlib.redirect_stdout(io.StringIO()) as out:
+        rc = ld.main(argv)
+    row = json.loads(out.getvalue())
+    check("T10 the CLI's dry run says so and exits 0", rc == 0 and row["decision"] == "simulated"
+          and row["usage_status"] == "simulated" and "no request was sent" in row["reason"], out.getvalue())
+    check("T10 the CLI's dry run has its own default ledger", opened == [ld.DRY_RUN_LEDGER_DEFAULT]
+          and ld.DRY_RUN_LEDGER_DEFAULT != ld.LEDGER_DEFAULT, str(opened))
 
 # T11 repair not burned by cost-cap rejection ------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -222,7 +295,7 @@ with tempfile.TemporaryDirectory() as td:
     check("T11 big repair rejected", r.decision == "blocked-cost-cap", r.reason)
     s = d.attempt("T11", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                   expected_in=10_000, expected_out=1_000)
-    check("T11 repair still allowed afterwards", s.decision == "dispatched", s.reason)
+    check("T11 repair still allowed afterwards", s.decision == "simulated", s.reason)
 
 # Invalid numeric bounds must never invoke even a fake transport.
 with tempfile.TemporaryDirectory() as td:

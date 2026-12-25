@@ -136,6 +136,8 @@ def observation_problems(obs, prices):
             problems.append("latency_s must match the observed transport interval")
     elif latency != UNKNOWN_LATENCY:
         problems.append("transport latency requires both start and finish evidence")
+    if pr.is_dry_run(entry):
+        problems.append("a dry run sent nothing, so it is not a measured observation")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -388,7 +390,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         for obs in c["observations"]:
             if not empty_observation(obs) and type(obs.get("ledger_line_no")) is int:
                 imported[obs["ledger_line_no"]] = (cell_id, obs)
-    from pilot_report import effective_entries, ledger_problems
+    from pilot_report import effective_entries, is_dry_run, ledger_problems
     invalid_rows = ledger_problems(entries)
     for idx, errors in invalid_rows.items():
         e = entries[idx - 1]
@@ -442,6 +444,9 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
                 "verification-complete", "dispatch-cancelled", "task-abandoned",
                 "blocked-verified", "blocked-abandoned", "blocked-uncertain")):
             continue  # acceptance evidence is not an additional model trial
+        if is_dry_run(e):
+            _finding("dry-run", "a dry run sent nothing, so it is not a measured observation")
+            continue
         if any(e.get(field) is None for field in ("input_tokens", "output_tokens", "cost_usd")):
             _finding("unknown-usage", "unsettled dispatch is not a completed measured observation")
             continue

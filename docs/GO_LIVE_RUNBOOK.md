@@ -65,7 +65,8 @@ python tools/live_dispatcher.py \
   --work-bound 0.01 --review-bound 0.01 \
   --expected-in-tokens 10000 --expected-out-tokens 1000 \
   --ledger "$warmup_dir/dryrun_ledger.jsonl"
-# expect: {"decision": "dispatched", "cost_usd": 0.0015, ...}, exit 0
+# expect: {"decision": "simulated", "usage_status": "simulated", "cost_usd": 0.0015, ...}, exit 0
+# "simulated": no request was sent, and cost_usd is the price the expected tokens would have
 
 python tools/live_dispatcher.py --profile cloud-XYZ --task-id dryrun-2 \
   --request "x" --work-bound 0.01 --review-bound 0.01 --ledger "$warmup_dir/dryrun_ledger.jsonl"
@@ -75,7 +76,9 @@ python tools/live_dispatcher.py --profile cloud-XYZ --task-id dryrun-2 \
 Create a new temporary directory each time you repeat this warm-up. A ledger's
 SQLite authority retains attempts and deadlines even for dry runs. Reusing a
 prior warm-up ledger correctly resumes its counters; it does not start a fresh
-probe. Keep real pilot state separate and preserve it for reconciliation.
+probe. Keep real pilot state separate and preserve it for reconciliation. The
+dispatcher enforces that: a ledger holds real sends or dry runs, never both, and
+without `--ledger` a dry run uses `tools/dry_run.ledger.jsonl`, not the pilot's.
 
 ## 3. Live dispatch — qualified configuration, both flags required
 

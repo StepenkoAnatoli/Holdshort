@@ -80,7 +80,7 @@ class OwnerCase(unittest.TestCase):
         e = self.d.attempt(task_id, profile, "req", work_bound=0.01,
                            review_bound=0.01, expected_in=10000,
                            expected_out=1000, review_calls=0)
-        self.assertEqual(e.decision, "dispatched")
+        self.assertEqual(e.decision, "simulated")  # no egress: a dry run
         self.clock[0] += 1.0
         return e
 

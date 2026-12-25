@@ -404,7 +404,10 @@ class PilotClose(unittest.TestCase):
     def _authority_fixture(self, directory):
         import live_dispatcher as ld
         ledger = Path(directory) / "ledger.jsonl"
-        dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
+        def send(*args):  # a mocked real send: a dry run would be reported apart from the pilot's spend
+            return 10000, 1000
+        send.max_tokens, send.count_tokens = 1000, lambda *args: 0
+        dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000, dispatch_fn=send, confirm_egress=True)
         result = dispatcher.attempt("authority-task", "cloud-C", "synthetic", work_bound=.01,
                                     review_bound=.02, expected_in=10000, expected_out=1000)
         self.assertEqual(result.decision, "dispatched")
@@ -415,6 +418,30 @@ class PilotClose(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(io.StringIO()):
             status = pc.main(["--ledger", str(ledger), *extra])
         return status, json.loads(output.getvalue())
+
+    def test_a_dry_run_closes_as_simulated_with_no_spend(self):
+        import live_dispatcher as ld
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "dry.jsonl"
+            d = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
+            d.attempt("dry", "cloud-C", "synthetic", work_bound=.01, review_bound=.02, expected_in=10000, expected_out=1000)
+            d.complete_verification("dry", evidence_ref="local-check")
+            status, closure = self._close_cli(ledger)
+        self.assertEqual(status, 0, closure["pilot_totals"]["problems"])
+        self.assertEqual((closure["closures"][0]["disposition"], closure["closures"][0]["spend_usd"]), ("simulated", 0))
+        totals = closure["pilot_totals"]
+        self.assertEqual((totals["completed"], totals["dispatches"], totals["total_spend_usd"]), (0, 0, 0))
+        self.assertEqual((totals["dry_run"], totals["simulated_cost_usd"]), (True, .0015))
+        self.assertIn("Dry run: 1 simulated", pc.markdown(closure))
+
+    def test_headroom_counts_simulated_cost_as_the_dispatcher_does(self):
+        old_dry = dict(e("D", "cloud-C", "dispatched", 10_000, 1_000, 0.0015), reservation_id="r",
+                       transport_started_at=None)
+        reserved = dict(old_dry, decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None)
+        closure = pc.close_ledger(PRICES, [reserved, old_dry, e("R", "cloud-C", "dispatched", 10_000, 1_000, 0.0015)])
+        totals = closure["pilot_totals"]
+        self.assertEqual((totals["total_spend_usd"], totals["simulated_cost_usd"]), (.0015, .0015))
+        self.assertAlmostEqual(totals["headroom_usd"], totals["cap_pilot_usd"] - .003, places=6)
 
     def test_cli_uses_authority_without_optional_store(self):
         with tempfile.TemporaryDirectory() as directory:

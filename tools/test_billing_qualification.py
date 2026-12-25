@@ -2,11 +2,15 @@
 from copy import deepcopy
 import hashlib
 import json
+import contextlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import billing_qualification as bq
+import qualify_billing as qb
 
 MODELS = {"cloud-S": "claude-sonnet-5-5", "cloud-C": "claude-haiku-5-5",
           "cloud-O": "claude-opus-5-5", "cloud-F": "claude-fable-5-1"}
@@ -109,6 +113,24 @@ class BillingQualification(unittest.TestCase):
             record = deepcopy(self.record); record["profiles"]["cloud-C"][field] = value
             self.save(record)
             with self.subTest(field=field), self.assertRaises(bq.BillingQualificationError): self.load()
+
+    def test_a_synthetic_record_cannot_qualify_a_real_send(self):
+        """B7: `synthetic` wrote a record the real adapter accepted, and built the provider request from."""
+        import dispatch_adapter as da
+        out = Path(self.temp.name) / "synthetic"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qb.main(["synthetic", str(out)]), 0)
+            record, prices = out / "synthetic-qualification.json", out / "synthetic-prices.json"
+            self.assertEqual(qb.main(["validate", str(record), "--prices", str(prices)]), 2)
+        doc = json.loads(record.read_text(encoding="utf-8"))
+        self.assertIs(doc["synthetic"], True)
+        self.assertTrue(doc["endpoint"].endswith(".invalid"))
+        with unittest.mock.patch.object(da, "_post", side_effect=AssertionError("a request was built")):
+            with self.assertRaisesRegex(da.DispatchRefused, "does not match the supported request scope"):
+                da.build_dispatch_fn(api_key="k", qualification_path=record, prices_path=prices)
+            # the same record for the approved endpoint is accepted: the endpoint alone is what refuses it
+            record.write_text(json.dumps(dict(doc, endpoint=qb.ENDPOINT)), encoding="utf-8")
+            da.build_dispatch_fn(api_key="k", qualification_path=record, prices_path=prices)
 
     def test_arbitrary_record_shapes_refused(self):
         for record in (None, [], {}, True, {"qualified": True, "schema_version": []}):

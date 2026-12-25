@@ -37,6 +37,8 @@ ASSIGNMENTS_DEFAULT = REPO_ROOT / "tools" / "live_fill_assignments.json"
 
 def disposition_of(task_row: dict) -> str:
     outcome = task_row.get("outcome", "")
+    if task_row.get("simulated_attempts") and outcome in ("dispatched", "verified", "awaiting-verification"):
+        return "simulated"  # a dry run sent nothing, so it completed nothing
     if outcome in ("dispatched", "verified"):
         return "completed"
     if isinstance(outcome, str) and outcome.startswith("blocked:"):
@@ -55,6 +57,7 @@ def close_ledger(prices: dict, entries: List[dict], *, accounting_report=None) -
             "task_id": st["task_id"],
             "attempts": st["attempts"],
             "spend_usd": round(st["spent"], 6),
+            "simulated_cost_usd": round(st.get("simulated_cost", 0.0), 6),
             "spend_complete": st.get("spend_complete", True),
             "review_reserved_usd": round(st.get("review_reserved", 0), 6),
             "uncertain_reserved_usd": round(st.get("uncertain_reserved", 0), 6),
@@ -62,7 +65,7 @@ def close_ledger(prices: dict, entries: List[dict], *, accounting_report=None) -
             "disposition": disposition_of(st),
             "same_profile_repairs_credited": st.get("same_profile_repairs_credited", 0),
             "within_attempt_cap": st["attempts"] <= caps["max_attempts_per_task"],
-            "within_cost_cap": (st["spent"] <= caps["max_cost_per_task_usd"] + 1e-9
+            "within_cost_cap": (st["spent"] + st.get("simulated_cost", 0.0) <= caps["max_cost_per_task_usd"] + 1e-9
                                 if st.get("spend_complete", True) else None),
             "accounting_gap": accounting_gap,
         }
@@ -70,20 +73,25 @@ def close_ledger(prices: dict, entries: List[dict], *, accounting_report=None) -
 
     n_completed = sum(1 for c in closures if c["disposition"] == "completed")
     n_blocked = sum(1 for c in closures if c["disposition"].startswith("blocked"))
+    # The dispatcher's caps count simulated cost too (a ledger older than the dry-run rule can hold both kinds).
+    charged = base["pilot"]["total_spend_usd"] + base["pilot"].get("simulated_cost_usd", 0.0)
     pilot = {
         "tasks_closed": len(closures),
         "completed": n_completed,
         "blocked": n_blocked,
         "dispatches": base["pilot"]["dispatches"],
         "total_spend_usd": base["pilot"]["total_spend_usd"],
+        "dry_run": base["pilot"].get("dry_run", False),
+        "simulated_dispatches": base["pilot"].get("simulated_dispatches", 0),
+        "simulated_cost_usd": base["pilot"].get("simulated_cost_usd", 0.0),
         "cap_task_usd": caps["max_cost_per_task_usd"],
         "cap_pilot_usd": caps["max_cost_per_pilot_usd"],
         "reserved_usd": base["pilot"].get("reserved_usd", 0),
         "total_spend_complete": base["pilot"].get("total_spend_complete", True),
-        "headroom_usd": (round(caps["max_cost_per_pilot_usd"] - base["pilot"]["total_spend_usd"]
+        "headroom_usd": (round(caps["max_cost_per_pilot_usd"] - charged
                                - base["pilot"].get("reserved_usd", 0), 6)
                           if base["pilot"].get("reserved_complete", True) else None),
-        "within_pilot_cap": (base["pilot"]["total_spend_usd"] <= caps["max_cost_per_pilot_usd"] + 1e-9
+        "within_pilot_cap": (charged <= caps["max_cost_per_pilot_usd"] + 1e-9
                              if base["pilot"].get("total_spend_complete", True) else None),
         "halted": base["pilot"].get("halted", False),
         "reservation_overruns": base["pilot"].get("reservation_overruns", 0),
@@ -119,6 +127,10 @@ def markdown(closure: dict) -> str:
                 f"known spend ${p['total_spend_usd']:.6f} of ${p['cap_pilot_usd']:.2f} "
                 f"({'complete' if p['total_spend_complete'] else 'incomplete'}; ${p['reserved_usd']:.6f} reserved); "
                 f"(headroom {headroom}); accounting {p['accounting_status']}.")
+    if p["dry_run"] or p["simulated_dispatches"]:
+        rows.append(f"Dry run: {p['simulated_dispatches']} simulated dispatch(es) priced at "
+                    f"${p['simulated_cost_usd']:.6f}; nothing was sent for them, and they are in the headroom's caps but not in "
+                    "the dispatches or spend above.")
     if p["halted"]:
         rows.append(f"Pilot stopped: unresolved usage or reservation overrun ({p['reservation_overruns']} overrun(s)).")
     rows.append("_No section-7 decision is derived from this table; see the Phase 4 report's section-4 fields._")

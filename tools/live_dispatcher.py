@@ -7,7 +7,9 @@ usage survive restarts. Known usage settles the reservation; partial or unknown
 usage is retained and stops the pilot. The JSONL journal mirror is append-only.
 Provider input counts use an estimate plus a margin, so an overrun is recorded
 and stops further sends rather than being hidden as a zero-cost rejection.
-Egress remains opt-in through confirm_egress. See docs/DISPATCH_ACCOUNTING.md.
+Egress remains opt-in through confirm_egress. Without it nothing is sent: the
+attempt is a dry run, settled as `simulated` (never `dispatched` or `observed`),
+in a ledger that holds dry runs only. See docs/DISPATCH_ACCOUNTING.md.
 """
 from __future__ import annotations
 
@@ -51,11 +53,37 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PRICES_PATH = REPO_ROOT / "tools" / "prices-2.json"
 LEDGER_DEFAULT = REPO_ROOT / "tools" / "pilot_ledger.jsonl"
+# A dry run never opens the pilot's ledger by default (both names are git-ignored).
+DRY_RUN_LEDGER_DEFAULT = REPO_ROOT / "tools" / "dry_run.ledger.jsonl"
 TASK_STATE_DEFAULT = REPO_ROOT / "tools" / "task_state"
 
 # The token-counting endpoint documents its count as an estimate that can differ
 # from the billed input "by a small amount"; reserve this much above it.
 TOKEN_COUNT_MARGIN = 0.05
+
+# The settled decision, and usage status, of an attempt that sent nothing.
+SIMULATED = "simulated"
+SETTLED = ("dispatched", SIMULATED, "dispatch-error", "dispatch-reconciled")
+
+
+def _holds_real_attempts(events) -> Optional[bool]:
+    """What a journal written before ledgers were bound to one kind holds: True when any attempt may have been sent,
+    False when every attempt was a dry run, None when there is no attempt. Those versions recorded a dry run as
+    `dispatched` with a null transport_started_at, which a real send always fills. A row that does not say is real."""
+    found = None
+    settled = {e.get("reservation_id") for e in events if e.get("decision") in SETTLED + ("dispatch-cancelled",)}
+    for event in events:
+        decision = event.get("decision")
+        if decision == "dispatch-reserved" and event.get("reservation_id") not in settled:
+            return True  # interrupted: whether it was sent is unknown
+        if decision not in SETTLED:
+            continue
+        if decision == SIMULATED or (decision == "dispatched" and event.get("reservation_id")
+                                     and event.get("transport_started_at", "absent") is None):
+            found = False
+        else:
+            return True
+    return found
 
 
 def _priceable(profile: Any) -> bool:
@@ -108,6 +136,7 @@ class LedgerEntry:
     transport_started_at: Optional[float] = None
     transport_finished_at: Optional[float] = None
     mode: str = "enforce"
+    dry_run: bool = False
 
 
 class DispatchFailure(RuntimeError):
@@ -208,10 +237,23 @@ class LiveDispatcher:
                 task = doc["tasks"][task_id]
         return self._remember(task)
 
+    def _bind_kind(self, doc):
+        """A ledger holds real sends or dry runs, never both: a dry run cannot debit a pilot, and simulated spend can
+        neither fill nor pass for a pilot's accounting. The first attempt binds the ledger."""
+        dry_run = not self.confirm_egress
+        if "dry_run" not in doc:
+            real = _holds_real_attempts(doc["events"])
+            doc["dry_run"] = dry_run if real is None else not real
+        if doc["dry_run"] != dry_run:
+            raise BudgetStateError(
+                "this ledger holds real sends; a dry run needs its own ledger" if dry_run else
+                "this ledger holds dry runs; a real send needs its own ledger")
+
     def _record(self, doc, task, profile, decision, reason, **kwargs):
         kwargs.setdefault("review_reserved_usd", float(money(task["review_reserved"])))
         kwargs.setdefault("review_calls_reserved", task["review_calls_reserved"])
         kwargs.setdefault("mode", "shadow" if self.shadow else "enforce")
+        kwargs.setdefault("dry_run", doc.get("dry_run", False))
         entry = LedgerEntry(self.now_fn(), task["task_id"], task["attempts"], profile,
                             0, 0, 0.0, decision, reason, **kwargs)
         BudgetStore.event(doc, asdict(entry))
@@ -236,6 +278,7 @@ class LiveDispatcher:
             return (money(rates[0]) * in_toks + money(rates[1]) * out_toks) / Decimal("1000000")
 
     def _check(self, doc, task, profile, work, review, purpose, review_calls):
+        self._bind_kind(doc)
         def reject(decision, reason):
             return self._record(doc, task, profile, decision, reason, purpose=purpose)
         # Shadow labels observations; it never overrides authorization, terminal
@@ -303,6 +346,11 @@ class LiveDispatcher:
             return LedgerEntry(self.now_fn(), task_id, None, profile_id, 0, 0, 0.0,
                                "blocked-gate4", "dispatch purpose must be work or verification",
                                purpose="work")
+        # Before the task is created: a refused kind must not start a clock in the other kind's ledger.
+        # The task's own mirror is read first: a corrupt one is `blocked:state-corrupt`, whatever the ledger's kind.
+        self.owner.read_mirror(task_id)
+        with self.budget.transaction() as doc:
+            self._bind_kind(doc)
         st = self._task(task_id)
         profile = deepcopy(self.prices["profiles"].get(profile_id))
         if profile is None:
@@ -409,7 +457,8 @@ class LiveDispatcher:
                 result = LedgerEntry(self.now_fn(), task_id, task["attempts"], profile_id, 0, 0, 0.0,
                                      "blocked-deadline", "deadline stopped send after reservation; transport never began",
                                      identifier, 0.0, float(money(task["review_reserved"])), "not-dispatched", purpose,
-                                     task["review_calls_reserved"], mode="shadow" if self.shadow else "enforce")
+                                     task["review_calls_reserved"], mode="shadow" if self.shadow else "enforce",
+                                     dry_run=doc.get("dry_run", False))
                 cancelled = asdict(result)
                 cancelled["decision"] = "dispatch-cancelled"
                 BudgetStore.event(doc, cancelled)
@@ -470,8 +519,7 @@ class LiveDispatcher:
             raise BudgetStateError("invalid observed send receipt; preserved")
         task_id, identifier = receipt["task_id"], receipt["reservation_id"]
         for event in reversed(doc["events"]):
-            if event.get("reservation_id") == identifier and event.get("decision") in (
-                    "dispatched", "dispatch-error", "dispatch-reconciled"):
+            if event.get("reservation_id") == identifier and event.get("decision") in SETTLED:
                 return LedgerEntry(**{key: value for key, value in event.items()
                                       if key in LedgerEntry.__dataclass_fields__})
         task = doc["tasks"][task_id]
@@ -532,10 +580,13 @@ class LiveDispatcher:
                 if cost > reserve:
                     doc["halted"] = True
                     doc["overrun"] = True
-                reason = "failed send; known usage recorded" if failure else "actual usage settled"
+                simulated = doc.get("dry_run", False) and not failure
+                reason = ("failed send; known usage recorded" if failure else
+                          "dry run: no request was sent; expected usage priced" if simulated else "actual usage settled")
                 if cost > reserve:
                     reason += "; actual cost exceeded reservation; pilot stopped"
             else:
+                simulated = False
                 task["pending"]["status"] = "uncertain"
                 task["pending"]["known_cost"] = str(known_floor)
                 task["charged"] = str(money(task["charged"]) + known_floor)
@@ -552,10 +603,13 @@ class LiveDispatcher:
             result = LedgerEntry(receipt["ts"], task_id, task["attempts"], pending["profile_id"],
                                  in_toks if known else partial_in, out_toks if known else partial_out,
                                  float(cost) if known else None,
-                                 "dispatch-error" if failure or not known else "dispatched", reason,
+                                 SIMULATED if simulated else "dispatch-error" if failure or not known else "dispatched",
+                                 reason,
                                  identifier, float(reserve), float(money(task["review_reserved"])),
-                                 "observed" if known else "unknown", purpose, task["review_calls_reserved"],
-                                 float(cost if known else known_floor), mode="shadow" if self.shadow else "enforce")
+                                 SIMULATED if simulated else "observed" if known else "unknown", purpose,
+                                 task["review_calls_reserved"], float(cost if known else known_floor),
+                                 mode="shadow" if self.shadow else "enforce",
+                                 dry_run=doc.get("dry_run", False))
             result.settlement_status = "committed"
             result.transport_started_at = pending.get("transport_started_at")
             result.transport_finished_at = pending.get("transport_finished_at")
@@ -575,6 +629,8 @@ class LiveDispatcher:
             raise ValueError("reconciliation requires complete usage and finished-transport evidence")
         self._task(task_id)
         with self.budget.transaction() as doc:
+            if doc.get("dry_run", False):
+                raise BudgetStateError("a dry run sent nothing, so no provider receipt can settle it")
             task = doc["tasks"][task_id]
             pending = task["pending"]
             if pending is None or pending["id"] != reservation_id:
@@ -671,7 +727,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="wire the real Anthropic adapter as dispatch_fn (requires .env key and --confirm-egress)")
     ap.add_argument("--billing-qualification", default=None,
                     help="host qualification record for the approved modeled request billing scope")
-    ap.add_argument("--ledger", default=str(LEDGER_DEFAULT))
+    ap.add_argument("--ledger", default=None,
+                    help=f"observation ledger (default: tools/{LEDGER_DEFAULT.name} with --confirm-egress,"
+                         f" tools/{DRY_RUN_LEDGER_DEFAULT.name} for a dry run); one ledger never holds both")
     ap.add_argument("--task-store", default=None,
                     help="optional JSON state mirrors; authoritative counters always persist beside the ledger")
     ap.add_argument("--shadow", action="store_true",
@@ -699,7 +757,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         path = Path(value)
         return path if path.is_absolute() else REPO_ROOT / path
     task_store = repository_path(args.task_store) if args.task_store else None
-    d = LiveDispatcher(prices, repository_path(args.ledger), confirm_egress=args.confirm_egress,
+    ledger = args.ledger or (LEDGER_DEFAULT if args.confirm_egress else DRY_RUN_LEDGER_DEFAULT)
+    d = LiveDispatcher(prices, repository_path(ledger), confirm_egress=args.confirm_egress,
                        dispatch_fn=dispatch_fn, task_store=task_store, shadow=args.shadow)
     try:
         e = d.attempt(args.task_id, args.profile, args.request,
@@ -710,7 +769,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"decision": "dispatch-refused", "reason": str(exc)}), file=sys.stderr)
         return 2
     print(json.dumps(asdict(e), sort_keys=True))
-    return 0 if e.decision == "dispatched" else 1
+    return 0 if e.decision in ("dispatched", SIMULATED) else 1
 
 
 if __name__ == "__main__":

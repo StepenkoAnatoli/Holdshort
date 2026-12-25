@@ -105,9 +105,9 @@ def validate(doc):
                 expected = max(Decimal("0"), money(pending["bound"]) - known_cost) if pending["purpose"] == "work" else Decimal("0")
             if money(pending["reserved"]) != expected:
                 raise BudgetStateError("reservation ownership mismatch")
-    for name in ("halted", "overrun"):
+    for name in ("halted", "overrun", "dry_run"):
         if name in doc and type(doc[name]) is not bool:
-            raise BudgetStateError("invalid pilot stop flag")
+            raise BudgetStateError("invalid pilot flag")
     if not all(isinstance(event, dict) for event in doc["events"]):
         raise BudgetStateError("invalid event journal")
 
@@ -260,7 +260,15 @@ class BudgetStore:
             consumed.append(path)
         for task in doc["tasks"].values():
             pending = task["pending"]
-            if pending and pending["status"] == "pending" and not self._owned(pending["id"]):
+            if (pending and doc.get("dry_run", False) and pending["id"] != settling
+                    and self.apply_receipt is not None and not self._owned(pending["id"])):
+                # An interrupted dry run: nothing can have been sent, so nothing is uncertain and no host could ever
+                # reconcile it. It keeps its attempt and settles at zero instead of stopping the ledger for good.
+                self.apply_receipt(doc, {"schema_version": 1, "task_id": task["task_id"],
+                                         "reservation_id": pending["id"], "input_tokens": 0, "output_tokens": 0,
+                                         "transport_failed": False, "ts": task["last_observed"]})
+                changed = True
+            elif pending and pending["status"] == "pending" and not self._owned(pending["id"]):
                 pending["status"] = "uncertain"
                 changed = True
         halted = bool(doc.get("overrun", False) or any(

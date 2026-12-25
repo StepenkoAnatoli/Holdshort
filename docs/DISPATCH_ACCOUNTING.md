@@ -25,6 +25,22 @@ estimate-only transports retain their documented 5% margin and carry their own
 qualification responsibility. An unexpected overrun is recorded and stops
 dispatch. No unconditional final provider-bill guarantee is established.
 
+## Dry runs
+
+Without `confirm_egress` nothing is sent. The attempt passes the same checks and
+reservations, priced from the expected token counts, and settles with decision
+and `usage_status` `simulated`; `dispatched` and `observed` are for real sends
+only. Every row of a dry run carries `dry_run: true`.
+
+A ledger holds real sends or dry runs, never both. The first attempt binds it,
+and an attempt of the other kind returns `blocked:budget-state` and records
+nothing, so a dry run cannot debit a pilot. A ledger written before this rule is
+bound by its rows: a `dispatched` row with a null `transport_started_at` was a
+dry run, and a ledger with any real or undecidable send stays a real one.
+`pilot_report.py` and `pilot_close.py` count dry runs only as `simulated_*`,
+never as dispatches or spend, and `live_fill_tally.py` refuses them as
+observations.
+
 ## What is reserved
 
 For work, the conservative call bound is the larger of the declared `work_bound`

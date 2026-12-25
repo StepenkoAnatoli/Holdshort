@@ -21,7 +21,7 @@
 #   Both proof commits are unsigned (-c commit.gpgsign=false): they are never kept.
 #   5. PREFLIGHT (runbook §0–§2, automated):
 #      - §0 secrets scan clean; live refusal exit 2 with NO .env (no HTTP call)
-#      - §2 dry-run cloud-C dispatch -> dispatched, ledger line written, exit 0
+#      - §2 dry-run cloud-C dispatch -> simulated, ledger line written, exit 0
 #      - §2 dry-run cloud-XYZ -> unknown-profile (Gate-4 fail-closed), exit 1
 #   6. SESSION-CLOSE proof (runbook §5, the --with-sheet single command):
 #      pilot_close --with-sheet on the dry-run ledger -> closures + totals +
@@ -196,10 +196,10 @@ DRY_TMP="$(mktemp -d)" || die "mktemp -d"
   --expected-in-tokens 10000 --expected-out-tokens 1000 \
   --ledger "$DRY_TMP/dryrun_ledger.jsonl" > "$DRY_TMP/dry.json" 2>&1
 RC=$?
-if [ "$RC" -ne 0 ]; then cat "$DRY_TMP/dry.json" >&2; die "cloud-C dry-run must dispatch with exit 0 (got $RC)"; fi
-grep -q '"decision": "dispatched"' "$DRY_TMP/dry.json" || { cat "$DRY_TMP/dry.json" >&2; die "dry-run JSON missing 'dispatched'"; }
-grep -q '"decision": "dispatched"' "$DRY_TMP/dryrun_ledger.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl" >&2; die "ledger line not written"; }
-echo "    PASS — cloud-C dispatched and ledger line written (exit 0)"
+if [ "$RC" -ne 0 ]; then cat "$DRY_TMP/dry.json" >&2; die "cloud-C dry-run must exit 0 (got $RC)"; fi
+grep -q '"decision": "simulated"' "$DRY_TMP/dry.json" || { cat "$DRY_TMP/dry.json" >&2; die "dry-run JSON missing 'simulated'"; }
+grep -q '"decision": "simulated"' "$DRY_TMP/dryrun_ledger.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl" >&2; die "ledger line not written"; }
+echo "    PASS — cloud-C simulated, nothing sent, and ledger line written (exit 0)"
 
 "$PY" tools/live_dispatcher.py \
   --profile cloud-XYZ --task-id dryrun-2 --request "x" \
@@ -213,25 +213,40 @@ echo "    PASS — unknown-profile Gate-4 fail-closed (exit 1, ledger records it
 
 # ---------------------------------------------------------------------
 # SESSION-CLOSE proof (runbook §5) — the --with-sheet single close command
-# is continuously proven on the dry-run ledger: closures + totals + the
-# mechanically-filled live-fill sheet in one artifact. Assignments map the
-# §2 dry-run task ids into the sheet's arm/task grid; artifacts are temp.
+# is continuously proven on a ledger of one MOCKED send (offline, no key) and
+# one refusal: closures + totals + the mechanically-filled live-fill sheet in
+# one artifact. The §2 dry-run ledger cannot serve: a dry run sent nothing, so
+# the sheet refuses its rows as observations. Assignments map the task ids
+# into the sheet's arm/task grid; artifacts are temp.
 # ---------------------------------------------------------------------
 echo "==> SESSION-CLOSE proof: pilot_close --with-sheet (runbook §5 single command)"
 CLOSE_TMP="$(mktemp -d)" || die "mktemp -d"
-# NOTE: a §2 refusal line (unknown-profile, cost 0) stays in the ledger: the
+CLOSE_LEDGER="$CLOSE_TMP/mocked_ledger.jsonl"
+"$PY" - "$CLOSE_LEDGER" <<'MOCK' || die "session-close proof: mocked send"
+import sys
+sys.path.insert(0, "tools")
+import live_dispatcher as ld
+def send(profile_id, request):  # stands in for the provider; no network
+    return 10000, 1000
+send.max_tokens, send.count_tokens = 1000, lambda profile_id, request: 10000
+d = ld.LiveDispatcher(ld.load_prices(ld.PRICES_PATH), sys.argv[1], dispatch_fn=send, confirm_egress=True)
+for task, profile, want in (("mocked-1", "cloud-C", "dispatched"), ("mocked-2", "cloud-XYZ", "unknown-profile")):
+    entry = d.attempt(task, profile, "probe", work_bound=0.01, review_bound=0.01)
+    assert entry.decision == want, entry
+MOCK
+# NOTE: a refusal line (unknown-profile, cost 0) stays in the ledger: the
 # close path must disclose it honestly (blocked:gate closure), never skip it.
 ASSIGN="$CLOSE_TMP/assign.json"
-printf '%s' '{"dryrun-1": {"arm": "B", "cell": "T-01"}, "dryrun-2": {"arm": "B", "cell": "T-02"}}' > "$ASSIGN" \
+printf '%s' '{"mocked-1": {"arm": "B", "cell": "T-01"}, "mocked-2": {"arm": "B", "cell": "T-02"}}' > "$ASSIGN" \
   || die "write assignments"
 "$PY" tools/pilot_close.py \
-  --ledger "$DRY_TMP/dryrun_ledger.jsonl" --with-sheet \
+  --ledger "$CLOSE_LEDGER" --with-sheet \
   --sheet "$CLOSE_TMP/live_fill_sheet.json" \
   --assignments "$ASSIGN" > "$CLOSE_TMP/close.json" 2> "$CLOSE_TMP/close.err"
 RC=$?
 if [ "$RC" -ne 0 ]; then
   cat "$CLOSE_TMP/close.err" >&2; cat "$CLOSE_TMP/close.json" >&2
-  die "session-close proof: pilot_close --with-sheet must exit 0 on the dry-run ledger (got $RC)"
+  die "session-close proof: pilot_close --with-sheet must exit 0 on the mocked ledger (got $RC)"
 fi
 # The embedded sheet section must prove every claim the runbook §5 checklist
 # makes about THE single close command:
@@ -250,7 +265,7 @@ PROOF
 # Idempotency: a second close over the SAME sheet must report loaded-existing
 # and identical fill counts, proving the never-overwrite-recorded-slots rule.
 "$PY" tools/pilot_close.py \
-  --ledger "$DRY_TMP/dryrun_ledger.jsonl" --with-sheet \
+  --ledger "$CLOSE_LEDGER" --with-sheet \
   --sheet "$CLOSE_TMP/live_fill_sheet.json" \
   --assignments "$ASSIGN" > "$CLOSE_TMP/close2.json" 2>&1 \
   || die "session-close proof: idempotent re-run must also exit 0"

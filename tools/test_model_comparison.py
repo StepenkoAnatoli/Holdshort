@@ -2077,6 +2077,38 @@ class ProviderStop(Temp):
                 self.assertEqual(len([r for r in fx.records() if r["requested_model"] == "gpt-6-luna"]), 1)
                 self.assertEqual(len(fx.http["openai"].requests), 10)  # only that provider stops
 
+    def test_an_anthropic_status_stops_as_every_other_provider_does(self):
+        """The real adapter's own post: its refusal names no status, so the transport must recover it (B9)."""
+        for code, stop, sent in ((401, "provider-stopped", 1), (402, "provider-stopped", 1), (403, "provider-stopped", 1),
+                                 (400, "profile-stopped", 1), (404, "profile-stopped", 1), (422, "profile-stopped", 1),
+                                 (429, "profile-stopped", 1), (500, None, 10)):
+            with self.subTest(code=code):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[1]])
+                http = FakeHTTP(lambda b, code=code: http_error(code))
+                with mock.patch.object(da, "_post", DA_POST), mock.patch.object(da, "_HTTP_OPENER", http):
+                    runner = fx.runner()
+                    runner.run()
+                cells = [e for e in runner.journal.events if e["event"] == "end"]  # the export drops http_status
+                self.assertEqual((len(cells), len(http.requests)), (10, sent))
+                failed = [c for c in cells if c["sent"]]
+                self.assertTrue(all((c["http_status"], c["reason_code"]) == (code, "adapter-refused")
+                                    and str(code) in c["reason"] for c in failed), failed)
+                self.assertNotIn("private body text", json.dumps(cells))
+                stopped = [c for c in cells if not c["sent"]]
+                self.assertTrue(all(c["reason_code"] == stop and c["spend"] is None for c in stopped))
+
+    def test_an_anthropic_refusal_without_an_http_error_has_no_status(self):
+        for raised in (urllib.error.URLError("private reason"), None):
+            with self.subTest(raised=raised):
+                fx = Fixture(Path(tempfile.mkdtemp(dir=self.tmp)), profiles=[test_profiles()[1]])
+                http = FakeHTTP(lambda b: raised or anthropic_doc(usage={"input_tokens": 1, "output_tokens": 1,
+                                                                        "cache_read_input_tokens": 5}))
+                with mock.patch.object(da, "_post", DA_POST), mock.patch.object(da, "_HTTP_OPENER", http):
+                    runner = fx.runner()
+                    runner.run()
+                self.assertEqual({(e["http_status"], e["sent"]) for e in runner.journal.events if e["event"] == "end"},
+                                 {(None, True)})
+
     def test_the_stop_reserves_no_further_allowance(self):
         fx = self.two_providers()
         fx.http["arena"].respond = lambda b: http_error(401)
@@ -2645,6 +2677,13 @@ class ClusteredIntervals(Temp):
                                                 "completed", "stop", {})
         fx.runner(transport_factory=factory).run()
         return fx
+
+    def test_no_t_quantile_is_below_the_true_one(self):
+        """1.96 is the normal quantile, below every finite df's (B15). The true values by df (0.975)."""
+        for df, true in ((1, 12.706), (22, 2.074), (30, 2.042), (31, 2.0395), (39, 2.0227), (45, 2.0141), (60, 2.0003),
+                         (99, 1.9842), (120, 1.9799), (1000, 1.9623)):
+            self.assertGreaterEqual(cr.t_quantile(df) + 0.0005, true, df)
+        self.assertEqual((cr.t_quantile(18), cr.t_quantile(30)), (2.101, 2.042))  # what every published report used
 
     def test_the_t_interval_over_case_means(self):
         self.assertIsNone(cr.t_interval([0.5]))

@@ -61,7 +61,7 @@ class TaskPersistence(unittest.TestCase):
             for _ in range(2):
                 e = d1.attempt("L-1", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                                expected_in=10_000, expected_out=1_000, review_calls=0)
-                self.assertEqual(e.decision, "dispatched")
+                self.assertEqual(e.decision, "simulated")
             # Process 2 (fresh dispatcher instance = simulated restart, same store):
             d2 = fresh_dispatcher(tmp, lambda: now)
             st = d2._task("L-1")
@@ -93,7 +93,7 @@ class TaskPersistence(unittest.TestCase):
             d2 = fresh_dispatcher(tmp, lambda: t0 + 250.0)  # restarted 250s later
             e = d2.attempt("L-2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                            expected_in=1_000, expected_out=1_000)
-            self.assertEqual(e.decision, "dispatched", "still within the 300s whole-task window")
+            self.assertEqual(e.decision, "simulated", "still within the 300s whole-task window")
 
             d3 = fresh_dispatcher(tmp, lambda: t0 + 300.0)  # restarted at equality
             e = d3.attempt("L-2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
@@ -265,7 +265,7 @@ class TaskPersistence(unittest.TestCase):
             first = d.attempt("a/b", "cloud-C", "req", work_bound=.01,
                               review_bound=.01, expected_in=1000, expected_out=1000,
                               review_calls=0)
-            self.assertEqual(first.decision, "dispatched")
+            self.assertEqual(first.decision, "simulated")
             second = d.attempt("a_b", "cloud-C", "req", work_bound=.01,
                                review_bound=.01, expected_in=1000, expected_out=1000,
                                review_calls=0)
