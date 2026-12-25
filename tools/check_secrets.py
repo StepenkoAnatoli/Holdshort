@@ -247,9 +247,10 @@ _JWT_REST = re.compile(r"[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+){0,2}")
 
 
 def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
-    """The runs of key text behind the header line, which ends at `begin`, of a key with no END line before `stop`: of
-    16 characters in the lines of key text that follow the header directly, and of 40 that begin in the 1,024 behind it.
-    Each holds a small letter, a capital, and a digit or a "+": a name, a path of words and a digest do not."""
+    """The runs of key text up to `stop` behind the header line, which ends at `begin`, of a key that is not told by all
+    of its body (_is_body): of 16 characters in the lines of key text that follow the header directly, and of 40 that
+    begin in the 1,024 behind it. Each holds a small letter, a capital, and a digit or a "+": a name, a path of words
+    and a digest do not."""
     lines = _KEY_LINES.match(text, begin, stop)
     direct, window = lines.end() if lines else begin, min(begin + 1024, stop)
     return [run[0] for run in re.compile(r"[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
@@ -257,18 +258,28 @@ def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
             and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]"))]
 
 
+def _is_body(between: str) -> bool:
+    """Is what stands between a header and an END line a key's body: a field, or one run of base64, in each line? Else
+    a log or a store quotes the two apart from each other, or a wrapper stands around each line. The characters of
+    base64 and the line breaks can be escaped, as JSON and URLs do it, and that more than once."""
+    plain = re.sub(r"\\{1,16}/|(?:\\{1,16}u00|%(?:25){0,4})2[bfBF]", "/", between)
+    plain = re.sub(r"(?:\\{1,16}u00|%(?:25){0,4})3[dD]", "=", plain)
+    lines = re.split(r"[\r\n]|\\{1,16}(?:[rn]|u000[adAD])|%(?:25){0,4}0[adAD]", plain)
+    return all(_KEY_BARE.fullmatch(line.lstrip(" >|=")) or re.match(_KEY_FIELD, line) for line in lines)
+
+
 def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = None) -> str:
     """What tells the credential that `m`, a match of the pattern `name`, begins from every other: what a digest is taken
     of. That is the match, but where that can be the same for two credentials. A private key's is its header: the key is
-    told by all up to its END line, or, where it is cut off, by the header and _cut_off_key_text(), and a header with
-    none of that stands for itself. An app token's goes no further than its JWT's header: it is told by all its parts. A
-    value told by its name is told by the whole of it, to `end`."""
+    told by all up to its END line, where nothing but its body stands between. Else, as where it is cut off, by the
+    header and _cut_off_key_text(), and a header with none of that stands for itself. An app token's goes no further
+    than its JWT's header: it is told by all its parts. A value told by its name is told by the whole of it, to `end`."""
     text, begin = m.string, m.end()
     if name == "private-key":
         at = bisect.bisect_left(marks.begins, begin)
         stop = marks.begins[at] if at < len(marks.begins) else len(text)
         at = bisect.bisect_left(marks.ends, (begin, 0))
-        if at < len(marks.ends) and marks.ends[at][0] <= min(stop, begin + _KEY_MAX):
+        if at < len(marks.ends) and marks.ends[at][0] <= min(stop, begin + _KEY_MAX) and _is_body(text[begin:marks.ends[at][0]]):
             return text[m.start():marks.ends[at][1]]
         return "\n".join([m[0], *_cut_off_key_text(text, begin, stop)])
     if name == "github-app-jwt":

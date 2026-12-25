@@ -340,8 +340,6 @@ class AppDbSecrets(unittest.TestCase):
                  "cut off": tuple(k[:120] for k in (one, one.replace("A1b2", "B2a1"))),
                  "a header alone, then a key": (f"looks for {header}.", one),
                  "a header alone, then a short-wrapped key": (f"see {header}.", "\n".join([header] + ["A1b2C3d4E5" * 3] * 4)),
-                 "wrapped at 12 behind a prefix": tuple(header + ("\nINFO " + x) * 90 + "\n" + one.split("\n")[-1]
-                                                        for x in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")),
                  "a header alone, then key text apart from it": (f"looks for {header}.", header + "\nx y z\n" * 9 + body),
                  "an app token's signature": (jwt + "Sig1" * 9, jwt + "Sig2" * 9)}
         self.assertIn(body, one, "precondition")
@@ -384,6 +382,18 @@ class AppDbSecrets(unittest.TestCase):
                         got = [what(newline.join(map(wrap.format, [header, *fields, (x * 10)[:width]])))[0]
                                for x in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")]
                         self.assertEqual(len({header, *got}), 3)
+                        # and so does a whole key, behind a prefix or not
+                        lines = [[wrap.format(x) for x in [header, *fields, (y * 10)[:width], "Zz9=", header.replace("BEGIN", "END")]]
+                                 for y in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")]
+                        self.assertEqual(len({header, *(what(newline.join(x))[0] for x in lines)}), 3)
+        # a whole key is told by all of it, its last line too, however its "/" is written
+        for newline in ("\n", "\r\n", "\\n", "\\\\n", "%0A", "\n> "):
+            for slash in ("/", "\\/", "%2F", "\\u002f"):
+                with self.subTest(newline=newline, slash=slash):
+                    keys = [newline.join([header, "", "aB1/" * 16, x, "=Ab9", header.replace("BEGIN", "END")]).replace("/", slash)
+                            for x in ("Qq8", "Qq9")]
+                    for again in (lambda x: x, lambda x: json.dumps(x)[1:-1], lambda x: x.replace("%", "%25")):
+                        self.assertEqual(len({header, *(what(again(x))[0] for x in keys)}), 3)
         # and 16 characters directly behind the header
         self.assertEqual(len({header, *(what(header + "\n" + x)[0] for x in ("A1b2C3d4E5F6G7h8", "A1b2C3d4E5F6G7h9"))}), 3)
         # what stands near a key wrapped short does not hide it
@@ -410,6 +420,29 @@ class AppDbSecrets(unittest.TestCase):
                 if not n:
                     self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
                 self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, ident)
+
+    def test_a40_a_quoted_header_and_a_quoted_end_line_are_no_key(self):
+        """They stand in two records, and what is written between them is no part of a credential."""
+        import sqlite3
+        header = private_key("RSA ").split("\n")[0]
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b""})
+            store, baseline = app / "projects" / "p1" / "desktop-v2.db", Path(td) / "b.json"
+            store.unlink()
+            with contextlib.closing(sqlite3.connect(store)) as db:
+                db.execute("create table m (said text, id text)")
+                add = "insert into m values (?, ?)"
+                db.execute(add, (f"up to {header.replace('BEGIN', 'END')}. done", "toolu_01A9bC8dE7fG6hI5jK4lM3nO"))    # a page is filled from its end
+                db.executemany(add, [(f"request {n} served\nin 12 ms", "toolu_01Zz8yX7wV6uT5sR4qP3oN2m") for n in range(20)])
+                db.execute(add, (f"looks for {header}. done", "toolu_01B2c3D4e5F6g7H8i9J0k1L2"))
+                db.commit()
+                data = store.read_bytes()
+                self.assertLess(data.index(header.encode()), data.index(b"-----END"), "precondition")
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
+                db.execute("update m set said = replace(said, '12 ms', '47 ms') where rowid = 9")
+                db.commit()
+                self.assertNotEqual(store.read_bytes(), data, "precondition")
+                self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0)
 
     def test_a38_an_expired_row_is_named_where_there_is_no_store_to_read(self):
         """GPT review of 3436ef8e, 4: every early return was silent."""

@@ -31,6 +31,9 @@ reader which to look for. The check refuses a note with 8 hex digits in a row, a
 On 2026-12-25 the baseline held 13 `unproven` rows (10 GitHub fine-grained tokens, 1 Anthropic key, 2 other `sk-` keys),
 all in the stores since before the check was introduced (2026-10-11). They expire on 2027-03-25.
 
+Remove a private key from a store rather than triage it: a row for one in a long record can stop passing when SQLite
+reorganises the database, because the bytes of a page then stand inside the key's text. The check refuses it again.
+
 ## 0. Preconditions (in order)
 
 1. The rotation is finished per `docs/CREDENTIAL_ROTATION_RUNBOOK.md` §3 —
