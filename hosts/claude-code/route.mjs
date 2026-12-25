@@ -1295,11 +1295,22 @@ const bare = (x) => without(x.replace(/^[(<[{!]+/, ''), ')>]}!?');
 // than three. What the text does not tell reads as one file, the lead's to judge: a folder without its slash, names with no extension between
 // spaces, a file a note names alone, and a [...] (a file name's in 'app/[id]/page.tsx')
 const LIST = new RegExp(`[${LISTED}]`);
-const isFileWord = (w) => /\.[A-Za-z][A-Za-z0-9_-]*$/.test(without(bare(w), '.:'));
+const CLOSERS = ')>]}!?.:';
+const isFileWord = (w) => /\.[A-Za-z][A-Za-z0-9_-]*$/.test(without(bare(w), CLOSERS));
 const filePieces = (text) => wordsOf(text).flatMap((w) => w.split(CUTS)).filter(isFileWord);
 // a folder's closing slash ('src/', 'src/.', 'src/:') or the repository ('.'); slashes alone between two words are neither
-const isFolder = (w) => { const x = bare(without(w, ':')); return x === '.' || /[^\\/][\\/]+(?:\.|\.\.\.)?$/.test(x); };
-const hasPattern = (x) => /[*?]/.test(x) || (x.match(/\{[^{}]*\}/g) ?? []).some((g) => /,|\.\./.test(g));
+const isFolder = (w) => /^[(<[{!]*\.(?:[)>\]}!?:][)>\]}!?.:]*)?$/.test(w) || /[^\\/][\\/]+$/.test(without(bare(w), CLOSERS));
+// asked of the text as it stands: a '?' that ends it is a pattern too ('src/file?')
+// a text without the spaces in its {a, b} groups
+function joined(text) {
+  let depth = 0;
+  return [...literal(text)].map((c) => {
+    if (c === '{') depth += 1;
+    else if (c === '}') depth -= 1;
+    return depth > 0 && /\s/.test(c) ? '' : c;
+  }).join('');
+}
+const hasPattern = (x) => /[*?]/.test(x) || (x.match(/\{[^{}]*\}/g) ?? []).some((g) => g.includes('..')) || literal(x).includes('{');
 // an entry's notes and what is left without them: a note is a '(...)' of its own, whatever brackets it holds
 // ('(calls init(), load())'), with the punctuation that follows it
 function notesOf(text) {
@@ -1325,15 +1336,20 @@ function notesOf(text) {
   return { notes, rest: (rest + text.slice(from)).trim() };
 }
 function editSize(entry) {
-  const text = effectText(entry);
-  if (text === null) return Infinity;
+  const read = effectText(entry);
+  if (read === null) return Infinity;
+  // a pasted list's '* ' before a path, the 'w/' of 'w/ tests' and a tag ('<br/>', '<Header/>') are no pattern and no folder
+  const [mark, next = ''] = wordsOf(read);
+  const item = mark === '*' && /^[^(]/.test(next) && (/[\\/]/.test(next) || isFileWord(next.split(LIST)[0])) ? read.replace('*', ' ') : read;
+  const text = item.replace(/(?<=[\s(])w\/(?=\s+[\p{L}0-9])/gu, 'with').replace(/(?<=[\s(])<(?:br|hr|img|input|div|span|[A-Z][A-Za-z0-9.]*)\/>/g, ' ');
   // an entry in brackets as a whole is its path
   const { notes, rest } = notesOf(text);
   const [path, note] = rest ? [rest, notes.join(' ')] : [notes.join(' '), ''];
-  if (hasPattern(path) || wordsOf(path).flatMap((w) => w.split(LIST)).some(isFolder)) return Infinity;
+  if (hasPattern(rest || text) || wordsOf(path).flatMap((w) => w.split(LIST)).some(isFolder)) return Infinity;
   // in a note, a pattern or a folder by its slash, or '**': '(is this right?)' and '(*important*)' are neither
-  const noted = wordsOf(note).filter((w) => /[^\\/][\\/]/.test(w));
-  if (wordsOf(note).some((w) => bare(w) === '**') || noted.some((w) => hasPattern(bare(w)) || w.split(LIST).some(isFolder))) return Infinity;
+  const words = wordsOf(joined(note));
+  const noted = words.filter((w) => /[^\\/][\\/]/.test(w));
+  if (words.some((w) => w.split(LIST).some((x) => without(bare(x), CLOSERS) === '**')) || noted.some((w) => hasPattern(w) || w.split(LIST).some(isFolder))) return Infinity;
   return Math.max(1, path.split(LIST).filter((x) => x.trim()).reduce((n, x) => n + Math.max(1, filePieces(x).length), 0) + filePieces(noted.join(' ')).length);
 }
 const isMap = (p) => /^\s*\S*ARCHITECTURE\.md$/.test(p) && editSize(p) === 1;
@@ -2998,13 +3014,14 @@ function categoryMap(traceDir, records) {
     // unknown, for that decision alone, unless a copy as decided stands beside it (decisionFileOf), and rate names the
     // file. It refused every command on the trace, decide of any other task included. A file without a ledger seq is
     // hand-walked, unless it holds the digest only decide writes: then its seq was taken out
-    const edited = seq || Object.hasOwn(j, 'inputs-sha256') ? editOf(j, ledger.get(key)) : null;
+    const rec = ledger.get(key);
+    const edited = seq || Object.hasOwn(j, 'inputs-sha256') ? editOf(j, rec) ?? (rec ? null : strayOf(j, records)) : null;
     if (!edited && !isStr(j.request.category)) continue;
     const t = j.decision?.['difficulty-tier'];
     if (!edited && t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
     const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null, edited: {} });
-    if (edited) { (entry.edited[seq] ??= []).push({ file: f, why: edited, seq, task: j.request.taskId }); continue; }
+    if (edited) { (entry.edited[seq] ??= []).push({ file: f, why: edited, seq, task: j.request.taskId, filed: Boolean(rec) }); continue; }
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -3279,11 +3296,17 @@ function literal(word) {
 // whether a name that begins with '.' and holds a pattern matches `text`: * and an extended group (+(x), one in another
 // too) stand for any text, ? and a [...] class for one character. Neighbouring stars are one. The name is 64 characters
 // at most
-function nameMatches(name, text) {
-  let x = name.replace(/\[[!^]?\]?(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g, '?');
+const globs = new Map();   // the answers, by what is left of a name: few, since any other character than .git's ends it
+// a ']' that begins a class is in it ('[]g]') or closes an empty one: read both ways
+const nameMatches = (name, text) => [/\[[!^]?\]?(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g, /\[(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g].some((c) => globMatches(name.replace(c, '?'), text));
+function globMatches(name, text) {
+  let x = name;
   for (let was = ''; was !== x;) { was = x; x = x.replace(/[?*+@!]\([^()]*\)/g, '*'); }
-  const re = x.replace(/\*+/g, '*').replace(/[.+^$(){}|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${re}$`, 'i').test(text);
+  x = x.replace(/\*+/g, '*').toLowerCase();
+  if (/[^.git*?]/.test(x) || x.replaceAll('*', '').length > text.length) return false;
+  const key = `${text} ${x}`;
+  if (!globs.has(key)) globs.set(key, new RegExp(`^${x.replaceAll('.', '\\.').replaceAll('*', '.*').replaceAll('?', '.')}$`).test(text));
+  return globs.get(key);
 }
 // a name without the closing brackets that close nothing in it, and the marks after them ('.git*)', '.[.])!')
 function closed(name) {
@@ -3308,6 +3331,8 @@ function nameProblem(raw) {
   const read = [pattern, closed(pattern)];   // as it stands, and without the brackets of the text around it
   return read.some((x) => nameMatches(x, '.git')) ? GIT_DIR : read.some((x) => nameMatches(x, '..')) ? OUTSIDE : null;
 }
+// an amount, as in '~5', '~1,000', '~5/6': it begins with a digit, and only a number stands after a slash
+const AMOUNT = /^[0-9][^\\/]*(?:\/[0-9][^\\/A-Za-z_]*)*$/;
 function wordProblem(w, at, work) {
   // a drive: C:\x and C:x, past a separator too, and C: as the entry's first word (later, 'a:' is a note's)
   if (/^[(<[{!]*[A-Za-z]:(?:.|$)/.test(w) && (at === 0 || !w.endsWith(':'))) return OUTSIDE;
@@ -3322,7 +3347,7 @@ function wordProblem(w, at, work) {
     // an absolute path, a UNC path, one from the drive's root, what follows a URL's scheme; a variable; a home directory, ~, ~/x, ~user or ~user/x, but for an amount past the entry's start
     // ('~5', '~5/6', '~40%', '~1,000'): it begins with a digit, and only a number stands after a slash
     if (/^[\\/]/.test(path) || /^\$[A-Za-z_]/.test(path)) return OUTSIDE;
-    if (path.startsWith('~') && (at === 0 || !/^~[0-9][^\\/]*(?:\/[0-9]+[^\\/A-Za-z_]*)*$/.test(path))) return OUTSIDE;
+    if (path.startsWith('~') && (at === 0 || !AMOUNT.test(path.slice(1)))) return OUTSIDE;
     for (const raw of [...path.split(/[\\/]/), ...path.replace(/\\/g, '').split('/')]) {
       if (work.names.has(raw)) continue;   // read already, and no problem
       const why = nameProblem(raw);
@@ -3342,8 +3367,9 @@ export function effectProblem(effect, work = effectWork()) {
   // a command or a variable a shell replaces wherever it stands; a $name only where a path begins, since file names hold
   // one ('app/routes/$id.tsx')
   if (/\$[{(]|%[A-Za-z_][A-Za-z0-9_()]*%/.test(text)) return OUTSIDE;
-  // slashes alone between two words are no path ('read / write', 'src/a.ts // refactor'); at the entry's end they are
-  const read = wordsOf(text).filter((w, i, all) => i === 0 || i === all.length - 1 || !/^[\\/]+$/.test(w));
+  // slashes alone between two words are no path ('read / write', 'src/a.ts // refactor'); at the entry's end they are. Nor
+  // is a '~' before a number of its own ('~ 5 lines')
+  const read = wordsOf(text).filter((w, i, all) => i === 0 || i === all.length - 1 || !(/^[\\/]+$/.test(w) || (/^[(<[{!]*~$/.test(w) && AMOUNT.test(all[i + 1]))));
   if (!read.length) return OUTSIDE;   // quotes alone name no path
   for (const [at, word] of read.entries()) {
     // as it is written first: a reader takes 'src/{a,~/x}' for two paths, where a shell gives src/~/x
@@ -3357,8 +3383,9 @@ export function effectProblem(effect, work = effectWork()) {
       if (whyOf) return whyOf;
     }
   }
-  // a joiner between two letters of a script that uses one, or in an emoji, is a file name's
-  if (/[\p{Cc}\p{Cf}]/u.test(effect.replace(/(?<=\P{ASCII})[\u200c\u200d](?=\P{ASCII})/gu, ''))) return 'holds a control or invisible character (unknown path, default deny)';
+  // a joiner between two letters of a script that uses one, or in an emoji, is a file name's; full-width letters are
+  // ASCII's, so the text is asked as it is read too
+  if ([effect, text].some((x) => /[\p{Cc}\p{Cf}]/u.test(x.replace(/(?<=\P{ASCII})[\u200c\u200d](?=\P{ASCII})/gu, '')))) return 'holds a control or invisible character (unknown path, default deny)';
   return null;
 }
 // the first denied effect's reason, or null: nothing after it is read. A reason that is the whole request's names no entry
@@ -3897,6 +3924,12 @@ function editOf(j, rec) {
   if (rec && (tier ?? null) !== (rec['difficulty-tier'] ?? null)) return "its difficulty-tier is not its ledger decision's";
   return null;
 }
+// the same for a file without a ledger seq, or at one that is no decision of its task's: the tier and the Brief it names together are one of its task's decisions'
+function strayOf(j, records) {
+  const of = records.filter((r) => r.kind === 'decision' && r['task-id'] === j.request.taskId);
+  const same = (r, k, v) => (r[k] ?? null) === (v ?? null);
+  return !of.length || of.some((r) => same(r, 'difficulty-tier', j.decision?.['difficulty-tier']) && same(r, 'brief-fingerprint', j['brief-fingerprint'])) ? null : "its difficulty-tier and brief-fingerprint are no ledger decision's of its task";
+}
 // the decision file behind a ledger decision record: the stored request is what the recheck re-walks
 function storedDecision(traceDir, taskId, dec) {
   const path = join(traceDir, 'decisions', `${taskId}-${dec.seq}.json`);
@@ -4421,7 +4454,7 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   for (const p of usageProposals) lines.push(`PROPOSAL usage-windows.windows.${p.window}.utilization-per-mtok: ${p.from} -> ${p.to} (${p.reason}); not applied — the lead ratifies by editing host-policy.json`);
   for (const f of flags) lines.push(`FLAG ${f.profile}: ${f.reason}`);
   const altered = Object.values(catMap).flatMap((m) => Object.entries(m.edited).flatMap(([seq, files]) => files.map((x) => ({ ...x, alone: editedFile(m, seq) !== null }))));
-  for (const x of altered) lines.push(`FLAG decision file ${x.file} was changed after it was decided: ${x.why}; ${x.alone ? 'the outcomes of that decision count as unknown until the file is restored' : `another file holds ${x.task}'s decision seq ${x.seq} as decided, and the outcomes of that decision count by it`}`);
+  for (const x of altered) lines.push(`FLAG decision file ${x.file} was changed after it was decided: ${x.why}; ${!x.filed ? 'it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown' : x.alone ? 'the outcomes of that decision count as unknown until the file is restored' : `another file holds ${x.task}'s decision seq ${x.seq} as decided, and the outcomes of that decision count by it`}`);
   if (!altered.length && !proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
   return { stats: doc, proposals, headroomProposals: headroom, usageProposals, flags, statsPath, text: `${lines.join('\n')}\n` };
 }

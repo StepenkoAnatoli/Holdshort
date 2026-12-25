@@ -13583,7 +13583,7 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
     const files = { 1: { ...firstFile, 'brief-fingerprint': fa }, 4: { ...firstFile, 'ledger-seq': 4, 'brief-fingerprint': fb, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } } };
     for (const s of [1, 4]) writeFileSync(join(dir, `legacy-${s}.json`), JSON.stringify(files[s]));
     // the hand-walked copy: one decision's file with only its ledger seq removed (and, for `noBrief`, its Brief)
-    const { 'ledger-seq': _seq, ...hand } = files[handOf];
+    const { 'ledger-seq': _seq, 'inputs-sha256': _sha, ...hand } = files[handOf];
     if (noBrief) delete hand['brief-fingerprint'];
     writeFileSync(join(dir, 'hand-legacy.json'), JSON.stringify(hand));
     // the later decision's file edited to another Brief after the copy was made, its ledger record left as it was
@@ -14452,7 +14452,7 @@ const briefCopyStore = (read, label, { fa, fb, handOf, gone = 1, laterBefore = t
   if (laterBefore) later['ledger-before'] = { ...firstFile['ledger-before'], 'last-seq': 3 };
   const files = { 1: { ...firstFile, 'brief-fingerprint': fa }, 4: later };
   for (const s of [1, 4]) writeFileSync(join(dir, `legacy-${s}.json`), JSON.stringify(files[s]));
-  const { 'ledger-seq': _seq, ...hand } = files[handOf];
+  const { 'ledger-seq': _seq, 'inputs-sha256': _sha, ...hand } = files[handOf];
   writeFileSync(join(dir, 'hand-legacy.json'), JSON.stringify(hand));
   const firstOutcome = JSON.parse(readFileSync(join(trace, 'outcomes', 'legacy-3.json'), 'utf8'));
   writeFileSync(join(trace, 'outcomes', 'legacy-3.json'), JSON.stringify({ ...firstOutcome, 'original-brief-fingerprint': fa ?? 'none' }));
@@ -14765,10 +14765,10 @@ test('review of f926e30e (B6-2): a permitted effect outside the repository, or i
     '$HOME/.netrc', '${HOME}/.netrc', '"$HOME/x"', 'src/a.ts $HOME/x', 'src/${UP}/x', 'src/$(cat x)', '$env:USERPROFILE\\x', '%USERPROFILE%\\x', 'src\\%APPDATA%\\x',
     '/etc/passwd', ' /etc/passwd', '\t/etc/passwd', '(/etc/passwd)', 'src/a.ts;/etc/passwd', '{/etc,src}/x', '\\\\server\\share\\x', '//server/share/x', '\\\\?\\C:\\x', '\\Windows\\x', '/',
     'C:\\x', 'C:x', 'src/a.ts C:/x', 'file:///etc/passwd', 'https://example.com/x', '../x', 'src/../../x', 'src\\..\\..\\x', '{..,src}/x', 'src/.. /x', '.[.]/x', '.?/x', '   ',
-    '{.,x}./secret', '.""./x', '[../x]', 'src/a.ts:/etc/passwd', 'src/a.ts>/etc/passwd', 'src/a.ts->/etc/passwd', 'src/a.ts&/etc/passwd', '!/etc/passwd', 'src/a.ts\uff0c/etc/passwd', 'path:~/.ssh/id', '\u201c~/.ssh/config\u201d', 'src/a.ts ~root', 'src/{a,~root}', '\uff0e\uff0e/x', 'app/(..)/x', 'src/a.ts (and ~/.ssh/config)', '`~/.ssh/config`', '[key](/root/.ssh/id_rsa)', 'src/a.ts(/etc/passwd)', 'src/a.ts+~/.ssh/config', 'src/a.ts((/etc/passwd))', 'src/a.ts((~/.ssh/config))', 'src/a.ts([/etc/passwd])', 'src/a.ts (x)(/etc/passwd)', '(.[.])', '{a{},.}./x', 'src/a.ts,C:secrets.txt', 'src/a.ts;D:data/x', 'src/a.ts=C:x', 'src/a.ts (~5/user1/x)', 'src/a.ts /', 'src/a.ts,//', '``', 'src/a.ts (..).', 'src/a(..)*:', 'src/a.ts (~ubuntu22/.ssh/authorized_keys)', '(~user1/.ssh/config)', 'src/a.ts (~5x/.ssh/config)', 'src/a.ts ~5/../../x', 'src/a.ts (~ten lines)', 'docs/x.md (A:B ratio)', 'src/a.ts (see C:\\x)', 'src/a.ts\u3001/etc/passwd', 'src/a.ts // ~/.ssh/x', '$lang/page.tsx'
+    '{.,x}./secret', '.""./x', '[../x]', 'src/a.ts:/etc/passwd', 'src/a.ts>/etc/passwd', 'src/a.ts->/etc/passwd', 'src/a.ts&/etc/passwd', '!/etc/passwd', 'src/a.ts\uff0c/etc/passwd', 'path:~/.ssh/id', '\u201c~/.ssh/config\u201d', 'src/a.ts ~root', 'src/{a,~root}', '\uff0e\uff0e/x', 'app/(..)/x', 'src/a.ts (and ~/.ssh/config)', '`~/.ssh/config`', '[key](/root/.ssh/id_rsa)', 'src/a.ts(/etc/passwd)', 'src/a.ts+~/.ssh/config', 'src/a.ts((/etc/passwd))', 'src/a.ts((~/.ssh/config))', 'src/a.ts([/etc/passwd])', 'src/a.ts (x)(/etc/passwd)', '(.[.])', '{a{},.}./x', 'src/a.ts,C:secrets.txt', 'src/a.ts;D:data/x', 'src/a.ts=C:x', 'src/a.ts (~5/user1/x)', '~ 5', 'src/a.ts (~ user1)', 'src/a.ts (~ 5/user1)', 'src/a.ts /', 'src/a.ts,//', '``', 'src/a.ts (..).', 'src/a(..)*:', 'src/a.ts (~ubuntu22/.ssh/authorized_keys)', '(~user1/.ssh/config)', 'src/a.ts (~5x/.ssh/config)', 'src/a.ts ~5/../../x', 'src/a.ts (~ten lines)', 'docs/x.md (A:B ratio)', 'src/a.ts (see C:\\x)', 'src/a.ts\u3001/etc/passwd', 'src/a.ts // ~/.ssh/x', '$lang/page.tsx'
   ];
-  const git = ['.git::$INDEX_ALLOCATION/x', '.git /hooks/x', '@(.git)/hooks/x', '+(.git)/x', '`.git/x`', '.git/hooks/pre-commit', '.git', './.git/config', 'sub/.git/config', '.GIT/hooks/x', '.git./hooks/x', '.git::x/y', 'GIT~1/hooks/x', '.git\\hooks\\x', '{.git,src}/x', '.g*/hooks/x', '.[g]it/x', '.g{it,x}/hooks', '.*/hooks/x', 'src/a.ts .git/config', '{.g,x}it/hooks/x', '{.,}git/hooks/x', '.g{{i,x},y}t/x', '.g""it/x', '.[[:alpha:]]it/x', '.g+(i)t/x', '.{g..g}it/x', '.\\git/x', '.\uff47it/x', 'src/a.ts:.git/x', '\u201c.git/x\u201d', 'docs/a.md (not .git)', 'src/a.ts((.git/hooks/x))', '(.git*)', '(see .g?t)', 'src/@(.g*)/x', '{.git*}', '[.git*]', '.g*.', 'src/a.ts .git*!', '{{x},.g}it/hooks/x', '{src/{x},.g}it/hooks/x', '.[]g]it/x', '.[[=g=]]it/x', '.[[.g.]]it/x', '.@(@(g))it/x', 'src/a.ts (.git).', 'src/a.ts,.git?(.x)/hooks/x', 'src/a.ts,.[[:alpha:]]it/x'];
-  const hidden = ['.g\u200bit/hooks/x', '.g\u200dit/x', 'src/a\u0000.ts', 'src/a\u202e.ts'];
+  const git = ['.git::$INDEX_ALLOCATION/x', '.git /hooks/x', '@(.git)/hooks/x', '+(.git)/x', '`.git/x`', '.git/hooks/pre-commit', '.git', './.git/config', 'sub/.git/config', '.GIT/hooks/x', '.git./hooks/x', '.git::x/y', 'GIT~1/hooks/x', '.git\\hooks\\x', '{.git,src}/x', '.g*/hooks/x', '.[g]it/x', '.g{it,x}/hooks', '.*/hooks/x', 'src/a.ts .git/config', '{.g,x}it/hooks/x', '{.,}git/hooks/x', '.g{{i,x},y}t/x', '.g""it/x', '.[[:alpha:]]it/x', '.g+(i)t/x', '.{g..g}it/x', '.\\git/x', '.\uff47it/x', 'src/a.ts:.git/x', '\u201c.git/x\u201d', 'docs/a.md (not .git)', 'src/a.ts((.git/hooks/x))', '(.git*)', '(see .g?t)', 'src/@(.g*)/x', '{.git*}', '[.git*]', '.g*.', 'src/a.ts .git*!', '{{x},.g}it/hooks/x', '{src/{x},.g}it/hooks/x', '.[]g]it/x', 'src/.g[][id]', '.[[=g=]]it/x', '.[[.g.]]it/x', '.@(@(g))it/x', 'src/a.ts (.git).', 'src/a.ts,.git?(.x)/hooks/x', 'src/a.ts,.[[:alpha:]]it/x'];
+  const hidden = ['.\uff47\u200d\uff49t/hooks/x', '\uff0e\u200d\uff0e/x', '.g\u200bit/hooks/x', '.g\u200dit/x', 'src/a\u0000.ts', 'src/a\u202e.ts'];
   for (const [list, why] of [[outside, /^permitted effect '[^]*' is outside the repository \(unknown path, default deny\)$/], [git, /^permitted effect '[^]*' names git's own directory \(/], [hidden, /^permitted effect '[^]*' holds a control or invisible character/]]) {
     for (const p of list) {
       const c = gateOne({ permittedEffects: ['src/ok.ts', p] });
@@ -14777,7 +14777,7 @@ test('review of f926e30e (B6-2): a permitted effect outside the repository, or i
     }
   }
   const ordinary = [
-    'src/a.ts (~1,000 lines)', 'src/a.ts (~40), src/b.ts', 'src/a.ts (~5, maybe 6)', 'src/a.ts ~20,', 'src/a.ts (~10+ lines)', 'src/a.ts (~2:1)', 'src/a.ts (~3\u20135 lines)', 'src/a.ts (~2x-3x, ~5m30s, ~5_000)', 'src/{x}.ts', 'src/{x}/{a,b}.ts', 'src/a.ts, T: the type',
+    'src/a.ts (~ 5 lines)', 'src/a.ts (~ 5/6)', 'src/a.ts ~ 40%, src/b.ts', '* src/a.ts', 'src/a.ts (<br/>)', 'src/a.ts (~1,000 lines)', 'src/a.ts (~40), src/b.ts', 'src/a.ts (~5, maybe 6)', 'src/a.ts ~20,', 'src/a.ts (~10+ lines)', 'src/a.ts (~2:1)', 'src/a.ts (~3\u20135 lines)', 'src/a.ts (~2x-3x, ~5m30s, ~5_000)', 'src/{x}.ts', 'src/{x}/{a,b}.ts', 'src/a.ts, T: the type',
     'src/a.ts', './src/a.ts', 'src', 'src/', '.', '**', 'docs/**', 'tests/fixtures/*', '.github/workflows/gate.yml', '.githooks/pre-commit', '.gitignore', '.gitattributes', '.gitmodules', '.github/**', '.env*', '.eslintrc.{js,cjs}', '.*.yml',
     'app/(auth)/login/page.tsx', 'app/[id]/page.tsx', 'app/[...slug]/page.tsx', 'app/routes/$id.tsx', 'app/routes/($lang)._index.tsx', 'app/@modal/x.tsx', 'src/{a,b}/c.ts', 'src/{a,b}.ts', 'a..b/c.txt', 'docs/x...y.md', 'mirror.git/x',
     'docs/** (the §10.3 and §10.5 definitions)', 'docs/reports/x-*.md (MoonAliza run folder)', 'docs/My File.md', 'docs/a.md (read / write, ~5 lines)', 'src/100%/a%b.ts', 'src\\win\\a.ts', 'docs/día/å.md', 'src/a.ts, src/b.ts', 'docs/a.md: the table',
@@ -14811,6 +14811,15 @@ test('review of f926e30e (B6-2): a permitted effect outside the repository, or i
   assert.match(gateOne({ permittedEffects: [marked] }).reason, /' holds more than 30 combining marks in a row /);
   const many = Date.now();
   gateOne({ permittedEffects: new Array(240).fill(marked) });
+  // each of these alone took longer than all others together
+  for (const p of [`src/a.ts (~1${'/2025'.repeat(20)}/a)`, `{${'.'.repeat(4080)}`]) {
+    const at = Date.now();
+    for (let i = 0; i < 100; i += 1) { route.effectProblem(p); requestTier(req({ permittedEffects: [p] }), { ...POLICY, 'difficulty-tiers': 'enforced' }); }
+    assert.ok(Date.now() - at < 400, `${p.slice(0, 30)}: ${Date.now() - at} ms`);
+  }
+  // names that differ, each a pattern of its own
+  let n = 0;
+  assert.equal(gateOne({ permittedEffects: Array.from({ length: 240 }, () => Array.from({ length: 480 }, () => `.x*${(n += 1).toString(36)}`).join('/')) }).eligible, true);
   for (const tail of ['/.*', '/.*x', '/.a']) gateOne({ permittedEffects: new Array(200).fill(`${'{a,b}'.repeat(8)}${tail.repeat(500)}`) });
   for (const p of [`a.${'a'.repeat(4080)}_`, `a${')'.repeat(4080)}x`, `{${'.'.repeat(4080)}`, `{${','.repeat(4080)}`, `a${'/'.repeat(4080)}x`]) { gateOne({ permittedEffects: new Array(240).fill(p) }); requestTier(req({ permittedEffects: new Array(240).fill(p) }), { ...POLICY, 'difficulty-tiers': 'enforced' }); }
   assert.ok(Date.now() - many < 6000, `hundreds of long entries: ${Date.now() - many} ms`);
@@ -14917,11 +14926,11 @@ test('review of f926e30e (B15): route.mjs run through a symbolic link, to the fi
 test('review of f926e30e (B15): the tier floor counts files, not entries - a pattern or a folder is more than three, an entry naming several paths is that many', () => {
   const on = loadPolicy(hp4PolicyWith(enforce));
   const floor = (...permittedEffects) => requestTier(reqFor(on, 'build-ui', { permittedEffects }), on).floor;
-  for (const p of ['src/**', 'src/*.ts', 'src/a?.ts', 'src/{a,b,c,d}.ts', 'src/', 'src\\', 'src/ (all of it)', 'a.ts b.ts c.ts d.ts', 'a.ts, b.ts, c.ts, d.ts', 'src/** docs/ARCHITECTURE.md', '**/ARCHITECTURE.md', 'a.ts;b.ts;c.ts;d.ts;docs/ARCHITECTURE.md', '.', './', 'Makefile, Dockerfile, LICENSE, CODEOWNERS', '.env, .npmrc, .nvmrc, .editorconfig', '.env .npmrc .nvmrc .editorconfig', 'a.ts|b.ts|c.ts|d.ts', 'src/a.ts (and src/b.ts, src/c.ts, src/d.ts)', '"src/"', '(src/)', 'src/.', 'src/\uff0a\uff0a', '`src/`', 'a.ts&b.ts&c.ts&d.ts', 'a.ts+b.ts+c.ts+d.ts', 'a.ts\u3001b.ts\u3001c.ts\u3001d.ts', 'a\uff0cb\uff0cc\uff0cd', 'src/a.ts (and src/**)', 'src/: refactor', '`src/`: all', 'src/a.ts (and src/{b,c,d,e}.ts)', 'src/a.ts (and src/lib/)', 'src/a.ts (and all of src/)', 'src/a.ts (and **)', './...', 'pkg/...']) assert.equal(floor(p), 'T3', p);
+  for (const p of ['src/**', 'src/*.ts', 'src/a?.ts', 'src/{a,b,c,d}.ts', 'src/', 'src\\', 'src/ (all of it)', 'a.ts b.ts c.ts d.ts', 'a.ts, b.ts, c.ts, d.ts', 'src/** docs/ARCHITECTURE.md', '**/ARCHITECTURE.md', 'a.ts;b.ts;c.ts;d.ts;docs/ARCHITECTURE.md', '.', './', 'Makefile, Dockerfile, LICENSE, CODEOWNERS', '.env, .npmrc, .nvmrc, .editorconfig', '.env .npmrc .nvmrc .editorconfig', 'a.ts|b.ts|c.ts|d.ts', 'src/a.ts (and src/b.ts, src/c.ts, src/d.ts)', '"src/"', '(src/)', 'src/.', 'src/\uff0a\uff0a', '`src/`', 'a.ts&b.ts&c.ts&d.ts', 'a.ts+b.ts+c.ts+d.ts', 'a.ts\u3001b.ts\u3001c.ts\u3001d.ts', 'a\uff0cb\uff0cc\uff0cd', 'src/a.ts (and src/**)', 'src/: refactor', '`src/`: all', 'src/a.ts (and src/{b,c,d,e}.ts)', 'src/a.ts (and src/lib/)', 'src/a.ts (and all of src/)', 'src/a.ts (and **)', 'a.ts (and src/file?)', 'a.ts (and src/file?).', 'a.ts (and src/file*)', 'a.ts (and "src/file?")', 'a.ts (and `src/file?`, too)', '(src/file)?', 'a.ts (and **, too)', 'a.ts (and **.)', 'a.ts (in (src/).)', 'a.ts (all of (src/).)', 'src/{a,{b}}.ts', 'a.ts (and src/{b, c}.ts)', 'a.ts (and <src/>)', '* src/', '*', '* (all files in the root)', '* except docs', '* and src/a.ts', '* , src/a.ts', '* Makefile', 'src/a.ts w/ ', 'src/a.ts (w/ )', 'a.ts (and src/{a, {b, c}}.ts)', 'a.ts (and src/{a, {b}}.ts)', '* src/*.ts', 'w/', 'src/a.ts, w/ ', 'a.ts b.ts c.ts (and (src/d.ts).)', './...', 'pkg/...']) assert.equal(floor(p), 'T3', p);
   assert.equal(floor('src/a.ts, src/b.ts', 'src/c.ts'), 'T2');
   assert.equal(floor('src/a.ts src/b.ts src/c.ts'), 'T2');
   // ordinary requests keep the floor they had
-  for (const p of ['src/a.ts', 'app/[id]/page.tsx', 'app/(auth)/page.tsx', 'docs/My File.md', 'docs/a.md (the table)', 'Makefile', 'docs/ARCHITECTURE.md', '.github/workflows/gate.yml', 'app/routes/$id.tsx', 'src/a.ts (read / write)', 'docs/a.md (sections 1.1, 1.2, 1.3)', 'src/a.ts (is this right?)', 'src/a.ts (*important*)', 'src/a.ts (calls init(), load(), save(), close())', 'src/a.ts (see foo(), right?)', 'src/a.ts (add f(*args))', 'src/a.ts (~40 lines), src/b.ts', 'src/a.ts (uses req.body, res.json), src/b.ts (new)', 'docs/x.md (see req.body, res.json).', 'src/server.js (Express app, uses req.body and res.json)', 'README.md (mention Node.js and package.json)', 'src/a.ts (i.e. the router)', 'src/a.ts // refactor', '`src/a.ts`', 'src/routes/[page=fruit]/+page.svelte', 'src/a.ts:12', 'app/_auth+/login.tsx', 'src/a.ts (v1.2, node 22.3, npm 10.9)', 'docs/My v1.2 notes 3.4 file.md', 'docs/a.md (read / write, ~5 lines)', 'Makefile Dockerfile docs/ARCHITECTURE.md']) assert.equal(floor(p), 'T1', p);
+  for (const p of ['src/a.ts', 'app/[id]/page.tsx', 'app/(auth)/page.tsx', 'docs/My File.md', 'docs/a.md (the table)', 'Makefile', 'docs/ARCHITECTURE.md', '.github/workflows/gate.yml', 'app/routes/$id.tsx', 'src/a.ts (read / write)', 'docs/a.md (sections 1.1, 1.2, 1.3)', 'src/a.ts (is this right?)', 'src/a.ts (*important*)', 'src/a.ts (w/ tests)', 'src/a.ts w/ tests', 'src/a.ts (new, w/ tests)', 'src/a.ts renders <Header/>', 'src/a.ts (<div/>)', '* a.ts, b.ts', 'src/a.ts (<br/>)', 'src/a.ts (renders <Header/>, <br/>)', '* src/a.ts', 'src/a.ts (~ 5 lines)', 'src/a.ts ...', 'src/a.ts (calls init(), load(), save(), close())', 'src/a.ts (see foo(), right?)', 'src/a.ts (add f(*args))', 'src/a.ts (~40 lines), src/b.ts', 'src/a.ts (uses req.body, res.json), src/b.ts (new)', 'docs/x.md (see req.body, res.json).', 'src/server.js (Express app, uses req.body and res.json)', 'README.md (mention Node.js and package.json)', 'src/a.ts (i.e. the router)', 'src/a.ts // refactor', '`src/a.ts`', 'src/routes/[page=fruit]/+page.svelte', 'src/a.ts:12', 'app/_auth+/login.tsx', 'src/a.ts (v1.2, node 22.3, npm 10.9)', 'docs/My v1.2 notes 3.4 file.md', 'docs/a.md (read / write, ~5 lines)', 'Makefile Dockerfile docs/ARCHITECTURE.md']) assert.equal(floor(p), 'T1', p);
   assert.equal(requestTier(reqFor(on, 'build-ui', { permittedEffects: ['Makefile docs/ARCHITECTURE.md', 'a.ts', 'b.ts'] }), on).floor, 'T2');
   assert.equal(floor('src/a.ts', 'src/b.ts', 'docs/ARCHITECTURE.md'), 'T1');
   assert.equal(floor(), 'T1');
@@ -14959,8 +14968,10 @@ test('review of f926e30e (B15): a decision file whose request, tier or Brief was
   // its Brief's fingerprint, whatever stands there: dispatch refuses the file as another decision's
   for (const fp of ['x', [1], null, 'c'.repeat(64)]) assert.deepEqual(at((j) => { j['brief-fingerprint'] = fp; }), { ...said("its brief-fingerprint is not its ledger decision's"), dispatch: 'exit 4 decision file ed-1-1.json does not match ledger decision seq 1' }, JSON.stringify(fp));
   // with its ledger seq taken out too, it is no hand-walked file: it holds the digest decide writes
-  for (const [edit, why] of [[(j) => { j.request.category = 'fix'; }, request], [(j) => { j.decision['difficulty-tier'] = 'T9'; }, 'its difficulty-tier is not T1, T2 or T3']]) {
-    assert.deepEqual(at((j) => { edit(j); delete j['ledger-seq']; }), { ...said(why), dispatch: 'exit 4 decision file ed-1-1.json does not match ledger decision seq 1' });
+  const loose = (why) => ({ ...said(why), rate: `FLAG decision file ed-1-1.json was changed after it was decided: ${why}; it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown` });
+  const stray = "its difficulty-tier and brief-fingerprint are no ledger decision's of its task";
+  for (const [edit, why] of [[(j) => { j.request.category = 'fix'; }, request], [(j) => { j.decision['difficulty-tier'] = 'T9'; }, 'its difficulty-tier is not T1, T2 or T3'], [(j) => { j.decision['difficulty-tier'] = 'T3'; }, stray], [(j) => { j['brief-fingerprint'] = 'c'.repeat(64); }, stray], [(j) => { j['brief-fingerprint'] = [1]; }, stray]]) {
+    for (const seq of [undefined, 99]) assert.deepEqual(at((j) => { edit(j); j['ledger-seq'] = seq; }), { ...loose(why), dispatch: 'exit 4 decision file ed-1-1.json does not match ledger decision seq 1' });
   }
   // a backup copy, as decided, beside the edited file: every task goes on, and rate says which file tells the decision
   const beside = tmp();
@@ -14970,6 +14981,12 @@ test('review of f926e30e (B15): a decision file whose request, tier or Brief was
   writeFileSync(own, JSON.stringify({ ...JSON.parse(readFileSync(own, 'utf8')), request: req({ taskId: 'ed-5', category: 'fix' }) }));
   assert.equal(run(req({ taskId: 'ed-6' }), { traceDir: beside }).route, 'delegate');
   assert.match(rate({ traceDir: beside, policyPath: POLICY_PATH, now: NOW }).text, /^FLAG decision file ed-5-1\.json was changed after it was decided: .*; another file holds ed-5's decision seq 1 as decided, and the outcomes of that decision count by it$/m);
+  // an edited copy without its ledger seq, beside the file as decided: the FLAG says what the copy tells, nothing of the file
+  const kept = tmp();
+  run(req({ taskId: 'ed-7' }), { traceDir: kept });
+  const { 'ledger-seq': _seq, ...copied } = JSON.parse(readFileSync(join(kept, 'decisions', 'ed-7-1.json'), 'utf8'));
+  writeFileSync(join(kept, 'decisions', 'copy.json'), JSON.stringify({ ...copied, request: { ...copied.request, category: 'fix' } }));
+  assert.match(rate({ traceDir: kept, policyPath: POLICY_PATH, now: NOW }).text, /^FLAG decision file copy\.json was changed after it was decided: .*; it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown$/m);
   // the Brief the worker is handed
   for (const edit of [(j) => { j.brief['permitted-effects'].push('src/other.ts'); }, (j) => { j.brief.isolation = 'none'; }, (j) => { j.brief = null; }]) {
     assert.deepEqual(at(edit), { ...said('its Brief is not the one its brief-fingerprint names'), rate: 'no flag' });
@@ -15098,9 +15115,9 @@ const deniedAtFirst = (() => {
   return (p) => effectProblem(p) !== null;
 })();
 // what is let through on purpose that c092d614 denied: Markdown's backquotes are quotes, and a word of slashes alone
-// between two others is no path ('src/a.ts // refactor'). (Groups of more than 256 alternatives are read too, up to a request's
+// between two others is no path ('src/a.ts // refactor'), nor is a '~' before a number ('~ 5 lines'). (Groups of more than 256 alternatives are read too, up to a request's
 // total; no entry here has one)
-const withoutExemptions = (p) => p.normalize('NFKC').replace(/["'`]/g, '').split(/\s+/).filter(Boolean).filter((w, i, all) => i === 0 || i === all.length - 1 || !/^[\\/]+$/.test(w)).join(' ');
+const withoutExemptions = (p) => p.normalize('NFKC').replace(/["'`]/g, '').split(/\s+/).filter(Boolean).filter((w, i, all) => i === 0 || i === all.length - 1 || !(/^[\\/]+$/.test(w) || (/^[(<[{!]*~$/.test(w) && all[i + 1].split('/').every((x, k) => /^[0-9]/.test(x) && !/\\/.test(x) && (k === 0 || !/[A-Za-z_]/.test(x)))))).join(' ');
 test('review of f926e30e (B6-2), property: a permitted effect main or the first version of the fix denied is denied, but for the exemptions written here', () => {
   let seed = 20261225;
   const next = (n) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor((seed / 2 ** 32) * n); };
