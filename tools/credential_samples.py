@@ -47,6 +47,7 @@ SAMPLES = {
     "key-assignment": "api_key = " + "z" * 20,
     "bearer-token": "Authoriz" + "ation: Bearer " + "t" * 20,
     "aws-secret-key": "aws_secret_access_key = " + "wJa1rXUtnF3MI/K7MD+NG/" + "bPxRfiCYq2w3e4r5t6",
+    "named-secret-mixed": "CLIENT_" + "SECRET=" + "Ab1-" * 6,
     "named-secret": "CLIENT_" + "SECRET=" + MIXED * 2 + "/" + MIXED,
 }
 
@@ -65,5 +66,11 @@ ORDINARY = (
     "OPENAI_API_KEY = os.environ['OPENAI_API_KEY']", 'OPENAI_API_KEY = os.getenv("OPENAI_API_KEY_V2_PROD")',
     "apiKey: process.env.OPENAI_API_KEY", "client_secret = var.client_secret_2024_production",
     "aws_secret_access_key = ${AWS_SECRET_ACCESS_KEY}", "secret_key = settings.SECRET_KEY",
+    # names, not values: no run of 16 letters and digits, or no digit
+    "x_secret = oauth2_client_secret", "csrf_token = make_csrf_token_v2_for(request)",
+    "tls_secret: my-app-tls-secret-2024-prod-cert", "db_password: postgres-credentials-2024-prod",
+    "OPENAI_API_KEY=your_openai_api_key_goes_here_123", "page_token: 123e4567-e89b-12d3-a456-426614174000",
+    'os.environ["ANTHROPIC_API_KEY"] = "dummy-end_turn-input_tokens-assistant-model-5-5"',
+    "OPENAI_API_KEY=Your-Key-Goes-Here-For-2",
     "password: hunter2", "sk_live_ keys", "aws_secret_access_key = <your secret>", "AIza...", "ya29.", "glpat-xxxx",
     "Authorization: Bearer <token>", "task-0123456789-abcdefghijklmnop-qrstuvwxyz")

@@ -4428,6 +4428,34 @@ test('Gate 1: a synthetic credential of every class of tools/check_secrets.py is
   for (const text of ordinary) assert.deepEqual(route.secretClassesOf(text), [], text);
 });
 
+// test of 17a97f39, F1: the request was refused, and its decision file held what stood after the match
+test('Gate 1: the rest of a credential is not stored or printed either - a private key\'s body, a token\'s other parts, a value past its first sign or space', () => {
+  const run16 = 'A1b2C3d4E5F6g7H8';
+  const head = ['-----BEGIN RSA PRIVATE', 'KEY-----'].join(' ');
+  const cases = {
+    'private-key': [`use ${head}\n${'Kb'.repeat(32)}\n${'Kb'.repeat(32)}\nKbTAIL==\n${head.replace('BEGIN', 'END')}`, ['KbKb', 'KbTAIL']],
+    'github-app-jwt': [`use ghs_${'123456_'}eyJ${run16}${run16}.PAYLOADpart.SIGNATUREpart now`, ['PAYLOADpart', 'SIGNATUREpart']],
+    'named-secret': [`CLIENT_${'SECRET='}${run16}${run16}/TAILone+x!TAILtwo now`, ['TAILone', 'TAILtwo']],
+    // right behind another credential, which must not take the header alone
+    'private-key 2': [`TOK${'EN='}${run16}\\nKEY=${head}\\n${'Kb'.repeat(32)}\\n`, ['KbKb']],
+    'private-key 3': [`tok${'en='}${run16},key=${head}\n${'Kb'.repeat(32)}\n`, ['KbKb']],
+    'private-key 4': [`sk-${run16}${run16}${head}\n${'Kb'.repeat(32)}\n`, ['KbKb']],
+    'key-assignment': [`{"pass${'word"'}: "${run16} TAILone, 'TAILtwo'"}`, ['TAILone', 'TAILtwo']],
+    'github-pat-classic': [`ghp_${run16}${run16}${run16}TAILone`, ['TAILone']]
+  };
+  const trace = tmp();
+  let n = 0;
+  for (const [name, [text, parts]] of Object.entries(cases)) {
+    n += 1;
+    const r = cli(['decide', writeJson(req({ taskId: `rest-${n}`, objective: text, sources: [text] })), '--trace', trace]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^Route: {13}blocked$/m, name);
+    const file = readFileSync(join(trace, 'decisions', `rest-${n}-1.json`), 'utf8');
+    assert.ok(file.includes(name.includes(' ') ? '[redacted' : `[redacted: ${name}]`), name);
+    for (const part of [run16, ...parts]) assert.ok(!(r.stdout + r.stderr + file + readFileSync(join(trace, 'ledger.jsonl'), 'utf8')).includes(part), `${name}: ${part} is left`);
+  }
+});
+
 // GPT review of #193, finding 1: the translation is checked over every code point, not a corpus. Each piece a pattern is
 // built from (a class, \s, a letter under (?i)) matches every code point Python's re matches with it, and \b's word
 // characters lie between the adapter's sure and possible sets, so no Python of any Unicode version flags what this misses

@@ -292,17 +292,20 @@ def _check_row(digest: str, row) -> None:
     if row["status"] not in LIFETIME_DAYS:
         raise ValueError(f"{name}: status must be one of {', '.join(LIFETIME_DAYS)}")
     try:
+        # fromisoformat() alone also takes 20270325 and 2027-W12-4, which sort after every date written as asked for
+        if not all(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", row[k]) for k in ("triaged", "expires")):
+            raise ValueError
         triaged, expires = (datetime.date.fromisoformat(row[k]) for k in ("triaged", "expires"))
     except ValueError:
         raise ValueError(f"{name}: triaged and expires must be dates (YYYY-MM-DD)") from None
     if not 0 <= (expires - triaged).days <= LIFETIME_DAYS[row["status"]]:
         raise ValueError(f"{name}: expires must be at most {LIFETIME_DAYS[row['status']]} days after triaged")
-    _check_note(row["note"])
+    _check_note(row["note"], f"{name}: ")
 
 
-def _check_note(note: str) -> None:
+def _check_note(note: str, where: str = "") -> None:
     if NAMES_A_DIGEST.search(note):
-        raise ValueError("a note must not hold 8 hex digits in a row: it may name a digest")
+        raise ValueError(f"{where}a note must not hold 8 hex digits in a row: it may name a digest")
 
 
 def _today() -> datetime.date:
@@ -310,7 +313,7 @@ def _today() -> datetime.date:
 
 
 def _expired(row: dict[str, str]) -> bool:
-    return _today().isoformat() > row["expires"]
+    return _today() > datetime.date.fromisoformat(row["expires"])
 
 
 def new_row(name: str, status: str, note: str) -> dict[str, str]:
@@ -361,7 +364,7 @@ def _say_rows(baseline: dict[str, dict[str, str]], met: set[str]) -> None:
         if _expired(row):
             what = "not proven revoked" if row["status"] == "unproven" else f"recorded as {row['status']}, not looked at"
             _say(f"app_db_secrets: WARNING — EXPIRED ROW {digest[:8]} ({row['class']}): {what} since {row['triaged']}, "
-                 f"expired {row['expires']}; triage it")
+                 f"expired {row['expires']}; triage it (--update-baseline --row {digest[:8]} --status ...)")
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
@@ -412,7 +415,10 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--update-baseline", action="store_true",
                     help="record the digests of all current hits, then exit 0 (use after triage)")
     ap.add_argument("--note", default="", help="why the hits are known (never a digest), for --update-baseline")
-    ap.add_argument("--status", choices=tuple(LIFETIME_DAYS), default="unproven",
+    ap.add_argument("--row", action="append", default=[], metavar="DIGEST",
+                    help="with --update-baseline: triage this row again (at least 8 digits of its digest; may be given "
+                         "more than once) and scan nothing. It gets new dates, and --status and --note where given")
+    ap.add_argument("--status", choices=tuple(LIFETIME_DAYS), default=None,
                     help="what the hits of an --update-baseline run are: strings our tests build, revoked credentials, "
                          "or neither proven (default); it decides how long the rows hold")
     ap.add_argument("--user-checkout", type=Path, default=None,
@@ -429,6 +435,8 @@ def parse_args(argv: list[str] | None = None):
     args = ap.parse_args(argv)
     if args.committed_tree is not None and args.db_dir is not None:
         ap.error("--committed-tree reads the app roots a --user-checkout run considers")
+    if args.row and (not args.update_baseline or args.committed_tree is not None):
+        ap.error("--row goes with --update-baseline, and not with --committed-tree")
     try:
         _check_note(args.note)
     except ValueError as e:
@@ -517,13 +525,31 @@ def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "use
 
 
 def record(args, baseline: dict[str, dict[str, str]], hits: list[tuple[str, str]]) -> int:
-    """A row for each of the `hits` (class, digest) that has none, or one that expired; how many."""
+    """A row for each of the `hits` (class, digest) that has none; how many. A row that is there is left as it is,
+    expired or not: what was found out about one string says nothing of another (triage_rows())."""
     new: dict[str, dict[str, str]] = {}
     for name, digest in hits:
-        if digest not in baseline or _expired(baseline[digest]):
-            new.setdefault(digest, new_row(name, args.status, args.note))
+        if digest not in baseline:
+            new.setdefault(digest, new_row(name, args.status or "unproven", args.note))
     save_baseline(args.baseline, {**baseline, **new})
     return len(new)
+
+
+def triage_rows(args) -> int:
+    """--row: new dates for each row named, and the status and the note where given."""
+    baseline = load_baseline(args.baseline)
+    done: dict[str, dict[str, str]] = {}
+    for named in args.row:
+        found = [d for d in baseline if re.fullmatch(r"[0-9a-f]{8,64}", named) and d.startswith(named)]
+        if len(found) != 1:
+            raise FailClosed(f"--row {named!r} names {len(found)} rows of {args.baseline}, not one (8 to 64 small hex "
+                             "digits); nothing was written")
+        old = baseline[found[0]]
+        done[found[0]] = new_row(old["class"], args.status or old["status"], args.note or old["note"])
+    save_baseline(args.baseline, {**baseline, **done})
+    for digest, row in sorted(done.items()):
+        _say(f"app_db_secrets: row {digest[:8]} ({row['class']}) triaged: {row['status']} until {row['expires']}")
+    return 0
 
 
 def run_committed(args) -> int:
@@ -592,6 +618,8 @@ def _say(text: str = "", **kw) -> None:
 
 def run(args) -> int:
     try:
+        if args.row:
+            return triage_rows(args)
         if args.committed_tree is not None:
             return run_committed(args)
         else:
@@ -623,12 +651,13 @@ def run(args) -> int:
                 else:
                     new_hits.append((store, name, offset, digest))
         if args.update_baseline:
+            _say_rows(baseline, {digest for _, digest in met})
             added = record(args, baseline, met)
             _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
             left = len({digest for _, digest in met}) - added
             if left:
-                _say(f"app_db_secrets: {left} row(s) that have not expired were left as they were; after a revocation, "
-                     "edit the row (docs/STORE_CLEANUP_AFTER_ROTATION.md)")
+                _say(f"app_db_secrets: {left} string(s) that have a row already were left as they were; triage one with "
+                     "--row (docs/STORE_CLEANUP_AFTER_ROTATION.md)")
             return 0
         _say_rows(baseline, {digest for _, digest in met})
         if new_hits:

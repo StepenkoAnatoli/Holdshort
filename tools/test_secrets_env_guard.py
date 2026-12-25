@@ -19,11 +19,13 @@ Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -135,6 +137,15 @@ class EnvGuard(unittest.TestCase):
                      "SECRET_KEY=<>", "API_KEYS=<>", '"db_password" => "<>"', 'x: "{\\"access_token\\": \\"<>\\"}"'):
             with self.subTest(form):
                 self._whole(form, value, "named-secret")
+
+    def test_a_random_value_behind_a_name_is_nearly_always_found(self):
+        rng = random.Random(1224)
+        for size, floor in ((16, 0.93), (24, 0.98), (32, 0.99), (48, 0.995)):
+            found = 0
+            for _ in range(2000):
+                value = base64.urlsafe_b64encode(rng.randbytes(size)).decode().rstrip("=")
+                found += any(p.search("CLIENT_" + "SECRET=" + value) for _n, p in cs.NAMED_PATTERNS)
+            self.assertGreaterEqual(found / 2000, floor, f"{size} random bytes")
 
     def _whole(self, form, value, name):
         line = form.replace("<>", value)

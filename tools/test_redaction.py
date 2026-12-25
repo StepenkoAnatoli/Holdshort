@@ -155,7 +155,7 @@ class NothingIsLeft(unittest.TestCase):
         for name, sample in SAMPLES.items():
             with self.subTest(cls=name):
                 self._only("see " + sample + " then", "see " + ("aws_" if name == "aws-secret-key" else
-                                                             "CLIENT" if name == "named-secret" else "") + "<> then")
+                                                             "CLIENT" if name.startswith("named-secret") else "") + "<> then")
 
     def test_a_value_goes_on_past_what_its_pattern_takes(self):
         aws = "wJa1rXUtnF3MI/K7MD+NG/" + "bPxRfiCYq2w3e4r5t6"      # 13 characters, then "/": 27 of 40 stayed
@@ -201,6 +201,64 @@ class NothingIsLeft(unittest.TestCase):
                 if left is not None:
                     self._only(text, left)
 
+    def test_a_quoted_header_takes_no_ordinary_lines_with_it(self):
+        header = private_key("RSA ").split("\n")[0]
+        end = header.replace("BEGIN", "END")
+        for count in (1, 3, 9, 30, 1000):       # 1000: within 64 KiB
+            log = [f"2026-12-25 10:00:{n % 60:02} INFO request {n} served in 12 ms" for n in range(count)]
+            log[count // 2] += " at " + "0123456789abcdef" * 4       # a digest is no key text
+            for label, lines, keys in (("a key after it", [f'looks for "{header}"', *log, private_key("RSA "), "last"], 2),
+                                       ("its END quoted", [header, *log, end, "last"], 1)):
+                with self.subTest(label, count=count):
+                    out, findings = redaction.redact_text("\n".join(lines))
+                    self.assertEqual(len(findings), keys)
+                    self.assertEqual([x for x in (*log, "last") if x not in out], [])
+                    self.assertFalse(KEY_BODY.splitlines()[0] in out, "a line of the key is left")
+
+    def test_a_quoted_header_takes_no_line_that_looks_a_little_like_a_key(self):
+        header = private_key("RSA ").split("\n")[0]
+        path = "/home/user/Holdshort/hosts/claude/fixtures/golden/case7"
+        for line in (path, '"integrity": "sha512-' + MIXED * 8 + '=="', "h1:" + MIXED * 5 + "=", "0123456789ABCDEF" * 4):
+            log = [f"2026-12-25 INFO request {n} served" for n in range(3)] + ["INFO read " + line, "INFO reply 0 sent"]
+            with self.subTest(line=line[:12]):
+                out, _ = redaction.redact_text("\n".join([f'looks for "{header}"', *log]))
+                self.assertEqual([x for x in log if x not in out], [])
+        # between a quoted header and a quoted END, 33 ordinary lines before the first such line
+        log = [f"2026-12-25 INFO request {n} served" for n in range(33)] + ["INFO read " + path]
+        out, _ = redaction.redact_text("\n".join([header, *log, header.replace("BEGIN", "END")]))
+        self.assertEqual([x for x in log if x not in out], [])
+
+    def test_a_key_cut_off_in_a_docker_log_goes(self):
+        lines = private_key("RSA ").split("\n")[:4] + ["after 1", "after 2", "after 3"]
+        wrap = '{{"log":"{}\\n","stream":"stdout","time":"2026-12-25T10:00:00Z"}}'
+        out, _ = redaction.redact_text("\n".join(map(wrap.format, lines)))
+        self.assertFalse(MIXED in out, "a line of the key is left")
+        self.assertEqual([x for x in lines[4:] if x not in out], [])
+
+    def test_a_whole_key_goes_however_its_lines_are_wrapped(self):
+        body = "\n".join([MIXED * 6 + "Zz9/"] * 12 + ["Qq8+" * 5 + "=="])
+        enc = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC," + "0A" * 16 + "\n\n"
+        keys = {"RSA": private_key("RSA ").replace(KEY_BODY, body), "encrypted": private_key("RSA ").replace(KEY_BODY, enc + body),
+                "small": private_key().replace(KEY_BODY, MIXED * 6 + "Zz9/"),
+                "wrapped at 32": private_key().replace(KEY_BODY, "\n".join([MIXED * 3 + "Zz"] * 20)),
+                "PGP": private_key("PGP ").replace("KEY-----", "KEY BLOCK-----").replace(
+                    KEY_BODY, "Version: 1\nComment: x\n\n" + body[:-2] + "\n=Ab9/")}
+        wraps = {"log": "2026-12-25 10:00:00 INFO {}", "syslog": "Dec 25 10:00:00 host app[12]: {}", "grep": "key.pem:12:{}",
+                 "cat -n": "    12\t{}", "docker": '{{"log":"{}\\n","stream":"stdout","time":"2026-12-25T10:00:00Z"}}',
+                 "pod": "[pod/" + "a-long-name-" * 8 + "] 2026-12-25T10:00:00Z stdout F {}", "br": "{}<br>", "span": "<span>{}</span>",
+                 "echo": 'echo "{}" >> k.pem', "csv": '7,"{}",x', "join": '    "{}\\n" + // part', "add": 'key += "{}\\n"', "diff": "+{}",
+                 "record": '{{\n "a": 1,\n "b": 2,\n "c": 3,\n "d": 4,\n "text": "{}",\n "e": 5,\n "f": 6,\n "g": 7\n}}'}
+        for kind, key in keys.items():
+            for how, wrap in wraps.items():
+                for newline in ("\n", "\r\n", "\\n", "\\r\\n"):
+                    with self.subTest(kind=kind, how=how, newline=newline):
+                        text = newline.join(wrap.format(x) for x in ["before", *key.split("\n"), "after"])
+                        out, findings = redaction.redact_text(text)
+                        self.assertEqual(len(findings), 1)
+                        self.assertFalse(any(x in out for x in (MIXED, "Qq8+", "Ab9/", "ENCRYPTED")), "a part of the key is left")
+                        self.assertIn("before", out)
+                        self.assertIn("after", out)
+
     def test_matches_that_overlap_are_one(self):
         # the second begins inside the first and ends after it
         text = "token=" + MIXED + "xx;" + SAMPLES["github-pat-classic"] + " b"
@@ -223,6 +281,11 @@ class NothingIsLeft(unittest.TestCase):
 
     def test_time_is_linear(self):
         head = "-----BEGIN " + "PRIVATE " + "KEY-----\n"
+        began = time.monotonic()
+        for text in (head + "1" * 60_000, head + "1" * 60_000 + "!", head + "+" * 60_000 + "-----", (head + "A" * 50 + "\n") * 5_000,
+                     head + "x " * 30_000 + head.replace("BEGIN", "END")):
+            redaction.redact_text(text)
+        self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30):
             text = unit * (400_000 // len(unit))
             began = time.monotonic()

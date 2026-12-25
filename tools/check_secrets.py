@@ -99,10 +99,16 @@ NAMED_PATTERNS = [
     # signs or white space (`["..."] =`, `=>`, `--secret-access-key ...`, `<SecretAccessKey>`)
     ("aws-secret-key", re.compile(
         r"""(?i)secret[_\-. ]?(?:access[_\-. ]?)?key[\\'"\]\s=:,>|\-]+[A-Za-z0-9/+]{40,}""")),
-    # a digit is asked for: access_token=get_installation_token(...) is code
+    # a digit is asked for, and a run of 16 letters and digits: get_installation_token(...), make_csrf_token_v2_for(...),
+    # my-app-2024-prod-cert and a UUID are names
     ("named-secret", re.compile(
         r"""(?i)(?:[a-z0-9_\-](?:secret|token|password)|api[_\-]?keys?|secret[_\-]?key)[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)"""
-        r"""\s*[\\'"]*(?=[a-z_\-+]*[0-9])[a-z0-9_\-+]{20,}""")),
+        r"""\s*[\\'"]*(?=[a-z_\-+]*[0-9])(?=[a-z0-9_\-+]*[a-z0-9]{16})[a-z0-9_\-+]{20,}""")),
+    # random base64url with a "_" or "-" in every run of 16: small and capital letters and two digits
+    ("named-secret-mixed", re.compile(
+        r"""(?:[A-Za-z0-9_\-](?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\-]?(?:[Kk]eys?|KEYS?)"""
+        r"""|(?:[Ss]ecret|SECRET)[_\-]?(?:[Kk]ey|KEY))[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)\s*[\\'"]*(?=[A-Z0-9_\-+]*[a-z])"""
+        r"""(?=[a-z0-9_\-+]*[A-Z])(?=(?:[A-Za-z_\-+]*[0-9]){2})[A-Za-z0-9_\-+]{20,}""")),
 ]
 # hosts/claude-code/route.mjs holds a copy of this list, names, sources and order; its suite compares the two
 PATTERNS = BASE_PATTERNS + PROVIDER_PATTERNS + NAMED_PATTERNS
@@ -121,35 +127,96 @@ _QUOTED_REST = {
 _ESCAPED_QUOTED_REST = re.compile(r"""[^\\\n]*(?=\\+["'])""")      # \"...\" inside a string of JSON
 # to white space or a quote; a backslash ends it only as the escape of one of these
 _BARE_REST = re.compile(r"""(?:[^\s"'`\\]|\\[^\snrt"'`])*""")
+_KEY_BEGIN = dict(PROVIDER_PATTERNS)["private-key"]
 _KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 _KEY_MAX = 1 << 16
-_KEY_GAP = r"""(?:\s|\\[nrt]|["'`,+>|#*])*"""
+# no "+" here or in _KEY_BARE: it is a character of base64, and a run of it would be read in every way there is
+_KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
 _KEY_LINE = r"[A-Za-z0-9+/]{16,}=*(?![A-Za-z0-9_.\-])"
-# a line may stand behind a number or a log's prefix (`cat -n`, `INFO `)
-_KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash): [^\n\\]*)"
-                        rf"|(?:\n|\\n)[^\n\\]{{0,80}}[^A-Za-z0-9+/=\n\\][A-Za-z0-9+/]{{40,}}=*)+")
+_KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash): [^\n\\]*))+")
 _KEY_LAST_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]+=*")
 _KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)[^\n\\]{0,80}[^A-Za-z0-9+/=\n\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
 _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
+_KEY_BREAK = re.compile(r"\n|\\n")
+_KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
+_KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
+_KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash): "
 
 
-def _credential_end(name: str, m: re.Match[str], key_ends: list[tuple[int, int]]) -> int:
+def _holds_key_text(line: str) -> bool:
+    """A line of a key's body, whatever stands before or after it: 40 characters of base64 that are no hex digest."""
+    return any(not re.fullmatch(r"[0-9a-fA-F]+", run[0]) for run in _KEY_RUN.finditer(line))
+
+
+def _holds_short_key_text(line: str) -> bool:
+    """The same where a key is wrapped short: 16 characters, with a small letter, a capital and a digit."""
+    return any(all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9]"))
+               for run in re.finditer(r"[A-Za-z0-9+/]{16,}", line))
+
+
+class _KeyMarks:
+    """Where private keys begin and end in a text."""
+
+    def __init__(self, text: str) -> None:
+        self.begins = [m.start() for m in _KEY_BEGIN.finditer(text)]
+        self.ends = [m.span() for m in _KEY_END.finditer(text)]
+
+
+def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
+    """Where the private key whose header line ends at `end` ends. Its lines may stand behind a log's prefix, in quotes,
+    in JSON or in markup, so what tells them is the base64 they hold. At its END line, where key text goes on from the
+    header to it (up to 32 other lines before each line of it or its fields: a record of ten lines for each line of the key), or where
+    nothing else stands between. Else after the last line of key text: the key is cut off, or a log quotes a header, and
+    the lines after that are not the key's."""
+    at = bisect.bisect_left(marks.begins, end)
+    stop = marks.begins[at] if at < len(marks.begins) else len(text)
+    at = bisect.bisect_left(marks.ends, (end, 0))
+    closed = at < len(marks.ends) and marks.ends[at][0] <= min(stop, end + _KEY_MAX)
+    if closed:
+        others, found, bare = 0, False, True
+        for line in _KEY_BREAK.split(text[end:marks.ends[at][0]]):
+            bare = bare and bool(_KEY_BARE.fullmatch(line))
+            if _holds_key_text(line) or _holds_short_key_text(line) or re.search(_KEY_FIELD, line):
+                others, found = 0, True
+            else:
+                others += 1
+                if others > 32 and not bare:
+                    break
+        else:
+            if found or bare:
+                return marks.ends[at][1]
+    lines = _KEY_LINES.match(text, end, stop)
+    cut = lines.end() if lines else end
+    # the same for lines that _KEY_LINES does not know: two others before each (what a wrapper adds), five where one of
+    # them is a field
+    pos, others, most = end, 0, 2
+    while pos < stop and others <= most:
+        brk = _KEY_BREAK.search(text, pos, stop)
+        line = text[pos:brk.start() if brk else stop]
+        if _holds_key_text(line):
+            cut, others, most = max(cut, pos + len(line)), 0, 2
+        else:
+            others += 1
+            if re.search(_KEY_FIELD, line):
+                most = 5
+        pos = brk.end() if brk else stop
+    if cut == end:
+        last = _KEY_ONLY_LINE.match(text, end, stop)
+        return last.end() if last else end
+    if text[cut - 1] == "=":        # the padding ends the body
+        return cut
+    begun = max(text.rfind("\n", end, cut) + 1, text.rfind("\\n", end, cut) + 2, end)
+    plain = _KEY_BARE.fullmatch(text, begun, cut) or re.compile(_KEY_FIELD).match(text, begun, cut)
+    last = (_KEY_LAST_LINE if plain else _KEY_LAST_PREFIXED).match(text, cut, stop)
+    return last.end() if last else cut
+
+
+def _credential_end(name: str, m: re.Match[str], marks: _KeyMarks) -> int:
     """Where the credential that `m`, a match of the pattern `name`, begins ends in its text. Where that cannot be told
     more is taken rather than less."""
     text, end = m.string, m.end()
     if name == "private-key":
-        at = bisect.bisect_left(key_ends, (end, 0))
-        if at < len(key_ends) and key_ends[at][0] - end <= _KEY_MAX:
-            return key_ends[at][1]
-        lines = _KEY_LINES.match(text, end)     # cut off before its END line
-        if lines and lines[0].endswith("="):    # the padding ends the body
-            last = None
-        elif lines:
-            prefixed = re.search(r"[^\sA-Za-z0-9+/=\\\"'`,>|#*][^\n]*\Z|\d+[ \t:|]+[^\n]*\Z", lines[0])
-            last = (_KEY_LAST_PREFIXED if prefixed else _KEY_LAST_LINE).match(text, lines.end())
-        else:
-            last = _KEY_ONLY_LINE.match(text, end)
-        return last.end() if last else lines.end() if lines else end
+        return _key_end(text, end, marks)
     if name not in _ASSIGNED:
         return _TOKEN_REST.match(text, end).end()
     value = _ASSIGNED_VALUE.search(m[0])
@@ -166,14 +233,13 @@ def credential_spans(text: str, patterns=None) -> list[tuple[int, int, str, str]
     whole to its end. Of the matches that overlap, the first, longest and most specific gives the class, and the span
     covers them all."""
     found = []
-    key_ends: list[tuple[int, int]] | None = None
+    marks: _KeyMarks | None = None
     for rank, (name, pat) in enumerate(PATTERNS if patterns is None else patterns):
         end = -1
         for m in pat.finditer(text):
-            if key_ends is None:
-                key_ends = [e.span() for e in _KEY_END.finditer(text)]
+            marks = marks or _KeyMarks(text)
             if m.end() > end:   # else inside the credential before it, which is read to its end once
-                end = _credential_end(name, m, key_ends)
+                end = _credential_end(name, m, marks)
             found.append((m.start(), -m.end(), rank, end, name, m[0]))
     spans: list[tuple[int, int, str, str]] = []
     for start, _, _, end, name, matched in sorted(found):

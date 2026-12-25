@@ -11,8 +11,14 @@ fails. This procedure decides per digest, with the check itself as the oracle.
 A row passes one exact string at rest in this machine's stores: its key is the sha256 of the whole string. It never
 passes a store that a commit holds. Each row has a `status` and an expiry. From the day after it, every run of the
 check on this machine names the row (`EXPIRED ROW ...; triage it`) until it is triaged once more. The exit code does not
-change, so a date never refuses a commit; a string with no row does, as before. `--update-baseline` renews the expired
-rows whose string is still in a store.
+change, so a date never refuses a commit; a string with no row does, as before. `--update-baseline` adds rows for
+strings that have none and changes no other. One row is triaged again by name:
+
+```bash
+python tools/check_app_db_secrets.py --update-baseline --row <first 8 digits> --status revoked --note "revoked <date>"
+```
+
+It gets new dates; without `--status` or `--note` it keeps the ones it has.
 
 | `status` | Meaning | Expires after at most |
 |---|---|---|
@@ -41,7 +47,7 @@ outside the repo), then classify:
 | Case | Meaning | Action |
 |---|---|---|
 | A. Revoked and gone | Value revoked; app store no longer holds the text (expired by retention, thread deleted via the app's own data controls) | Prune the row (§2), re-run the check: exit 0 confirms |
-| B. Revoked but retained | Value revoked; the text is still in a live transcript the app owns | **Keep the row**, set its `status` to `revoked` and its note to `revoked <date>; retained text, inert`, with new `triaged` and `expires` dates — the baseline now documents a dead secret, not a live one |
+| B. Revoked but retained | Value revoked; the text is still in a live transcript the app owns | **Keep the row**, and triage it with `--row ... --status revoked --note "revoked <date>; retained text, inert"` — the baseline now documents a dead secret, not a live one |
 | C. Fixture fragment | `status` is `fixture`: a string our tests build, or a part of one | Prune only if the fixture text changed AND the re-run stays green; otherwise keep — our own rendered test output still trips the scanner by design |
 | D. Live or unknown | `status` is `unproven`: underlying value not proven revoked, or provenance unclear | Do not touch. Rotate first (runbook §3), then re-enter this loop |
 

@@ -87,8 +87,9 @@ Invariants under test (each one is a real failure mode, not decoration):
        link the commit holds below an app root whose name is no store's is not read, as Path.rglob() does not read
        it, and a link of the checkout's own is still followed
   A33. (review of f926e30e, B14) an expired row is named on every run and refuses nothing, a new string is refused as
-       before, and triage renews the row and keeps the others
+       before
   A34. (same) a row that is not whole (no expiry, a text as rows were, a note that names a digest) fails CLOSED
+  A36. (test of 17a97f39, F5) --update-baseline changes no row that is there; --row triages the one it names
   A35. (same) the tracked baseline is whole
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
@@ -322,13 +323,33 @@ class AppDbSecrets(unittest.TestCase):
             code, said = self._on("2026-03-02", app, baseline)
             self.assertEqual((code, named in said, f"sha256={other[:16]}" in said), (1, True, True), said)
             (app / "projects" / "p1" / "desktop-v2.db-wal").unlink()
-            # triage renews the expired row, leaves one that has not expired, and keeps the others
-            for day, status in (("2026-02-01", "unproven"), ("2026-03-02", "revoked")):
-                code, said = self._on(day, app, baseline, "--update-baseline", "--status", "revoked", "--note", "May")
-                rows = json.loads(baseline.read_text(encoding="utf-8"))["digests"]
-                self.assertEqual((code, rows[digest]["status"], rows["0" * 64]), (0, status, gone["0" * 64]), said)
-                self.assertEqual("1 row(s) that have not expired were left" in said, status == "unproven", said)
-            self.assertEqual(rows[digest]["triaged"], "2026-03-02")
+
+    def test_a36_triage_changes_only_the_row_it_names(self):
+        digest, other = (hashlib.sha256(v.encode()).hexdigest() for v in (FAKE, FAKE_ANTHROPIC))
+        late = {**ROW, "class": "github-pat-fine-grained", "status": "unproven", "expires": "2026-03-01", "note": "seen"}
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode() + b" " + FAKE_ANTHROPIC.encode()})
+            baseline = Path(td) / "b.json"
+            baseline.write_text(json.dumps({"digests": {digest: late}}), encoding="utf-8")
+            rows = lambda: json.loads(baseline.read_text(encoding="utf-8"))["digests"]  # noqa: E731
+            # in bulk: a row for the string that has none, and nothing else, expired or not
+            code, said = self._on("2026-05-01", app, baseline, "--update-baseline", "--status", "fixture", "--note", "ours")
+            self.assertEqual((code, rows()[digest], rows()[other]["status"]), (0, late, "fixture"), said)
+            self.assertIn("1 string(s) that have a row already were left as they were", said)
+            # by name: new dates, and the status and the note only where given
+            code, said = self._on("2026-05-02", app, baseline, "--update-baseline", "--row", digest[:8])
+            self.assertEqual((code, rows()[digest]), (0, {**late, "triaged": "2026-05-02", "expires": "2026-07-31"}), said)
+            self.assertIn(f"row {digest[:8]} (github-pat-fine-grained) triaged: unproven until 2026-07-31", said)
+            before = rows()
+            code, said = self._on("2026-05-03", app, baseline, "--update-baseline", "--row", digest[:12], "--status",
+                                  "revoked", "--note", "revoked in May")
+            self.assertEqual((code, rows()[digest]["status"], rows()[digest]["note"]), (0, "revoked", "revoked in May"))
+            self.assertEqual(rows()[other], before[other])
+            before = baseline.read_bytes()
+            for named in ("f" * 8, digest[:7], ""):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    code, _ = self._on("2026-05-03", app, baseline, "--update-baseline", "--row", digest[:8], "--row", named)
+                self.assertEqual((code, baseline.read_bytes()), (2, before), named)
 
     def test_a34_a_row_that_is_not_whole_fails_closed(self):
         good = {**ROW, "status": "unproven", "expires": "2026-03-01"}
@@ -339,13 +360,17 @@ class AppDbSecrets(unittest.TestCase):
                     ("a text, the form it had", "0" * 64, "class=x; triaged"), ("no expiry", "0" * 64,
                     {k: v for k, v in good.items() if k != "expires"}), ("a status of its own", "0" * 64,
                     {**good, "status": "fine"}), ("too long", "0" * 64, {**good, "expires": "2026-04-02"}),
-                    ("no date", "0" * 64, {**good, "expires": "never"}), ("a short key", "0" * 63, good),
+                    ("no date", "0" * 64, {**good, "expires": "never"}),
+                    ("a date that sorts late", "0" * 64, {**good, "expires": "20260301"}),
+                    ("a week date", "0" * 64, {**good, "expires": "2026-W09-7"}), ("a short key", "0" * 63, good),
                     ("a note that names a digest", "0" * 64, {**good, "note": "not the live token (" + "7e" * 4 + ")"})):
                 with self.subTest(label):
                     baseline.write_text(json.dumps({"digests": {digest: row}}), encoding="utf-8")
                     r = self._run(app, baseline)
                     self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                     self.assertIn("FAIL-CLOSED", r.stderr)
+                    if "note" in label:
+                        self.assertIn("row 00000000: a note must not", r.stderr)
             baseline.write_text(json.dumps({"digests": {}}), encoding="utf-8")
             r = self._run(app, baseline, "--update-baseline", "--note", "the live one is " + "7e" * 4)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
