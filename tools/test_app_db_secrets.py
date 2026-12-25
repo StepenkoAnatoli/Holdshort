@@ -394,6 +394,17 @@ class AppDbSecrets(unittest.TestCase):
                             for x in ("Qq8", "Qq9")]
                     for again in (lambda x: x, lambda x: json.dumps(x)[1:-1], lambda x: x.replace("%", "%25")):
                         self.assertEqual(len({header, *(what(again(x))[0] for x in keys)}), 3)
+        # a line of 40 or more directly behind the header, of letters only too (GPT review of 9ecb6f74)
+        for width in (40, 64, 70, 76):
+            for count in (1, 2):
+                for newline in ("\n", "\r\n", "\\n", "\\r\\n"):
+                    for some in ("aBcDeFgHiJkL", "abcdefghijkl", "ABCDEFGHIJKL"):
+                        with self.subTest(width=width, count=count, newline=newline, some=some):
+                            got = [what(newline.join([header] + [(x * 10)[:width]] * count))[0] for x in (some, some[::-1])]
+                            self.assertEqual(len({header, *got}), 3)
+        for after in ("internationalizationOfPrivateKeys is", "9ecb6f74f1812a2bd8c18ac258558bed2a79de7e", "9ECB6F74" * 8):
+            for newline in ("\n", " ", "\\n"):
+                self.assertEqual(what(header + newline + after), [header])
         # and 16 characters directly behind the header
         self.assertEqual(len({header, *(what(header + "\n" + x)[0] for x in ("A1b2C3d4E5F6G7h8", "A1b2C3d4E5F6G7h9"))}), 3)
         # what stands near a key wrapped short does not hide it

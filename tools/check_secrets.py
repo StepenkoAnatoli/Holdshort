@@ -250,12 +250,15 @@ def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
     """The runs of key text up to `stop` behind the header line, which ends at `begin`, of a key that is not told by all
     of its body (_is_body): of 16 characters in the lines of key text that follow the header directly, and of 40 that
     begin in the 1,024 behind it. Each holds a small letter, a capital, and a digit or a "+": a name, a path of words
-    and a digest do not."""
+    and a digest do not. In those lines a run of 40 counts without that too, but for a hex digest."""
     lines = _KEY_LINES.match(text, begin, stop)
     direct, window = lines.end() if lines else begin, min(begin + 1024, stop)
-    return [run[0] for run in re.compile(r"[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
-            if (run.start() < direct or len(run[0]) >= 40 and run.start() < window)
-            and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]"))]
+    # an escaped line break is read first, or its letter would begin the run
+    runs = re.compile(r"\\[nrt]|[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
+    return [run[0] for run in runs if len(run[0]) >= 16
+            and (len(run[0]) >= 40 and run.start() < direct and not _HEX.fullmatch(run[0])
+                 or (run.start() < direct or len(run[0]) >= 40 and run.start() < window)
+                 and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]")))]
 
 
 def _is_body(between: str) -> bool:
