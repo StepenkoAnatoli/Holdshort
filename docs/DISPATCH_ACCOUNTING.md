@@ -44,12 +44,16 @@ send refuses a ledger with a `.dry-run.jsonl` name.
 
 Reports, reconciliation and closing act on the ledger they are given, with or
 without egress. To verify or abandon a rehearsed task, open a dispatcher on
-`dry_run_ledger`: closing it on the pilot's ledger would mark the pilot's task. Versions before this rule booked dry runs in the given ledger as
-`dispatched` with a null `transport_started_at`. Such a ledger keeps working, and
-the simulated cost in it still counts against its caps.
+`dry_run_ledger`: closing it on the pilot's ledger would mark the pilot's task.
+
+Versions before this rule booked dry runs in the given ledger as `dispatched`
+with a null `transport_started_at`. Such a ledger keeps working, and the
+simulated cost in it still counts against its caps.
+
 `pilot_report.py` and `pilot_close.py` count dry runs only as `simulated_*`,
-never as dispatches or spend, and `live_fill_tally.py` refuses them as
-observations.
+never as dispatches or spend. `live_fill_tally.py` never takes one as an
+observation: a dry run of an assigned task fails the close until that task has
+a real work send.
 
 ## What is reserved
 

@@ -307,11 +307,14 @@ with tempfile.TemporaryDirectory() as td:
               and read_authority(tmp / name) == before and before["events"], e.reason)
 
     if os.name != "nt":  # a link needs a privilege there
-        (tmp / "linked.jsonl.dry-run.jsonl").symlink_to(tmp / "victim.jsonl")
-        d = ld.LiveDispatcher(prices(), tmp / "linked.jsonl")
-        e = d.attempt("a", "cloud-C", "req", **bounds)
-        check("T10 a linked dry-run ledger refuses the dry run and nothing else", e.decision == "blocked:budget-state"
-              and "link" in e.reason and d.pilot_spent == 0 and not (tmp / "victim.jsonl").exists(), e.reason)
+        for name, target in (("linked.jsonl", "victim.jsonl"), ("itself.jsonl", "itself.jsonl"),
+                             ("loop.jsonl", "loop.jsonl.dry-run.jsonl")):
+            (tmp / (name + ".dry-run.jsonl")).symlink_to(tmp / target)
+            d = ld.LiveDispatcher(prices(), tmp / name)
+            e = d.attempt("a", "cloud-C", "req", **bounds)
+            check(f"T10 a dry-run ledger linked to {target} refuses the dry run and nothing else",
+                  e.decision == "blocked:budget-state" and "link" in e.reason and not (tmp / "victim.jsonl").exists()
+                  and d.pilot_spent == 0, e.reason)
 
 # T10 (cont.) an interrupted dry run does not stop its ledger for good -----------------------
 with tempfile.TemporaryDirectory() as td:

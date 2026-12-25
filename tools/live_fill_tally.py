@@ -138,7 +138,7 @@ def observation_problems(obs, prices):
         problems.append("transport latency requires both start and finish evidence")
     if pr.is_dry_run(entry):
         problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it: move"
-                        " the sheet and its .csv aside, remove the dry run's assignment and import again)")
+                        " the sheet and its .csv aside, remove the dry run's assignment or send the task for real, and import again)")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -397,12 +397,16 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         e = entries[idx - 1]
         findings.append({"line": idx, "task_id": e.get("task_id") if isinstance(e, dict) else None,
                          "kind": "invalid-ledger-entry", "detail": "; ".join(errors)})
+    # An older version left the reservation of a dry run unmarked; only the settled row says that nothing was sent.
+    dry_reservations = {e["reservation_id"] for line, e in enumerate(entries, 1)
+                        if line not in invalid_rows and is_dry_run(e) and e.get("reservation_id")}
     if frozen is not None:
         started_trials = []
         excluded = {"verification-complete", "dispatch-cancelled", "task-abandoned",
                     "blocked-verified", "blocked-abandoned", "blocked-uncertain"}
         for line, event in enumerate(entries, 1):
-            if (line in invalid_rows or is_dry_run(event) or event.get("purpose", "work") != "work"
+            if (line in invalid_rows or is_dry_run(event) or event.get("reservation_id") in dry_reservations
+                    or event.get("purpose", "work") != "work"
                     or event.get("decision") in excluded):
                 continue
             trial = event["task_id"]
@@ -435,7 +439,9 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         row["observation_ts"] = origin.get("transport_finished_at") or origin["ts"]
         sampling_entries.append((line, row))
     current_lines = {idx for idx, _ in effective}
-    sent = {row["task_id"] for _, row in sampling_entries if not is_dry_run(row)}
+    # Only a real work send can have measured a task: not its refusal, verification or closing.
+    sent = {row["task_id"] for _, row in sampling_entries if row["purpose"] == "work" and not is_dry_run(row)
+            and row["decision"] in ("dispatched", "dispatch-error", "dispatch-reconciled", "dispatch-reserved")}
     for idx, (_, obs) in imported.items():
         if idx not in current_lines:
             findings.append({"line": idx, "task_id": obs["task_id"], "kind": "missing-source-evidence",
@@ -450,7 +456,10 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
             # Never placed. A finding only where the sheet expects this task to have been measured: an older version's
             # pilot ledger can hold its own warm-up, whose rows nobody may edit.
             if tid in assignments and tid not in sent:
-                _finding("dry-run", "a dry run sent nothing, so it is not a measured observation; remove its assignment")
+                _finding("dry-run", "a dry run sent nothing, so it is not a measured observation; " + (
+                    "the frozen schedule keeps every assignment: only a real send of this trial clears this, and if its"
+                    " task can no longer send, this ledger cannot complete the schedule" if frozen else
+                    "remove its assignment, or send the task for real"))
             continue
         if any(e.get(field) is None for field in ("input_tokens", "output_tokens", "cost_usd")):
             _finding("unknown-usage", "unsettled dispatch is not a completed measured observation")

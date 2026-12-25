@@ -171,8 +171,9 @@ class LiveDispatcher:
             task_store = None
         elif not confirm_egress:
             ledger = self.ledger_path.resolve()
-            self.rehearsal = LiveDispatcher(prices, ledger.with_name(ledger.name + DRY_RUN_SUFFIX),
-                                            now_fn=lambda: self.now_fn(), shadow=shadow)
+            beside = ledger.with_name(ledger.name + DRY_RUN_SUFFIX)
+            if not beside.is_symlink():  # a link could lead to a pilot's ledger, even to this one: attempt() refuses
+                self.rehearsal = LiveDispatcher(prices, beside, now_fn=lambda: self.now_fn(), shadow=shadow)
         self._tasks = {}
         self._resumer = (ResumableTasks(TaskStateStore(Path(task_store), now_fn=now_fn))
                          if task_store is not None else None)
@@ -306,7 +307,7 @@ class LiveDispatcher:
 
     def attempt(self, task_id, profile_id, request, *, work_bound, review_bound,
                 expected_in=0, expected_out=0, purpose="work", review_calls=None):
-        if self.rehearsal is not None and not self.rehearsal.simulating:
+        if self.rehearsal is None and not self.confirm_egress and not self.simulating:
             return LedgerEntry(self.now_fn(), task_id, None, profile_id, None, None, None, "blocked:budget-state",
                                "the dry-run ledger is a link to another file; refusing", usage_status="unknown",
                                purpose=purpose, dry_run=True)
@@ -757,7 +758,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     except refused as exc:  # e.g. no approved model mapping: refused before any request
         print(json.dumps({"decision": "dispatch-refused", "reason": str(exc)}), file=sys.stderr)
         return 2
-    booked = {} if args.confirm_egress else {"dry_run_ledger": str((d.rehearsal or d).budget.ledger)}
+    dry = None if args.confirm_egress else d if d.simulating else d.rehearsal
+    booked = {} if dry is None else {"dry_run_ledger": str(dry.budget.ledger)}
     print(json.dumps({**asdict(e), **booked}, sort_keys=True))
     return 0 if e.decision in ("dispatched", SIMULATED) else 1
 
