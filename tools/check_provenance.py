@@ -14,9 +14,8 @@ Checks, in order (first failure decides):
   3. merging the branch changes only `--permitted` path prefixes of the base (repeatable;
      empty = nothing may change). The question is asked of git, not read off the history:
      - not merged yet: the result of merging it into the base now (`git merge-tree
-       --write-tree`, which touches no ref, index or worktree, and adds objects) against
-       the base. Where the
-       branch holds the whole base, that result is the branch itself. A merge that
+       --write-tree` in a repository of its own, so the merge adds nothing to --repo) against the base.
+       Where the branch holds the whole base, that result is the branch itself. A merge that
        conflicts has no result to judge: fail-closed. So has a base that moved on under
        Git before 2.38, which cannot say: merge the base into the branch, or use a newer Git.
        So has one in a shallow clone, where git can take an older common commit for the
@@ -38,7 +37,8 @@ Judged is what this merge changes. Work of the branch that the base took in by a
 merge, or by a squash merge the branch then went on from, is part of the base by then, and is
 not judged again; nor is what a later commit of the branch took back. A base fast-forwarded to
 another branch that held some of this one's commits looks, to git, like one this branch was cut
-from: they are not judged either. The PROVED report names the two trees compared and, for a
+from: they are not judged either. The PROVED report names the two trees compared (the
+result of a merge made here is not kept) and, for a
 merged branch, says that it holds only if the base was not fast-forwarded to that merge. `--base` with
 the commit the branch was cut from covers all of the branch, and charges it with whatever it
 merged from the base since.
@@ -47,8 +47,12 @@ The merge is made in an empty repository of its own, in a temporary directory: n
 driver or attributes of this machine or of --repo's `.git` take part, only the .gitattributes files
 the base tracks. So it is the merge a clone without any setup makes; one that a configured driver
 would make clean is a conflict here, or has that driver's paths merged as text. (Exception: a
-.gitattributes that gives itself another working-tree-encoding is read as it is stored.) --repo is judged
-whatever GIT_DIR and its like say, and one with grafts (info/grafts) fails closed.
+.gitattributes that gives itself another working-tree-encoding is read as it is stored.) A submodule
+moved on both sides is a conflict, as in a fresh clone. A check that a signal kills in the merge can
+leave its small check-provenance-* directory behind. A repository whose alternates are more than
+five deep fails closed. --repo is judged whatever GIT_DIR and its like
+say, and one with grafts (info/grafts) fails closed. A pre-receive hook is refused; an update hook
+is not, but the branches have not moved there yet, so the check would judge the old tip.
 
 `--base` and `--merge-commit` are each resolved once, to a commit, before any check:
 an annotated tag is peeled to its commit; a name git can read two ways, a special
@@ -63,7 +67,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
-import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -123,7 +127,8 @@ def _git(repo: Path, *args: str, env: dict | None = None) -> subprocess.Complete
         raise FailClosed(f"git {args[0]} did not finish within {e.timeout:g} s") from e
 
 
-def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEXT) -> str | bytes:
+def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEXT,
+          env: dict | None = None) -> str | bytes:
     """git's output decoded with `text`, or its raw bytes when `text` is None.
 
     `for-each-ref`, `diff-tree --name-only -z` and `worktree list` write ref names and paths as raw bytes: read as
@@ -131,7 +136,7 @@ def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEX
     are taken as bytes and split on git's own terminator before they are decoded (task_ids.git_records,
     git_lines), so each compares exactly with the --permitted prefixes and --worktree it is checked against,
     whitespace at either end of a name included."""
-    proc = _git(repo, *args)
+    proc = _git(repo, *args, env=env)
     if proc.returncode != 0:
         raise FailClosed(f"{what} failed (exit {proc.returncode}): "
                          f"{proc.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
@@ -186,19 +191,47 @@ def _refuse_grafts(repo: Path) -> None:
         raise FailClosed(f"{path} gives commits other parents than they have: move it away and check again")
 
 
-def _merge_tree(repo: Path, base: str, tip: str) -> subprocess.CompletedProcess:
-    """`git merge-tree` of the two commits as a repository with nothing but their history would do it: run in one made
-    for it, without the user's, the system's or --repo's config (merge drivers, rename settings), attributes or
-    replacements. It has --repo's object directory, where the result's trees are written, and the .gitattributes files
-    `base` tracks, which a merge done on a checkout of `base` obeys."""
+def _changed(repo: Path, before: str, after: str, env: dict | None = None) -> bytes:
+    """The paths that differ between two trees or commits, NUL-terminated."""
+    # diff-tree is plumbing: it reads none of the diff UI config `git diff` does (diff.renames, diff.relative,
+    # diff.ignoreSubmodules), and names each path from the root wherever --repo is in the checkout. Under
+    # diff.relative `git diff` in a subdirectory listed only the changes below it. --ignore-submodules=none overrides
+    # a submodule's `ignore` in .gitmodules or .git/config, which every diff command honours: with `ignore = all` a
+    # changed gitlink was left out, so a branch that moved a submodule outside --permitted was proved.
+    # --no-renames keeps rename detection off (`git diff` turned it on through diff.renames): with it `--name-only`
+    # listed only a renamed file's new path, so a file moved from outside --permitted to inside it was proved and the
+    # deletion went unseen. Each side of a rename (or copy) is listed as its own path.
+    return _must(repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", before,
+                 after, what="diff", text=None, env=env)
+
+
+def _tree_id(merged: subprocess.CompletedProcess) -> str:
+    return merged.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
+
+
+def _merge_tree(repo: Path, base: str, tip: str) -> tuple[subprocess.CompletedProcess, bytes | None]:
+    """`git merge-tree` of the two commits as a repository with nothing but their history would do it, and what its
+    result changes in `base` (_changed), None without one. It runs in a repository made for it and then removed,
+    without the user's, the system's or --repo's config (merge drivers, rename settings), attributes or replacements.
+    That one borrows --repo's objects, writes the result into its own, and has the .gitattributes files `base` tracks,
+    which a merge done on a checkout of `base` obeys."""
     objects = os.path.realpath(Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-path", "objects",
                                                           what="object directory lookup", text=None))))
     # --full-tree: from a subdirectory, git lists that one alone, its names cut.
     listed = _must(repo, "ls-tree", "-r", "-z", "--full-tree", base, what="base's attributes lookup",
                    text=None).split(b"\0")
+    # git reads the attributes of a directory through a link the base has there; none is made here.
+    links = {name for about, _, name in (entry.partition(b"\t") for entry in listed) if about.startswith(b"120")}
+    for name in _must(repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", tip, what="branch's files lookup",
+                      text=None).split(b"\0") if links else ():
+        parts = name.split(b"/")
+        if any(b"/".join(parts[:n]) in links for n in range(1, len(parts))):
+            raise FailClosed(f"the branch has {name!r} where the base has a link to a directory: merge the base into "
+                             f"the branch and check again")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") or k.upper() == "GIT_EXEC_PATH"}
     try:
         with tempfile.TemporaryDirectory(prefix="check-provenance-", ignore_cleanup_errors=True) as made:
+            made = os.path.realpath(made)  # git runs in it: a relative TMPDIR would name another place from there
             home, work = Path(made, "home"), Path(made, "work")
             home.mkdir()
             (home / "config").touch()
@@ -207,7 +240,12 @@ def _merge_tree(repo: Path, base: str, tip: str) -> subprocess.CompletedProcess:
             kind = "sha1" if len(base) == 40 else "sha256"
             done = _git(home, "init", "-q", "--template=", f"--object-format={kind}", str(work), env=env)
             if done.returncode != 0:
-                return done
+                return done, None
+            quoted = os.fsencode(objects.replace("\\", "/") if os.name == "nt" else objects)
+            for plain, escaped in ((b"\\", b"\\\\"), (b'"', b'\\"'), (b"\n", b"\\n")):
+                quoted = quoted.replace(plain, escaped)
+            (work / ".git" / "objects" / "info").mkdir(exist_ok=True)
+            (work / ".git" / "objects" / "info" / "alternates").write_bytes(b'"' + quoted + b'"\n')
             for entry in listed:
                 about, _, name = entry.partition(b"\t")
                 parts = name.split(b"/")
@@ -221,15 +259,17 @@ def _merge_tree(repo: Path, base: str, tip: str) -> subprocess.CompletedProcess:
                 with open(file, "xb") as f:
                     f.write(_must(repo, "cat-file", "blob", about.split()[2].decode("ascii"), what=f"{name!r} lookup",
                                   text=None))
-            env |= {"GIT_DIR": str(work / ".git"), "GIT_WORK_TREE": str(work), "GIT_OBJECT_DIRECTORY": objects}
+            env |= {"GIT_DIR": str(work / ".git"), "GIT_WORK_TREE": str(work)}
             # A tree that is missing (a partial clone's) is an empty one to some Gits, without a word: those the merge
             # reads are looked for first, of the merge's base, or of all history where several are merged into one.
             bases = _git(work, "merge-base", "--all", base, tip, env=env).stdout.decode("ascii", "replace").split()
             read = ["--no-walk", base, tip, *bases] if len(bases) < 2 else [base, tip]
             there = _git(work, "rev-list", "--objects", "--quiet", "--filter=blob:none", *read, env=env)
             if there.returncode != 0:
-                return there
-            return _git(work, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip, env=env)
+                return there, None
+            done = _git(work, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip, env=env)
+            clean = done.returncode == 0 and ti.OBJECT_ID.fullmatch(_tree_id(done))
+            return done, _changed(work, base, _tree_id(done), env) if clean else None
     except (OSError, ValueError) as e:
         raise FailClosed(f"no clean repository to merge in could be made ({e})") from e
 
@@ -246,11 +286,11 @@ def _holds(repo: Path, commit: str, other: str) -> bool:
 MERGED = "the merge"  # how the judged merge of a merged branch is named in a report
 
 
-def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> tuple[str, str, str]:
-    """(the tree or commit before the merge, the one after it, what they are) for the merge of `tip` into `base`;
-    FailClosed when there is none to judge. `name` and `branch` are for the messages."""
+def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> tuple[str, str, str, bytes]:
+    """(the tree or commit before the merge, the one after it, what they are, _changed() of the two) for the merge of
+    `tip` into `base`; FailClosed when there is none to judge. `name` and `branch` are for the messages."""
     if _holds(repo, base, tip) and base != tip:
-        return base, tip, f"{name} and the branch"
+        return base, tip, f"{name} and the branch", _changed(repo, base, tip)
     cut = "give --base the commit the branch was cut from"
     if not _holds(repo, tip, base):
         # A cut history only loses paths between commits. What it still shows is true (each holds, above; the merge of
@@ -258,10 +298,9 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
         if _must(repo, "rev-parse", "--is-shallow-repository", what="shallow check").strip() != "false":
             raise FailClosed(f"{name!r} and {branch!r} have each gone on, and this clone's history is cut (shallow): "
                              f"what a merge would change cannot be told from it — run git fetch --unshallow")
-        done = _merge_tree(repo, base, tip)
-        tree = done.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
-        if done.returncode == 0 and ti.OBJECT_ID.fullmatch(tree):
-            return base, tree, f"{name} and the result of merging the branch into it"
+        done, changed = _merge_tree(repo, base, tip)
+        if changed is not None:
+            return base, _tree_id(done), f"{name} and the result of merging the branch into it", changed
         if done.returncode == 1:
             raise FailClosed(f"{branch!r} does not merge into {name!r} without conflicts: no result to judge — "
                              f"merge {name!r} into the branch and check again; if {name!r} already has the branch's "
@@ -288,7 +327,7 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
     if took is None or took[1][1:] != [tip]:
         raise FailClosed(f"base {name!r} got {branch!r} in a merge that is not of it alone, which does not say what it "
                          f"brought — {cut}")
-    return took[1][0], took[0], f"{MERGED} {took[0][:12]} and its first parent"
+    return took[1][0], took[0], f"{MERGED} {took[0][:12]} and its first parent", _changed(repo, took[1][0], took[0])
 
 
 def expected_branch(task_id: str, slug: str) -> str:
@@ -307,7 +346,7 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         raise Violation(f"branch {branch!r} is not sr/<task-id>/<slug> for task {task_id!r} "
                         f"(want sr/{task_id}/<slug>)")
     if "GIT_QUARANTINE_PATH" in os.environ:
-        raise FailClosed("run by a hook that receives a push: its commits are not in the repository yet, nor are the "
+        raise FailClosed("run by a pre-receive hook: the pushed commits are not in the repository yet, nor are the "
                          "branches moved — check once the push is in")
     _refuse_grafts(repo)
     # for-each-ref prints full ref names in a fixed format; `git branch --list` is human output, which a repository's
@@ -328,17 +367,8 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     # The branch's own ref: git resolves a short name to refs/tags/<name> before refs/heads/<name>, so a tag named as
     # the branch stood in for it.
     tip = _must(repo, "rev-parse", "--verify", f"refs/heads/{branch}", what="branch resolve").strip()
-    before, after, judged = _merge_to_judge(repo, base_sha, tip, base, branch)
-    # diff-tree is plumbing: it reads none of the diff UI config `git diff` does (diff.renames, diff.relative,
-    # diff.ignoreSubmodules), and names each path from the root wherever --repo is in the checkout. Under
-    # diff.relative `git diff` in a subdirectory listed only the changes below it. --ignore-submodules=none overrides
-    # a submodule's `ignore` in .gitmodules or .git/config, which every diff command honours: with `ignore = all` a
-    # changed gitlink was left out, so a branch that moved a submodule outside --permitted was proved.
-    # --no-renames keeps rename detection off (`git diff` turned it on through diff.renames): with it `--name-only`
-    # listed only a renamed file's new path, so a file moved from outside --permitted to inside it was proved and the
-    # deletion went unseen. Each side of a rename (or copy) is listed as its own path.
-    touched = sorted(ti.git_records(_must(repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
-                                          "--ignore-submodules=none", before, after, what="diff", text=None)))
+    before, after, judged, changed = _merge_to_judge(repo, base_sha, tip, base, branch)
+    touched = sorted(ti.git_records(changed))
     offenders = [f for f in touched
                  if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in permitted)]
     if offenders:
@@ -349,7 +379,13 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
                          f"the base has it already (a squash merge) — to judge the branch itself, give --base the "
                          f"commit it was cut from")
     if worktree:
-        if not os.path.isdir(worktree):
+        try:
+            there = stat.S_ISDIR(os.stat(worktree).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            there = False
+        except OSError as e:
+            raise FailClosed(f"worktree {worktree!r} cannot be looked at ({e})") from e
+        if not there:
             raise Violation(f"worktree {worktree!r} does not exist")
         # plain `--porcelain` (no `-z`, which older Git releases reject), parsed line by line as
         # host_dry_run.py and guard_launch.py do: an unparsed worktree can only fail the claim
@@ -408,7 +444,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    for name in ("SIGTERM", "SIGHUP"):  # so that _merge_tree cleans up
-        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:
-            signal.signal(getattr(signal, name), lambda signum, _frame: sys.exit(128 + signum))
     sys.exit(main())

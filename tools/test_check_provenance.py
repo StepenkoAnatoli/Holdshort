@@ -33,8 +33,8 @@
        the branch's, however it came about
   P26. nothing to judge fails CLOSED: no commit, a conflict, no shared history, work the base has by a squash merge
   P27. --worktree through a symlink is the worktree it names
-  P31. a git that hangs fails CLOSED with the reason; it, or a signal that stops the check, leaves no temporary
-       directory; where none can be made the check fails CLOSED
+  P31. a git that hangs fails CLOSED with the reason and leaves no temporary directory; where none can be made the
+       check fails CLOSED
   P32. in a shallow clone a moved base fails CLOSED, naming the remedy, and a merged branch or an unmoved base is judged
   P33. a replacement object does not stand in for the branch
   P34. grafts do not make a merge of an ordinary commit: a graft file the environment names is not read, the
@@ -49,7 +49,7 @@
   P37. a merge is judged as a clone without any setup makes it: config, merge drivers, untracked and info/attributes,
        a bare --repo, one on another branch and the environment change nothing, tracked .gitattributes count
   P38. SHA-256 ids, alternates of alternates and a repository path with odd characters are judged; objects a partial
-       clone lacks fail CLOSED
+       clone lacks fail CLOSED; the merge adds nothing to --repo, whose permissions do not matter
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -60,11 +60,9 @@ import importlib.util
 import io
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -374,37 +372,6 @@ class Provenance(unittest.TestCase):
                 self.assertRaises(cp.FailClosed):
             cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
 
-    @unittest.skipUnless(os.name == "posix", "POSIX signals and a shell")
-    def test_p31_a_stopped_check_leaves_nothing(self):
-        self._commit("src/a.py")
-        self._main_commits("n.txt")
-        fake, temp = self.tmp / "bin", self.tmp / "t"
-        fake.mkdir()
-        temp.mkdir()
-        (fake / "git").write_text(f'#!/bin/sh\ncase "$*" in *merge-tree*) : > "{self.tmp}/hung"; exec sleep 60;; esac\n'
-                                  f'exec "{shutil.which("git")}" "$@"\n')
-        (fake / "git").chmod(0o755)
-        signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-        for signum in signals:
-            with self.subTest(signum.name):
-                child = subprocess.Popen([sys.executable, str(TOOL), "--repo", str(self.repo), "--task-id", TASK,
-                                          "--branch", BRANCH, "--permitted", "src/"], stderr=subprocess.DEVNULL,
-                                         # one this process ignores (a background job's) would be ignored there too
-                                         preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in signals],
-                                         env=dict(os.environ, TMPDIR=str(temp), PATH=f"{fake}:{os.environ['PATH']}"))
-                try:
-                    end = time.monotonic() + 60
-                    while not (self.tmp / "hung").exists() and time.monotonic() < end:
-                        time.sleep(0.02)
-                    self.assertTrue(list(temp.iterdir()))
-                    child.send_signal(signum)
-                    self.assertNotEqual(child.wait(timeout=60), 0)
-                finally:
-                    child.kill()
-                    child.wait()
-                self.assertEqual(list(temp.iterdir()), [])
-                (self.tmp / "hung").unlink()
-
     # P32 ---------------------------------------------------------------------
     # The tester's repro: with the merge's base cut off, an older common commit, still reached through another branch,
     # is taken for it, and a branch that undoes main's change to s.txt was PROVED for src/a.py.
@@ -644,6 +611,29 @@ class Provenance(unittest.TestCase):
         r = self._on(link)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    # git reads src/d/.gitattributes through the base's link src/d: the real merge conflicts.
+    @unittest.skipUnless(MERGE_TREE and os.name == "posix", "git merge-tree --write-tree, and links")
+    def test_p37_a_directory_in_the_place_of_a_link(self):
+        repo = self._repo("link", {"e/.gitattributes": "* -merge\n"}, {"src/a": 5}, {"out": 5})
+        _git(repo, "checkout", "-q", BRANCH, env=self.env)
+        _git(repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        (repo / "src" / "d").symlink_to("../e")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", "link", env=self.env)
+        _git(repo, "branch", "-f", "main", env=self.env)
+        (repo / "src" / "d").unlink()
+        (repo / "src" / "d").mkdir()
+        _git(repo, "mv", "src/a", "src/d/a", env=self.env)
+        (repo / "src" / "d" / "a").write_text((repo / "src" / "d" / "a").read_text() + "ours\n")
+        _git(repo, "add", "-A", env=self.env)
+        _git(repo, "commit", "-qm", "directory", env=self.env)
+        _git(repo, "checkout", "-q", "main", env=self.env)
+        (repo / "src" / "a").write_text("theirs\n" + (repo / "src" / "a").read_text())
+        _git(repo, "commit", "-qam", "edit", env=self.env)
+        r = self._on(repo)
+        self.assertEqual((self._real(repo), r.returncode), (2, 2), r.stdout)
+        self.assertIn("link to a directory", r.stderr)
+
     def _main_of(self, repo: Path, name: str) -> None:
         (repo / name).write_text("theirs\n")
         _git(repo, "commit", "-qam", name, env=self.env)
@@ -677,10 +667,15 @@ class Provenance(unittest.TestCase):
         with self.subTest("SHA-256"):
             repo = self._repo("sha256", {".gitattributes": "out -merge\n"}, apart, inside, "--object-format=sha256")
             self.assertEqual(self._on(repo).returncode, 0)
-        repo = self._repo("it's a \u00e9 dir;x", {}, apart, inside)
+        odd = "it's a \u00e9 dir;x" + ("" if os.name == "nt" else ':"\\#\n')
+        repo = self._repo(odd, {}, apart, inside)
         with self.subTest("path"):
             r = self._on(repo)
             self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest("relative TMPDIR"):
+            r = self._on(repo, cwd=self.tmp, env=dict(os.environ, TMPDIR=".", TMP=".", TEMP="."))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        repo = self._repo("plain", {}, apart, inside)
         for n in range(3):
             shared = self.tmp / f"shared{n}"
             _git(self.tmp, "clone", "-q", "--shared", str(repo), str(shared), env=self.env)
@@ -689,6 +684,19 @@ class Provenance(unittest.TestCase):
             with self.subTest(f"{n + 1} alternates deep"):
                 r = self._on(repo)
                 self.assertEqual(r.returncode, 0, r.stderr)
+
+    # The result's trees went into --repo with this user's umask, whatever its core.sharedRepository: a colleague's
+    # push into a new objects/xx directory was refused for good.
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p38_the_merge_adds_nothing_to_the_repository(self):
+        repo = self._repo("kept", {}, {"src/a": 5}, {"src/a": 15})
+
+        def listing():
+            return sorted((str(p), p.stat().st_mtime_ns, p.stat().st_mode) for p in (repo / ".git").rglob("*"))
+        before = listing()
+        r = self._on(repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(listing(), before)
 
     @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
     def test_p38_objects_a_partial_clone_lacks(self):
@@ -754,6 +762,12 @@ class Provenance(unittest.TestCase):
         r = self._run("--permitted", "src/", "--worktree", str(self.wt))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("does not exist", r.stderr)
+        self.wt.write_text("a file in its place, which git still lists\n")
+        self.assertEqual(self._run("--permitted", "src/", "--worktree", str(self.wt)).returncode, 1)
+        self.wt.unlink()
+        with mock.patch.object(cp.os, "stat", side_effect=PermissionError(13, "Permission denied")), \
+                self.assertRaises(cp.FailClosed):  # another user's 0700 directory
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(self.wt))
 
     # Names were folded on Windows, where a directory can be set to tell Worker from worker.
     def test_p36_a_worktree_whose_name_differs_by_case_is_another(self):
