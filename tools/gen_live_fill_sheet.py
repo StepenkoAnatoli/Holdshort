@@ -199,17 +199,19 @@ def main(argv: List[str] = None) -> int:
                 try:
                     with f:
                         f.write(data)
-                except OSError:
-                    path.unlink()  # a part of the skeleton, which no import reads
-                    raise
+                except OSError as e:  # nothing is deleted: another process may have put its own file there by now
+                    print(f"live_fill_sheet: FAILED - {ascii(str(path))} could not be written whole ({e}). What this "
+                          "run left there is an unfinished skeleton: look at it and remove it by hand"
+                          + (f"; {_made(made)}" if made else ""), file=sys.stderr)
+                    return 1
                 made.append(path)
         except OSError as e:
             print(f"live_fill_sheet: REFUSED - a file cannot be read or made ({e}); {_made(made)}", file=sys.stderr)
             return 1
         if kept:
             print(f"live_fill_sheet: REFUSED - {' and '.join(ascii(str(p)) for p in kept)} already there and not the "
-                  f"empty skeleton, so it may hold recorded observations; {_made(made)}. Move it away, or pass --force "
-                  "to replace it", file=sys.stderr)
+                  "empty skeleton, so it may hold recorded observations (or be an unfinished skeleton, where a run "
+                  f"failed); {_made(made)}. Move it away, or pass --force to replace it", file=sys.stderr)
             return 1
 
     n_slots = sum(len(c["observations"]) for c in sheet["cells"].values())

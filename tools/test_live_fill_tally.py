@@ -556,7 +556,7 @@ class LiveFill(unittest.TestCase):
                 self.assertIn("nothing written", out.getvalue())
 
     # A second run found the first one's half-written file and refused it as one that may hold observations.
-    def test_a_half_written_skeleton_is_waited_for_and_a_failed_one_removed(self):
+    def test_a_half_written_skeleton_is_waited_for_and_a_failed_one_named(self):
         with tempfile.TemporaryDirectory() as td:
             sheet, out = Path(td, "live_fill_sheet.json"), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -569,8 +569,7 @@ class LiveFill(unittest.TestCase):
                 with mock.patch.object(gen.time, "sleep"):
                     self.assertEqual(gen.main(["--out-dir", td]), 1)
                 self.assertEqual(sheet.read_bytes(), whole[:100])
-                sheet.unlink()
-                real = open
+                recorded, real = whole.replace(b"not_measured", b"1.5", 1), open
 
                 class Full:  # the disk fills part-way
                     def __init__(self, f):
@@ -581,14 +580,22 @@ class LiveFill(unittest.TestCase):
 
                     def __exit__(self, *exc):
                         self.f.close()
+                        if replaced:  # another process puts its own file there, as an import does
+                            Path(td, "new").write_bytes(recorded)
+                            os.replace(Path(td, "new"), sheet)
 
                     def write(self, data):
                         self.f.write(data[:100])
                         raise OSError(errno.ENOSPC, "No space left on device (injected)")
-                with mock.patch.object(gen, "open", lambda path, mode: Full(real(path, mode)), create=True):
-                    self.assertEqual(gen.main(["--out-dir", td]), 1)
-                self.assertFalse(sheet.exists())
-                self.assertIn("nothing written", out.getvalue().splitlines()[-1])
+                # The failed file was deleted by its path, whatever was there by then.
+                for replaced in (False, True):
+                    sheet.unlink()
+                    with mock.patch.object(gen, "open", lambda path, mode: Full(real(path, mode)), create=True):
+                        self.assertEqual(gen.main(["--out-dir", td]), 1)
+                    self.assertEqual(sheet.read_bytes(), recorded if replaced else whole[:100])
+                    said = out.getvalue().splitlines()[-1]
+                    self.assertIn(ascii(str(sheet)), said)
+                    self.assertIn("unfinished skeleton", said)
 
     # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
     # stay one implementation.
