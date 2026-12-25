@@ -34,6 +34,8 @@
   P26. nothing to judge fails CLOSED: no commit, a conflict, no shared history, work the base has by a squash merge
   P27. --worktree through a symlink is the worktree it names
   P31. a git that hangs, or whose merge driver prints into its answer, fails CLOSED with the reason
+  P32. in a shallow clone a moved base fails CLOSED, naming the remedy, and a merged branch or an unmoved base is judged
+  P33. a replacement object does not stand in for the branch
   P28. a base that got the branch inside another branch, or in an octopus merge, fails CLOSED
   P29. a git without `merge-tree --write-tree` fails CLOSED once the base has moved on, and judges the rest as any other
   P30. an edit taken back is no change, whether main was merged in between or not
@@ -343,6 +345,48 @@ class Provenance(unittest.TestCase):
         self._commit("src/keep.py", "ours\n")
         self._main_commits("src/keep.py", "theirs\n")
         self._judged(2, "a merge driver that prints", "src/")
+
+    # P32 ---------------------------------------------------------------------
+    # The tester's repro: with the merge's base cut off, an older common commit, still reached through another branch,
+    # is taken for it, and a branch that undoes main's change to s.txt was PROVED for src/a.py.
+    def test_p32_a_shallow_clone(self):
+        self._main_commits("s.txt", "old\n")
+        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+        _git(self.repo, "branch", "sib", "main", env=self.env)
+        self._commit("src/a.py")
+        self._main_commits("s.txt", "new\n")
+        self._merge(self.wt, "main")
+        self._commit("s.txt", "old\n")
+        for n in range(6):
+            self._main_commits("n.txt", f"{n}\n")
+        _git(self.repo, "checkout", "-q", "sib", env=self.env)
+        self._main_commits("sib.txt")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        self._merge(self.repo, "sib")
+        self._judged(1, "['s.txt']", "src/")
+        clone, full = self.tmp / "shallow", self.repo
+        _git(self.tmp, "clone", "-q", "--no-single-branch", "--depth", "4", full.as_uri(), str(clone), env=self.env)
+        _git(clone, "branch", BRANCH, f"origin/{BRANCH}", env=self.env)
+        _git(clone, "config", "user.email", "t@t", env=self.env)
+        _git(clone, "config", "user.name", "t", env=self.env)
+        self.repo = clone
+        self._judged(2, "git fetch --unshallow", "src/", moved=False)
+        self._judged(1, "['s.txt']", "src/", base=self._at(f"{BRANCH}~1"), moved=False)
+        self._merge(clone, BRANCH, "--no-ff", "-X", "theirs")
+        self._judged(1, "between the merge", "sib/", moved=False)
+        _git(clone, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        _git(clone, "fetch", "-q", "--unshallow", env=self.env)
+        self._judged(1, "['s.txt']", "src/")
+
+    # P33 ---------------------------------------------------------------------
+    def test_p33_a_replacement_object_does_not_stand_in(self):
+        self._commit("src/a.py")
+        good = self._at(BRANCH)
+        self._commit("secret.txt")
+        _git(self.repo, "replace", self._at(BRANCH), good, env=self.env)
+        env = {k: v for k, v in os.environ.items() if k != "GIT_NO_REPLACE_OBJECTS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self._judged(1, "['secret.txt']", "src/", moved=False)
 
     # P27 ---------------------------------------------------------------------
     def test_p27_a_worktree_named_through_a_symlink(self):

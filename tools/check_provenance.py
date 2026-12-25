@@ -18,7 +18,9 @@ Checks, in order (first failure decides):
        the base. Where the
        branch holds the whole base, that result is the branch itself. A merge that
        conflicts has no result to judge: fail-closed. So has a base that moved on under
-       Git before 2.38, which cannot say: merge the base into the branch, or use a newer Git
+       Git before 2.38, which cannot say: merge the base into the branch, or use a newer Git.
+       So has one in a shallow clone, where git can take an older common commit for the
+       merge's base, and says nothing: `git fetch --unshallow` first
      - merged: the merge commit on the base's first-parent line that took this branch's tip
        in, against its first parent. A base that was fast-forwarded to the branch, or that
        got it inside another branch, holds no such commit: fail-closed, and `--base` with
@@ -42,7 +44,9 @@ the commit the branch was cut from covers all of the branch, and charges it with
 merged from the base since.
 
 `--repo` is best a checkout of the base: git takes the merge attributes (.gitattributes) for the
-result from the checkout it runs in, as a real merge there does.
+result from the checkout it runs in, as a real merge there does. A merge driver of the local
+config (merge=ours, say), or a .gitattributes file git does not track, can so hide a change that
+a merge elsewhere, on GitHub for one, would make.
 
 `--base` and `--merge-commit` are each resolved once, to a commit, before any check:
 an annotated tag is peeled to its commit; a name git can read two ways, a special
@@ -89,8 +93,11 @@ COMMIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    # The objects as they are, not a local replacement (refs/replace), and attributes from the checkout, not from a
+    # tree the caller's environment names: either can make another branch of the one that is judged.
+    env = {k: v for k, v in os.environ.items() if k != "GIT_ATTR_SOURCE"} | {"GIT_NO_REPLACE_OBJECTS": "1"}
     try:
-        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
+        return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
     except subprocess.TimeoutExpired as e:  # a merge driver can hang; a traceback's exit code 1 reads as a violation
@@ -160,6 +167,11 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
         return base, tip, f"{name} and the branch"
     cut = "give --base the commit the branch was cut from"
     if not _holds(repo, tip, base):
+        # A cut history only loses paths between commits. What it still shows is true (each holds, above; the merge of
+        # a merged branch, below), but the merge's base, and that neither holds the other, may not be.
+        if _must(repo, "rev-parse", "--is-shallow-repository", what="shallow check").strip() != "false":
+            raise FailClosed(f"{name!r} and {branch!r} have each gone on, and this clone's history is cut (shallow): "
+                             f"what a merge would change cannot be told from it — run git fetch --unshallow")
         done = _git(repo, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip)
         tree = done.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
         if done.returncode == 0 and ti.OBJECT_ID.fullmatch(tree):

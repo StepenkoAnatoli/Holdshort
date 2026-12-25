@@ -29,7 +29,8 @@ blocker in one of two categories:
 2. Run `tools/check_provenance.py --repo … --task-id … --branch … --permitted …`
    (add `--worktree …` while the worktree is live, `--merge-commit …` after the merge).
    It judges what merging the branch into the base changes: the result of merging it now
-   (Git 2.38 or later once the base has moved on), or, after the merge, the merge commit
+   (Git 2.38 or later, and no shallow clone, once the base has moved on: run
+   `git fetch --unshallow` first), or, after the merge, the merge commit
    against its first parent. After a fast-forward or a squash merge, pass as `--base` the
    commit the branch was cut from. Work the base took in earlier (a merge of part of the
    branch, a squash merge it went on from, a fast-forward to a branch stacked on it) is
