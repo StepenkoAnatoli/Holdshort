@@ -7111,11 +7111,17 @@ class ReviewOf20261224(Base):
         no_time = {k: v for k, v in policy.items() if k != "generated-at"}
         self.assertIn("call slots", OR.policy_problem([entry(1, at(-9999))], 1, "t", no_time), "without it the whole ledger counts")
         for bad in (at(60), "yesterday", None, 5):
-            self.assertIn("generated-at", why([], **{"generated-at": bad}))
+            self.assertIn("generated-at is not a time in the past of the form 2026-12-24T21:57:12Z", why([], **{"generated-at": bad}))
         for name, bad in (("calls-used", True), ("calls-limit", 1.5), ("calls-used", -1), ("cash-cap-per-task-usd", float("nan")),
-                          ("cash-remaining-usd", "4"), ("cash-remaining-usd", None)):
+                          ("cash-remaining-usd", "4"), ("cash-remaining-usd", None), ("cash-remaining-usd", 10 ** 400), ("cash-cap-per-task-usd", 10 ** 400)):
             self.assertIn("not usable", why([], allowances={**policy["allowances"], name: bad}))
         self.assertIn("not usable", why([], allowances=None))
+
+    def test_a2_an_allowance_too_large_for_a_float_is_a_refusal(self):
+        br = load("brief_route.py")   # OverflowError: int too large to convert to float
+        for name in ("cash-remaining-usd", "cash-cap-per-task-usd"):
+            dec = br.decide(self.brief(), self.limited(**{name: 10 ** 400}))
+            self.assertEqual((dec["route"], dec["first-failing-gate"]["reason"]), ("blocked", "cash cap or remaining allowance unknown"))
 
     def test_a3_a_human_gate_is_never_dropped(self):
         br = load("brief_route.py")
@@ -7150,7 +7156,53 @@ class ReviewOf20261224(Base):
                 self.assertIn("REFUSED: source " + source, self.out)
                 self.assertIn(why, self.out)
         self.send(20, sources=["missing.txt", "fixtures/transactions.csv", "big.txt"])
-        self.assertIn("2 of the brief's 3 sources cannot be sent: missing.txt: no such file; big.txt: larger than", self.out)
+        self.assertIn("2 of the brief's 3 sources cannot be sent: missing.txt: no such file (only whole files", self.out)
+        self.assertIn("; big.txt: larger than", self.out)
+
+    def test_a4_a_file_with_something_around_its_name_is_no_phrase(self):
+        # early test of a87ed7ac: "src/a.py " and "README.md section 3" were taken for phrases and left out
+        (self.ws / "README.md").write_text("x")
+        (self.ws / "docs").mkdir()
+        for n, (source, why) in enumerate(((" README.md", "names the file README.md"), ("README.md ", "names the file README.md"),
+                                           ("README.md section 3", "names the file README.md"), ("README.md, section 3", "names the file README.md"),
+                                           ("README.md and https://example.com/x", "names the file README.md"),
+                                           ("README.md:10-20", "no such file (only whole files are supported, no glob, folder, line range or anchor)"),
+                                           ("README.md#top", "no such file (only whole files"), ("*.md", "no such file (only whole files"), ("docs", "not a regular file (only whole files"))):
+            with self.subTest(source):
+                rc, rec, D, OR = self.send(n, sources=[source])
+                self.assertEqual((rc, len(rec.calls), self.used.exists()), (3, 0, False), self.out)
+                self.assertIn(why, self.out)
+        phrases = ["docs of numpy.ndarray", "see https://example.com/a.html", "the README of the project"]
+        self.assertEqual(D.named_only(self.brief(sources=phrases)), phrases)
+
+    def test_a4_no_output_shows_a_login_or_a_query_of_a_source(self):
+        def routed(source):
+            bp, pp = self.write("b.json", self.brief(sources=[source])), self.write("p.json", self.real_policy())
+            p = subprocess.run([sys.executable, str(ROOT / "hosts/grok/route.py"), "--brief", str(bp), "--policy", str(pp)], capture_output=True, text=True)
+            return p.stdout + p.stderr
+        login = ":hunter2" + "@"   # apart, so that no scan for secrets takes these lines for real ones
+        for source in ("https://bob" + login + "example.com/spec", "https://hunter2" + "@example.com/spec", "see https://bob" + login + "example.com/spec now",
+                       "bob" + login + "example.com/spec", "https://bob:hun" + "/ter2@example.com/hunter2", "https://bob" + login + "example.com/../x",
+                       "postgres://" + login + "db/x"):
+            with self.subTest(source):
+                out = routed(source)
+                self.assertIn("a source with a login", out)
+                self.assertNotIn("hunter2", out)
+        for source in ("https://example.com/spec?sig=hunter2", "https://example.com/spec#hunter2", "see https://example.com/spec?x=1&sig=hunter2 please"):
+            with self.subTest(source):
+                out = routed(source)
+                self.assertIn("Decision: ", out)
+                self.assertIn("https://example.com/spec [query not shown]", out)
+                self.assertNotIn("hunter2", out)
+                rc, rec, D, OR = self.send(0, sources=[source])
+                self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+                self.assertIn("https://example.com/spec [query not shown]", self.out)
+                self.assertNotIn("hunter2", self.out)
+                self.use_state_root(self.dir / f"root-{len(source)}")
+        br = load("brief_route.py")
+        for source in ("https://medium.com/@bob/post", "https://example.com:8080/@bob", "git@github.com:bob/x", "ssh://git@github.com/bob/x", "mailto:bob@example.com", "note: ask bob@example.com"):
+            self.assertFalse(br.SOURCE_LOGIN.search(source), source)
+            self.assertEqual(br.source_label(source), source)
 
     def test_a4_a_source_that_names_no_file_is_said_and_not_sent(self):
         (self.ws / "my notes.txt").write_text("a file with a space")

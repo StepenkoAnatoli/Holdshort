@@ -435,7 +435,9 @@ opt-in real mode described below.
     `O_NOFOLLOW` at every component, so a symlink swapped in after the check
     cannot redirect a write outside the workspace. Each file is written to a new
     temporary file and renamed over the name, so a hard link to a file outside
-    the workspace is replaced, never written through. The workspace path is
+    the workspace is replaced, never written through. It keeps the old file's
+    permission bits, not its owner: run as root, it makes another user's 0600
+    file root's own. The workspace path is
     resolved once and opened from `/` without following any symlink, so a
     symlinked ancestor swapped after the check cannot redirect a write.
     A header with no parsed block (unterminated, CRLF line ends), an END line
@@ -1175,7 +1177,11 @@ opt-in real mode described below.
   malformed: it is never read as `none`. A source of the brief that is a file
   must be there, inside the workspace, UTF-8 text of at most 64 KiB and without
   a secret, or `dispatch.py` refuses and names it before the decision is used.
-  A URL or a phrase that names no file is not sent, and `dispatch.py` says so.
+  Only whole files are supported: a glob, a folder, a line range or a file name
+  with more text around it (`README.md section 3`) is refused too. A URL or a
+  phrase that names no file is not sent, and `dispatch.py` says so. A source with
+  a login in it (`user:password@`) is refused at Gate 1 like a secret, and a URL
+  is printed without its query and fragment (the decision file has it whole).
   A blocked route writes no decision. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the

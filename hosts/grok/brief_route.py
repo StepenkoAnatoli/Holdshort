@@ -222,7 +222,10 @@ def _strs(v) -> bool:
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    except OverflowError:  # an integer too large for a float
+        return False
 
 
 def validate_brief(b) -> None:
@@ -320,6 +323,19 @@ def secret_classes(b: dict) -> list[str]:
     return found
 
 
+# a source with a login in it: user:password@host, or a URL with anything before an @ of its host (but git@, which is none)
+SOURCE_LOGIN = re.compile(r"://(?!git@)[^\s/?#]*@|(?:^|\s|://)(?!mailto:)[^\s/@:]+:(?!//|\d+(?:[/?#]|$))[^\s@]*@")
+
+
+def source_label(s: str) -> str:
+    """A source of the brief as it may be printed: a URL without its query and fragment, which can hold a key or a signature,
+    and what looks like a secret replaced. (Gate 1 refuses a login in a source, and a secret it knows.)"""
+    s = re.sub(r"(://[^\s?#]*)[?#]\S*", r"\1 [query not shown]", s)
+    for name, pat in SECRET_PATTERNS:
+        s = pat.sub(f"[REDACTED-{name}]", s)
+    return s
+
+
 def _inside(base: str, path: str) -> bool:
     base = posixpath.normpath(base)
     path = posixpath.normpath(path)
@@ -399,6 +415,9 @@ def gate1(ctx, pr, kind="delegate"):
     if not b["workspace"].startswith("/") or not any(
             w.startswith("/") and _inside(w, ws) for w in _list(scope, "workspaces")):
         return f"workspace '{b['workspace']}' is not inside an authorized workspace (default deny)"
+    if any(SOURCE_LOGIN.search(s) for s in b["sources"]):  # before anything that names a source
+        return ("secret-shaped value in the brief (a source with a login, user:password@); denied before any transmission "
+                "(value not shown)")
     for p in b["permittedEffects"] + b["sources"]:
         prob = path_problem(ws, p)
         if prob:
@@ -933,8 +952,9 @@ def decision_lines(dec: dict) -> list[str]:
         out.append("Brief (spec-v2 §10.1):")
         # ASCII JSON, inert by itself and parsing back unchanged: ensure_ascii escapes every control character
         # (DEL included, as \u007f) and every non-ASCII one. Not passed through shown(): doubling its backslashes
-        # would break the JSON (break test of 993e637)
-        out.extend(json.dumps(dec["brief"], indent=2, ensure_ascii=True).splitlines())
+        # would break the JSON (break test of 993e637). A source is printed as source_label() shows it; the decision has it whole
+        brief = {**dec["brief"], "sources": [source_label(s) for s in dec["brief"]["sources"]]}
+        out.extend(json.dumps(brief, indent=2, ensure_ascii=True).splitlines())
     return out
 
 

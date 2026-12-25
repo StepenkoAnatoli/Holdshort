@@ -897,7 +897,10 @@ def _stop_micro(stop_at_usd) -> int:
 
 def _limit_micro(usd) -> int | None:
     """A limit of the policy's in microdollars, rounded down, or None when it is no finite amount."""
-    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
+    try:
+        if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
+            return None
+    except OverflowError:  # an integer too large for a float
         return None
     return int((Decimal(str(usd)) * MICRO).to_integral_value(rounding=ROUND_FLOOR))
 
@@ -918,7 +921,8 @@ def policy_problem(entries: list[dict], worst_micro: int, label: str, policy: di
     if "generated-at" in policy:
         since = parse_utc(policy["generated-at"])
         if since is None or since > datetime.datetime.now(datetime.timezone.utc):
-            return "the policy's generated-at is not a time in the past, so what was spent since then is unknown"
+            return ("the policy's generated-at is not a time in the past of the form 2026-12-24T21:57:12Z, so what was spent since "
+                    "then is unknown")
     end = {e["call-id"]: e for e in entries if e["entry"] == "settle"}
     calls = task = total = 0
     for e in entries:

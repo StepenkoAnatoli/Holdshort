@@ -355,7 +355,8 @@ NEEDS = {
                        "decide": ("a synchronous function of (brief, policy) and of (brief, policy, now=)",
                                   lambda v: _accepts(None, None)(v) and _accepts(None, None, now=None)(v)),
                        "load_brief": ("a synchronous function of (path)", _accepts(None)),
-                       "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None))},
+                       "load_json_bounded": ("a synchronous function of (path, what, max_bytes)", _accepts(None, None, None)),
+                       "source_label": ("a synchronous function of (source)", _accepts(None))},
 }
 
 
@@ -1709,13 +1710,21 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     return brief, given, None
 
 
-# a source that names no file: a URL, or a phrase that does not end like a file name ("the user's message of 3 May")
-NOT_A_FILE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+|(?=.*\s)(?!.*\.[A-Za-z][A-Za-z0-9]{0,7}$).+", re.DOTALL)
+# a source that names no file: a URL, or a phrase that has one or does not end like a file name ("the user's message of 3 May")
+NOT_A_FILE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+|(?=.*\s)(?:.*://|(?!.*\.[A-Za-z][A-Za-z0-9]{0,4}$)).+", re.DOTALL)
+WHOLE = "only whole files are supported, no glob, folder, line range or anchor"
+
+
+def _file_meant(ws: Path, s: str) -> str | None:
+    """The file of the workspace that s names with something around it ("src/a.py ", "README.md section 3"), or None."""
+    names = (s.strip(), s.split()[0].rstrip(",:;")) if s.strip() else ()
+    return next((n for n in names if n and n != s and os.path.isfile(ws / n)), None)
 
 
 def named_only(brief: dict) -> list[str]:
     """The sources that name no file: the model does not get them, and the dispatcher says so."""
-    return [s for s in brief["sources"] if NOT_A_FILE.fullmatch(s) and not os.path.lexists(Path(brief["workspace"]) / s)]
+    ws = Path(brief["workspace"])
+    return [s for s in brief["sources"] if NOT_A_FILE.fullmatch(s) and not os.path.lexists(ws / s) and not _file_meant(ws, s)]
 
 
 def source_attachments(brief: dict) -> list[tuple[str, str]]:
@@ -1728,33 +1737,36 @@ def source_attachments(brief: dict) -> list[tuple[str, str]]:
     for s in brief["sources"]:
         if s in named:
             continue
+        name = br.source_label(s)
         try:
             if br.path_problem(brief["workspace"], s):
-                problems.append(f"{s}: outside the workspace")
+                problems.append(f"{name}: outside the workspace")
                 continue
             p = ws / s
             if not os.path.lexists(p):
-                problems.append(f"{s}: no such file")
+                meant = _file_meant(ws, s)
+                problems.append(f"{name}: names the file {meant} with something around it; name just the file ({WHOLE})" if meant else
+                                f"{name}: no such file ({WHOLE})")
             elif not p.resolve().is_relative_to(ws):
-                problems.append(f"{s}: a link that leads outside the workspace")
+                problems.append(f"{name}: a link that leads outside the workspace")
             elif not p.is_file():
-                problems.append(f"{s}: not a regular file")
+                problems.append(f"{name}: not a regular file ({WHOLE})")
             else:
                 with open(p, "rb") as f:
                     data = f.read(SOURCE_MAX_BYTES + 1)
                 if len(data) > SOURCE_MAX_BYTES:
-                    problems.append(f"{s}: larger than {SOURCE_MAX_BYTES} bytes")
+                    problems.append(f"{name}: larger than {SOURCE_MAX_BYTES} bytes")
                     continue
                 text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()   # as read_text() read it
                 found = br.secret_classes({"content": text})
                 if found:
-                    problems.append(f"{s} holds a secret-shaped value ({', '.join(found)}); not sent")
+                    problems.append(f"{name} holds a secret-shaped value ({', '.join(found)}); not sent")
                 else:
                     out.append((s, text))
         except UnicodeError:
-            problems.append(f"{s}: not UTF-8 text")
+            problems.append(f"{name}: not UTF-8 text")
         except (OSError, ValueError, RuntimeError) as exc:   # RuntimeError: a loop of links (Python before 3.13)
-            problems.append(f"{s}: cannot be read ({type(exc).__name__})")
+            problems.append(f"{name}: cannot be read ({type(exc).__name__})")
     if problems:
         raise ValueError("source " + problems[0] if len(problems) == 1 else
                          f"{len(problems)} of the brief's {len(brief['sources'])} sources cannot be sent: " + "; ".join(problems))
@@ -2854,8 +2866,9 @@ def main(argv=None) -> int:
               else "No request sent; no process started.")
         return REFUSED
 
-    if named_only(brief):
-        print(shown(f"Sources that name no file, so the model does not get them: {'; '.join(named_only(brief))}"))
+    named = [_load("grok_brief_route", "brief_route.py").source_label(s) for s in named_only(brief)]
+    if named:
+        print(shown(f"Sources that name no file, so the model does not get them: {'; '.join(named)}"))
     if not args.real_openrouter:
         mode = "MOCK only"
     elif bound_provider(dec) == "anthropic":
