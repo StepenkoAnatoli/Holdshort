@@ -636,7 +636,8 @@ function inside(dir, path) {
 function storeOf(stores, dir) {
   if (!stores.has(dir)) {
     try {
-      stores.set(dir, { records: readLedger(dir), catMap: categoryMap(dir) });
+      const records = readLedger(dir);
+      stores.set(dir, { records, catMap: categoryMap(dir, records) });
     } catch (e) {
       stores.set(dir, { error: e instanceof RouterError ? e.message : e?.code ?? 'error' });
     }
@@ -724,6 +725,8 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // holds, is counted by learn and refused here (fourteenth break test of #193: H10; this said an outcome is counted only
   // where it can be cited). A decision file naming another Brief than its ledger decision is no longer one of them: learn
   // counts that outcome as unknown (the class of R56-F1; GPT review of #193, round 57: R57-F1)
+  const changed = editedFile(m, dec.seq);
+  if (changed) return `decision file ${changed.file} in ${join(dir, 'decisions')} was changed after it was decided: ${changed.why}; restore it`;
   const decFile = decisionFileOf(store.records, m, disp);
   if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
   if (!decFile) {
@@ -1250,24 +1253,45 @@ function validateRequest(r, policy, depth) {
   }
 }
 
+// a permitted effect is text the worker reads: a path or a pattern, at times with a note after it ('docs/** (the
+// definitions)') or several paths. Gate 1 and the tier floor read it by the same steps: compatibility forms as the
+// characters they stand for (a full-width '＊' is a '*'), without quotes (Markdown's backquotes too), the notes, the
+// '(...)' that stand as words of their own, apart from the path, and each word cut where another path can begin
+const MAX_EFFECT = 4096;   // a path is no longer
+const LISTED = ',;|\u3001\u060c\u061b';
+// a '(' cuts a word but for a folder's own ('app/(auth)/page.tsx', 'app/(..)(..)photo/page.tsx'), and a '+' but for a route's ('_auth+/login.tsx')
+const CUTS = new RegExp(`[${LISTED}=:<>&]+|(?<![\\\\/()]|^)\\(|(?<=\\.[A-Za-z][A-Za-z0-9]*)\\+|\\+(?![\\\\/(])`);
+const wordsOf = (text) => text.split(/\s+/).filter(Boolean);
+// a name or a path without the brackets and marks of the text around it
+const bare = (x) => x.replace(/^[(<[{!]+/, '').replace(/[)>\]}!?]+$/, '');
+function readEffect(effect) {
+  const text = effect.slice(0, MAX_EFFECT).normalize('NFKC').slice(0, MAX_EFFECT).replace(/["'`\u2018-\u201f\u2039\u203a\u00ab\u00bb]/g, '');
+  const notes = [];
+  const path = text.replace(/(?<!\S)\(([^()]*)\)(?!\S)/g, (_, note) => { notes.push(note); return ' '; }).trim();
+  return path ? { text, path, note: notes.join(' ') } : { text, path: notes.join(' '), note: '' };
+}
+
 // the floor (D3, proposal Item 1 rule 1): the mechanical part of the tier predicates, from the request's structural
 // fields only. The edit set is permittedEffects without the architecture map; docs-mechanical is always T1. It is counted
 // in files, not entries (review of f926e30e: B15): 'src/**' alone was one, at the floor T1. An entry with a pattern (*, ? or
 // a {a,b} group), a folder's closing slash or the repository itself ('.') names files no one can count from the text, so it
-// reads as more than three. One that names several paths is that many: its items between commas, semicolons and '|', and
-// in an item or a note after the path '(...)' the words that end as a file's name does ('b.ts', not 'v1.2'). What the text
-// does not tell reads as one file, the lead's to judge: a folder without its slash, names with no extension between
-// spaces, and a [...] (a file name's in 'app/[id]/page.tsx')
-const NOTE = /\s\([^()]*\)\s*$/;
-const isFileWord = (w) => /\.[A-Za-z][A-Za-z0-9_-]*$/.test(w.replace(/[)\]"'.:]+$/, ''));
-const fileWords = (text) => text.split(/[\s,;|]+/).filter(isFileWord).length;
+// reads as more than three. One that names several paths is that many: each item between commas, semicolons and '|', and
+// the pieces in it that end as a file's name does ('b.ts', not 'v1.2'); in a note after the path, '(...)', only what has a
+// slash too, since a note names libraries and calls ('uses req.body'). It is read as Gate 1 reads it (readEffect). What the
+// text does not tell reads as one file, the lead's to judge: a folder without its slash, names with no extension between
+// spaces, a file a note names alone, and a [...] (a file name's in 'app/[id]/page.tsx')
+const LIST = new RegExp(`[${LISTED}]`);
+const isFileWord = (w) => /\.[A-Za-z][A-Za-z0-9_-]*$/.test(bare(w).replace(/[.:]+$/, ''));
+const filePieces = (text) => wordsOf(text).flatMap((w) => w.split(CUTS)).filter(isFileWord);
+// a folder's closing slash ('src/', 'src/.') or the repository ('.'); slashes alone between two words are neither
+const isFolder = (w) => { const x = bare(w); return x === '.' || /[^\\/][\\/]+\.?$/.test(x); };
 function editSize(entry) {
-  const p = entry.slice(0, MAX_EFFECT);   // Gate 1 refuses a longer one
-  const note = NOTE.exec(p)?.[0] ?? '';
-  const path = p.slice(0, p.length - note.length).trim();
+  const { path, note } = readEffect(entry);
   const group = (path.match(/\{[^{}]*\}/g) ?? []).some((g) => /,|\.\./.test(g));
-  if (/[*?]|[\\/](?=$|[\s,;|])/.test(path) || path === '.' || group || note.split(/[\s,;|]+/).some((w) => /[\\/]/.test(w) && /[*?]/.test(w))) return Infinity;
-  return Math.max(1, path.split(/[,;|]/).filter((x) => x.trim()).reduce((n, x) => n + Math.max(1, fileWords(x)), 0) + fileWords(note));
+  if (/[*?]/.test(path) || group || wordsOf(path).flatMap((w) => w.split(LIST)).some(isFolder)) return Infinity;
+  const noted = wordsOf(note).filter((w) => /[^\\/][\\/]+[^\\/]/.test(w));
+  if (noted.some((w) => /[*?]/.test(bare(w)))) return Infinity;
+  return Math.max(1, path.split(LIST).filter((x) => x.trim()).reduce((n, x) => n + Math.max(1, filePieces(x).length), 0) + filePieces(noted.join(' ')).length);
 }
 const isMap = (p) => /^\s*\S*ARCHITECTURE\.md$/.test(p) && editSize(p) === 1;
 function tierFloor(r) {
@@ -2789,13 +2813,15 @@ const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf
 // and was refused at its own T3 (GPT review of #193, round 55: R55-F1). The reference check and learn read it alike:
 // learn fell back to the task's latest decision file wherever the decision had no file at its seq, so an outcome whose
 // citation is refused as untold was counted at a later decision's tier (thirteenth break test of #193: F9)
+// the edited file at a decision's seq (editOf), when no other file there is as decided: no hand-walked file stands for it
+const editedFile = (entry, seq) => (entry.edited && Object.hasOwn(entry.edited, seq) && !Object.hasOwn(entry.declared, seq) ? entry.edited[seq] : null);
 function decisionFileOf(records, entry, disp, byTask = null) {
   if (!entry || typeof entry !== 'object') return null;
   const dec = decisionOf(records, disp, byTask);
   if (!dec) return null;
   const filed = (seq) => entry.declared && Object.hasOwn(entry.declared, seq);
   if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
-  if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
+  if (editedFile(entry, dec.seq) || Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
   if (firstDecision(records, disp['task-id'], byTask) !== dec) return null;
   if (handRefusal(records, disp['task-id'], entry, byTask) !== null) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: entry.hand.brief ?? null };
@@ -2814,11 +2840,11 @@ const namesItsBrief = (f) => f.brief === (f.dec['brief-fingerprint'] ?? null);
 // R56-F1). A hand-walked file that names no Brief stands only for a first decision recorded without one: route.mjs
 // dispatches only under a decision that records its Brief (a delegate or speculative one), so every dispatch under that
 // decision was written by hand, as the committed hand walks' were. That such a file is that decision's, and not
-// another's, is the hand walks' own record, which route.mjs takes on trust and does not check: with a later decision of
-// the task recorded without a Brief too and the first decision's file gone, a Brief-less copy of the later decision's
-// file stands for the first, at the copy's tier, though under an enforced policy the ledger records the first
-// decision's tier, and the copy's ledger-before names the later decision's place in the ledger. route.mjs reads neither,
-// for a filed decision either (fifteenth break test of #193: H3). With `byTask` (learn's), worked out once per task and
+// another's, is the hand walks' own record, which route.mjs takes on trust: with a later decision of the task recorded
+// without a Brief too and the first decision's file gone, a Brief-less copy of the later decision's file stands for the
+// first where both decisions record one difficulty tier or none. A tier other than the one the ledger records for the
+// first decision is refused (review of f926e30e: B15; before, such a copy stood at its own tier: fifteenth break test of
+// #193: H3). With `byTask` (learn's), worked out once per task and
 // entry (R55-F2); `where` names the ledger
 function handRefusal(records, task, entry, byTask = null, where = '') {
   const work = () => {
@@ -2829,6 +2855,7 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     const n = unfiledDecisions(records, task, entry, byTask);
     if (n !== 1) return `the task's hand-walked file stands for its first decision only when that is the task's one decision with no file at its ledger seq, and ${task} has ${n}${where}`;
     const brief = entry.hand.brief ?? null;
+    if (editedFile(entry, first.seq)) return `the task's first decision, seq ${first.seq}, has its own file, which was changed after it was decided`;
     const recorded = first['brief-fingerprint'] ?? null;
     if (brief === null && recorded !== null) return `the task's hand-walked file names no Brief, and its first decision, seq ${first.seq}, records one${where}: a hand-walked file that names none stands only for a decision recorded without one, as the hand walks were`;
     // and one that names a Brief where the first decision records none: "another Brief than ... records" said it records
@@ -2841,6 +2868,7 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     // left the copy naming a Brief only the first decision's file could, and it was read at the later decision's tier
     const twin = brief === null ? undefined : decisionsOfTask(records, task, byTask).find((r) => r !== first && (r['brief-fingerprint'] ?? null) === brief);
     if (twin) return `the task's hand-walked file names the Brief its decision seq ${twin.seq} records as well${where}, so it does not tell which decision it is`;
+    if (entry.hand.declared !== (first['difficulty-tier'] ?? null)) return `the task's hand-walked file declares ${entry.hand.declared ?? 'no tier'}, and its first decision, seq ${first.seq}, records ${first['difficulty-tier'] ?? 'none'}${where}`;
     return null;
   };
   const t = byTask?.get(task);
@@ -2897,7 +2925,7 @@ function counters(st, calls = st.callsUsed, repairs = st.repairsUsed) {
 // per task: the category and the difficulty tier from its decision files (D7), and the category and tier of each decision
 // by its ledger seq, so an outcome counts in the category and at the tier of the decision its dispatch was made under. A
 // decision without a tier (every one before host-policy-5, or under an untiered policy) counts at T1
-function categoryMap(traceDir) {
+function categoryMap(traceDir, records) {
   const dir = join(traceDir, 'decisions');
   // a task id is a key of its own: the map has no prototype, so an id named like a member of Object.prototype
   // ("constructor", "toString", "valueOf"), which TASK_ID admits, is that task's entry, not the inherited member (eleventh
@@ -2909,6 +2937,7 @@ function categoryMap(traceDir) {
   // R43-4; before, the file whose name sorted last set the task's category and tier). A hand-walked file, which has no
   // ledger seq, is compared with the task's other hand-walked files
   const first = new Map();
+  const ledger = new Map(records.filter((r) => r.kind === 'decision').map((r) => [`${r.seq} ${r['task-id']}`, r]));
   if (!existsSync(dir)) return map;
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
     let bytes;
@@ -2917,13 +2946,10 @@ function categoryMap(traceDir) {
     try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${f} is unparseable`); }
     if (nestsDeeper(j, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `decision file ${f} ${nestedMore(MAX_TRACE_JSON_DEPTH)}`);
     if (!(isStr(j?.request?.taskId) && isStr(j.request.category))) continue;
-    // a filed decision's category and tier count outcomes and back typed references, so they are read only as decided
-    const edited = isInt(j['ledger-seq'], 1) ? requestEdited(j) : null;
-    if (edited) throw new RouterError(4, `decision file ${f} was changed after it was decided: ${edited}`);
     const t = j.decision?.['difficulty-tier'];
     if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null });
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null, edited: {} });
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -2946,6 +2972,11 @@ function categoryMap(traceDir) {
       const how = was.category === j.request.category && was.declared === (t ?? null) ? `${said(was.category, was.declared)}, another Brief` : `${said(was.category, was.declared)}; ${said(j.request.category, t)}`;
       throw new RouterError(4, `decision files ${was.f} and ${f} record task ${JSON.stringify(j.request.taskId)} ${seq ? `at ledger seq ${seq}` : 'without a ledger seq (hand-walked)'} as different decisions (${how}); refusing to choose one by file name`);
     }
+    // a filed decision's category and tier count outcomes and back typed references, so they are read only as decided. An
+    // edited file tells nothing: its decision's outcomes are unknown, for that decision alone (decisionFileOf), and rate
+    // names the file. It refused every command on the trace, decide of any other task included
+    const edited = seq ? editOf(j, ledger.get(key)) : null;
+    if (edited) { entry.edited[seq] = { file: f, why: edited }; continue; }
     if (seq >= entry.latestSeq) {
       entry.latestSeq = seq;
       entry.category = j.request.category;
@@ -3155,25 +3186,27 @@ function requiredIsolation(ctx, kind) {
   return ISOLATION.indexOf(asked) > ISOLATION.indexOf(need) ? asked : need;
 }
 
-// why a permitted effect is no path inside the repository, or null (gates.md Gate 1: an unknown path is denied). An effect
-// is text the worker reads: a path or a pattern, at times with a note after it ('docs/** (the definitions)') or several
-// paths, so every place a path can begin is read, not the entry's start alone. Only a leading '/', a drive letter and a
-// '..' were refused, so ~/.ssh/config, $HOME/.netrc, a UNC path and .git/hooks/pre-commit passed (review of f926e30e: B6-2).
-// Each word is read as a shell would give it (its {a,b} groups expanded, its quotes gone) and as Windows and macOS read a
-// name. It is text, never looked up: a link in the repository that leads out of it is not seen here, and a pattern that
-// begins with no '.' is taken to match no name that does, a shell's default
-const MAX_EFFECT = 4096;   // a path is no longer; and it bounds the work below
-const MAX_ALTERNATIVES = 256;
-// a word's {a,b} groups expanded, the innermost first, or null past MAX_ALTERNATIVES; {a..z}, a range, is any text ('*')
-function alternatives(word) {
+// why a permitted effect is no path inside the repository, or null (gates.md Gate 1: an unknown path is denied). Only a
+// leading '/', a drive letter and a '..' were refused, so ~/.ssh/config, $HOME/.netrc, a UNC path and .git/hooks/pre-commit
+// passed (review of f926e30e: B6-2). Each piece of each word is read, as a shell would give it (its {a,b} groups expanded)
+// and as Windows and macOS read a name. It is text, never looked up, and no sandbox: README 'Permitted effects' gives
+// what it does not see
+// `work` is one request's: the characters its {a,b} groups may still expand to, and the names already read
+const effectWork = () => ({ left: 200000, names: new Set() });
+// a word's {a,b} groups expanded, the innermost first, or null past work.left; {a..z}, a range, is any text ('*')
+function alternatives(word, work) {
   const done = [];
   const todo = [word.replace(/\{[^{}\\/,]+\.\.[^{}\\/,]+\}/g, '*')];
   while (todo.length) {
     const w = todo.pop();
     const g = /\{([^{}]*,[^{}]*)\}/.exec(w);
-    if (!g) done.push(w);
-    else for (const x of g[1].split(',')) todo.push(w.slice(0, g.index) + x + w.slice(g.index + g[0].length));
-    if (done.length + todo.length > MAX_ALTERNATIVES) return null;
+    if (!g) { done.push(w); continue; }
+    for (const x of g[1].split(',')) {
+      const next = w.slice(0, g.index) + x + w.slice(g.index + g[0].length);
+      work.left -= next.length + 1;
+      if (work.left < 0) return null;
+      todo.push(next);
+    }
   }
   return done;
 }
@@ -3183,51 +3216,71 @@ function nameMatches(name, text) {
   const re = name.replace(/[?*+@!]\([^()]*\)/g, '*').replace(/\[(?:\[:[a-z]+:\]|[^\]])*\]/g, '?').replace(/\*+/g, '*').replace(/[.+^$(){}|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
   return new RegExp(`^${re}$`, 'i').test(text);
 }
-function effectProblem(effect) {
-  const outside = 'is outside the repository (unknown path, default deny)';
-  const ownDir = "names git's own directory (.git: its hooks and config run commands and are in no commit; default deny)";
+const OUTSIDE = 'is outside the repository (unknown path, default deny)';
+const GIT_DIR = "names git's own directory (.git: its hooks and config run commands and are in no commit; default deny)";
+// one step of a path: '(..)photo' is a folder's name (a Next.js intercepting route); Windows drops the dots a name ends in
+function nameProblem(raw) {
+  const name = bare(raw);
+  if (name === '..') return OUTSIDE;
+  let end = name.length;
+  while (end > 0 && name[end - 1] === '.') end -= 1;
+  if (/^(?:\.git|git~[0-9]+)$/i.test(name.slice(0, end))) return GIT_DIR;
+  if (!raw.startsWith('.') || !/[*?[(]/.test(raw)) return null;
+  return raw.length > 64 || nameMatches(raw, '.git') ? GIT_DIR : nameMatches(raw, '..') ? OUTSIDE : null;
+}
+function wordProblem(w, at, inNote, work) {
+  // a drive: C:\x, and outside a note C:x, and C: as the entry's first word
+  if (/^[(<[{!]*[A-Za-z]:[\\/]/.test(w) || (!inNote && /^[(<[{!]*[A-Za-z]:(?:.|$)/.test(w) && (at === 0 || !w.endsWith(':')))) return OUTSIDE;
+  // the word whole too, for a class or a group that holds a cut ('.[[:alpha:]]it')
+  for (const piece of [...w.split(CUTS), w]) {
+    const path = piece.replace(/^[(<[{!]+/, '');
+    // an absolute path, a UNC path, one from the drive's root, what follows a URL's scheme (slashes alone between two words
+    // are no path); a home directory, ~, ~/x or ~user (in a note '~ten' is about ten, and ~5 a number); a variable
+    if (at === 0 && !inNote && /^[(<[{!]*[\\/]/.test(w)) return OUTSIDE;
+    if (/^[\\/]+[^\\/]/.test(path) || /^~[^\s\\/0-9]*[\\/]/.test(path) || /^\$[A-Za-z_]/.test(path)) return OUTSIDE;
+    if (!inNote && (/^~(?:$|[^0-9])/.test(path) || (at === 0 && path.startsWith('~')))) return OUTSIDE;
+    for (const raw of [...path.split(/[\\/]/), ...path.replace(/\\/g, '').split('/')]) {
+      if (work.names.has(raw)) continue;   // read already, and no problem
+      const why = nameProblem(raw);
+      if (why) return why;
+      work.names.add(raw);
+    }
+  }
+  return null;
+}
+function effectProblem(effect, work = effectWork()) {
   // the entry's own start and steps first, as they stand
-  if (!isStr(effect) || effect.trim() === '' || /^(?:[\\/]|[A-Za-z]:)/.test(effect) || effect.split(/[\\/]/).includes('..')) return outside;
+  if (!isStr(effect) || effect.trim() === '' || /^(?:[\\/]|[A-Za-z]:)/.test(effect) || effect.split(/[\\/]/).includes('..')) return OUTSIDE;
   if (effect.length > MAX_EFFECT) return `is longer than ${MAX_EFFECT} characters (unknown path, default deny)`;
-  // a full-width or other compatibility form reads as the character it stands for, its quotes as none
-  const p = effect.normalize('NFKC').replace(/["'\u2018-\u201f\u2039\u203a\u00ab\u00bb]/g, '');
-  // a command or a variable a shell replaces wherever it stands; a $name only where a path begins (below), since file
-  // names hold one ('app/routes/$id.tsx')
-  if (/`|\$[{(]|%[A-Za-z_][A-Za-z0-9_()]*%/.test(p)) return outside;
-  let found = null;
-  for (const [at, word] of p.trim().split(/\s+/).entries()) {
-    const words = alternatives(word);
-    if (words === null) return `has more than ${MAX_ALTERNATIVES} {a,b} alternatives (unknown path, default deny)`;
-    // and as it is written: a reader takes 'src/{a,~/x}' for two paths, where a shell gives src/~/x
-    for (const w of [word, ...words]) {
-      // a drive: C:\x and C:x, and C: as the entry's first word (later, 'a:' is a note's)
-      if (/^[(<[{!]*[A-Za-z]:(?:.|$)/.test(w) && (at === 0 || !/:$/.test(w))) return outside;
-      // and whole too, for a class that holds a separator ('.[[:alpha:]]it')
-      for (const piece of [...w.split(/[,;=|:<>&\u3001]+/), w]) {
-        const path = piece.replace(/^[(<[{!]+/, '');
-        // an absolute path, a UNC path, one from the drive's root, what follows a URL's scheme (a lone slash between two
-        // words is no path); a home directory, ~, ~/x or ~user (~5 is a number); a variable
-        if (/^[\\/]./.test(path) || (at === 0 && /^[(<[{!]*[\\/]/.test(w))) return outside;
-        if (/^~(?:$|[^0-9])/.test(path) || (at === 0 && path.startsWith('~')) || /^\$[A-Za-z_]/.test(path)) return outside;
-        for (const raw of [...path.split(/[\\/]/), ...path.replace(/\\/g, '').split('/')]) {
-          // a name without the brackets and marks of the text around it, or the dots it ends in, which Windows drops;
-          // '(..)photo' is a folder's name (a Next.js intercepting route)
-          const name = raw.replace(/^[(<[{!]+/, '').replace(/[)>\]}!?]+$/, '');
-          let end = name.length;
-          while (end > 0 && name[end - 1] === '.') end -= 1;
-          if (name === '..') return outside;
-          if (/^(?:\.git|git~[0-9]+)$/i.test(name.slice(0, end))) found = ownDir;
-          else if (raw.startsWith('.') && /[*?[(]/.test(raw)) {
-            if (raw.length > 64 || nameMatches(raw, '.git')) found = ownDir;
-            else if (nameMatches(raw, '..')) return outside;
-          }
-        }
+  const { text, path, note } = readEffect(effect);
+  // a command or a variable a shell replaces wherever it stands; a $name only where a path begins, since file names hold
+  // one ('app/routes/$id.tsx')
+  if (/\$[{(]|%[A-Za-z_][A-Za-z0-9_()]*%/.test(text)) return OUTSIDE;
+  for (const [part, inNote] of [[path, false], [note, true]]) {
+    for (const [at, word] of wordsOf(part).entries()) {
+      // as it is written first: a reader takes 'src/{a,~/x}' for two paths, where a shell gives src/~/x
+      const why = wordProblem(word, at, inNote, work);
+      if (why) return why;
+      const words = alternatives(word, work);
+      if (words === null) return 'has {a,b} groups that expand to too much to read (unknown path, default deny)';
+      if (words.length === 1 && words[0] === word) continue;
+      for (const w of words) {
+        const whyOf = wordProblem(w, at, inNote, work);
+        if (whyOf) return whyOf;
       }
     }
   }
-  if (found) return found;
   // a joiner between two letters of a script that uses one, or in an emoji, is a file name's
   if (/[\p{Cc}\p{Cf}]/u.test(effect.replace(/(?<=\P{ASCII})[\u200c\u200d](?=\P{ASCII})/gu, ''))) return 'holds a control or invisible character (unknown path, default deny)';
+  return null;
+}
+// the first denied effect's reason, or null: nothing after it is read
+function effectsProblem(effects) {
+  const work = effectWork();
+  for (const p of effects) {
+    const why = effectProblem(p, work);
+    if (why) return `permitted effect '${p}' ${why}`;
+  }
   return null;
 }
 
@@ -3248,8 +3301,8 @@ function gate1(ctx, pr, id, kind) {
   if (!ctx.category) return `unknown category '${ctx.req.category}' (default deny)`;
   if (!a.destinations.some((d) => d.split(/\s/)[0] === PROVIDER)) return `destination ${PROVIDER} not covered by authorization`;
   // once for the request, not once per candidate
-  ctx.effects ??= ctx.req.permittedEffects.flatMap((p) => { const why = effectProblem(p); return why ? [`permitted effect '${p}' ${why}`] : []; });
-  if (ctx.effects.length) return ctx.effects[0];
+  if (ctx.effects === undefined) ctx.effects = effectsProblem(ctx.req.permittedEffects);
+  if (ctx.effects) return ctx.effects;
   const rules = a['project-stop-rules'];
   const stop = ctx.req.projectStop;
   if (stop.redSuite) return `project stop: ${rules[0]}`;
@@ -3701,7 +3754,7 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
-  const d = computeDecision(req, policy, records, categoryMap(traceDir), { readings });
+  const d = computeDecision(req, policy, records, categoryMap(traceDir, records), { readings });
   const st = taskState(records, req.taskId, policy);
   const seq = st.lastSeq + 1;
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
@@ -3743,10 +3796,16 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
 // ---------------------------------------------------------------------------------------------
 // dispatch, outcome, status, rate
 // ---------------------------------------------------------------------------------------------
-// whether a decision file's request is the one decide wrote, by its inputs-sha256, which was written and never read, so a
-// request edited after its decision was dispatched as decided (review of f926e30e: B15). It tells an edit, not one that also
-// writes the digest anew
-const requestEdited = (j) => (j['inputs-sha256'] === sha256(canonicalJson(j.request)) ? null : 'its request is not the one its inputs-sha256 names');
+// whether a decision file is still the one decide wrote, by what tells it: its request by its inputs-sha256, and its
+// difficulty tier by the ledger's decision record (`rec`, when there is one); null when it is, else what differs. Neither
+// was read, so a request edited after its decision was dispatched as decided, and a tier edited from T1 to T3 counted the
+// outcome, and backed a typed reference, at T3 (review of f926e30e: B15). It tells an edit, not one that writes the digest
+// anew: the ledger holds no category
+function editOf(j, rec) {
+  if (j['inputs-sha256'] !== sha256(canonicalJson(j.request))) return 'its request is not the one its inputs-sha256 names';
+  if (rec && (j.decision?.['difficulty-tier'] ?? null) !== (rec['difficulty-tier'] ?? null)) return "its difficulty-tier is not its ledger decision's";
+  return null;
+}
 // the decision file behind a ledger decision record: the stored request is what the recheck re-walks
 function storedDecision(traceDir, taskId, dec) {
   const path = join(traceDir, 'decisions', `${taskId}-${dec.seq}.json`);
@@ -3760,7 +3819,7 @@ function storedDecision(traceDir, taskId, dec) {
     throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json does not match ledger decision seq ${dec.seq}`);
   }
   // and its Brief, the one handed to the worker, is the one its brief-fingerprint, which the ledger holds, names
-  const edited = requestEdited(j) ?? ((j.brief == null ? null : briefFingerprint(j.brief)) === (j['brief-fingerprint'] ?? null) ? null : 'its Brief is not the one its brief-fingerprint names');
+  const edited = editOf(j, dec) ?? ((j.brief == null ? null : briefFingerprint(j.brief)) === (j['brief-fingerprint'] ?? null) ? null : 'its Brief is not the one its brief-fingerprint names');
   if (edited) throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json was changed after it was decided: ${edited}; decide again`);
   return j;
 }
@@ -3774,7 +3833,14 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
   // of a speculative set) are its own consumption, not changed evidence; dispatch counts them against the slots itself
   const own = (r) => r['task-id'] === taskId && r.kind === 'dispatch' && r['decision-seq'] === dec.seq;
   // the stop rules are re-walked with the lead's current state, never the snapshot taken at decide time
-  const again = decision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings }, MAX_TRACE_JSON_DEPTH - 1);
+  let again;
+  try {
+    again = decision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings }, MAX_TRACE_JSON_DEPTH - 1);
+  } catch (e) {
+    // a stored request the current rules no longer take (a tier below its floor) is a route that no longer holds
+    if (e instanceof RouterError && e.code === 2) throw refused(`pre-dispatch recheck refused ${profileId} (decision seq ${dec.seq}): ${e.message}; decide again`);
+    throw e;
+  }
   if (deviation) {
     // a deviation is allowed only to a profile that passes Gates 1-4 on the same request (spec-v2 §11.2, §11.10, §12)
     const p = again.probe;
@@ -4229,7 +4295,8 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
     const path = relative(policyDir, join(resolve(traceDir), 'outcomes', `${o.task}-${o.seq}.json`)).split(sep).join('/');
     return `outcome: ${o.task} ${category}${o.declared ? `@${o.declared}` : ''} accepted ${isoOf(o.ms).slice(0, 10)} (${path})`;
   };
-  const { stats, proposals } = learn(policy, records, categoryMap(traceDir), reference);
+  const catMap = categoryMap(traceDir, records);
+  const { stats, proposals } = learn(policy, records, catMap, reference);
   const learned = usage ? usageLearning(policy['usage-windows'], usage.readings, records) : null;
   const usageProposals = learned ? learned.proposals : [];
   const calibration = calibrationEvidence(policy, traceDir);
@@ -4262,7 +4329,9 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   for (const h of headroom) lines.push(`PROPOSAL profiles.${h.profile}.headroom-tested: ${h.from} -> ${h.to} (accepted outcome ${h.task} completed ${h.tokens} tokens); not applied — the lead ratifies by editing host-policy.json`);
   for (const p of usageProposals) lines.push(`PROPOSAL usage-windows.windows.${p.window}.utilization-per-mtok: ${p.from} -> ${p.to} (${p.reason}); not applied — the lead ratifies by editing host-policy.json`);
   for (const f of flags) lines.push(`FLAG ${f.profile}: ${f.reason}`);
-  if (!proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
+  const altered = Object.values(catMap).flatMap((m) => Object.keys(m.edited).map((seq) => editedFile(m, seq)).filter(Boolean));
+  for (const x of altered) lines.push(`FLAG decision file ${x.file} was changed after it was decided: ${x.why}; the outcomes of that decision count as unknown until the file is restored`);
+  if (!altered.length && !proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
   return { stats: doc, proposals, headroomProposals: headroom, usageProposals, flags, statsPath, text: `${lines.join('\n')}\n` };
 }
 

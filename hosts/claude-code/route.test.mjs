@@ -13500,7 +13500,7 @@ test('GPT review of #193, round 55 (R55-F1): a hand-walked file stands only for 
     const recs = readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
     const of = (kind) => recs.find((r) => r['task-id'] === 'legacy' && r.kind === kind);
     const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
-    const again = [{ ...of('decision'), seq: 4 }, { ...legacyDispatch, seq: 5 }, { ...of('outcome'), seq: 6, 'dispatch-seq': 5, detail: of('outcome').detail.replace('dispatch seq 2', 'dispatch seq 5') }].map((r) => ({ ...r, ...other }));
+    const again = [{ ...of('decision'), seq: 4, 'difficulty-tier': 'T3' }, { ...legacyDispatch, seq: 5 }, { ...of('outcome'), seq: 6, 'dispatch-seq': 5, detail: of('outcome').detail.replace('dispatch seq 2', 'dispatch seq 5') }].map((r) => ({ ...r, ...other }));
     writeFileSync(ledger, [...recs, ...again].map((r) => `${JSON.stringify(r)}\n`).join(''));
     const firstFile = JSON.parse(readFileSync(join(trace, 'decisions', 'legacy-1.json'), 'utf8'));
     writeFileSync(join(trace, 'decisions', 'legacy-4.json'), JSON.stringify({ ...firstFile, 'ledger-seq': 4, ...other, decision: { ...firstFile.decision, 'difficulty-tier': 'T3' } }));
@@ -13566,7 +13566,7 @@ test('GPT review of #193, round 56 (R56-F1): a hand-walked file that does not na
     assert.deepEqual(recs.map((r) => `${r['task-id']} ${r.seq} ${r.kind}`), ['legacy 1 decision', 'legacy 2 dispatch', 'legacy 3 outcome']);
     const of = (kind) => recs.find((r) => r.kind === kind);
     const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
-    const cycle = (s, fp) => [{ ...of('decision'), seq: s }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
+    const cycle = (s, fp) => [{ ...of('decision'), seq: s, 'difficulty-tier': s === 1 ? 'T2' : 'T3' }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
     writeFileSync(ledger, [...cycle(1, fa), ...cycle(4, fb)].map((r) => `${JSON.stringify(r)}\n`).join(''));
     const dir = join(trace, 'decisions');
     const firstFile = JSON.parse(readFileSync(join(dir, 'legacy-1.json'), 'utf8'));
@@ -14434,7 +14434,7 @@ const briefCopyStore = (read, label, { fa, fb, handOf, gone = 1, laterBefore = t
   assert.deepEqual(recs.map((r) => `${r['task-id']} ${r.seq} ${r.kind}`), ['legacy 1 decision', 'legacy 2 dispatch', 'legacy 3 outcome']);
   const of = (kind) => recs.find((r) => r.kind === kind);
   const { 'decision-seq': _ds, ...legacyDispatch } = of('dispatch');
-  const cycle = (s, fp) => [{ ...of('decision'), seq: s }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
+  const cycle = (s, fp) => [{ ...of('decision'), seq: s, 'difficulty-tier': s === 1 ? 'T2' : 'T3' }, { ...legacyDispatch, seq: s + 1 }, { ...of('outcome'), seq: s + 2, 'dispatch-seq': s + 1, detail: of('outcome').detail.replace('dispatch seq 2', `dispatch seq ${s + 1}`) }].map((r) => ({ ...r, 'brief-fingerprint': fp }));
   writeFileSync(ledger, [...cycle(1, fa), ...cycle(4, fb)].map((r) => `${JSON.stringify(r)}\n`).join(''));
   const dir = join(trace, 'decisions');
   const firstFile = JSON.parse(readFileSync(join(dir, 'legacy-1.json'), 'utf8'));
@@ -14479,28 +14479,26 @@ test('fifteenth break test of #193 (H4): a hand-walked file naming a Brief where
   ]);
 });
 
-// H3 (fifteenth break test of #193): the stated limit of R56-F1's rule. A hand-walked file that names no Brief stands for a
-// first decision recorded without one, and which decision's file it is the hand walks' own record: route.mjs does not
-// check it. The README said nothing in the file or the ledger ties the two, but under an enforced policy the ledger
-// records the first decision's tier, and a copy of a later decision's file names that decision's place in the ledger in
-// its ledger-before; route.mjs reads neither, for a filed decision either. So where both decisions record no Brief, a
-// Brief-less copy of the later decision's file, with the first decision's file gone, stands for the first, and its outcome
-// counts and is cited at the copy's T3 and refused at its own T2. Pinned here as the limit the README and handRefusal state
-test('fifteenth break test of #193 (H3): a Brief-less hand-walked copy of a later decision\'s file stands for a first decision recorded without a Brief, at the copy\'s tier, as the stated limit says', () => {
+// H3 (fifteenth break test of #193): a hand-walked file that names no Brief stands for a first decision recorded without
+// one, and which decision's file it is is the hand walks' own record. Where a later decision recorded no Brief either, a
+// Brief-less copy of its file, with the first decision's file gone, stood for the first, whose outcome counted and was
+// cited at the copy's T3 and was refused at its own T2, though the ledger records the first decision's tier. That was
+// pinned here as a stated limit; the two tiers are compared since the review of f926e30e (B15), so the limit is left only
+// where both decisions record the same tier, or none
+test('fifteenth break test of #193 (H3): a Brief-less hand-walked copy of a later decision\'s file does not stand for a first decision the ledger records at another tier (a stated limit until the review of f926e30e: B15)', () => {
   const read = [];
   const store = (label, opts) => {
     const { ledger, hand } = briefCopyStore(read, label, opts);
     read.push(`${label}: the ledger records decision 1 at ${ledger[0]['difficulty-tier']}, and the hand-walked file declares ${hand.decision['difficulty-tier']}, ledger-before last seq ${hand['ledger-before']['last-seq']}`);
   };
-  // the limit: the later decision's copy, both decisions recording no Brief
+  // the later decision's copy, both decisions recording no Brief: it stood for the first decision at the copy's tier
   store('the later decision\'s copy', { fa: null, fb: null, handOf: 4 });
   // controls: the first decision's own copy, and every file there
   store('the first decision\'s copy', { fa: null, fb: null, handOf: 1 });
   store('the later decision\'s copy, every file there', { fa: null, fb: null, handOf: 4, gone: null });
   assert.deepEqual(read, [
-    'the later decision\'s copy: rate counts fix@T3 accepted 2',
-    'the later decision\'s copy, outcome 3 cited at T2: exit 2 invalid policy: legacy was decided at T3, not T2',
-    'the later decision\'s copy, outcome 3 cited at T3: loads host-policy-5',
+    'the later decision\'s copy: rate counts unknown accepted 1, fix@T3 accepted 1',
+    ...['T2', 'T3'].map((t) => `the later decision's copy, outcome 3 cited at ${t}: exit 2 invalid policy: trace/outcomes/legacy-3.json's dispatch seq 2, written without decision-seq, was made under decision seq 1, which has no decision file in <store>/trace/decisions; the task's hand-walked file declares T3, and its first decision, seq 1, records T2 in <store>/trace/ledger.jsonl`),
     'the later decision\'s copy: the ledger records decision 1 at T2, and the hand-walked file declares T3, ledger-before last seq 3',
     'the first decision\'s copy: rate counts fix@T2 accepted 1, fix@T3 accepted 1',
     'the first decision\'s copy, outcome 3 cited at T2: loads host-policy-5',
@@ -14752,12 +14750,12 @@ test('review of f926e30e (B6-1): requiredIsolation raises the computed isolation
 test('review of f926e30e (B6-2): a permitted effect outside the repository, or in git\'s own directory, is denied at Gate 1 however it is spelled; ordinary paths, patterns and notes pass', () => {
   const outside = [
     '~/.ssh/config', '~', '~root/.bashrc', ' ~/.ssh/id', '"~/.ssh/id"', 'src/a.ts, ~/.ssh/config', 'src/a.ts ~/.ssh/config', 'src/{a,~/.ssh/x}',
-    '$HOME/.netrc', '${HOME}/.netrc', '"$HOME/x"', 'src/a.ts $HOME/x', 'src/${UP}/x', 'src/$(cat x)', 'src/`cat x`', '$env:USERPROFILE\\x', '%USERPROFILE%\\x', 'src\\%APPDATA%\\x',
+    '$HOME/.netrc', '${HOME}/.netrc', '"$HOME/x"', 'src/a.ts $HOME/x', 'src/${UP}/x', 'src/$(cat x)', '$env:USERPROFILE\\x', '%USERPROFILE%\\x', 'src\\%APPDATA%\\x',
     '/etc/passwd', ' /etc/passwd', '\t/etc/passwd', '(/etc/passwd)', 'src/a.ts;/etc/passwd', '{/etc,src}/x', '\\\\server\\share\\x', '//server/share/x', '\\\\?\\C:\\x', '\\Windows\\x', '/',
-    'C:\\x', 'C:x', 'src/a.ts C:/x', 'file:///etc/passwd', 'https://example.com/x', '../x', 'src/../../x', 'src\\..\\..\\x', '{..,src}/x', 'src/.. /x', '.git /hooks/x', '.[.]/x', '.?/x', '   ',
-    '{.,x}./secret', '.""./x', '[../x]', 'src/a.ts:/etc/passwd', 'src/a.ts>/etc/passwd', 'src/a.ts->/etc/passwd', 'src/a.ts&/etc/passwd', '!/etc/passwd', 'src/a.ts\uff0c/etc/passwd', 'path:~/.ssh/id', '\u201c~/.ssh/config\u201d', 'src/a.ts ~root', 'src/{a,~root}', '\uff0e\uff0e/x', 'app/(..)/x', '.git::$INDEX_ALLOCATION/x', 'src/a.ts (and ~/.ssh/config)', '$lang/page.tsx'
+    'C:\\x', 'C:x', 'src/a.ts C:/x', 'file:///etc/passwd', 'https://example.com/x', '../x', 'src/../../x', 'src\\..\\..\\x', '{..,src}/x', 'src/.. /x', '.[.]/x', '.?/x', '   ',
+    '{.,x}./secret', '.""./x', '[../x]', 'src/a.ts:/etc/passwd', 'src/a.ts>/etc/passwd', 'src/a.ts->/etc/passwd', 'src/a.ts&/etc/passwd', '!/etc/passwd', 'src/a.ts\uff0c/etc/passwd', 'path:~/.ssh/id', '\u201c~/.ssh/config\u201d', 'src/a.ts ~root', 'src/{a,~root}', '\uff0e\uff0e/x', 'app/(..)/x', 'src/a.ts (and ~/.ssh/config)', '`~/.ssh/config`', '[key](/root/.ssh/id_rsa)', 'src/a.ts(/etc/passwd)', 'src/a.ts+~/.ssh/config', 'src/a.ts+/etc/passwd', 'src/a.ts (see C:\\x)', 'src/a.ts\u3001/etc/passwd', 'src/a.ts // ~/.ssh/x', '$lang/page.tsx'
   ];
-  const git = ['.git/hooks/pre-commit', '.git', './.git/config', 'sub/.git/config', '.GIT/hooks/x', '.git./hooks/x', '.git::x/y', 'GIT~1/hooks/x', '.git\\hooks\\x', '{.git,src}/x', '.g*/hooks/x', '.[g]it/x', '.g{it,x}/hooks', '.*/hooks/x', 'src/a.ts .git/config', '{.g,x}it/hooks/x', '{.,}git/hooks/x', '.g{{i,x},y}t/x', '.g""it/x', '.[[:alpha:]]it/x', '.g+(i)t/x', '.{g..g}it/x', '.\\git/x', '.\uff47it/x', 'src/a.ts:.git/x', '\u201c.git/x\u201d', 'docs/a.md (not .git)'];
+  const git = ['.git::$INDEX_ALLOCATION/x', '.git /hooks/x', '@(.git)/hooks/x', '+(.git)/x', '`.git/x`', '.git/hooks/pre-commit', '.git', './.git/config', 'sub/.git/config', '.GIT/hooks/x', '.git./hooks/x', '.git::x/y', 'GIT~1/hooks/x', '.git\\hooks\\x', '{.git,src}/x', '.g*/hooks/x', '.[g]it/x', '.g{it,x}/hooks', '.*/hooks/x', 'src/a.ts .git/config', '{.g,x}it/hooks/x', '{.,}git/hooks/x', '.g{{i,x},y}t/x', '.g""it/x', '.[[:alpha:]]it/x', '.g+(i)t/x', '.{g..g}it/x', '.\\git/x', '.\uff47it/x', 'src/a.ts:.git/x', '\u201c.git/x\u201d', 'docs/a.md (not .git)'];
   const hidden = ['.g\u200bit/hooks/x', '.g\u200dit/x', 'src/a\u0000.ts', 'src/a\u202e.ts'];
   for (const [list, why] of [[outside, /^permitted effect '[^]*' is outside the repository \(unknown path, default deny\)$/], [git, /^permitted effect '[^]*' names git's own directory \(/], [hidden, /^permitted effect '[^]*' holds a control or invisible character/]]) {
     for (const p of list) {
@@ -14770,7 +14768,7 @@ test('review of f926e30e (B6-2): a permitted effect outside the repository, or i
     'src/a.ts', './src/a.ts', 'src', 'src/', '.', '**', 'docs/**', 'tests/fixtures/*', '.github/workflows/gate.yml', '.githooks/pre-commit', '.gitignore', '.gitattributes', '.gitmodules', '.github/**', '.env*', '.eslintrc.{js,cjs}', '.*.yml',
     'app/(auth)/login/page.tsx', 'app/[id]/page.tsx', 'app/[...slug]/page.tsx', 'app/routes/$id.tsx', 'app/routes/($lang)._index.tsx', 'app/@modal/x.tsx', 'src/{a,b}/c.ts', 'src/{a,b}.ts', 'a..b/c.txt', 'docs/x...y.md', 'mirror.git/x',
     'docs/** (the §10.3 and §10.5 definitions)', 'docs/reports/x-*.md (MoonAliza run folder)', 'docs/My File.md', 'docs/a.md (read / write, ~5 lines)', 'src/100%/a%b.ts', 'src\\win\\a.ts', 'docs/día/å.md', 'src/a.ts, src/b.ts', 'docs/a.md: the table',
-    'app/(..)photo/[id]/page.tsx', 'app/(..)(..)photo/page.tsx', '(..)photo/x.tsx', 'app/@modal/(.)x/page.tsx', './$lang/page.tsx', '.{github,vscode}/**', '.{eslintrc,prettierrc}', 'app/routes/_auth+/login.tsx', 'src/routes/[page=fruit]/+page.svelte', 'src/a.ts:12', 'docs/a.md (a: the table)', 'docs/a.md (~5/6 lines)', 'docs/a.md (the api route)', 'docs/\u0645\u06cc\u200c\u062e.md', 'a/\ud83d\udc69\u200d\ud83d\udcbb.md', 'src\\.\\a.ts'
+    'app/(..)photo/[id]/page.tsx', 'app/(..)(..)photo/page.tsx', '(..)photo/x.tsx', 'app/@modal/(.)x/page.tsx', './$lang/page.tsx', '.{github,vscode}/**', '.{eslintrc,prettierrc}', 'app/routes/_auth+/login.tsx', 'src/routes/[page=fruit]/+page.svelte', 'src/a.ts:12', 'docs/a.md (a: the table)', '`src/a.ts`', '`src/a.ts`, `src/b.ts`', 'src/a.ts (~ten lines)', 'src/a.ts // refactor', 'docs/x.md (A:B ratio)', 'src/a.ts (Express app, uses req.body)', 'app/foo+bar.tsx', 'docs/a.md (~5/6 lines)', 'docs/a.md (the api route)', 'docs/\u0645\u06cc\u200c\u062e.md', 'a/\ud83d\udc69\u200d\ud83d\udcbb.md', 'src\\.\\a.ts'
   ];
   for (const p of ordinary) assert.equal(gateOne({ permittedEffects: [p] }).eligible, true, `${p}: ${gateOne({ permittedEffects: [p] }).reason}`);
   // every effect a committed decision permits
@@ -14778,6 +14776,13 @@ test('review of f926e30e (B6-2): a permitted effect outside the repository, or i
     const { permittedEffects } = JSON.parse(readFileSync(join(HERE, 'trace', 'decisions', f), 'utf8')).request;
     assert.equal(gateOne({ permittedEffects }).eligible, true, `${f}: ${gateOne({ permittedEffects }).reason}`);
   }
+  // the first denial is the reason, and nothing after it is read; groups that expand without end are denied
+  assert.match(gateOne({ permittedEffects: ['~/a', '.git/x'] }).reason, /^permitted effect '~\/a' /);
+  assert.match(gateOne({ permittedEffects: [`src/${'{a,b}'.repeat(30)}`] }).reason, /has \{a,b\} groups that expand to too much to read/);
+  assert.equal(gateOne({ permittedEffects: Array.from({ length: 300 }, (_, i) => `src/{a,b}/{c,d}/${i}.{ts,js}`) }).eligible, true);
+  const many = Date.now();
+  for (const tail of ['/.*', '/.*x', '/.a']) gateOne({ permittedEffects: new Array(200).fill(`${'{a,b}'.repeat(8)}${tail.repeat(500)}`) });
+  assert.ok(Date.now() - many < 3000, `200 entries of groups: ${Date.now() - many} ms`);
   // a long hostile name is read in a moment
   const t = Date.now();
   for (const p of [`.${'*a'.repeat(50000)}`, `.${'{'.repeat(50000)}`, `${' '.repeat(50000)}x`, '%a'.repeat(50000), '('.repeat(50000), 'a:'.repeat(50000), '~a'.repeat(50000), 'a'.repeat(100000), `a${'.'.repeat(50000)}x`, `{${',a'.repeat(50000)}`, ',~'.repeat(50000), ...['{a,b}', ',~', '{', '.*a', '[(', '. '].map((x) => x.repeat(Math.floor(4096 / x.length))), `{${',a'.repeat(50000)}}`, `a${'.a'.repeat(50000)}!`]) {
@@ -14881,11 +14886,11 @@ test('review of f926e30e (B15): route.mjs run through a symbolic link, to the fi
 test('review of f926e30e (B15): the tier floor counts files, not entries - a pattern or a folder is more than three, an entry naming several paths is that many', () => {
   const on = loadPolicy(hp4PolicyWith(enforce));
   const floor = (...permittedEffects) => requestTier(reqFor(on, 'build-ui', { permittedEffects }), on).floor;
-  for (const p of ['src/**', 'src/*.ts', 'src/a?.ts', 'src/{a,b,c,d}.ts', 'src/', 'src\\', 'src/ (all of it)', 'a.ts b.ts c.ts d.ts', 'a.ts, b.ts, c.ts, d.ts', 'src/** docs/ARCHITECTURE.md', '**/ARCHITECTURE.md', 'a.ts;b.ts;c.ts;d.ts;docs/ARCHITECTURE.md', '.', './', 'Makefile, Dockerfile, LICENSE, CODEOWNERS', '.env, .npmrc, .nvmrc, .editorconfig', '.env .npmrc .nvmrc .editorconfig', 'a.ts|b.ts|c.ts|d.ts', 'src/a.ts (and b.ts, c.ts, d.ts)', 'src/a.ts (and src/**)']) assert.equal(floor(p), 'T3', p);
+  for (const p of ['src/**', 'src/*.ts', 'src/a?.ts', 'src/{a,b,c,d}.ts', 'src/', 'src\\', 'src/ (all of it)', 'a.ts b.ts c.ts d.ts', 'a.ts, b.ts, c.ts, d.ts', 'src/** docs/ARCHITECTURE.md', '**/ARCHITECTURE.md', 'a.ts;b.ts;c.ts;d.ts;docs/ARCHITECTURE.md', '.', './', 'Makefile, Dockerfile, LICENSE, CODEOWNERS', '.env, .npmrc, .nvmrc, .editorconfig', '.env .npmrc .nvmrc .editorconfig', 'a.ts|b.ts|c.ts|d.ts', 'src/a.ts (and src/b.ts, src/c.ts, src/d.ts)', '"src/"', '(src/)', 'src/.', 'src/\uff0a\uff0a', '`src/`', 'a.ts&b.ts&c.ts&d.ts', 'a.ts+b.ts+c.ts+d.ts', 'a.ts\u3001b.ts\u3001c.ts\u3001d.ts', 'a\uff0cb\uff0cc\uff0cd', 'src/a.ts (and src/**)']) assert.equal(floor(p), 'T3', p);
   assert.equal(floor('src/a.ts, src/b.ts', 'src/c.ts'), 'T2');
   assert.equal(floor('src/a.ts src/b.ts src/c.ts'), 'T2');
   // ordinary requests keep the floor they had
-  for (const p of ['src/a.ts', 'app/[id]/page.tsx', 'app/(auth)/page.tsx', 'docs/My File.md', 'docs/a.md (the table)', 'Makefile', 'docs/ARCHITECTURE.md', '.github/workflows/gate.yml', 'app/routes/$id.tsx', 'src/a.ts (read / write)', 'docs/a.md (sections 1.1, 1.2, 1.3)', 'src/a.ts (is this right?)', 'src/a.ts (*important*)', 'src/a.ts (v1.2, node 22.3, npm 10.9)', 'docs/My v1.2 notes 3.4 file.md', 'docs/a.md (read / write, ~5 lines)', 'Makefile Dockerfile docs/ARCHITECTURE.md']) assert.equal(floor(p), 'T1', p);
+  for (const p of ['src/a.ts', 'app/[id]/page.tsx', 'app/(auth)/page.tsx', 'docs/My File.md', 'docs/a.md (the table)', 'Makefile', 'docs/ARCHITECTURE.md', '.github/workflows/gate.yml', 'app/routes/$id.tsx', 'src/a.ts (read / write)', 'docs/a.md (sections 1.1, 1.2, 1.3)', 'src/a.ts (is this right?)', 'src/a.ts (*important*)', 'src/server.js (Express app, uses req.body and res.json)', 'README.md (mention Node.js and package.json)', 'src/a.ts (i.e. the router)', 'src/a.ts // refactor', '`src/a.ts`', 'src/routes/[page=fruit]/+page.svelte', 'src/a.ts:12', 'app/_auth+/login.tsx', 'src/a.ts (v1.2, node 22.3, npm 10.9)', 'docs/My v1.2 notes 3.4 file.md', 'docs/a.md (read / write, ~5 lines)', 'Makefile Dockerfile docs/ARCHITECTURE.md']) assert.equal(floor(p), 'T1', p);
   assert.equal(requestTier(reqFor(on, 'build-ui', { permittedEffects: ['Makefile docs/ARCHITECTURE.md', 'a.ts', 'b.ts'] }), on).floor, 'T2');
   assert.equal(floor('src/a.ts', 'src/b.ts', 'docs/ARCHITECTURE.md'), 'T1');
   assert.equal(floor(), 'T1');
@@ -14893,7 +14898,7 @@ test('review of f926e30e (B15): the tier floor counts files, not entries - a pat
   assert.equal(saying(() => requestTier(reqFor(on, 'fix', { permittedEffects: ['a.ts', 'src/**'], difficultyTier: 'T1' }), on)), 'exit 2 invalid request: difficultyTier T1 is below the floor T3 (permittedEffects[1] is a pattern or a folder, so more than three files cannot be ruled out); a declared tier above the floor is accepted as given, one below it never');
 });
 
-test('review of f926e30e (B15): a decision file whose request or Brief was edited after decide is refused (exit 4) by dispatch, and its request by decide and rate; an untouched one, reformatted or not, dispatches', () => {
+test('review of f926e30e (B15): a decision file whose request, tier or Brief was edited after decide is refused by dispatch (exit 4); its outcomes are unknown, rate names the file, and every other task is decided as before; an untouched one, reformatted or not, dispatches', () => {
   const at = (edit) => {
     const trace = tmp();
     run(req({ taskId: 'ed-1' }), { traceDir: trace });
@@ -14903,22 +14908,61 @@ test('review of f926e30e (B15): a decision file whose request or Brief was edite
     writeFileSync(file, JSON.stringify(j));
     return {
       dispatch: saying(() => `recorded seq ${dispatch('ed-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq}`),
-      rate: saying(() => { rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW }); return 'rated'; }),
-      decide: saying(() => run(req({ taskId: 'ed-2' }), { traceDir: trace }).route)
+      rate: saying(() => /^FLAG decision file .*$/m.exec(rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW }).text)?.[0] ?? 'no flag'),
+      other: saying(() => run(req({ taskId: 'ed-2' }), { traceDir: trace }).route),
+      // the refusal's advice works
+      again: saying(() => { run(req({ taskId: 'ed-1' }), { traceDir: trace }); return `recorded seq ${dispatch('ed-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq}`; })
     };
   };
-  assert.deepEqual(at(() => {}), { dispatch: 'recorded seq 2', rate: 'rated', decide: 'delegate' });
+  assert.deepEqual(at(() => {}), { dispatch: 'recorded seq 2', rate: 'no flag', other: 'delegate', again: 'exit 3 previous dispatch of cc-opus-high (seq 2) has no outcome; reconcile before any re-dispatch (spec-v2 §12)' });
   // a library caller's request holding what JSON writes as something else: the digest is of what the file holds
   const trace = tmp();
   run({ ...req({ taskId: 'ed-3' }), filedAt: new Date(0), meta: { of: new URL('https://example.com/'), none: undefined, n: -0 } }, { traceDir: trace });
   assert.equal(dispatch('ed-3', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: POLICY_PATH, now: NOW }).seq, 2);
-  assert.equal(run(req({ taskId: 'ed-4' }), { traceDir: trace }).route, 'delegate');
-  const request = 'exit 4 decision file ed-1-1.json was changed after it was decided: its request is not the one its inputs-sha256 names';
-  for (const edit of [(j) => { j.request.uncertainty = 'high'; }, (j) => { j.request.category = 'fix'; }, (j) => { j.request.deadline = QUALIFIED_DEADLINE; }, (j) => { delete j['inputs-sha256']; }, (j) => { j['inputs-sha256'] = [j['inputs-sha256']]; }]) {
-    assert.deepEqual(at(edit), { dispatch: `${request}; decide again`, rate: request, decide: request });
-  }
+  const said = (why) => ({ dispatch: `exit 4 decision file ed-1-1.json was changed after it was decided: ${why}; decide again`, rate: `FLAG decision file ed-1-1.json was changed after it was decided: ${why}; the outcomes of that decision count as unknown until the file is restored`, other: 'delegate', again: 'recorded seq 3' });
+  const request = 'its request is not the one its inputs-sha256 names';
+  for (const edit of [(j) => { j.request.uncertainty = 'high'; }, (j) => { j.request.category = 'fix'; }, (j) => { j.request.deadline = QUALIFIED_DEADLINE; }, (j) => { delete j['inputs-sha256']; }, (j) => { j['inputs-sha256'] = [j['inputs-sha256']]; }]) assert.deepEqual(at(edit), said(request));
+  assert.deepEqual(at((j) => { j.decision['difficulty-tier'] = 'T3'; }), said("its difficulty-tier is not its ledger decision's"));
   // the Brief the worker is handed
   for (const edit of [(j) => { j.brief['permitted-effects'].push('src/other.ts'); }, (j) => { j.brief.isolation = 'none'; }, (j) => { j.brief = null; }]) {
-    assert.deepEqual(at(edit), { dispatch: 'exit 4 decision file ed-1-1.json was changed after it was decided: its Brief is not the one its brief-fingerprint names; decide again', rate: 'rated', decide: 'delegate' });
+    assert.deepEqual(at(edit), { ...said('its Brief is not the one its brief-fingerprint names'), rate: 'no flag' });
   }
+});
+
+test('review of f926e30e (B15): an accepted T1 outcome is not counted, cited or taken for a qualification at T3 once its decision file says T3, nor once a hand-walked copy stands beside the edited file', () => {
+  for (const copy of [false, true]) {
+    const store = tmp();
+    const trace = join(store, 'trace');
+    calibrationRuns(store);
+    tieredCycle(trace, HP5_OFF_PATH, 't-1', 'fix', 'T1', 'cc-haiku-high', 'accepted');
+    const stats = () => Object.entries(rate({ traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE }).stats.stats['cc-haiku-high']).map(([k, v]) => `${k} ${v.accepted}`).join(', ');
+    const cite = (tier) => saying(() => loadPolicy(withLine('cc-haiku-high', `outcome: t-1 fix@${tier} accepted 2026-10-18 (trace/outcomes/t-1-3.json)`, store))['policy-revision']);
+    assert.equal(stats(), 'fix@T1 1');
+    assert.equal(cite('T1'), 'host-policy-5');
+    const file = join(trace, 'decisions', 't-1-1.json');
+    const j = JSON.parse(readFileSync(file, 'utf8'));
+    j.decision['difficulty-tier'] = 'T3';
+    writeFileSync(file, JSON.stringify(j));
+    if (copy) {
+      const { 'ledger-seq': _seq, ...hand } = j;
+      writeFileSync(join(trace, 'decisions', 'hand-t-1.json'), JSON.stringify(hand));
+      // and the dispatch as one written before decision-seq, which a hand-walked file can answer
+      const ledger = join(trace, 'ledger.jsonl');
+      writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => { const { 'decision-seq': _d, ...x } = JSON.parse(l); return `${JSON.stringify(x)}\n`; }).join(''));
+    }
+    assert.equal(stats(), 'unknown 1');
+    for (const tier of ['T1', 'T3']) assert.match(cite(tier), /^exit 2 .* cannot be resolved: decision file t-1-1\.json in .* was changed after it was decided: its difficulty-tier is not its ledger decision's; restore it$/);
+  }
+});
+
+test('review of f926e30e (B15): a stored request the current tier floor refuses is a refused dispatch (exit 3, decide again), not an invalid input', () => {
+  const trace = tmp();
+  const pol = loadPolicy(HP5_OFF_PATH);
+  decide(reqFor(pol, 'fix', { taskId: 'fl-1', difficultyTier: 'T1', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
+  // as an earlier version, whose floor read 'src/**' as one file, decided it
+  const file = join(trace, 'decisions', 'fl-1-1.json');
+  const j = JSON.parse(readFileSync(file, 'utf8'));
+  j.request.permittedEffects = ['src/**'];
+  writeFileSync(file, JSON.stringify(resealed(j)));
+  assert.match(saying(() => dispatch('fl-1', 'cc-haiku-high', { projectStop: CLEAR, traceDir: trace, policyPath: HP5_OFF_PATH, now: LATE })), /^exit 3 pre-dispatch recheck refused cc-haiku-high \(decision seq 1\): invalid request: difficultyTier T1 is below the floor T3 .*; decide again$/);
 });
