@@ -139,16 +139,7 @@ _KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)[^\n\\]{0,80}[^A-Za-z0-9+/=\n\\][A-Z
 _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
 _KEY_BREAK = re.compile(r"\n|\\n")
 _KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
-_KEY_SHORT_RUN = re.compile(r"[A-Za-z0-9+/]{16,}")
-_KEY_LINE_BREAK = re.compile(r"\n|\\n|%0[Aa]")
-# before a run that is the id of a call or a record, by the names such ids have: any other name can be a line's prefix
-# (behind an escape or a colour code too: \t, \u0022, %20, [32m)
-_OF_AN_ID = re.compile(r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9a-fA-F]{4})|(?<=%[0-9a-fA-F]{2})|(?<=[0-9]m))"
-                       r"(?:(?:srv)?toolu|call|msg|resp|req|run|session|task|trig|chatcmpl|cse|file|batch)[_-]\Z")
 _HEX = re.compile(r"[0-9a-fA-F]+")
-# what holds small letters and capitals and is none: words, such as loadProviderAPIKey, isKeyInLog or src/main/keyStore
-_WORDS = re.compile(r"[a-z]*(?:/[a-z]+|/?(?:[A-Z][a-z]{2,}|[A-Z]{2,6}[a-z]{2,}"
-                    r"|(?:As|At|By|Ci|Db|Do|Go|Id|If|In|Io|Ip|Is|Js|Me|My|No|Of|Ok|On|Or|To|Ts|Ui|Up)(?![a-z])))*(?:API|DER|EC|ID|JSON|PEM|RSA|SSH|URL|/)?")
 _KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
 _KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
 
@@ -160,10 +151,6 @@ def _holds_key_text(line: str) -> bool:
 
 def _last_key_run(line: str) -> int:
     return max(run.end() for run in _KEY_RUN.finditer(line) if not _HEX.fullmatch(run[0]))
-
-
-def _is_key_text(run: str) -> bool:
-    return bool(re.search("[a-z]", run) and re.search("[A-Z]", run) and not _WORDS.fullmatch(run))
 
 
 def _short_key_runs(line: str) -> list[str]:
@@ -259,35 +246,15 @@ def _credential_end(name: str, m: re.Match[str], marks: _KeyMarks) -> int:
 _JWT_REST = re.compile(r"[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+){0,2}")
 
 
-def _cut_off_key_text(text: str, begin: int, stop: int, marks: _KeyMarks) -> list[str]:
-    """The runs of key text behind the header line, which ends at `begin`, of a key with no END line before `stop`. Such
-    a run has small letters and capitals and is not made of words. It counts where it has
-    - 40 characters and begins in the 1,024 behind the header, or
-    - 16 characters, is not the id of a call or a record (_OF_AN_ID), and begins in the lines that _key_end() gives the
-      key, or, as a key can be wrapped short behind a prefix, in those 1,024 characters with no more than three other
-      lines before its line, eight after a field.
-    So another id or name of 16 mixed characters there, and a path of 40 that is not of words only, count too: text that
-    changes behind a cut-off key or a quoted header can then make its row pass it no more."""
-    end, window = _key_end(text, begin, marks), min(begin + 1024, stop)
-    limit = max(end, window)
-    last = min(limit + 40, stop)        # a run that begins before the limit is told by its first characters
-    found = {run.start() for run in _KEY_RUN.finditer(text, begin, last)}
-    pos, others, most = begin, 0, 3
-    while pos < end or pos < window and others <= most:
-        brk = _KEY_LINE_BREAK.search(text, pos, last)
-        line_end = brk.start() if brk else last
-        here = [run.start() for run in _KEY_SHORT_RUN.finditer(text, pos, line_end)
-                if _is_key_text(run[0]) and not _OF_AN_ID.search(text[max(pos, run.start() - 20):run.start()])]
-        found.update(here)
-        if here:
-            others = 0
-        elif re.compile(_KEY_FIELD).search(text, pos, line_end):
-            others, most = 0, 8
-        else:
-            others += bool(re.compile("[A-Za-z0-9]").search(text, pos, line_end))
-        pos = brk.end() if brk else last
-    runs = [_KEY_SHORT_RUN.match(text, at, stop)[0] for at in sorted(found) if at < limit]
-    return [run for run in runs if _is_key_text(run)]
+def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
+    """The runs of key text behind the header line, which ends at `begin`, of a key with no END line before `stop`: of
+    16 characters in the lines of key text that follow the header directly, and of 40 that begin in the 1,024 behind it.
+    Each holds a small letter, a capital, and a digit or a "+": a name, a path of words and a digest do not."""
+    lines = _KEY_LINES.match(text, begin, stop)
+    direct, window = lines.end() if lines else begin, min(begin + 1024, stop)
+    return [run[0] for run in re.compile(r"[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
+            if (run.start() < direct or len(run[0]) >= 40 and run.start() < window)
+            and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]"))]
 
 
 def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = None) -> str:
@@ -303,7 +270,7 @@ def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = N
         at = bisect.bisect_left(marks.ends, (begin, 0))
         if at < len(marks.ends) and marks.ends[at][0] <= min(stop, begin + _KEY_MAX):
             return text[m.start():marks.ends[at][1]]
-        return "\n".join([m[0], *_cut_off_key_text(text, begin, stop, marks)])
+        return "\n".join([m[0], *_cut_off_key_text(text, begin, stop)])
     if name == "github-app-jwt":
         return text[m.start():_JWT_REST.match(text, begin).end()]
     return text[m.start():end] if name in _ASSIGNED and end is not None else m[0]

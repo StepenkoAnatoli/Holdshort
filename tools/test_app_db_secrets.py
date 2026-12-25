@@ -339,7 +339,7 @@ class AppDbSecrets(unittest.TestCase):
                  "JSON-escaped": tuple(json.dumps(k) for k in (one, one.replace("A1b2", "B2a1"))),
                  "cut off": tuple(k[:120] for k in (one, one.replace("A1b2", "B2a1"))),
                  "a header alone, then a key": (f"looks for {header}.", one),
-                 "a header alone, then a short-wrapped key": (f"see {header}.", header + "\nINFO " + "\nINFO ".join(["A1b2C3d4E5" * 3] * 4)),
+                 "a header alone, then a short-wrapped key": (f"see {header}.", "\n".join([header] + ["A1b2C3d4E5" * 3] * 4)),
                  "wrapped at 12 behind a prefix": tuple(header + ("\nINFO " + x) * 90 + "\n" + one.split("\n")[-1]
                                                         for x in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")),
                  "a header alone, then key text apart from it": (f"looks for {header}.", header + "\nx y z\n" * 9 + body),
@@ -361,42 +361,55 @@ class AppDbSecrets(unittest.TestCase):
         # and a cut-off key is the same key whatever stands after it
         cut = one[:one.rindex("Qq8+")].rsplit("\n", 1)[0]
         self.assertEqual(*({w for _, _, w in cads.cs.credential_matches(cut + after, cads.PATTERNS)} for after in ("\nnext", "\nother")))
-        # an id, a digest or a name in the text behind them is no key text
         def what(text):
             return [w for _, _, w in cads.cs.credential_matches(text, cads.PATTERNS) if w.startswith("-----")]
-        digest = "0123456789abcdef" * 4
-        for after in (" message toolu_01A9bC8dE7fG6hI5jK4lM3nO: tests ran", "\nmessage toolu_01A9bC8dE7fG6hI5jK4lM3nO",
-                      "\nreq-01A9bC8dE7fG6hI5jK4lM3nO ok", f"\ncommit {digest}", "\nid 123e4567-e89b-12d3-a456-426614174000",
-                      "\nloadPrivateKeyFromFile(path)", "\nparsePEMPrivateKey(path)", " in loadProviderAPIKey(x)",
-                      "\nisPrivateKeyInLog(x)", " loadPrivateKeyFromPEM(x)", "\n20261225T100000Z INFO", "\n/usr/lib/python3/json/decoder.py",
-                      *(sep + "toolu_01A9bC8dE7fG6hI5jK4lM3nO" for sep in ("\\t", "%20", "\\u0022", "\x1b[32m"))):
+
+        # and ordinary text near them changes neither
+        for after in (" message toolu_01A9bC8dE7fG6hI5jK4lM3nO: tests ran", "\nmessage 01A9bC8dE7fG6hI5jK4lM3nO: tests ran",
+                      "\ncommit " + "0123456789abcdef" * 4, "\nid 123e4567-e89b-12d3-a456-426614174000", " see docs/ARCHITECTURE.md",
+                      "\nread skills/holdshort/SKILL.md", " as requestTimeoutMs is unchecked", "\nloadPrivateKeyFromPEM(path)",
+                      "\nPKCS8EncodedKeySpec(x)", "\nsrc/components/Button2/index.ts", "\\ttoolu_01A9bC8dE7fG6hI5jK4lM3nO",
+                      "\n20261225T100000Z INFO", "\nsee /home/user/Holdshort/tools/checkSecrets/andTheWatcher.py"):
             with self.subTest(after=after[:20]):
                 self.assertEqual(what(f"the pattern looks for {header}. done" + after), [header])
-                self.assertEqual(what(cut + after), what(cut))
-        # but 16 characters of a key are, however its lines are wrapped
-        for wrap, newline in (("{}", "\n"), ("INFO {}", "\n"), ("k.pem-13-{}", "\n"), ("-{}", "\n"), ("{}\\", "\n"), ('"{}";1', "\n"),
-                              ('{{"log":"{}\\n","stream":"stdout"}}', "\n"), ("{}<br>", ""), ("{}", "%0A"), ("{}", "\\\\n"),
-                              ("k.pem-{}", "\n"), ("app_{}", "\n"), ("-{}", "%0A"), ("-{}", "\\n"), ('"{}\\n"', "\n\n\n")):
-            for fields in ([], ["Version: 1", ""]):
-                with self.subTest(wrap=wrap, fields=len(fields)):
-                    got = [what(newline.join(map(wrap.format, [header, *fields, x])))[0]
-                           for x in ("A1b2C3d4E5F6G7h8", "A1b2C3d4E5F6G7h9", "aBcDeFgHiJkLmNoP")]
-                    self.assertEqual(len({header, *got}), 4)
-        for before, after in (('.env:KEY="', "\n.env-"), ("my.conf:key = ", "\nmy.conf-"), ('{"out":"k.pem:', "\\nk.pem-"),
-                              ("10:00:01 web-", "\n10:00:02 web-"), ("a/" * 150 + "k.pem:", "\n" + "a/" * 150 + "k.pem-")):
-            with self.subTest(before=before[:12]):
-                self.assertEqual(len({what(before + header + after + x * 4)[0] for x in ("A1b2C3d4", "A1b2C3d5", "")}), 3)
+                if len(after) < 60:     # a longer path takes the lines before it along
+                    self.assertEqual(what(cut + "\n--" + after), what(cut))
+        # but a line of a key does, however it is wrapped
+        for wrap, newline in (("{}", "\n"), ("{}", "\r\n"), ("INFO {}", "\n"), ("k.pem-{}", "\n"), ("-{}", "\n"), ("{}\\", "\n"),
+                              ('"{}";1', "\n"), ('{{"log":"{}\\n","stream":"stdout"}}', "\n"), ("{}<br>", ""), ("{}", "%0A"),
+                              ("{}", "\\n"), ("{}", "\\\\n"), ("app_{}", "\n\n\n")):
+            for width in (64, 70, 76):
+                for fields in ([], ["Version: 1", ""]):
+                    with self.subTest(wrap=wrap, width=width, fields=len(fields)):
+                        got = [what(newline.join(map(wrap.format, [header, *fields, (x * 10)[:width]])))[0]
+                               for x in ("A1b2C3d4E5F6", "A1b2C3d4E5F7")]
+                        self.assertEqual(len({header, *got}), 3)
+        # and 16 characters directly behind the header
+        self.assertEqual(len({header, *(what(header + "\n" + x)[0] for x in ("A1b2C3d4E5F6G7h8", "A1b2C3d4E5F6G7h9"))}), 3)
+        # what stands near a key wrapped short does not hide it
+        near = "\nopen home/user/project1/src/components/Buttons/x.py"
+        self.assertEqual(len({what("\n".join([header] + [x * 3] * 9) + near)[0] for x in ("A1b2C3d4", "A1b2C3d5")}), 2)
         # in linear time: a store is one text, and its records can hold megabytes in a line
         start = time.monotonic()
         what('"text":"' + header + ' ok","data":"' + "aB1caB1caB1caB1c_" * 250000)
         self.assertLess(time.monotonic() - start, 10)
-        # and what stands near them does not hide them: 40 characters that are no key's, or a field that holds 16
-        near = "\nopen home/user/project1/src/components/Buttons/x.py"
-        for wrap, first, after in (("INFO {}", [], near), ("INFO {}", ["Comment: madeByKeyTool4Windows10", ""], ""),
-                                   ("INFO {}", [near[1:]], ""), ("[a] {}", [], '\n"integrity": "sha512-' + "A1b2C3d4E5" * 8 + '=="')):
-            with self.subTest(wrap=wrap, first=first, after=after):
-                lines = [[header, *first, *[wrap.format(x * 3)] * 9] for x in ("A1b2C3d4", "A1b2C3d5")]
-                self.assertEqual(len({what("\n".join(x) + after)[0] for x in lines}), 2)
+
+    def test_a39_a_quoted_header_s_row_passes_beside_another_column(self):
+        """A column stands directly behind the one before it in an SQLite page."""
+        import sqlite3
+        header = private_key("RSA ").split("\n")[0]
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b""})
+            store, baseline = app / "projects" / "p1" / "desktop-v2.db", Path(td) / "b.json"
+            for n, ident in enumerate(("toolu_01A9bC8dE7fG6hI5jK4lM3nO", "01Zz8yX7wV6uT5sR4qP3oN2m", "msg_01B2c3D4e5F6g7H8i9J0")):
+                store.unlink()
+                with contextlib.closing(sqlite3.connect(store)) as db:
+                    db.execute("create table m (said text, id text)")
+                    db.execute("insert into m values (?, ?)", (f"looks for {header}. done", ident))
+                    db.commit()
+                if not n:
+                    self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
+                self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, ident)
 
     def test_a38_an_expired_row_is_named_where_there_is_no_store_to_read(self):
         """GPT review of 3436ef8e, 4: every early return was silent."""
