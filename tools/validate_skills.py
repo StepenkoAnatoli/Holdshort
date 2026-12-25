@@ -3,7 +3,8 @@
 
 Checks (per agentskills.io/specification, inspected 2026-10):
   1. Each skill directory contains SKILL.md with YAML frontmatter and a body. The frontmatter is read as the subset
-     of YAML these fields need; what a YAML reader refuses, or that subset does not cover, is an error.
+     of YAML these fields need; what a YAML reader refuses, or that subset does not cover, is an error. Valid YAML
+     that it does not cover: the flow form ({a: b}, [a, b]); write such a mapping in block form.
   2. name: 1-64 chars, [a-z0-9-], no leading/trailing/consecutive hyphen, matches directory name.
   3. description: 1-1024 chars, non-empty.
   4. Optional fields' constraints: license (str), compatibility (1-500), metadata (str->str), allowed-tools (str).
@@ -44,7 +45,7 @@ DEFUNCT_OPERATIONAL_MARKERS = [
 
 PLAIN_START = set("[]{}&*!|>%@`,#\"'")  # a plain YAML scalar cannot begin with one of these
 NOT_A_STRING = re.compile(  # what YAML reads as null, a boolean, a number or a date
-    r"(?i:null|~|=|true|false|yes|no|on|off)|[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?"
+    r"(?i:null|~|=|<<|true|false|yes|no|on|off)|[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][-+]?[0-9]+)?"
     r"|[-+]?0[xo][0-9a-fA-F_]+|[-+]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9_]*)?|[-+]?\.(?i:inf)|\.(?i:nan)"
     r"|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:(?:[Tt]|\s+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}\S*(?:\s+\S+)?)?")
 KEY_LINE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_./-]*):(?:[ ]+(.*))?$")
@@ -53,6 +54,31 @@ BLOCK_HEADER = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])$")
 
 class Malformed(ValueError):
     """Frontmatter a YAML reader would refuse, or that this subset does not cover."""
+
+
+class Unsupported(Malformed):
+    """Valid YAML that this subset does not cover."""
+
+
+FLOW = ("YAML's flow form ({...} or [...]) is not supported here: write a mapping in block form, one indented"
+        " 'key: value' per line, or quote the value if it is text")
+ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))", re.DOTALL)
+ESCAPED = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+           "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": "\u2028",
+           "P": "\u2029"}
+
+
+def _unescape(m) -> str:
+    """The character of one double-quoted YAML escape."""
+    digits = m.group(1) or m.group(2) or m.group(3)
+    if digits is None:
+        if m.group(4) not in ESCAPED:
+            raise Malformed(f"unknown escape in a double-quoted value: {m.group()!r}")
+        return ESCAPED[m.group(4)]
+    code = int(digits, 16)
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        raise Malformed(f"an escape that is no Unicode character: {m.group()!r}")
+    return chr(code)
 
 
 def _scalar(raw: str):
@@ -68,13 +94,12 @@ def _scalar(raw: str):
             raise Malformed(f"unclosed or trailing text after a quoted value: {raw!r}")
         if raw[0] == "'":
             return m.group(1).replace("''", "'")
-        if re.search(r"""\\(?!(?:\\\\)*[0abtnvfre "/\\N_LP]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})""",
-                     m.group(1).replace("\\\\", "")):
-            raise Malformed(f"unknown escape in a double-quoted value: {raw!r}")
-        return re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t", "r": "\r"}.get(e.group(1), e.group(1)), m.group(1))
+        return ESCAPE.sub(_unescape, m.group(1))
     if "\t" in raw:
         raise Malformed(f"a tab in an unquoted value: {raw!r}")
     raw = re.split(r"\s#", raw, maxsplit=1)[0].rstrip()  # a comment ends a plain scalar
+    if raw[0] in "{[":
+        raise Unsupported(FLOW)
     if raw[0] in PLAIN_START or re.match(r"[-?:](\s|$)", raw):
         raise Malformed(f"a value that begins like this must be quoted: {raw!r}")
     if re.search(r":(\s|$)", raw):
@@ -91,6 +116,8 @@ def _mapping(lines: list, nested: bool = False) -> dict:
         i += 1
         if not line.strip() or line.lstrip().startswith("#"):
             continue
+        if line.lstrip()[0] in "{[":
+            raise Unsupported(FLOW)
         m = KEY_LINE.match(line.rstrip(" "))
         if not m:
             raise Malformed(f"malformed frontmatter line (expected 'key: value'): {line!r}")
@@ -135,11 +162,13 @@ def parse_frontmatter(text: str):
     m = FM_RE.match(text)
     if not m:
         return None, "no YAML frontmatter block found"
-    control = re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", m.group(1))
+    control = re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ufffe\uffff]", m.group(1))
     if control:
         return None, f"malformed frontmatter: control character {control.group()!r}"
     try:
         return _mapping(m.group(1).splitlines()), m.group(1)
+    except Unsupported as error:
+        return None, f"unsupported frontmatter: {error}"
     except Malformed as error:
         return None, f"malformed frontmatter: {error}"
 

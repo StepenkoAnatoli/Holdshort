@@ -119,6 +119,8 @@ With a ledger at `.local/pilot/ledger.jsonl`, the authority is stored at
 Use the same ledger path for the entire pilot. An optional task store holds JSON
 mirrors and binds that directory to one pilot authority; switching its ledger or
 changing the authority's caps refuses execution rather than resetting counters.
+Claiming a store needs a file system with hard links. On one without them, run
+without a store, or start the ledger with a store elsewhere.
 
 SQLite `BEGIN IMMEDIATE` transactions coordinate local processes. The lock is
 released before transport, so different tasks can run concurrently when their

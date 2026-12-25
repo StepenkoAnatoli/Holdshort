@@ -91,6 +91,28 @@ class ValidateSkills(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn("FAILED", out)
 
+    def test_escapes_are_decoded_and_checked(self):
+        for raw, value in ((r"\x41\u00e9\U0001F600", "A\u00e9\U0001F600"), (r"\\x4 \\U", r"\x4 \U"),
+                           (r"\U0010FFFF", "\U0010FFFF"), (r"\0\a\e\N\_\L\P\/\"", "\0\a\x1b\x85\xa0\u2028\u2029/\"")):
+            self.assertEqual(vs._scalar(f'"{raw}"'), value)
+        for raw in (r"\UFFFFFFFF", r"\U00110000", r"\uD800", r"\U0000DFFF", r"\uD83D\uDE00", r"\x4", r"\u12G4", r"\U0001F60",
+                    r"\q", r"\'", r"\\\d"):
+            with self.subTest(raw=raw):
+                rc, out = self.check(described(f'"A demo {raw}."'))
+                self.assertEqual(rc, 1, out)
+        # the length limit counts characters, not their escapes
+        self.assertEqual(self.check(described('"' + r"\u0041" * 1024 + '"'))[0], 0)
+        self.assertEqual(self.check(described('"' + r"\u0041" * 1025 + '"'))[0], 1)
+
+    def test_the_flow_form_is_named_as_a_limit(self):
+        for text in (with_fields("metadata: {author: example}"), with_fields("metadata:\n  {author: example}"),
+                     with_fields("metadata: {\n  author: example}"), with_fields("allowed-tools: [Read]")):
+            with self.subTest(text=text):
+                rc, out = self.check(text)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("block form", out)
+                self.assertNotIn("malformed", out)
+
     def test_broken_references_never_validate(self):
         (self.root.parent / "outside.md").write_text("x", encoding="utf-8")
         for link in ("[a](no.md)", '[a](no.md "title")', "[a](<no such.md>)", "![a](no.png)", "[a][b]\n\n[b]: no.md",

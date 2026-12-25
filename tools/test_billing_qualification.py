@@ -1,4 +1,4 @@
-"""Synthetic local qualification records; these fixtures are not provider evidence."""
+"""Invented local qualification records; these fixtures are not provider evidence."""
 from copy import deepcopy
 import hashlib
 import json
@@ -20,7 +20,9 @@ ENDPOINT = "https://api.anthropic.com"
 
 
 def synthetic_fixture(directory):
-    """Write conspicuously synthetic artifacts only under a disposable folder."""
+    """Write invented artifacts only under a disposable folder. They stand in for a host's reviewed record so that the
+    adapter's real path can be tested on fake transports, so they cannot carry the text of a synthetic record, which
+    that path refuses."""
     root = Path(directory)
     price_path, record_path = root / "synthetic-prices.json", root / "synthetic-qualification.json"
     price_bytes = Path(__file__).with_name("prices-2.json").read_bytes()
@@ -28,7 +30,7 @@ def synthetic_fixture(directory):
     refs = []
     for kind in sorted(bq.EVIDENCE_KINDS):
         artifact = root / (kind + ".txt")
-        body = ("SYNTHETIC TEST ONLY: no provider qualification or real ceiling established. " + kind).encode()
+        body = ("Unit-test fixture: no provider qualification or real ceiling established. " + kind).encode()
         artifact.write_bytes(body)
         refs.append({"kind": kind, "path": artifact.name, "sha256": hashlib.sha256(body).hexdigest()})
     record = {"schema_version": 1, "qualified": True,
@@ -37,7 +39,7 @@ def synthetic_fixture(directory):
               "price_revision": json.loads(price_bytes)["revision"],
               "price_sha256": hashlib.sha256(price_bytes).hexdigest(),
               "verified_at": 1000, "expires_at": 2000, "evidence_refs": refs,
-              "note": "SYNTHETIC TEST ONLY, never use for live dispatch", "profiles": {}}
+              "note": "unit-test fixture, never use for live dispatch", "profiles": {}}
     for profile, model in MODELS.items():
         record["profiles"][profile] = {"model_id": model, "price_model": PRICE_MODELS[profile],
             "input_token_ceiling": 10000, "max_output_tokens": 4096,
@@ -128,9 +130,42 @@ class BillingQualification(unittest.TestCase):
         with unittest.mock.patch.object(da, "_post", side_effect=AssertionError("a request was built")):
             with self.assertRaisesRegex(da.DispatchRefused, "does not match the supported request scope"):
                 da.build_dispatch_fn(api_key="k", qualification_path=record, prices_path=prices)
-            # the same record for the approved endpoint is accepted: the endpoint alone is what refuses it
-            record.write_text(json.dumps(dict(doc, endpoint=qb.ENDPOINT)), encoding="utf-8")
-            da.build_dispatch_fn(api_key="k", qualification_path=record, prices_path=prices)
+            # as versions before the reserved endpoint wrote it: the approved endpoint, and no "synthetic" field
+            old = {key: value for key, value in doc.items() if key != "synthetic"}
+            old["endpoint"] = qb.ENDPOINT
+            plain = dict(old, note="reviewed")
+            for name, changed in (("older version", old), ("marked", dict(plain, synthetic=True)),
+                                  ("marked oddly", dict(plain, synthetic="yes")), ("evidence alone", plain),
+                                  ("note alone", dict(self.record, note=old["note"], verified_at=doc["verified_at"],
+                                                      expires_at=doc["expires_at"]))):
+                folder = Path(self.temp.name) if name == "note alone" else out
+                target = folder / "changed.json"
+                target.write_text(json.dumps(changed), encoding="utf-8")
+                with self.subTest(name), self.assertRaisesRegex(da.DispatchRefused, "synthetic test record"):
+                    da.build_dispatch_fn(api_key="k", qualification_path=target, prices_path=prices)
+
+    def test_synthetic_evidence_is_recognised_when_rewrapped_or_reencoded(self):
+        for body in (b"Synthetic\r\n  test only", "SYNTHETIC TEST ONLY: x".encode("utf-16")):
+            record = deepcopy(self.record)
+            (Path(self.temp.name) / "rate.txt").write_bytes(body)
+            for refs in (record["evidence_refs"], *(p["evidence_refs"] for p in record["profiles"].values())):
+                next(r for r in refs if r["kind"] == "rate")["sha256"] = hashlib.sha256(body).hexdigest()
+            self.save(record)
+            with self.subTest(body=body), self.assertRaisesRegex(bq.BillingQualificationError, "synthetic test record"):
+                self.load()
+
+    def test_evidence_that_turns_synthetic_stops_an_adapter_already_built(self):
+        import dispatch_adapter as da
+        sent = []
+        with unittest.mock.patch.object(da, "_post", side_effect=lambda *a, **k: sent.append(a)):
+            send = da.build_dispatch_fn(api_key="k", qualification_path=self.record_path, prices_path=self.price_path,
+                                        now_fn=lambda: 1500)
+            record = deepcopy(self.record)
+            record["note"] = "SYNTHETIC TEST ONLY, never use for live dispatch"
+            self.save(record)
+            with self.assertRaisesRegex(da.DispatchRefused, "synthetic test record"):
+                send("cloud-C", "x")
+        self.assertEqual(sent, [])
 
     def test_arbitrary_record_shapes_refused(self):
         for record in (None, [], {}, True, {"qualified": True, "schema_version": []}):

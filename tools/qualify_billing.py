@@ -10,7 +10,7 @@ Subcommands:
   validate PATH [--prices PATH]   Validate an existing record; exit 0 on success.
   synthetic OUTDIR                Write a conspicuously synthetic record (for
                                  CI/tests only) and validate it. It is bound to
-                                 SYNTHETIC_ENDPOINT, a reserved name that never
+                                 bq.SYNTHETIC_ENDPOINT, a reserved name that never
                                  resolves, so `validate` and the real adapter,
                                  which both ask for the approved endpoint, refuse it.
 """
@@ -37,9 +37,6 @@ MODELS = {"cloud-S": "claude-sonnet-5-5", "cloud-C": "claude-haiku-5-5",
 PRICE_MODELS = {"cloud-S": "Claude Sonnet 5.5", "cloud-C": "Claude Haiku 5.5",
                 "cloud-O": "Claude Opus 5.5", "cloud-F": "Claude Fable 5.1"}
 ENDPOINT = "https://api.anthropic.com"
-# What a synthetic record qualifies. bq.load_qualification() refuses a record whose endpoint is not the caller's, and
-# dispatch_adapter.py asks for ENDPOINT: a synthetic record can therefore exercise the validator but never a real send.
-SYNTHETIC_ENDPOINT = "https://synthetic.invalid"
 
 
 def cmd_validate(args) -> int:
@@ -65,7 +62,7 @@ def cmd_synthetic(args) -> int:
     refs = []
     for kind in sorted(bq.EVIDENCE_KINDS):
         artifact = outdir / (kind + ".txt")
-        body = ("SYNTHETIC TEST ONLY: no provider qualification or real ceiling established. " + kind).encode()
+        body = (bq.SYNTHETIC_TEXT + ": no provider qualification or real ceiling established. " + kind).encode()
         artifact.write_bytes(body)
         refs.append({"kind": kind, "path": artifact.name,
                      "sha256": hashlib.sha256(body).hexdigest()})
@@ -73,13 +70,13 @@ def cmd_synthetic(args) -> int:
     now = time.time()
     record = {"schema_version": 1, "qualified": True, "synthetic": True,
               "qualification_scope": bq.QUALIFICATION_SCOPE,
-              "final_bill_guaranteed": False, "endpoint": SYNTHETIC_ENDPOINT,
+              "final_bill_guaranteed": False, "endpoint": bq.SYNTHETIC_ENDPOINT,
               "request_mode": bq.REQUEST_MODE,
               "price_revision": json.loads(price_bytes)["revision"],
               "price_sha256": hashlib.sha256(price_bytes).hexdigest(),
               "verified_at": now - 10, "expires_at": now + 3600,
               "evidence_refs": refs,
-              "note": "SYNTHETIC TEST ONLY, never use for live dispatch",
+              "note": bq.SYNTHETIC_TEXT + ", never use for live dispatch",
               "profiles": {}}
     for profile, model in MODELS.items():
         record["profiles"][profile] = {
@@ -92,7 +89,7 @@ def cmd_synthetic(args) -> int:
     record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     # validate
     try:
-        bq.load_qualification(record_path, price_path, endpoint=SYNTHETIC_ENDPOINT,
+        bq.load_qualification(record_path, price_path, endpoint=bq.SYNTHETIC_ENDPOINT,
                               models=MODELS, price_models=PRICE_MODELS, now=now)
     except bq.BillingQualificationError as error:
         print(f"REFUSED: {error}", file=sys.stderr)

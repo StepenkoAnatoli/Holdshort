@@ -6,7 +6,7 @@ a replayable mirror. Missing suffixes are recovered, divergent/partial mirrors
 are preserved and block execution. An existing legacy ledger is never treated
 as a fresh pilot: it needs reconciliation before it can acquire an authority.
 """
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import hmac
@@ -301,25 +301,25 @@ class BudgetStore:
             # half-written, and of two authorities only one can link.
             temporary = self.task_store / f"{OWNER_FILE}.tmp-{uuid.uuid4().hex}"
             try:
-                self._write_owner(temporary, expected)
+                with temporary.open("x", encoding="utf-8") as handle:
+                    json.dump(expected, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 try:
                     os.link(temporary, binding)
                 except FileExistsError:
                     pass  # another authority was first; compared below
-                except OSError:  # no hard links on this file system
-                    with suppress(FileExistsError):
-                        self._write_owner(binding, expected)
+                except (OSError, AttributeError, NotImplementedError) as exc:
+                    # Creating it in place instead could be read half-written, and a crash would damage it for good.
+                    if not binding.exists():
+                        raise BudgetStateError(
+                            "the task store cannot be claimed safely, as no hard link could be made in it"
+                            f" ({getattr(exc, 'strerror', None) or type(exc).__name__}); run without --task-store, or,"
+                            " if this ledger never had one, use a store on another file system") from exc
             finally:
                 temporary.unlink(missing_ok=True)
         if json.loads(binding.read_text(encoding="utf-8")) != expected:
             raise BudgetStateError("task store belongs to another pilot authority")
-
-    @staticmethod
-    def _write_owner(path, expected):
-        with path.open("x", encoding="utf-8") as handle:
-            json.dump(expected, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
 
     def _initial(self):
         if self.ledger.exists() and self.ledger.stat().st_size:
