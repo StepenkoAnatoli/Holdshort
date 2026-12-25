@@ -906,11 +906,15 @@ def _limit_micro(usd) -> int | None:
 
 
 def policy_problem(entries: list[dict], worst_micro: int, label: str, policy: dict):
-    """Why this call would pass a limit of the policy's allowances, or None. The policy's own numbers are those of the
-    moment it was made (its generated-at): what this ledger holds since then is added to them, a call without a settlement
-    at its reservation. Nothing did that: with calls-limit 1 and a per-task cap of $0.10, four dispatches of one task were
-    all sent, for $0.28 (review of 2026-12-24, A2). Calls and the task's total count dispatches, without those that were
-    released unsent; the remaining allowance counts every entry. A policy without generated-at counts the whole ledger."""
+    """Why this call would pass a limit of the policy's allowances, or None. Nothing counted them: with calls-limit 1 and a
+    per-task cap of $0.10, four dispatches of one task were all sent, for $0.28 (review of 2026-12-24, A2). A call without a
+    settlement counts at its reservation, one that was released unsent not at all.
+    - cash-cap-per-task-usd: every dispatch of this task in the ledger, however old. A new policy gives a task no new cap
+      (GPT on c30ac860, 1).
+    - calls-used and cash-remaining-usd are the policy's numbers of the moment it was made (its generated-at). Added to them:
+      the dispatches, and the money of every entry, reserved since then; and of a call reserved before and settled since, what
+      it cost above its reservation, which is all that the policy's number held of it (GPT on c30ac860, 2). An entry of that
+      very second counts as since. A policy without generated-at counts the whole ledger."""
     al = policy.get("allowances")
     al = al if isinstance(al, dict) else {}
     used, limit = al.get("calls-used"), al.get("calls-limit")
@@ -923,23 +927,28 @@ def policy_problem(entries: list[dict], worst_micro: int, label: str, policy: di
         if since is None or since > datetime.datetime.now(datetime.timezone.utc):
             return ("the policy's generated-at is not a time in the past of the form 2026-12-24T21:57:12Z, so what was spent since "
                     "then is unknown")
+
+    def before(e) -> bool:
+        at = parse_utc(e.get("ts"))
+        return since is not None and at is not None and at < since
     end = {e["call-id"]: e for e in entries if e["entry"] == "settle"}
     calls = task = total = 0
     for e in entries:
-        at = parse_utc(e.get("ts")) if e["entry"] == "reserve" else None
-        if e["entry"] != "reserve" or since is not None and at is not None and at < since:
+        if e["entry"] != "reserve":
             continue
-        done = end.get(e["call-id"])
-        micro = e["worst-case-micro"] if done is None else done["cost-micro"]
-        total += micro
+        done, held = end.get(e["call-id"]), e["worst-case-micro"]
+        micro = held if done is None else done["cost-micro"]
+        old = before(e)
+        total += micro if not old else max(0, micro - held) if done is not None and not before(done) else 0
         if e.get("kind") == "dispatch" and not (micro == 0 and str(done.get("cost-source")).startswith("not sent (")):
-            calls += 1
+            calls += not old
             task += micro if e.get("label") == label else 0
     if used + calls + 1 > limit:
         return f"call slots exhausted: {used} used by the policy + {calls} in the spend ledger since it was made + 1 > {limit}"
     if task + worst_micro > cap:
-        return (f"task {label}: worst case ${micro_to_usd(worst_micro):.6f} + ${micro_to_usd(task):.6f} spent or reserved since "
-                f"the policy was made > per-task cap ${micro_to_usd(cap):.6f}")
+        return (f"task {label}: worst case ${micro_to_usd(worst_micro):.6f} + ${micro_to_usd(task):.6f} spent or reserved for it "
+                f"so far > per-task cap ${micro_to_usd(cap):.6f} (a new policy does not start it again; to spend more on this task, "
+                "raise cash-cap-per-task-usd)")
     if total + worst_micro > left:
         return (f"worst case ${micro_to_usd(worst_micro):.6f} + ${micro_to_usd(total):.6f} spent or reserved since the policy was "
                 f"made > remaining allowance ${micro_to_usd(left):.6f}")

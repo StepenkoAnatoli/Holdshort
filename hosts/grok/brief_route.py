@@ -323,17 +323,33 @@ def secret_classes(b: dict) -> list[str]:
     return found
 
 
-# a source with a login in it: user:password@host, or a URL with anything before an @ of its host (but git@, which is none)
-SOURCE_LOGIN = re.compile(r"://(?!git@)[^\s/?#]*@|(?:^|\s|://)(?!mailto:)[^\s/@:]+:(?!//|\d+(?:[/?#]|$))[^\s@]*@")
+# a source is a file of the workspace, unless it is a URL or begins with this mark. Nothing is guessed from its form: a missing
+# "project files/settings.properties" was taken for a phrase, and the call was paid (GPT on c30ac860, 3)
+NOTE = "note: "
+SOURCE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+# a URL with a login: anything before the @ of its host, but git@ and an image before its digest (docker://node:20@sha256:...). What only looks like one (bob:x@y) cannot be told from
+# Talk:Foo@bar or log/10:20@main.txt, so it is not refused; source_label() shows no source that could hold one
+URL_LOGIN = re.compile(r"://(?!git@[^\s/?#@]*(?:[\s/?#]|$))[^\s/?#]*@(?!sha256:)")
 
 
-def source_label(s: str) -> str:
-    """A source of the brief as it may be printed: a URL without its query and fragment, which can hold a key or a signature,
-    and what looks like a secret replaced. (Gate 1 refuses a login in a source, and a secret it knows.)"""
-    s = re.sub(r"(://[^\s?#]*)[?#]\S*", r"\1 [query not shown]", s)
+def names_no_file(s: str) -> bool:
+    """Whether this source of a brief is declared as something else than a file: it is not sent, and the dispatcher says so."""
+    return s.startswith(NOTE) and bool(s[len(NOTE):].strip()) or bool(SOURCE_URL.fullmatch(s))
+
+
+def source_label(s: str, n: int) -> str:
+    """The n-th source of a brief as it may be printed. A path is shown; a note, a URL but for its host, and any text with an
+    @ or a :// are not, because each can hold a login, a key or a signature. The brief and the decision have them whole."""
+    if names_no_file(s):
+        host = re.match(r"([A-Za-z0-9.-]+)(?:[:/?#]|$)", s.partition("://")[2]) if not s.startswith(NOTE) and "@" not in s else None
+        return f"number {n} (a {'note' if s.startswith(NOTE) else 'URL'}{', ' + host[1] if host else ''})"
+    if "@" in s or "://" in s:
+        return f"number {n} (not shown: it may hold a login)"
+    end = min((i for i in (s.find("?"), s.find("#")) if i >= 0), default=len(s))
+    shown_part = s[:end]
     for name, pat in SECRET_PATTERNS:
-        s = pat.sub(f"[REDACTED-{name}]", s)
-    return s
+        shown_part = pat.sub(f"[REDACTED-{name}]", shown_part)
+    return shown_part if end == len(s) else f"{shown_part}{s[end]}[...]"
 
 
 def _inside(base: str, path: str) -> bool:
@@ -415,13 +431,17 @@ def gate1(ctx, pr, kind="delegate"):
     if not b["workspace"].startswith("/") or not any(
             w.startswith("/") and _inside(w, ws) for w in _list(scope, "workspaces")):
         return f"workspace '{b['workspace']}' is not inside an authorized workspace (default deny)"
-    if any(SOURCE_LOGIN.search(s) for s in b["sources"]):  # before anything that names a source
-        return ("secret-shaped value in the brief (a source with a login, user:password@); denied before any transmission "
-                "(value not shown)")
-    for p in b["permittedEffects"] + b["sources"]:
+    logins = [n for n, s in enumerate(b["sources"], 1) if URL_LOGIN.search(s)]
+    if logins:
+        return (f"secret-shaped value in the brief (a URL with a login in source number {', '.join(map(str, logins))}); denied "
+                "before any transmission (value not shown)")
+    for p in b["permittedEffects"]:
         prob = path_problem(ws, p)
         if prob:
             return prob
+    for n, s in enumerate(b["sources"], 1):
+        if not names_no_file(s) and path_problem(ws, s):
+            return f"source '{source_label(s, n)}' is outside the declared workspace {ws} (unknown path, default deny)"
     found = secret_classes(b)
     if found:
         return ("secret-shaped value in the brief (" + ", ".join(found)
@@ -953,7 +973,7 @@ def decision_lines(dec: dict) -> list[str]:
         # ASCII JSON, inert by itself and parsing back unchanged: ensure_ascii escapes every control character
         # (DEL included, as \u007f) and every non-ASCII one. Not passed through shown(): doubling its backslashes
         # would break the JSON (break test of 993e637). A source is printed as source_label() shows it; the decision has it whole
-        brief = {**dec["brief"], "sources": [source_label(s) for s in dec["brief"]["sources"]]}
+        brief = {**dec["brief"], "sources": [source_label(s, n) for n, s in enumerate(dec["brief"]["sources"], 1)]}
         out.extend(json.dumps(brief, indent=2, ensure_ascii=True).splitlines())
     return out
 

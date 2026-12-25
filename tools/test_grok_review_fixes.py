@@ -7061,6 +7061,25 @@ class ReviewOf20261224(Base):
         rc, rec, D, OR = self.send(2, policy, taskId="another-task")
         self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
 
+    def test_a2_a_new_policy_gives_a_task_no_new_cap(self):
+        # GPT on c30ac860, 1: $0.07 under one policy and $0.07 under the next, against a cap of $0.10
+        for name, cap, sent in (("the cap", 0.1, 1), ("a raised cap", 0.2, 2)):
+            with self.subTest(name):
+                self.use_state_root(self.dir / name.replace(" ", "-"))
+                got = []
+                for n in range(2):
+                    policy = self.limited(**{"cash-cap-per-task-usd": cap})
+                    policy["generated-at"] = now_iso()
+                    rc, rec, D, OR = self.send(n, policy)
+                    got.append(len(rec.calls))
+                    time.sleep(1.1)   # the next policy is of a later second
+                self.assertEqual(sum(got), sent, self.out)
+        self.use_state_root(self.dir / "the-cap")
+        policy = self.limited(**{"cash-cap-per-task-usd": 0.1})
+        policy["generated-at"] = now_iso()
+        self.send(3, policy)
+        self.assertIn("a new policy does not start it again; to spend more on this task, raise cash-cap-per-task-usd", self.out)
+
     def test_a2_the_reservation_itself_is_the_check(self):
         # under its lock: 12 processes at once, with two call slots left
         OR = load("openrouter.py")
@@ -7094,14 +7113,26 @@ class ReviewOf20261224(Base):
         def entry(n, ts, micro=1000, kind="dispatch", label="t"):
             return {"entry": "reserve", "call-id": str(n), "ts": ts, "worst-case-micro": micro, "kind": kind, "label": label}
 
-        def settled(n, micro, source="reported"):
-            return {"entry": "settle", "call-id": str(n), "ts": at(0), "cost-micro": micro, "cost-source": source}
+        def settled(n, micro, source="reported", when=0):
+            return {"entry": "settle", "call-id": str(n), "ts": at(when), "cost-micro": micro, "cost-source": source}
         policy = {"generated-at": at(-100), "allowances": {"calls-used": 0, "calls-limit": 1, "cash-cap-per-task-usd": 0.002, "cash-remaining-usd": 0.003}}
 
         def why(entries, worst=1000, **over):
             return OR.policy_problem(entries, worst, "t", {**policy, **over}) or ""
         self.assertEqual(why([]), "")
-        self.assertEqual(why([entry(1, at(-101))]), "", "from before the policy")
+        self.assertEqual(why([entry(1, at(-101))]), "", "a call from before the policy takes none of its slots")
+        self.assertIn("per-task cap", why([entry(1, at(-9999), 1001)]), "but counts for its task, however old")
+        self.assertEqual(why([entry(1, at(-9999), 1001, label="other")]), "")
+        self.assertEqual(why([entry(1, at(-9999), 9000), settled(1, 0, "not sent (x)")]), "")
+        # GPT on c30ac860, 2: reserved before the policy, settled since, above the reservation: only the excess is new to it
+        for reserved, ended, cost, left in ((-101, -99, 3000, 2000), (-101, -100, 3000, 2000), (-101, -101, 3000, 0), (-101, -99, 500, 0), (-101, -99, 1000, 0),
+                                            (-100, -99, 3000, 3000), (-99, -98, 500, 500)):
+            with self.subTest(reserved=reserved, ended=ended, cost=cost):
+                rows = [entry(1, at(reserved), 1000, "calibration"), settled(1, cost, when=ended)]
+                for allowed, want in ((left + 1000, ""), (left + 999, "remaining allowance")):
+                    got = why(rows, allowances={**policy["allowances"], "cash-remaining-usd": allowed / 1e6})
+                    self.assertTrue(got == want == "" or want and want in got, (allowed, got))
+        self.assertIn("remaining allowance", why([entry(1, at(-101), 1, "calibration"), {**settled(1, 9000), "ts": None}]), "no readable time: since")
         self.assertIn("call slots", why([entry(1, at(-100))]))
         self.assertIn("call slots", why([entry(1, "no time")]), "an entry without a readable time counts")
         self.assertEqual(why([entry(1, at(-50)), settled(1, 0, "not sent (a gate failed)")]), "", "released unsent")
@@ -7156,62 +7187,96 @@ class ReviewOf20261224(Base):
                 self.assertIn("REFUSED: source " + source, self.out)
                 self.assertIn(why, self.out)
         self.send(20, sources=["missing.txt", "fixtures/transactions.csv", "big.txt"])
-        self.assertIn("2 of the brief's 3 sources cannot be sent: missing.txt: no such file (only whole files", self.out)
-        self.assertIn("; big.txt: larger than", self.out)
+        self.assertIn("2 of the brief's 3 sources cannot be sent: missing.txt: no such file; big.txt: larger than", self.out)
+        self.assertIn('A source is a whole file of the workspace (no glob, folder, line range or anchor) or a URL; anything else begins with "note: "', self.out)
 
-    def test_a4_a_file_with_something_around_its_name_is_no_phrase(self):
-        # early test of a87ed7ac: "src/a.py " and "README.md section 3" were taken for phrases and left out
+    def test_a4_nothing_is_guessed_from_the_form_of_a_source(self):
+        # GPT on c30ac860, 3: a missing "project files/settings.properties" was taken for a phrase, and the call was paid
         (self.ws / "README.md").write_text("x")
         (self.ws / "docs").mkdir()
-        for n, (source, why) in enumerate(((" README.md", "names the file README.md"), ("README.md ", "names the file README.md"),
-                                           ("README.md section 3", "names the file README.md"), ("README.md, section 3", "names the file README.md"),
-                                           ("README.md and https://example.com/x", "names the file README.md"),
-                                           ("README.md:10-20", "no such file (only whole files are supported, no glob, folder, line range or anchor)"),
-                                           ("README.md#top", "no such file (only whole files"), ("*.md", "no such file (only whole files"), ("docs", "not a regular file (only whole files"))):
+        named = "no such file; name just the file README.md"
+        for n, (source, why) in enumerate((("project files/settings.properties", "no such file"), ("my notes.markdown", "no such file"), ("the user's message of 3 May", "no such file"),
+                                           ("docs of numpy.ndarray", "no such file"), ("see https://example.com/a.html", "no such file"), ("Note: x", "no such file"), ("note:x", "no such file"),
+                                           ("note:  ", "no such file"), (" ", "no such file"), ("README.md:10-20", "no such file"), ("README.md#top", "no such file"), ("*.md", "no such file"), ("docs", "not a regular file"),
+                                           (" README.md", named), ("README.md ", named), ("README.md section 3", named), ("README.md, section 3", named))):
             with self.subTest(source):
-                rc, rec, D, OR = self.send(n, sources=[source])
+                rc, rec, D, OR = self.send(n, sources=["fixtures/transactions.csv", source])
                 self.assertEqual((rc, len(rec.calls), self.used.exists()), (3, 0, False), self.out)
                 self.assertIn(why, self.out)
-        phrases = ["docs of numpy.ndarray", "see https://example.com/a.html", "the README of the project"]
-        self.assertEqual(D.named_only(self.brief(sources=phrases)), phrases)
+                self.assertIn('begins with "note: "', self.out)
 
-    def test_a4_no_output_shows_a_login_or_a_query_of_a_source(self):
-        def routed(source):
-            bp, pp = self.write("b.json", self.brief(sources=[source])), self.write("p.json", self.real_policy())
-            p = subprocess.run([sys.executable, str(ROOT / "hosts/grok/route.py"), "--brief", str(bp), "--policy", str(pp)], capture_output=True, text=True)
-            return p.stdout + p.stderr
-        login = ":hunter2" + "@"   # apart, so that no scan for secrets takes these lines for real ones
-        for source in ("https://bob" + login + "example.com/spec", "https://hunter2" + "@example.com/spec", "see https://bob" + login + "example.com/spec now",
-                       "bob" + login + "example.com/spec", "https://bob:hun" + "/ter2@example.com/hunter2", "https://bob" + login + "example.com/../x",
-                       "postgres://" + login + "db/x"):
+    def outputs(self, *sources):
+        """(what route.py prints, what a dispatch prints, its exit code, calls sent) for a brief with these sources."""
+        brief = self.brief(sources=list(sources))
+        bp, pp = self.write("b.json", brief), self.write("p.json", self.real_policy())
+        p = subprocess.run([sys.executable, str(ROOT / "hosts/grok/route.py"), "--brief", str(bp), "--policy", str(pp)], capture_output=True, text=True)
+        self.use_state_root(self.dir / f"root-{time.monotonic_ns()}")
+        rc, rec, D, OR = self.send(0, sources=list(sources))
+        return p.stdout + p.stderr, self.out, rc, len(rec.calls)
+
+    def test_a4_no_output_shows_a_login_or_a_key_of_a_source(self):
+        login, at = ":hunter2" + "@", "hunter2" + "@"   # apart, so that no scan for secrets takes these lines for real ones
+        refused = ("https://bob" + login + "example.com/spec", "https://" + at + "example.com/spec", "note: see https://bob" + login + "example.com/spec now",
+                   "https://bob" + login + "example.com/../x", "postgres://" + login + "db/x", "https://bob@corp.com" + login + "h", "https://git@bob" + login + "h/x",
+                   "https://git@" + at + "h/x", "docker://bob" + login + "x@sha256:0")
+        for source in refused:
             with self.subTest(source):
-                out = routed(source)
-                self.assertIn("a source with a login", out)
-                self.assertNotIn("hunter2", out)
-        for source in ("https://example.com/spec?sig=hunter2", "https://example.com/spec#hunter2", "see https://example.com/spec?x=1&sig=hunter2 please"):
+                routed, dispatched, rc, sent = self.outputs("fixtures/transactions.csv", source)
+                self.assertIn("a URL with a login in source number 2", routed)
+                self.assertEqual((rc, sent), (3, 0), dispatched)
+                self.assertNotIn("hunter2", routed + dispatched)
+        # what cannot be told from an honest text is not refused as a login: it is not printed, and never sent
+        for source in ("note: bob@corp.com" + login + "smtp.corp.com", "note: bob" + login + "example.com", "note: bob:9999/" + at + "h", "note: " + login + "h", "note: npm:" + at + "registry",
+                       "note: bob:" + "x" * 600 + at + "h", "note: h.example/x?sig=hunter2", "https://example.com/spec?sig=hunter2", "https://example.com/spec#hunter2", "https://example.com/hunter2/x",
+                       "https://bob:hunter2", "https://bob:hun" + "/ter2@example.com/hunter2", "https://bob%3Ahunter2%40h/x", "https://h;k=hunter2/x", "https://h&k=hunter2",
+                       "https://h\\x\\hunter2", "https://[hunter2]/x", "docker://hunter2" + "@sha256:0"):
+            with self.subTest(source[:60]):
+                routed, dispatched, rc, sent = self.outputs(source)
+                self.assertIn("Decision: ", routed)
+                self.assertEqual((rc, sent), (0, 1), dispatched)
+                self.assertIn("the model does not get them: number 1 (a ", dispatched)
+                self.assertNotIn("hunter2", routed + dispatched)
+        for source in ("bob" + login + "example.com/spec", "bob@corp.com" + login + "h", "see https://h.example/x?hunter2", "h.example/x?sig=hunter2", "x.md#hunter2", "//h/bob" + login + "x", "../bob" + login + "x"):
             with self.subTest(source):
-                out = routed(source)
-                self.assertIn("Decision: ", out)
-                self.assertIn("https://example.com/spec [query not shown]", out)
-                self.assertNotIn("hunter2", out)
-                rc, rec, D, OR = self.send(0, sources=[source])
-                self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
-                self.assertIn("https://example.com/spec [query not shown]", self.out)
-                self.assertNotIn("hunter2", self.out)
-                self.use_state_root(self.dir / f"root-{len(source)}")
+                routed, dispatched, rc, sent = self.outputs(source)
+                self.assertEqual((rc, sent), (3, 0), dispatched)
+                self.assertNotIn("hunter2", routed + dispatched)
+        (self.ws / ("hunter2" + "@x.txt")).write_text("x")   # nor does the hint name what the line withholds
+        self.assertNotIn("hunter2", self.outputs(at + "x.txt section 3")[1])
+        self.assertIn("(a URL, example.com)", self.outputs("https://example.com:8080/spec?x=1")[1])
+
+    def test_a4_an_honest_source_is_no_login(self):
+        names = ("log/2026-12-24T10:20:30@main.txt", "docs/run:a@b.txt", "node_modules/@types/x.d.ts", "a?b#c.txt", "mail bob@example.com.txt")
+        for name in names:
+            (self.ws / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.ws / name).write_text("text of " + name)
+        rc, rec, D, OR = self.send(0, sources=list(names))
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        sent = json.loads(rec.calls[0].data)["messages"][1]["content"]
+        for name in names:
+            self.assertIn(f"Source file {name}:\n```\ntext of {name}\n", sent)
         br = load("brief_route.py")
-        for source in ("https://medium.com/@bob/post", "https://example.com:8080/@bob", "git@github.com:bob/x", "ssh://git@github.com/bob/x", "mailto:bob@example.com", "note: ask bob@example.com"):
-            self.assertFalse(br.SOURCE_LOGIN.search(source), source)
-            self.assertEqual(br.source_label(source), source)
+        for source in ("https://example.com/spec?at=10:30&mail=bob@example.com", "https://en.wikipedia.org/wiki/Talk:Foo@bar", "https://medium.com/@bob/post", "https://example.com:8080/@bob",
+                       "note: git@github.com:bob/x", "ssh://git@github.com/bob/x", "note: <mailto:bob@example.com>", "note: MAILTO:bob@example.com", "note: call 10:30@office", "note: github:org/repo@v1",
+                       "note: python:3.12@sha256:" + "0" * 64, "docker://node:20@sha256:" + "0" * 64, "note: npm:@types/node", "note: clone ssh://git@github.com now"):
+            self.assertFalse(br.URL_LOGIN.search(source), source)
+            self.assertTrue(br.names_no_file(source), source)
+        for piece in ("://", "a://b", "/a:b", "a:", "?#", "x?://", "a:/", "://git@"):  # 24,000 characters of "://" took 2 s
+            started = time.monotonic()
+            for text in (piece * 60_000, br.NOTE + piece * 60_000):
+                br.source_label(text, 1)
+                br.URL_LOGIN.search(text)
+            self.assertLess(time.monotonic() - started, 5, piece)
 
     def test_a4_a_source_that_names_no_file_is_said_and_not_sent(self):
         (self.ws / "my notes.txt").write_text("a file with a space")
-        rc, rec, D, OR = self.send(0, sources=["https://example.com/spec.html", "the user's message of 3 May", "my notes.txt"])
+        rc, rec, D, OR = self.send(0, sources=["https://example.com/spec.html", "note: the user's message of 3 May, see ../x", "my notes.txt"])
         self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
-        self.assertIn("Sources that name no file, so the model does not get them: https://example.com/spec.html; the user's message of 3 May\n", self.out)
+        self.assertIn("Sources that name no file, so the model does not get them: number 1 (a URL, example.com); number 2 (a note)\n", self.out)
         sent = json.loads(rec.calls[0].data)["messages"][1]["content"]
         self.assertIn("Source file my notes.txt:\n```\na file with a space", sent)
         self.assertNotIn("example.com", sent)
+        self.assertNotIn("3 May", sent)
         (self.ws / "exact.txt").write_text("y" * 64 * 1024)
         self.assertEqual(len(D.source_attachments(self.brief(sources=["exact.txt"]))[0][1]), 64 * 1024)
 

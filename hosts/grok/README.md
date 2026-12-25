@@ -91,15 +91,19 @@ opt-in real mode described below.
   spend ledger (below) would pass `allowances.stop-at-usd` (a limit rounds down to
   whole microdollars; charges round up). That limit can never exceed
   `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00).
-  `calls-limit`, `cash-cap-per-task-usd` and `cash-remaining-usd` are the
-  policy's numbers at its `generated-at`; what the spend ledger holds since
-  then is added to them, before the decision is used and again under the
-  ledger's lock with the reservation (review of 2026-12-24, A2: with a
-  `calls-limit` of 1, four dispatches of one task were sent). Dispatches count
-  as calls and towards their task's cap, one with an unknown outcome at its
-  reservation, one that was released unsent not at all; the remaining
-  allowance counts every entry. A policy without `generated-at` counts the
-  whole ledger, and one dated in the future is refused. Each account's ledger
+  The policy's other limits are counted from the spend ledger too, before the
+  decision is used and again under the ledger's lock with the reservation
+  (review of 2026-12-24, A2: with a `calls-limit` of 1, four dispatches of one
+  task were sent). A dispatch with an unknown outcome counts at its
+  reservation, one that was released unsent not at all.
+  `cash-cap-per-task-usd` counts every dispatch of the task in the ledger,
+  however old: a new policy does not give a task its cap again, so whoever
+  wants to spend more on a task raises the cap. `calls-limit` and
+  `cash-remaining-usd` are the policy's numbers at its `generated-at`: the
+  dispatches, and the money of every entry, reserved since then are added, and
+  so is what a call reserved before and settled since cost above its
+  reservation. A policy without `generated-at` counts the whole ledger, and one
+  dated in the future is refused. Each account's ledger
   is counted by itself, so a policy with a Grok and a Claude profile allows
   its limits once per account. The
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
@@ -1174,14 +1178,17 @@ opt-in real mode described below.
   `none` unless the brief carries `humanGate` with `requested-by: user` and a
   source. A gate that is written in any other way (a value that is not exactly
   one of the four, another requester, a blank source) makes the brief
-  malformed: it is never read as `none`. A source of the brief that is a file
-  must be there, inside the workspace, UTF-8 text of at most 64 KiB and without
-  a secret, or `dispatch.py` refuses and names it before the decision is used.
-  Only whole files are supported: a glob, a folder, a line range or a file name
-  with more text around it (`README.md section 3`) is refused too. A URL or a
-  phrase that names no file is not sent, and `dispatch.py` says so. A source with
-  a login in it (`user:password@`) is refused at Gate 1 like a secret, and a URL
-  is printed without its query and fragment (the decision file has it whole).
+  malformed: it is never read as `none`. A source of the brief is a whole file of
+  the workspace, unless it is a URL or begins with `note: `. A file must be
+  there, inside the workspace, UTF-8 text of at most 64 KiB and without a
+  secret, or `dispatch.py` refuses and names it before the decision is used; a
+  glob, a folder, a line range (`src/a.py:1-40`) or plain words are no file and
+  are refused too. A URL and a note (`note: the user's message of 3 May`) are
+  not sent, and `dispatch.py` says so, by their number in the brief. A URL with a
+  login in it is refused at Gate 1 like a secret, in a note too. The text of a
+  note, a URL but for its host, and any other source with an `@` or `://` is
+  never printed, since it can hold a login or a key; the decision file has it
+  whole.
   A blocked route writes no decision. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
