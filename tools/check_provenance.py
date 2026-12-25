@@ -167,13 +167,16 @@ def _say(text: str = "", **kw) -> None:
     print(text, **kw)
 
 
-def _same_place(a, b) -> bool:
+def _same_place(a, b) -> bool | None:
     """Whether two paths name one directory, asked of the file system: links are followed, and a case-sensitive
-    directory on Windows can hold both `Worker` and `worker`. One that is gone is none."""
+    directory on Windows can hold both `Worker` and `worker`. One that is gone is none; where one may not be looked
+    at, the answer is None."""
     try:
         return os.path.samefile(a, b)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return None
 
 
 def _refuse_grafts(repo: Path) -> None:
@@ -391,13 +394,17 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         # host_dry_run.py and guard_launch.py do: an unparsed worktree can only fail the claim
         listed = _must(repo, "worktree", "list", "--porcelain", what="worktree list", text=None)
         here = []  # the branch, or None, of each listed worktree that is the claimed one
-        current = False
+        current, unseen = False, []
         for line in ti.git_lines(listed):
             if line.startswith("worktree "):
                 current = _same_place(line[9:], worktree)
                 here += [None] if current else []
+                unseen += [line[9:]] if current is None else []
             elif line.startswith("branch ") and current:
                 here[-1] = line[7:]
+        if not here and unseen:
+            raise FailClosed(f"worktree {worktree!r} is none of those git lists that can be looked at, but it may be "
+                             f"one that cannot: {unseen[:10]}")
         if not here:
             raise Violation(f"worktree {worktree!r} not listed on this checkout")
         if len(here) > 1:  # a link stands where one was removed

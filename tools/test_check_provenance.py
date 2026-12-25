@@ -42,7 +42,7 @@
   P35. --repo is judged, whatever repository or objects the environment names; from a hook that receives a push it
        fails CLOSED
   P36. --worktree is the directory it names, not one whose name differs by case, and has to exist; where git lists two
-       worktrees there, it fails CLOSED
+       worktrees there, or it matches none and one may not be looked at, it fails CLOSED
   P28. a base that got the branch inside another branch, or in an octopus merge, fails CLOSED
   P29. a git without `merge-tree --write-tree` fails CLOSED once the base has moved on, and judges the rest as any other
   P30. an edit taken back is no change, whether main was merged in between or not
@@ -744,6 +744,28 @@ class Provenance(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
     # P36 ---------------------------------------------------------------------
+    # One that may not be looked at counted as another place: a VIOLATION where it was the claimed one by another path.
+    def test_p36_a_listed_worktree_that_may_not_be_looked_at(self):
+        self._commit("src/keep.py")
+        other, plain, real = self.tmp / "private", self.tmp / "plain", os.path.samefile
+        _git(self.repo, "worktree", "add", "-q", "--detach", str(other), "main", env=self.env)
+        plain.mkdir()
+
+        def samefile(a, b):  # faked, as root may look at everything
+            if Path(a).name == "private":
+                raise PermissionError(13, "Permission denied", str(a))
+            return real(a, b)
+
+        def check(place):
+            return cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(place))
+        with mock.patch.object(cp.os.path, "samefile", samefile):
+            with self.assertRaises(cp.FailClosed) as refused:
+                check(plain)
+            self.assertIn("private", str(refused.exception))
+            self.assertEqual(check(self.wt)["files"], ["src/keep.py"], "the claimed one is found")
+            self.assertRaisesRegex(cp.Violation, "is not on", check, self.repo)
+        self.assertRaisesRegex(cp.Violation, "not listed", check, plain)
+
     def test_p36_a_worktree_that_is_gone_or_listed_twice(self):
         self._commit("src/keep.py")
         other = self.tmp / "other"
