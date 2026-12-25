@@ -90,7 +90,18 @@ opt-in real mode described below.
   reservation, and the call is refused when that worst case plus the user's
   spend ledger (below) would pass `allowances.stop-at-usd` (a limit rounds down to
   whole microdollars; charges round up). That limit can never exceed
-  `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00). The
+  `openrouter.py` `STOP_AT_USD` ($4.50) under `HARD_CAP_USD` ($5.00).
+  `calls-limit`, `cash-cap-per-task-usd` and `cash-remaining-usd` are the
+  policy's numbers at its `generated-at`; what the spend ledger holds since
+  then is added to them, before the decision is used and again under the
+  ledger's lock with the reservation (review of 2026-12-24, A2: with a
+  `calls-limit` of 1, four dispatches of one task were sent). Dispatches count
+  as calls and towards their task's cap, one with an unknown outcome at its
+  reservation, one that was released unsent not at all; the remaining
+  allowance counts every entry. A policy without `generated-at` counts the
+  whole ledger, and one dated in the future is refused. Each account's ledger
+  is counted by itself, so a policy with a Grok and a Claude profile allows
+  its limits once per account. The
   regression tests for real mode are offline: `tools/test_grok_openrouter.py`
   and `tools/test_grok_review_fixes.py` patch the transport, or the case is
   refused before any request is built.
@@ -585,6 +596,14 @@ opt-in real mode described below.
       comparison or another operation, such a change makes the run no pass, also
       when a function of the test's makes it that the candidate calls. (Only
       containers that the candidate has seen are watched for that.)
+    - **unittest's own objects.** A legacy task's hidden test gets the
+      candidate's objects of the names it reads, never `load_tests`,
+      `setUpModule` or `tearDownModule`: unittest called a candidate's
+      `load_tests` with the runner's loader, whose `discover()` ran the
+      candidate's file in the runner, and every wrong answer passed. The runner
+      now runs no file under `/work`, `/tmp` or `/dev/shm`, whichever way it is
+      asked for. A test may hand itself to the candidate, which can use what
+      the test class defines and the assert methods, nothing else of unittest's.
     - **Assertions and mocks.** An assertion of unittest's never uses a method
       of a candidate's object: `assertSetEqual` would hand it the expected
       value, and `assertRegex` would believe its `search()`. A candidate gets a
@@ -1151,7 +1170,13 @@ opt-in real mode described below.
   failing gate as `FirstFailingGate`. A malformed brief is blocked at Gate 1
   and exits 1; it is never replaced with a generic brief. `HumanGate` is
   `none` unless the brief carries `humanGate` with `requested-by: user` and a
-  source. A blocked route writes no decision. A delegate decision carries
+  source. A gate that is written in any other way (a value that is not exactly
+  one of the four, another requester, a blank source) makes the brief
+  malformed: it is never read as `none`. A source of the brief that is a file
+  must be there, inside the workspace, UTF-8 text of at most 64 KiB and without
+  a secret, or `dispatch.py` refuses and names it before the decision is used.
+  A URL or a phrase that names no file is not sent, and `dispatch.py` says so.
+  A blocked route writes no decision. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
   all-in bound, the remaining calls and the deadline, `attempts: 1`,

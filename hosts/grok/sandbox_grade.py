@@ -62,8 +62,12 @@ candidate_environ(): the candidate's environment mirror).
 Faking a pass therefore requires producing the expected observations: the expected values, the hidden test
 source, the result key and the verdict never enter the executor. Inputs the tests pass to candidate code
 (call arguments, item keys, attribute values set with mock.patch) do enter it, by design; the member of a
-membership test does not (a candidate container is enumerated in the runner). In legacy tasks the candidate's
-names are copied into the hidden test's namespace, except names that are builtins.
+membership test does not (a candidate container is enumerated in the runner). In legacy tasks the names of the
+candidate's that the hidden test reads are in its namespace, except builtins and unittest's hooks (load_tests,
+setUpModule, tearDownModule): a candidate's load_tests got the runner's loader, whose discover() ran a file of the
+candidate's in the runner, and every wrong answer passed (review of 2026-12-24, A1). The runner runs no file that the
+candidate can write, whoever asks for it, and the candidate can use nothing of unittest's own that a test hands it but
+the assert methods.
 
 The runner reports one final record authenticated with HMAC-SHA256 and a nonce on a descriptor the executor
 does not have. That HMAC is defence in depth (the trust anchor is that the record comes from a process
@@ -95,6 +99,7 @@ If bwrap or seccomp is unavailable the result is `invalid-run` (fail closed); th
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import hmac
 import itertools
@@ -2564,7 +2569,7 @@ class Collector(unittest.TestResult):
 RUNNER = r'''
 import sys
 sys.path[:] = [p for p in sys.path if p not in ("", ".", "/work") and not p.startswith(("/work/", "/tmp"))]
-import builtins, ctypes, hashlib, hmac, importlib, importlib.abc, importlib.machinery, os, select, signal, struct
+import _io, builtins, ctypes, hashlib, hmac, importlib, importlib.abc, importlib.machinery, io, os, select, signal, struct
 import threading, time, types, unittest, warnings
 from unittest import mock
 
@@ -3298,6 +3303,33 @@ def _builtin_base(exc):
     return "RuntimeError"
 
 
+# unittest's own objects: with the runner's loader a candidate ran its own file in this process (review of 2026-12-24, A1)
+_MACHINERY = (unittest.TestLoader, unittest.TestSuite, unittest.TestResult, unittest.TextTestRunner, unittest.TestProgram)
+
+
+def _of_unittest(obj, op, n=None):
+    """What of unittest's own the candidate asks for with this callback, or None. A test may hand over itself, for what it
+    defines, and its assert methods; not what unittest runs it with (run, addCleanup, addTypeEqualityFunc, ...)."""
+    fn = obj if type(obj) is types.MethodType else None
+    owner = obj if fn is None else fn.__self__
+    t = owner if fn is not None and isinstance(owner, type) else type(owner)
+    if issubclass(t, _MACHINERY):
+        return t.__name__
+    if not issubclass(t, unittest.TestCase):
+        return None
+    if fn is not None:
+        n, home = fn.__func__.__name__, fn.__func__.__module__
+        if op != "call":
+            return None
+    else:
+        n = "__call__" if op == "call" else n
+        if op not in ("call", "getattr") or n in vars(obj):
+            return None
+        home = next((c.__module__ for c in _TYPE_MRO(t) if n in _TYPE_DICT(c)), "")
+    ours = type(home) is str and home.partition(".")[0] == "unittest"
+    return "TestCase." + n if ours and not n.startswith("assert") and n != "fail" else None
+
+
 def _attr_ok(obj):
     bad = (types.FunctionType, types.MethodType, types.ModuleType, type, types.BuiltinFunctionType, types.CodeType,
            types.FrameType, types.GeneratorType)
@@ -3611,6 +3643,10 @@ class Channel:
             # what follows is the test's own code and data: a ProtocolError there (a result too large to send, say) is an
             # error in the candidate's call, not a violation
             decoded = True
+            n = a[0] if op == "getattr" and a and isinstance(a[0], str) else None
+            own = None if op == "getattr" and n is None else _of_unittest(obj, op, n)
+            if own:
+                raise GraderRefusal(f"the candidate used {own[:80]}, which is unittest's own")
             if op == "call":
                 res = obj(*pos, **kw)
             elif op == "iter":
@@ -3672,7 +3708,7 @@ def _installed(name):
 
 TOPS = frozenset(t for t in MSG["tops"] if isinstance(t, str) and t.isidentifier() and t not in _stdlib_names()
                  and t not in sys.modules and t != "holdshort_grade" and not _installed(t)
-                 and t not in {n[:-3] for n, _ in MSG["tests"]})   # a hidden test wins over a candidate's file of its name
+                 and t not in {t[0][:-3] for t in MSG["tests"]})   # a hidden test wins over a candidate's file of its name
 
 
 class _Loader(importlib.abc.Loader):
@@ -3824,6 +3860,48 @@ def _emit(body):
 _PROGRESS_SEQ = [0]
 
 
+WRITABLE = ("/work", "/tmp", "/dev/shm")   # where the candidate can write
+
+
+def _candidates_file(path):
+    """Whether path is in a place the candidate can write, as it is spelled or where its links lead."""
+    try:
+        p = os.fsdecode(os.fspath(path))
+        spelled = ("/" + os.path.normpath(q).lstrip("/") for q in (os.path.join("/work", p), os.path.realpath(p)))
+    except (TypeError, ValueError):
+        return False
+    return any(q == d or q.startswith(d + "/") for q in spelled for d in WRITABLE)
+
+
+def _refuse_code(path):
+    raise GraderRefusal("a file that the candidate can write was to run in the grader's own process: " + repr(path)[:80])
+
+
+_real_open_code = _io.open_code
+
+
+def _open_code(path):
+    """io.open_code for this process: import, runpy, zipimport and unittest's discover() read the code of a file with it."""
+    if _candidates_file(path):
+        _refuse_code(path)
+    return _real_open_code(path)
+
+
+io.open_code = _io.open_code = _open_code
+
+
+def _audit_code(event, args):
+    """What _open_code does not see: code that was compiled under such a file's name, and shared libraries."""
+    if event == "exec":
+        name = getattr(args[0], "co_filename", "")
+        if name[:1] == "<":   # ours, a hidden test, or made by the standard library
+            return
+    else:
+        name = args[1] if event == "import" and len(args) > 1 else args[0] if event == "ctypes.dlopen" and args else None
+    if name and _candidates_file(name):
+        _refuse_code(name)
+
+
 def _audit(event, args):
     """Break test of d1e29df, H6: the "interaction" record (op "open") for a segment whose runner-side code opens a
     file under /work for reading. /work holds the reply's files from the start (a reply may rewrite starting files),
@@ -3831,6 +3909,8 @@ def _audit(event, args):
     model's, as after a request; before, such a stall ahead of the first request was invalid-run, which a reply
     could cause. Not /tmp: it starts empty and the candidate writes it only after a request. A file opened
     write-only, created new (O_CREAT with O_EXCL) or truncated holds no candidate content when it is opened."""
+    if event in ("exec", "import", "ctypes.dlopen"):
+        return _audit_code(event, args)
     if event != "open" or CHAN.touched or len(args) < 3 or type(args[2]) is not int:
         return
     flags = args[2]
@@ -3868,20 +3948,21 @@ def _on_alarm(signum, frame):
     raise RunnerTimeout()
 
 
-def load_module(name, source, legacy):
-    """A hidden test module. It is never a file: only this process has it."""
+def load_module(name, source, names, hooks):
+    """A hidden test module. It is never a file: only this process has it. names: what a legacy task's test takes from the
+    candidate, or None; hooks: those of unittest's hooks that are not the test's own (hidden_names)."""
     mod = types.ModuleType(name[:-3])
     mod.__file__ = "<hidden " + name + ">"
     sys.modules[mod.__name__] = mod
-    if legacy:
+    if names is not None:
         cand = importlib.import_module("candidate")
-        for k in dir(cand):
-            # a candidate name that is also a builtin (sorted, len, ValueError, ...) would replace the builtin the hidden
-            # test itself calls, so the candidate could compute the test's expected values (review of PR #186, finding 1):
-            # the test keeps the real builtin
-            if not k.startswith("__") and not hasattr(builtins, k):
+        there = set(dir(cand))
+        for k in names:
+            if k in there:
                 mod.__dict__[k] = getattr(cand, k)
     exec(compile(source, mod.__file__, "exec"), mod.__dict__)
+    for k in hooks:   # from solution import *
+        mod.__dict__.pop(k, None)
     return mod
 
 
@@ -3943,9 +4024,9 @@ def main():
     runner_error = None
     try:
         modules, loader = [], unittest.TestLoader()
-        for name, source in MSG["tests"]:
+        for name, source, names, hooks in MSG["tests"]:
             try:
-                modules.append(load_module(name, source, MSG.get("legacy")))
+                modules.append(load_module(name, source, names, hooks))
             except BaseException as exc:
                 import_errors[name] = type(exc).__name__
         MSG["tests"] = None
@@ -4350,9 +4431,33 @@ def plain_source() -> str:
     return PLAIN.replace("@@SHARED@@", "\n\n".join([*cut, FILES])).replace("@@RESULT@@", TESTS)
 
 
-def _legacy_module(source: str) -> str:
-    """A legacy task's hidden test as a file of its own: the candidate's names are in its namespace, but for those that are
-    builtins, as load_module() in the split run has it."""
+HOOKS = ("load_tests", "setUpModule", "tearDownModule")   # what unittest itself takes from a test module, by name
+
+
+def hidden_names(source: str) -> tuple[list[str], list[str]]:
+    """(the names that a hidden test reads, the hooks that it does not define). A legacy task's test gets the candidate's
+    objects of those names, and only those: a hook of the candidate's is never unittest's to call, and an honest answer may
+    have one. Not a builtin's name either: the candidate could compute the test's expected values with its own sorted or
+    len (review of PR #186, finding 1). A name that the test also binds is among them: it may be bound on one path only."""
+    reads, binds = set(), set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name):
+            (binds if isinstance(node.ctx, ast.Store) else reads).add(node.id)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            reads.add(node.target.id)
+        elif isinstance(node, ast.Global):
+            reads.update(node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            binds.add(node.name)
+        elif isinstance(node, ast.alias):
+            binds.add(node.asname or node.name)
+    return (sorted(n for n in reads if not n.startswith("__") and n not in HOOKS and not hasattr(builtins, n)),
+            [h for h in HOOKS if h not in binds])
+
+
+def _plain_module(source: str, legacy: bool) -> str:
+    """A hidden test as a file of its own for the plain run, with what load_module() in the split run gives it and takes from it."""
+    names, hooks = hidden_names(source)
     line = 0
     for node in ast.parse(source).body:   # a docstring and __future__ imports have to stay first
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
@@ -4360,9 +4465,11 @@ def _legacy_module(source: str) -> str:
             break
         line = node.end_lineno
     lines = source.split("\n")
-    names = ("import builtins as _b, candidate as _c; globals().update({k: getattr(_c, k) for k in dir(_c) "
-             "if not k.startswith('__') and not hasattr(_b, k)}); del _b, _c")
-    return "\n".join([*lines[:line], names, *lines[line:]])
+    if legacy:
+        lines.insert(line, f"import candidate as _c; globals().update({{k: getattr(_c, k) for k in dir(_c) if k in {names!r}}}); del _c")
+    if hooks:   # from solution import *
+        lines.append(f"for _h in {hooks!r}: globals().pop(_h, None)")
+    return "\n".join(lines)
 
 
 def module_names(files: dict) -> list[str]:
@@ -4390,7 +4497,7 @@ def _run_plain(files: dict, tests: list, expected: set[str], *, legacy: bool, ti
     """The candidate and the hidden tests in one ordinary Python process, in a sandbox of its own (its own files and /tmp, in
     memory, its own pid namespace, the executor's seccomp filter and limits). Returns _plain_verdict's dict."""
     _check_names(files)
-    msg = marshal.dumps({"files": files, "tests": {n: _legacy_module(t) if legacy else t for n, t in tests}, "expected": sorted(expected),
+    msg = marshal.dumps({"files": files, "tests": {n: _plain_module(t, legacy) for n, t in tests}, "expected": sorted(expected),
                          "bpf": seccomp_program()})   # read by the same interpreter, which has marshal built in
     # two file systems cannot share one limit, so each has the whole of it; the split run counts the two together
     size = LIMITS["files_bytes"]
@@ -4643,7 +4750,8 @@ def _split_in(td: Path, files: dict, tests: list, *, legacy: bool, timeout: floa
             dest.write_text(text, encoding="utf-8")
         shared = ["--bind", str(box / "work"), "/work", "--bind", str(box / "tmp"), "/tmp", "--dir", "/tests"]   # empty: the plain run has one
         stub, runner = stub_source().encode(), runner_source().encode()
-        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [list(t) for t in tests], "legacy": legacy,
+        wanted = [(name, source, *hidden_names(source)) for name, source in tests]
+        msg = json.dumps({"key": key.hex(), "nonce": nonce, "tests": [[n, t, names if legacy else None, hooks] for n, t, names, hooks in wanted],
                           "tops": module_names(files), "deadline": timeout}).encode()
         a_r, a_w = os.pipe()   # runner -> executor
         b_r, b_w = os.pipe()   # executor -> runner

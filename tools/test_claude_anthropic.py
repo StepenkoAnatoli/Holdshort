@@ -341,8 +341,8 @@ class ClaudeTransport(Base):
         with M.MockAnthropic(script) as mk, mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
             q = qual if qual is not None else synthetic_qualification(self.dir / "qual", mk.endpoint)
             try:
-                r = self.CA.chat(body or self.body(), price, ledger=self.ledger, request_log=self.log, kind="test",
-                                 label="t", qualification_path=q, **kw)
+                r = self.CA.chat(body or self.body(), price, ledger=self.ledger, request_log=self.log, label="t",
+                                 qualification_path=q, **{"kind": "test", **kw})
             finally:
                 self.requests = list(mk.requests)
         return r
@@ -1621,8 +1621,31 @@ with mock.patch.object(CA.DA, "APPROVED_ENDPOINT", sys.argv[5]):
                 self.assertEqual((r["ok"], r["status"], r["cost-known"]), (False, status, False))
                 self.assertEqual(r["cost-micro"], big * 4 + 900 * 20)
                 self.assertGreater(r["cost-micro"], self.worst())
-        r = self.run_chat([{"status": 201, "body": M.reply()}])  # a whole reply: no success, booked at its true cost
-        self.assertEqual((r["ok"], r["cost-micro"]), (False, 700 * 2 + 900 * 10))
+        # a whole reply: no success, and since the review of 2026-12-24 (A11) not below the worst case, as in openrouter.py
+        for status in (201, 202, 299):
+            r = self.run_chat([{"status": status, "body": M.reply()}])
+            self.assertEqual((r["ok"], r["cost-known"], r["cost-micro"]), (False, False, self.worst()))
+            self.assertIn(f"HTTP {status} is not the 200", r["contract-violation"])
+        r = self.run_chat([{"status": 200, "body": M.reply()}])
+        self.assertEqual((r["ok"], r["cost-micro"]), (True, 700 * 2 + 900 * 10))
+
+    def test_a11_a_ledger_that_cannot_be_read_refuses_with_nothing_sent(self):
+        # an OSError is no BudgetError: the sending child died of it, and the task's outcome was unknown
+        for name, broken in (("the lock", mock.patch.object(self.CA.OR, "_lock_fd", side_effect=PermissionError(13, "Permission denied"))),
+                             ("the ledger", mock.patch.object(self.CA.OR, "_verify", side_effect=OSError(5, "Input/output error")))):
+            with self.subTest(name), broken:
+                with self.assertRaisesRegex(self.CA.LedgerError, "nothing reserved or sent"):
+                    self.run_chat([{"body": M.reply()}])
+                self.assertEqual(self.requests, [])
+
+    def test_a2_the_policys_limits_hold_for_claude_too(self):
+        policy = {"allowances": {"calls-used": 0, "calls-limit": 1, "cash-cap-per-task-usd": 4, "cash-remaining-usd": 4}}
+        self.assertTrue(self.run_chat([{"body": M.reply()}], kind="dispatch", policy=policy)["ok"])
+        with self.assertRaisesRegex(self.CA.BudgetError, "call slots exhausted: 0 used by the policy . 1"):
+            self.run_chat([{"body": M.reply()}], kind="dispatch", policy=policy)
+        with self.assertRaisesRegex(self.CA.BudgetError, "per-task cap"):
+            self.CA.reserve(self.ledger, 5000, 4.5, {"kind": "dispatch", "label": "t"}, policy={"allowances": {
+                **policy["allowances"], "calls-limit": 9, "cash-cap-per-task-usd": 0.004}})
 
     def test_a7_prices_are_pinned_and_match_the_owners_figures(self):
         raw = (ROOT / "tools" / "prices-2.json").read_bytes()

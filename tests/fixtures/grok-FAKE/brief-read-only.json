@@ -4,9 +4,7 @@
   "category": "read-only",
   "workspace": "/tmp/holdshort-grok-FAKE-workspace",
   "permittedEffects": [],
-  "sources": [
-    "fixtures/transactions.csv"
-  ],
+  "sources": [],
   "nonGoals": [
     "No writes",
     "No network"

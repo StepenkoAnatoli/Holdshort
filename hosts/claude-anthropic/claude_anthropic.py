@@ -86,6 +86,7 @@ REQUEST_LOG_NAME, MAX_REPLY_BYTES, CLEANUP_MARGIN_S = OR.REQUEST_LOG_NAME, OR.MA
 now_iso, prompt_tokens_estimate, worst_case_micro = OR.now_iso, OR.prompt_tokens_estimate, OR.worst_case_micro
 max_tokens_within, micro_to_usd, budget_problem = OR.max_tokens_within, OR.micro_to_usd, OR.budget_problem
 read_ledger, spent_micro, spent_usd = OR.read_ledger, OR.spent_micro, OR.spent_usd
+policy_problem = OR.policy_problem
 ledger_files, own_file_problem, fixed_path_problem = OR.ledger_files, OR.own_file_problem, OR.fixed_path_problem
 
 PROVIDER = "anthropic"
@@ -350,7 +351,7 @@ def _foreign_problem(entries: list, ledger: Path):
 
 
 def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None,
-            beside: Path | None = None) -> str:
+            beside: Path | None = None, policy: dict | None = None) -> str:
     """openrouter.py's reserve() for this account: atomically check the budget and append a reservation tagged
     "account": ACCOUNT, in this user's Anthropic ledger only, refusing a ledger that holds another account's entry. The
     same chain, lock, caps and deadline (RecheckRefused when the lock is not free before deadline_at)."""
@@ -366,6 +367,9 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, dead
         if spent + worst_micro > stop:
             raise BudgetError(f"worst case ${micro_to_usd(worst_micro):.6f} + spent ${micro_to_usd(spent):.6f} > "
                               f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+        prob = None if policy is None else OR.policy_problem(entries, worst_micro, meta["label"], policy)
+        if prob:
+            raise BudgetError(prob)
         call_id = uuid.uuid4().hex
         OR._append(ledger, entries, {**meta, "account": ACCOUNT, "entry": "reserve", "call-id": call_id,
                                      "ts": now_iso(), "worst-case-micro": worst_micro, "spent-before-micro": spent})
@@ -934,7 +938,7 @@ def _prepare_send(sent: dict, log_fd: int, call_id: str, deadline_at: float, rec
 @OR._outward
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
          stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, deadline_at: float | None = None, recheck=None,
-         qualification_path: Path | None = None, beside: Path | None = None) -> dict:
+         qualification_path: Path | None = None, beside: Path | None = None, policy: dict | None = None) -> dict:
     """One real POST /v1/messages through tools/dispatch_adapter.py, reserved first and settled after.
 
     Raises BudgetError (or LedgerError) before anything is reserved or sent when the key is missing, the body breaks
@@ -978,8 +982,11 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")
     _require_user_ledger(ledger, beside)  # before the request log is opened: a refused ledger creates nothing
     # previews before the log is opened, under the call's deadline (reserve() checks both again under the lock)
-    with OR.locked(ledger, deadline_at):
-        entries = OR._verify(ledger)
+    try:
+        with OR.locked(ledger, deadline_at):
+            entries = OR._verify(ledger)
+    except OSError as exc:  # a refusal, as reserve()'s: it left the task's outcome unknown (review of 2026-12-24, A11)
+        raise LedgerError(f"the spend ledger could not be read ({OR._exc_text(exc)}); nothing reserved or sent") from exc
     prob = _foreign_problem(entries, ledger)
     if prob:
         raise BudgetError(prob)
@@ -987,6 +994,9 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     if spent + worst > stop:
         raise BudgetError(f"worst case ${micro_to_usd(worst):.6f} + spent ${micro_to_usd(spent):.6f} > "
                           f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+    prob = None if policy is None else OR.policy_problem(entries, worst, label, policy)
+    if prob:
+        raise BudgetError(prob)
     protected = ledger_files(ledger)
     try:
         prob = OR.same_file_problem(request_log, protected)
@@ -997,7 +1007,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise BudgetError(OR._diag(f"request log {request_log} unusable ({OR._exc_text(exc)}); nothing sent")) from exc
     try:
         return _chat_logged(body, ledger, log_fd, kind, label, stop_at, est, mt, worst, ceiling, prices, fn, pid,
-                            deadline_at, recheck, key, beside, timeout)
+                            deadline_at, recheck, key, beside, timeout, policy)
     finally:
         try:
             os.close(log_fd)
@@ -1006,13 +1016,13 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
 
 
 def _chat_logged(body, ledger, log_fd, kind, label, stop_at, est, mt, worst, ceiling, prices, fn, pid, deadline_at,
-                 recheck, key, beside, timeout) -> dict:
+                 recheck, key, beside, timeout, policy) -> dict:
     model = body["model"]
     try:
         call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": model,
                                                    "provider-requested": PROVIDER, "prompt-estimate": est,
                                                    "max-tokens": mt, "input-token-ceiling": ceiling},
-                          deadline_at=deadline_at, beside=beside)
+                          deadline_at=deadline_at, beside=beside, policy=policy)
     except OSError as exc:
         raise LedgerError(f"the reservation could not be written ({OR._exc_text(exc)}); nothing sent; the spend ledger "
                           "may be inconsistent") from exc
@@ -1136,6 +1146,10 @@ def _send(body, ledger, log_fd, kind, label, est, mt, worst, prices, fn, pid, ca
             violation = f"the reply could not be priced ({OR._exc_text(exc)})"
         if violation is None and pt > est:
             violation = f"input tokens {pt} above the prompt upper bound {est} the reservation assumed"
+            cost, source = max(cost, worst), "contract violation: no less than the worst case"
+        elif violation is None and status != 200:
+            # the API answers a message with 200: what another 2xx stands for, and what it bills, is unknown (A11)
+            violation = f"HTTP {status} is not the 200 of a whole reply (usage unknown)"
             cost, source = max(cost, worst), "contract violation: no less than the worst case"
         elif violation is None and (pt == 0 or ot == 0 and _holds_output(reply.get("content"))):
             # a prompt was sent and this came back, so the usage is not this call's: unknown, as if it were missing

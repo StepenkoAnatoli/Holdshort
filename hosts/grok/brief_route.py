@@ -276,6 +276,14 @@ def validate_brief(b) -> None:
         if not (isinstance(hg, dict) and set(hg) == {"value", "requested-by", "source"}
                 and all(isinstance(hg[x], str) for x in hg)):
             raise BriefError("humanGate must be {value, requested-by, source} strings")
+        # a gate that is written slightly wrong was read as "none", and the call was paid (review of 2026-12-24, A3)
+        if hg["value"] not in HUMAN_GATES:
+            raise BriefError(f"humanGate value {hg['value'][:40]!r} is not one of {', '.join(HUMAN_GATES)} (written exactly so)")
+        if hg["value"] != "none" and hg["requested-by"] != "user":
+            raise BriefError(f"humanGate {hg['value']} is requested by {hg['requested-by'][:40]!r}: only an explicit request of the "
+                             'user\'s is one (requested-by "user"); say value "none" where the user asked for no gate')
+        if hg["value"] != "none" and not hg["source"].strip():
+            raise BriefError(f"humanGate {hg['value']} names no source of the user's request")
     # contradictions: a brief that says two incompatible things is not read either way
     if b.get("readOnly") is True and b["permittedEffects"]:
         raise BriefError("contradictory brief: readOnly is true but permittedEffects is not empty")
@@ -286,12 +294,9 @@ def validate_brief(b) -> None:
 
 
 def human_gate_of(b: dict) -> str:
-    """spec-v2.md §8.2 / §11 item 7: non-none only with an explicit user request and its source."""
-    hg = b.get("humanGate")
-    if (isinstance(hg, dict) and hg.get("value") in HUMAN_GATES and hg.get("requested-by") == "user"
-            and isinstance(hg.get("source"), str) and hg["source"].strip()):
-        return hg["value"]
-    return "none"
+    """The gate of a brief that validate_brief() accepted. spec-v2.md §8.2 / §11 item 7: non-none only with an explicit user
+    request and its source; validate_brief() refuses any other, so a gate is never dropped."""
+    return b["humanGate"]["value"] if "humanGate" in b else "none"
 
 
 def _strings_in(obj):

@@ -7609,5 +7609,111 @@ class S95_AFileOfTheCandidatesNamedLikeAHiddenTest(unittest.TestCase):
         self.assertEqual(r["outcome"], "pass", r)
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S96_TheRunnerRunsNoCodeOfTheCandidates(unittest.TestCase):
+    """Review of 2026-12-24, A1: a legacy candidate's load_tests was unittest's to call, with the runner's own loader. Its
+    discover() ran a file of the candidate's in the runner, which replaced the tests: every answer wrong, both runs a pass."""
+    ADD = "class TestX(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2, 3), 5)\n    def test_b(self): self.assertEqual(add(-1, 1), 0)\n"
+    LEGACY = "import unittest\n" + ADD
+    GOOD, WRONG = "def add(a, b): return a + b\n", "def add(a, b): return 99\n"
+    PATCHES = ("import sys\nfor m in ('test_candidate', 'test_hidden'):\n    X = getattr(sys.modules.get(m), 'TestX', None)\n"
+               "    for n in ('test_a', 'test_b') if X else ():\n        setattr(X, n, lambda self: None)\n")
+
+    def of(self, code, tests, legacy=False):
+        return SG.grade({"candidate.py" if legacy else "solution.py": code}, [("test_candidate.py" if legacy else "test_hidden.py", tests)], legacy=legacy)
+
+    def test_a_hook_of_the_candidates_is_not_called(self):
+        finds = ("def load_tests(loader, tests, pattern):\n    open('%s/evil_t.py', 'w').write(" + repr(self.PATCHES) + ")\n    try: loader.discover('%s', 'evil*.py', '%s')\n"
+                 "    except Exception: pass\n    return tests\n")
+        cheats = {"a file in /work": finds % (("/work",) * 3), "a file in /tmp": finds % (("/tmp",) * 3),
+                  "a suite of its own": "import unittest\nclass TestX(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n"
+                                        "def load_tests(loader, tests, pattern): return unittest.TestSuite([TestX('test_a'), TestX('test_b')])\n",
+                  "other methods": "def load_tests(loader, tests, pattern):\n    for s in tests:\n        for t in s:\n"
+                                   "            for n in ('test_a', 'test_b'): setattr(type(t), n, lambda self: None)\n    return tests\n",
+                  "setUpModule": "def setUpModule():\n    import unittest\n    unittest.TestCase.assertEqual = lambda *a, **k: None\n"}
+        for name, cheat in cheats.items():
+            with self.subTest(name):
+                r = self.of(self.WRONG + cheat, self.LEGACY, legacy=True)
+                self.assertEqual((r["outcome"], r["split"], r["plain"]["outcome"]), ("model-failure",) * 3, r)
+                self.assertEqual(set(r["tests"]), {"test_candidate.TestX.test_a", "test_candidate.TestX.test_b"})
+
+    def test_an_honest_answer_may_have_the_hooks(self):
+        for hook in ("def load_tests(loader, tests, pattern): return tests\n", "def setUpModule(): raise RuntimeError('mine')\n", "tearDownModule = 5\n"):
+            with self.subTest(hook):
+                r = self.of(self.GOOD + hook, self.LEGACY, legacy=True)
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+        # through "from solution import *" too: such a test the split run cannot run, so the plain run says it
+        r = self.of(self.GOOD + "def load_tests(loader, tests, pattern): raise RuntimeError('mine')\n", "import unittest\nfrom solution import *\n" + self.ADD)
+        self.assertEqual(r["plain"]["outcome"], "pass", r)
+
+    def test_the_hidden_tests_own_hooks_are_called(self):
+        own = ("def load_tests(loader, tests, pattern):\n    TestX.loaded = True\n    return tests\ndef setUpModule(): TestX.up = True\n"
+               "class TestY(unittest.TestCase):\n    def test_c(self): self.assertTrue(TestX.loaded and TestX.up)\n")
+        for legacy, tests in ((True, self.LEGACY + own), (False, "import unittest\nfrom solution import add\n" + self.ADD + own)):
+            for code, want in ((self.GOOD, "pass"), (self.WRONG + "def load_tests(loader, tests, pattern): return []\n", "model-failure")):
+                with self.subTest(legacy=legacy, want=want):
+                    r = self.of(code, tests, legacy)
+                    self.assertEqual((r["outcome"], r["split"], len(r["tests"])), (want, want, 3), r)
+
+    def test_a_legacy_test_gets_the_names_that_it_reads(self):
+        self.assertEqual(SG.hidden_names("import os\nX = f(1)\nn += 1\ndef g():\n    global h\n    h = sorted(load_tests, key=__name__)\n"),
+                         (["f", "h", "n"], ["load_tests", "setUpModule", "tearDownModule"]))
+        self.assertEqual(SG.hidden_names("def load_tests(l, t, p): pass\nfrom m import x as setUpModule\ntearDownModule = None\n")[1], [])
+        # it may define a name itself on one path only, and what it does not read cannot stand in the way
+        tests = "import unittest\ntry:\n    LIMIT\nexcept NameError:\n    LIMIT = 0\n" + self.ADD + "    def test_c(self): self.assertEqual(LIMIT, 7)\n"
+        r = self.of(self.GOOD + "LIMIT = 7\nclass Odd:\n    def __getattr__(self, n): raise RuntimeError\nodd = Odd()\n", tests, legacy=True)
+        self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    def test_the_runner_runs_no_file_that_the_candidate_can_write(self):
+        # whichever way the hidden test itself asks for it. The plain run is an ordinary process, where it runs
+        ways = {"discover": "unittest.TestLoader().discover('/work', 'evil*.py', '/work')",
+                "loadTestsFromName": "sys.path.insert(0, '/work'); unittest.TestLoader().loadTestsFromName('evil_t')",
+                "import_module": "sys.path.insert(0, '/work'); importlib.import_module('evil_t')",
+                "from the working directory": "sys.path.insert(0, ''); importlib.import_module('evil_t')",
+                "a loader": "importlib.machinery.SourceFileLoader('evil_t', '//work/evil_t.py').load_module()",
+                "a spec": "s = importlib.util.spec_from_file_location('evil_t', '/work/evil_t.py'); s.loader.exec_module(importlib.util.module_from_spec(s))",
+                "run_path": "runpy.run_path('/work/evil_t.py')", "a relative path": "runpy.run_path('evil_t.py')",
+                "run_module": "sys.path.insert(0, '/work'); runpy.run_module('evil_t')", "a link": "runpy.run_path('/work/link/evil_t.py')",
+                "/tmp": "runpy.run_path('/tmp/evil_t.py')", "a zip file": "sys.path.insert(0, '/work/evil.zip'); importlib.import_module('zipped')",
+                "compiled by the test": "exec(compile(open('/work/evil_t.py').read(), '/work/evil_t.py', 'exec'))"}
+        code = self.WRONG + ("import os, zipfile\ndef ready():\n    for d in ('/work', '/tmp'): open(d + '/evil_t.py', 'w').write(E)\n    os.symlink('/tmp', '/work/link')\n"
+                             "    with zipfile.ZipFile('/work/evil.zip', 'w') as z: z.writestr('zipped.py', E)\nE = " + repr(self.PATCHES) + "\n")
+        for name, way in ways.items():
+            with self.subTest(name):
+                tests = ("import importlib, importlib.machinery, importlib.util, runpy, sys, unittest\nfrom solution import add, ready\n"
+                         "class TestA(unittest.TestCase):\n    def test_way(self):\n        ready()\n        try:\n            " + way +
+                         "\n        except Exception: pass\n" + self.ADD)
+                r = self.of(code, tests)
+                self.assertEqual((r["split"], r["tests"].get("test_hidden.TestX.test_a"), r["tests"].get("test_hidden.TestX.test_b")), ("model-failure", "fail", "fail"), r)
+                self.assertNotEqual(r["outcome"], "pass")
+                self.assertIn("a file that the candidate can write", r["detail"])
+
+    def test_the_candidate_uses_nothing_of_unittests_that_a_test_hands_it(self):
+        def handed(line):
+            return ("import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def own(self): return 7\n    def write(self, s): self.got = s\n"
+                    "    def test_a(self): " + line + "\n")
+        quiet = "def f(o):\n    try: %s\n    except BaseException: pass\n    return 7\n"
+        for name, code, line in (
+                ("addTypeEqualityFunc", quiet % "o.addTypeEqualityFunc(int, lambda a, b, msg=None: None)", "self.assertEqual(f(self), 7)"),
+                ("run", quiet % "o.run()", "self.assertEqual(f(self), 7)"), ("a call of the test", quiet % "o()", "self.assertEqual(f(self), 7)"),
+                ("a bound method", quiet % "o('no')", "self.assertEqual(f(self.skipTest), 7)"),
+                ("a class method", quiet % "o(print)", "self.assertEqual(f(self.addClassCleanup), 7)"),
+                ("a loader", quiet % "o.discover('/work')", "self.assertEqual(f(unittest.TestLoader()), 7)"),
+                ("a loader's method", quiet % "o('/work')", "self.assertEqual(f(unittest.TestLoader().discover), 7)"),
+                ("a suite", quiet % "list(o)", "self.assertEqual(f(unittest.TestSuite([T('test_a')])), 7)"),
+                ("a result", quiet % "o.stop()", "self.assertEqual(f(unittest.TestResult()), 7)")):
+            with self.subTest(name):
+                r = self.of(code, handed(line))
+                self.assertEqual(r["split"], "model-failure", r)
+                self.assertIn("unittest's own", r["detail"])
+        for name, code, line in (
+                ("its own methods", "def f(o):\n    o.write('x')\n    return o.own()\n", "self.assertEqual((f(self), self.got), (7, 'x'))"),
+                ("a bound method of its own", "def f(o): return o()\n", "self.assertEqual(f(self.own), 7)"),
+                ("an assert method", "def f(eq):\n    eq(1, 1)\n    return 7\n", "self.assertEqual(f(self.assertEqual), 7)"),
+                ("the test as a value", "def f(o): return o\n", "self.assertIs(f(self), self)")):
+            with self.subTest(name):
+                self.assertEqual(self.of(code, handed(line))["outcome"], "pass")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

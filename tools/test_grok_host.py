@@ -745,9 +745,10 @@ class Routing(Base):
         b = read("brief-general.json")
         b["humanGate"] = {"value": "approval-required", "requested-by": "user", "source": "FAKE chat message 1"}
         self.assertEqual(self.decide(b)["human-gate"], "approval-required")
-        for who, src in (("policy", "x"), ("user", " ")):
+        for who, src in (("policy", "x"), ("user", " ")):  # refused since the review of 2026-12-24 (A3): "none" dropped it
             b["humanGate"] = {"value": "approval-required", "requested-by": who, "source": src}
-            self.assertEqual(self.decide(b)["human-gate"], "none")
+            with self.assertRaises(BR.BriefError):
+                BR.validate_brief(b)
 
     def test_r12_template_policy_blocks_the_general_task_at_gate1(self):
         p = self.route(FIX / "brief-general.json", policy=GROK / "host-policy.json")
@@ -6567,7 +6568,7 @@ class BreakTest3d215f8(IncompleteMock):
         (ws / "fixtures").mkdir(parents=True, exist_ok=True)
         (ws / "fixtures" / "transactions.csv").write_text(text, encoding="utf-8")
         b = json.loads((self.fix / "brief-general.json").read_text(encoding="utf-8"))
-        b["workspace"] = str(ws)
+        b.update(workspace=str(ws), sources=["fixtures/transactions.csv"])
         bp = self.write("brief-ws.json", b)
         pol = self.fix / "policy-ws.json"  # Gate 1: the workspace must be authorized
         pol.write_text(self.policy.read_text(encoding="utf-8").replace("/tmp/holdshort-grok-FAKE-workspace", str(ws)),

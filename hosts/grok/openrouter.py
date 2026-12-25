@@ -895,6 +895,53 @@ def _stop_micro(stop_at_usd) -> int:
     return min(stop, STOP_AT_MICRO, HARD_CAP_MICRO)
 
 
+def _limit_micro(usd) -> int | None:
+    """A limit of the policy's in microdollars, rounded down, or None when it is no finite amount."""
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0:
+        return None
+    return int((Decimal(str(usd)) * MICRO).to_integral_value(rounding=ROUND_FLOOR))
+
+
+def policy_problem(entries: list[dict], worst_micro: int, label: str, policy: dict):
+    """Why this call would pass a limit of the policy's allowances, or None. The policy's own numbers are those of the
+    moment it was made (its generated-at): what this ledger holds since then is added to them, a call without a settlement
+    at its reservation. Nothing did that: with calls-limit 1 and a per-task cap of $0.10, four dispatches of one task were
+    all sent, for $0.28 (review of 2026-12-24, A2). Calls and the task's total count dispatches, without those that were
+    released unsent; the remaining allowance counts every entry. A policy without generated-at counts the whole ledger."""
+    al = policy.get("allowances")
+    al = al if isinstance(al, dict) else {}
+    used, limit = al.get("calls-used"), al.get("calls-limit")
+    cap, left = _limit_micro(al.get("cash-cap-per-task-usd")), _limit_micro(al.get("cash-remaining-usd"))
+    if type(used) is not int or type(limit) is not int or used < 0 or cap is None or left is None:
+        return "the policy's allowances (calls-used, calls-limit, cash-cap-per-task-usd, cash-remaining-usd) are not usable"
+    since = None
+    if "generated-at" in policy:
+        since = parse_utc(policy["generated-at"])
+        if since is None or since > datetime.datetime.now(datetime.timezone.utc):
+            return "the policy's generated-at is not a time in the past, so what was spent since then is unknown"
+    end = {e["call-id"]: e for e in entries if e["entry"] == "settle"}
+    calls = task = total = 0
+    for e in entries:
+        at = parse_utc(e.get("ts")) if e["entry"] == "reserve" else None
+        if e["entry"] != "reserve" or since is not None and at is not None and at < since:
+            continue
+        done = end.get(e["call-id"])
+        micro = e["worst-case-micro"] if done is None else done["cost-micro"]
+        total += micro
+        if e.get("kind") == "dispatch" and not (micro == 0 and str(done.get("cost-source")).startswith("not sent (")):
+            calls += 1
+            task += micro if e.get("label") == label else 0
+    if used + calls + 1 > limit:
+        return f"call slots exhausted: {used} used by the policy + {calls} in the spend ledger since it was made + 1 > {limit}"
+    if task + worst_micro > cap:
+        return (f"task {label}: worst case ${micro_to_usd(worst_micro):.6f} + ${micro_to_usd(task):.6f} spent or reserved since "
+                f"the policy was made > per-task cap ${micro_to_usd(cap):.6f}")
+    if total + worst_micro > left:
+        return (f"worst case ${micro_to_usd(worst_micro):.6f} + ${micro_to_usd(total):.6f} spent or reserved since the policy was "
+                f"made > remaining allowance ${micro_to_usd(left):.6f}")
+    return None
+
+
 def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_USD):
     """A preview only; reserve() is the atomic check."""
     stop, spent = _stop_micro(stop_at_usd), spent_micro(ledger)
@@ -904,9 +951,10 @@ def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_
     return None
 
 
-def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None) -> str:
-    """Atomically check the budget and append a reservation. Raises BudgetError / LedgerError (RecheckRefused when
-    the lock is not free before deadline_at)."""
+def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None,
+            policy: dict | None = None) -> str:
+    """Atomically check the budget, and with a policy its allowances (policy_problem, for meta's label), and append a
+    reservation. Raises BudgetError / LedgerError (RecheckRefused when the lock is not free before deadline_at)."""
     if not _micro(worst_micro, positive=True):
         raise BudgetError("worst case must be a positive integer of microdollars")
     _require_user_ledger(ledger)
@@ -916,6 +964,9 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, dead
         if spent + worst_micro > stop:
             raise BudgetError(f"worst case ${micro_to_usd(worst_micro):.6f} + spent ${micro_to_usd(spent):.6f} > "
                               f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+        prob = None if policy is None else policy_problem(entries, worst_micro, meta["label"], policy)
+        if prob:
+            raise BudgetError(prob)
         call_id = uuid.uuid4().hex
         _append(ledger, entries, {**meta, "entry": "reserve", "call-id": call_id, "ts": now_iso(),
                                   "worst-case-micro": worst_micro, "spent-before-micro": spent})
@@ -1076,11 +1127,12 @@ def settlement(status, parsed, price: dict, worst_micro: int, max_tokens: int, i
 
 def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str, label: str,
          stop_at: float = STOP_AT_USD, timeout: float = CHAT_TIMEOUT_S, expected_provider: str = EXPECTED_PROVIDER,
-         deadline_at: float | None = None, recheck=None) -> dict:
+         deadline_at: float | None = None, recheck=None, policy: dict | None = None) -> dict:
     """One real POST /chat/completions with an atomic reservation, settlement and a redacted request log.
 
     body must carry model, plain-text messages and max_tokens. Raises BudgetError (or LedgerError)
-    before sending when the worst case would pass stop_at or the ledger is not intact.
+    before sending when the worst case would pass stop_at or an allowance of policy (policy_problem, with label as the
+    task), or the ledger is not intact.
     """
     # one absolute deadline (time.monotonic()) for everything from here: the log open, the spend-ledger lock wait,
     # the reservation and the network call. A caller that started earlier (dispatch's child) passes its own start's
@@ -1126,7 +1178,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise BudgetError(_diag(f"request log {request_log} unusable ({_exc_text(exc)}); nothing sent")) from exc
     try:
         return _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
-                            deadline_at, recheck)
+                            deadline_at, recheck, policy)
     finally:
         try:  # a close error never replaces the result or the primary exception (GPT review of 78a99a4, F3)
             os.close(log_fd)
@@ -1231,10 +1283,11 @@ def _exc_text(exc) -> str:
 
 
 def _chat_logged(body, price, ledger, log_fd, kind, label, stop_at, timeout, expected_provider, est, mt, worst,
-                 deadline_at, recheck) -> dict:
+                 deadline_at, recheck, policy) -> dict:
     try:
         call_id = reserve(ledger, worst, stop_at, {"kind": kind, "label": label, "model-requested": body["model"],
-                                                   "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at)
+                                                   "prompt-estimate": est, "max-tokens": mt}, deadline_at=deadline_at,
+                          policy=policy)
     except OSError as exc:  # a reservation that cannot be written is a ledger refusal, not a crash (break test of
         # 9a2da56, H4); if part of it was written the ledger no longer reads back, and every later call refuses
         raise LedgerError(f"the reservation could not be written ({_exc_text(exc)}); nothing sent; the spend ledger "
@@ -1512,11 +1565,21 @@ def _no_constant(name):
     raise ValueError(f"a non-JSON constant {name}")
 
 
+def _finite(text):
+    # 1e999 is JSON, and Python reads it as an infinity: the paid reply was kept, its record refused, and the task's outcome
+    # left unknown (review of 2026-12-24, A5)
+    v = float(text)
+    if not math.isfinite(v):
+        raise ValueError(f"a number out of range {text[:32]}")
+    return v
+
+
 def strict_loads(data):
-    """json.loads, refusing what JSON does not allow and Python's decoder accepts: NaN, Infinity and -Infinity, and a
+    """json.loads, refusing what JSON does not allow and Python's decoder accepts: NaN, Infinity and -Infinity (a number too
+    large for a float would be read as one), and a
     duplicate member in any object (the decoder keeps the last one silently, so a contradictory reply could lose an
     explicit null; GPT round 12 on #185 at bd4bff0, F2). A ValueError, like any other malformed document."""
-    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant, parse_float=_finite)
 
 
 def _framing_problem(headers):

@@ -236,9 +236,9 @@ the option is checked first. `--brief` and `--decision` must name regular files
 too: one that cannot be read as JSON (a pipe such as `<(...)`) is named on
 stderr, and the package holds only its path. One that cannot even be looked up (in
 a folder this user may not enter) is refused with `3` when the `--escalation-out`
-file exists already, which may then be the same file. A supervisor killed while it
-saves can leave a `.hs-<hex>.tmp` file beside the state, which can be deleted once
-no supervisor runs there.
+file exists already or has the same file name: it may then be the same file. A
+supervisor killed while it saves can leave a `.hs-<hex>.tmp` file beside the state,
+which can be deleted once no supervisor runs there.
 
 The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
 It records the stop without requesting human approval. Human involvement requires

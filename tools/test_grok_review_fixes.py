@@ -286,6 +286,8 @@ class Base(unittest.TestCase):
             os.environ["OPENROUTER_API_KEY"] = self._env
         self._td.cleanup()
 
+    limits: dict = {}   # of a test that dispatches one task many times: allowances above the fixture's
+
     def real_policy(self) -> dict:
         p = json.loads((FIX / "policy-FAKE-full.json").read_text(encoding="utf-8"))
         p["FAKE"] = False
@@ -295,13 +297,14 @@ class Base(unittest.TestCase):
         # the lead-direct profile keeps its price: Gate 5 compares every delegate against direct in the lead
         p["prices"] = {"source": "test", "fetched-at": now_iso(-60), MODEL: dict(PRICE),
                        "lead-grok-FAKE": p["prices"]["lead-grok-FAKE"]}
-        p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5})
+        p["allowances"].update({"stop-at-usd": 4.5, "cash-cap-per-task-usd": 0.5, **self.limits})
         p["profiles"][0]["request-params"] = {"reasoning": {"effort": "low"}, "temperature": 0}
         return p
 
     def brief(self, **over) -> dict:
         b = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
-        b.update({"workspace": str(self.ws), "estimatedTokens": 16000, **self._brief_dates})
+        b.update({"workspace": str(self.ws), "sources": ["fixtures/transactions.csv"], "estimatedTokens": 16000,
+                  **self._brief_dates})
         b.update(over)
         return b
 
@@ -745,6 +748,7 @@ class F12_IncompleteReply(Base):
         self.assertAlmostEqual(OR.spent_usd(self.spend), 0.0123, places=9)
 
     def test_f12_an_unknown_or_missing_finish_reason_is_unverified(self):
+        self.limits = {"calls-limit": 50}
         # GPT round on a26292e (P2): only a recognised "stop" is a success; missing, null, non-string, unknown or a
         # reply with more than one choice is UNVERIFIED (cost settled as reported; never response-content.txt)
         def drop(doc):
@@ -5198,6 +5202,7 @@ class Coord25_IntegrationOf26570ad(Base):
                 self._refused(st / name)
 
     def test_a_request_log_only_resembling_a_temporary_name_is_used(self):
+        self.limits = {"calls-limit": 50}
         # #185 (GPT on 26570ad, 9) refuses only the supervisor's exact temporary names, .hs-<SIBLING_HEX hex>.tmp; real
         # mode's own files follow the same rule (the coordinator on the merge of cf46401)
         for name in (".hs-requests.tmp", ".hs-0123456789abcde.tmp", ".hs-0123456789abcdefg.tmp", ".hs-0123456789ABCDEZ.tmp",
@@ -5403,6 +5408,7 @@ class Coord26_RealOutcomes(Base):
     ]
 
     def test_a_terminal_real_reply_records_its_outcome_and_releases_the_task(self):
+        self.limits = {"calls-limit": 50, "cash-cap-per-task-usd": 4.5}
         for name, build, cls, status, prc, crc, rid, cost in self.TERMINAL:
             with self.subTest(name):
                 self.fresh()
@@ -7010,6 +7016,202 @@ class MutantTool_ImportIsInert(unittest.TestCase):
     def test_running_the_tool_as_a_script_still_runs_the_rows_it_is_given(self):
         r = self._run(["tools/grok_real_fault_mutants.py", self.NO_ROW])
         self.assertEqual((r.returncode, r.stdout.strip().splitlines()[-1:]), (0, ["0 rows: all red"]), r.stderr)
+
+
+class ReviewOf20261224(Base):
+    """The independent review of 2026-12-24 (A2 to A6, A11), in real mode with a fake provider."""
+
+    def send(self, n, policy=None, rec=None, **brief):
+        """Dispatch number n of the task: a decision of its own, and a state directory of its own."""
+        bp, pp, dp, dec = self.decided(self.brief(notes=f"attempt {n}", **brief), policy)
+        shutil.rmtree(self.dir / "state", ignore_errors=True)
+        return self.dispatch(bp, pp, dp, rec=rec or Recorder(payload=reply(usage={"prompt_tokens": 700, "completion_tokens": 900, "cost": 0.07})))
+
+    def limited(self, **allowances):
+        p = self.real_policy()
+        p["allowances"].update({"calls-used": 0, "calls-limit": 50, "cash-remaining-usd": 4.5, **allowances})
+        return p
+
+    def test_a2_the_policys_limits_count_what_the_ledger_holds_since_it_was_made(self):
+        # calls-limit 1 and a per-task cap of $0.10: four dispatches of one task were sent, $0.07 -> $0.28
+        for name, allowances, sent, why in (
+                ("calls", {"calls-limit": 1}, 1, "call slots exhausted: 0 used by the policy + 1 in the spend ledger"),
+                ("calls the policy counted itself", {"calls-limit": 4, "calls-used": 2}, 2, "call slots exhausted: 2 used by the policy + 2"),
+                ("the task's cap", {"cash-cap-per-task-usd": 0.2}, 2, "task general-task: worst case $"),
+                ("the remaining allowance", {"cash-remaining-usd": 0.2}, 2, "> remaining allowance $0.200000")):
+            with self.subTest(name):
+                self.use_state_root(self.dir / name.replace(" ", "-"))
+                policy, results = self.limited(**allowances), []
+                for n in range(4):
+                    rc, rec, D, OR = self.send(n, policy)
+                    results.append((rc, len(rec.calls)))
+                self.assertEqual(results, [(0, 1)] * sent + [(3, 0)] * (4 - sent), self.out)
+                self.assertIn(why, self.out)
+                self.assertIn("no process started", self.out)
+                self.assertAlmostEqual(OR.spent_usd(self.spend), 0.07 * sent, places=9)
+                self.assertEqual(self.used.read_text().count("general-task"), sent, "a refused decision was used up")
+
+    def test_a2_an_unknown_outcome_counts_at_its_reservation_and_another_task_apart(self):
+        policy = self.limited(**{"cash-cap-per-task-usd": 0.1})
+        policy["authorization"]["scope"]["tasks"].append("another-task")
+        self.send(0, policy, rec=Recorder(error=OSError("no answer")))
+        rc, rec, D, OR = self.send(1, policy)
+        self.assertEqual((rc, len(rec.calls)), (3, 0), self.out)
+        self.assertIn("per-task cap $0.100000", self.out)
+        rc, rec, D, OR = self.send(2, policy, taskId="another-task")
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+
+    def test_a2_the_reservation_itself_is_the_check(self):
+        # under its lock: 12 processes at once, with two call slots left
+        OR = load("openrouter.py")
+        OR.TEST_STATE_ROOT = self.state_root
+        policy = self.limited(**{"calls-limit": 5, "calls-used": 3, "cash-cap-per-task-usd": 4.5})
+        ctx = multiprocessing.get_context("fork")
+        barrier, q = ctx.Barrier(12), ctx.Queue()
+
+        def one():
+            barrier.wait()
+            try:
+                OR.reserve(self.spend, 1000, 4.5, {"kind": "dispatch", "label": "t"}, policy=policy)
+                q.put("reserved")
+            except OR.BudgetError as exc:
+                q.put(str(exc)[:20])
+        procs = [ctx.Process(target=one) for _ in range(12)]
+        for p in procs:
+            p.start()
+        got = sorted(q.get(timeout=30) for _ in procs)
+        for p in procs:
+            p.join(30)
+        self.assertEqual(got, ["call slots exhausted"] * 10 + ["reserved"] * 2)
+
+    def test_a2_what_counts(self):
+        OR = load("openrouter.py")
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def at(s):
+            return (now + datetime.timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def entry(n, ts, micro=1000, kind="dispatch", label="t"):
+            return {"entry": "reserve", "call-id": str(n), "ts": ts, "worst-case-micro": micro, "kind": kind, "label": label}
+
+        def settled(n, micro, source="reported"):
+            return {"entry": "settle", "call-id": str(n), "ts": at(0), "cost-micro": micro, "cost-source": source}
+        policy = {"generated-at": at(-100), "allowances": {"calls-used": 0, "calls-limit": 1, "cash-cap-per-task-usd": 0.002, "cash-remaining-usd": 0.003}}
+
+        def why(entries, worst=1000, **over):
+            return OR.policy_problem(entries, worst, "t", {**policy, **over}) or ""
+        self.assertEqual(why([]), "")
+        self.assertEqual(why([entry(1, at(-101))]), "", "from before the policy")
+        self.assertIn("call slots", why([entry(1, at(-100))]))
+        self.assertIn("call slots", why([entry(1, "no time")]), "an entry without a readable time counts")
+        self.assertEqual(why([entry(1, at(-50)), settled(1, 0, "not sent (a gate failed)")]), "", "released unsent")
+        self.assertIn("call slots", why([entry(1, at(-50)), settled(1, 0)]), "a free reply is a call")
+        self.assertEqual(why([entry(1, at(-50), 2000, "calibration")]), "", "no dispatch, so neither a call nor the task's")
+        self.assertIn("remaining allowance", why([entry(1, at(-50), 2001, "calibration")]), "but money")
+        no_time = {k: v for k, v in policy.items() if k != "generated-at"}
+        self.assertIn("call slots", OR.policy_problem([entry(1, at(-9999))], 1, "t", no_time), "without it the whole ledger counts")
+        for bad in (at(60), "yesterday", None, 5):
+            self.assertIn("generated-at", why([], **{"generated-at": bad}))
+        for name, bad in (("calls-used", True), ("calls-limit", 1.5), ("calls-used", -1), ("cash-cap-per-task-usd", float("nan")),
+                          ("cash-remaining-usd", "4"), ("cash-remaining-usd", None)):
+            self.assertIn("not usable", why([], allowances={**policy["allowances"], name: bad}))
+        self.assertIn("not usable", why([], allowances=None))
+
+    def test_a3_a_human_gate_is_never_dropped(self):
+        br = load("brief_route.py")
+        good = {"value": "approval-required", "requested-by": "user", "source": "message 1"}
+        for change, why in (({"value": "approval_required"}, "is not one of"), ({"value": "approval-required "}, "is not one of"), ({"value": "Approval-Required"}, "is not one of"),
+                            ({"value": ""}, "is not one of"), ({"requested-by": "User"}, "only an explicit request"), ({"requested-by": "owner"}, "only an explicit request"),
+                            ({"requested-by": "policy"}, "only an explicit request"), ({"source": " "}, "names no source"), ({"value": "review-before-merge", "source": ""}, "names no source")):
+            with self.subTest(change):
+                brief = self.brief(humanGate={**good, **change})
+                with self.assertRaisesRegex(br.BriefError, why):
+                    br.validate_brief(brief)
+                bp, pp = self.write("b.json", brief), self.write("p.json", self.real_policy())
+                p = subprocess.run([sys.executable, str(ROOT / "hosts/grok/route.py"), "--brief", str(bp), "--policy", str(pp)], capture_output=True, text=True)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("Route:             blocked", p.stdout)
+        for gate in br.HUMAN_GATES:
+            self.assertEqual(br.decide(self.brief(humanGate={**good, "value": gate}), self.real_policy())["human-gate"], gate)
+        self.assertEqual(br.decide(self.brief(humanGate={"value": "none", "requested-by": "", "source": ""}), self.real_policy())["human-gate"], "none")
+
+    def test_a4_a_source_that_cannot_be_sent_refuses_before_anything_is_used(self):
+        (self.ws / "big.txt").write_text("x" * (64 * 1024 + 1))
+        (self.ws / "raw.bin").write_bytes(b"\xff\xfe\x00")
+        (self.dir / "outside.txt").write_text("private")
+        os.symlink(self.dir / "outside.txt", self.ws / "link.txt")
+        os.symlink("loop", self.ws / "loop")
+        os.mkfifo(self.ws / "pipe")
+        for n, (source, why) in enumerate((("missing.txt", "no such file"), ("two words.txt", "no such file"), ("SPEC", "no such file"), ("big.txt", "larger than 65536 bytes"), ("raw.bin", "not UTF-8"),
+                                           ("link.txt", "leads outside"), ("loop", "loop"), ("fixtures", "not a regular file"), ("pipe", "not a regular file"))):
+            with self.subTest(source):
+                rc, rec, D, OR = self.send(n, sources=["fixtures/transactions.csv", source])
+                self.assertEqual((rc, len(rec.calls), self.used.exists()), (3, 0, False), self.out)
+                self.assertIn("REFUSED: source " + source, self.out)
+                self.assertIn(why, self.out)
+        self.send(20, sources=["missing.txt", "fixtures/transactions.csv", "big.txt"])
+        self.assertIn("2 of the brief's 3 sources cannot be sent: missing.txt: no such file; big.txt: larger than", self.out)
+
+    def test_a4_a_source_that_names_no_file_is_said_and_not_sent(self):
+        (self.ws / "my notes.txt").write_text("a file with a space")
+        rc, rec, D, OR = self.send(0, sources=["https://example.com/spec.html", "the user's message of 3 May", "my notes.txt"])
+        self.assertEqual((rc, len(rec.calls)), (0, 1), self.out)
+        self.assertIn("Sources that name no file, so the model does not get them: https://example.com/spec.html; the user's message of 3 May\n", self.out)
+        sent = json.loads(rec.calls[0].data)["messages"][1]["content"]
+        self.assertIn("Source file my notes.txt:\n```\na file with a space", sent)
+        self.assertNotIn("example.com", sent)
+        (self.ws / "exact.txt").write_text("y" * 64 * 1024)
+        self.assertEqual(len(D.source_attachments(self.brief(sources=["exact.txt"]))[0][1]), 64 * 1024)
+
+    def test_a5_a_number_out_of_range_in_a_reply(self):
+        # Python reads 1e999 as an infinity: the reply was kept, and the record that held it refused afterwards
+        class Raw(Recorder):
+            def open(self, req, timeout=None):
+                self.calls.append(req)
+                resp = FakeResp(200, {})
+                resp._data = json.dumps(reply()).replace('"id": "gen-test"', '"id": "gen-test", "x": [1e999]').encode()
+                return resp
+        rc, rec, D, OR = self.send(0, rec=Raw())
+        self.assertEqual(len(rec.calls), 1)
+        response = next((self.dir / "state").glob("dispatch-*/response.json")).read_text()
+        self.assertNotIn("Infinity", response)
+        record = json.loads(response)
+        self.assertIsNone(record["response"])
+        self.assertIn("out of range", record["error"])
+        self.assertFalse(D._record_problem(record))
+        self.assertEqual(OR.spent_micro(self.spend), record["cost-micro"])
+        for text in ("1e999", '{"a": [-1e999]}'):
+            for decode in (OR.strict_loads, D._strict_json):
+                with self.assertRaises(ValueError):
+                    decode(text)
+
+    def test_a6_a_replaced_file_keeps_its_permission_bits(self):
+        ap = load("apply_files.py")
+        old = os.umask(0o077)
+        try:
+            for mode in (0o755, 0o600, 0o644, 0o640, 0o4755, 0o400):
+                with self.subTest(oct(mode)):
+                    f = self.ws / f"f{mode:o}"
+                    f.write_text("old")
+                    os.chmod(f, mode)
+                    ap.write_nofollow(self.ws, f.name, b"new\n")
+                    self.assertEqual((f.read_bytes(), os.stat(f).st_mode & 0o7777), (b"new\n", mode & 0o777))
+            os.umask(0o022)
+            ap.write_nofollow(self.ws, "made/new.py", b"x\n")
+            self.assertEqual(os.stat(self.ws / "made" / "new.py").st_mode & 0o7777, 0o644)
+        finally:
+            os.umask(old)
+
+    def test_a11_a_temperature_that_is_no_number(self):
+        for bad in (float("nan"), float("inf"), "0", True, -0.1, 2.5):
+            with self.subTest(bad):
+                policy = self.limited()
+                policy["profiles"][0]["request-params"] = {"temperature": bad}
+                rc, rec, D, OR = self.send(0, policy)
+                self.assertEqual((rc, len(rec.calls)), (3, 0), self.out)
+        policy["profiles"][0]["request-params"] = {"reasoning": {"x": [float("inf")]}}
+        rc, rec, D, OR = self.send(0, policy)
+        self.assertEqual((rc, len(rec.calls)), (3, 0), self.out)
 
 
 if __name__ == "__main__":

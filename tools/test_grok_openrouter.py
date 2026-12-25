@@ -176,7 +176,7 @@ class Base(unittest.TestCase):
     def brief(self, **over) -> dict:
         b = json.loads((FIX / "brief-general.json").read_text(encoding="utf-8"))
         b.update(self._brief_dates)
-        b["workspace"] = str(self.ws)
+        b.update(workspace=str(self.ws), sources=["fixtures/transactions.csv"])
         b["estimatedTokens"] = 16000
         b.update(over)
         return b

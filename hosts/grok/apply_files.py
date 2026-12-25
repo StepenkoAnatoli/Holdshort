@@ -166,12 +166,20 @@ def write_nofollow(ws: Path, rel: str, data: bytes) -> None:
         # a fresh temporary file renamed over the name: an existing inode (a hard link to a file outside the
         # workspace included) is replaced in this directory, never truncated or written in place (GPT review F3)
         tmp = f".{parts[-1]}.apply-{os.getpid()}-{os.urandom(8).hex()}"
-        ffd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644, dir_fd=fd)
+        try:   # the permission bits of the file that is replaced (a script stays executable, a private file private), no
+            # setuid, setgid or sticky bit; a new file is 0644 less the umask (review of 2026-12-24, A6)
+            old = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            keep = old.st_mode & 0o777 if stat.S_ISREG(old.st_mode) else None
+        except FileNotFoundError:
+            keep = None
+        ffd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o644 if keep is None else keep, dir_fd=fd)
         try:
             try:
                 view = memoryview(data)
                 while view:
                     view = view[os.write(ffd, view):]
+                if keep is not None:
+                    os.fchmod(ffd, keep)   # past the umask
                 os.fsync(ffd)
             finally:
                 os.close(ffd)

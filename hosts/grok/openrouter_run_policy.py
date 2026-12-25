@@ -228,6 +228,7 @@ def build(args) -> dict:
                               "direct in it); never a delegate candidate, never dispatched"})
     prices[args.lead_model] = {"input-per-mtok": args.lead_input_per_mtok, "output-per-mtok": args.lead_output_per_mtok,
                                "source": "operator: --lead-input-per-mtok / --lead-output-per-mtok"}
+    generated = OR.now_iso()   # before the ledger is read: what is spent from here on counts against the policy (policy_problem)
     spent = OR.spent_usd(args.spend_ledger)
     stop = OR.STOP_AT_USD
     verify_execution_path(res_pins)   # again, immediately before the policy is produced (TOCTOU, review 8)
@@ -235,7 +236,7 @@ def build(args) -> dict:
         "host": "grok",
         "FAKE": False,
         "description": "Generated run policy for one REAL OpenRouter test run (untracked). See hosts/grok/README.md.",
-        "generated-at": OR.now_iso(),
+        "generated-at": generated,
         "authorization": {
             "actor": args.actor,
             "granted": args.granted,

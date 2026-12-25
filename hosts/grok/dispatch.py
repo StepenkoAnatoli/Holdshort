@@ -83,6 +83,7 @@ import decimal
 import functools
 import hashlib
 import http.client
+import io
 import secrets
 import stat
 import importlib.util
@@ -391,8 +392,8 @@ NEEDS["openrouter.py"] = {
     "REQUEST_LOG_NAME": ("a non-empty string", _str),
     "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
     "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
-             "recheck=)", _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None,
-                                   deadline_at=None, recheck=None)),
+             "recheck=, policy=)", _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None,
+                                            deadline_at=None, recheck=None, policy=None)),
     "choice_error": ("a synchronous function of (reply)", _accepts(None)),
     "content_of": ("a synchronous function of (reply)", _accepts(None)),
     "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
@@ -401,8 +402,10 @@ NEEDS["openrouter.py"] = {
     "live_price_problem": ("a synchronous function of (model, price)", _accepts(None, None)),
     "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
     "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
+    "policy_problem": ("a synchronous function of (entries, worst, label, policy)", _accepts(None, None, None, None)),
     "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
     "provider_error": ("a synchronous function of (reply)", _accepts(None)),
+    "read_ledger": ("a synchronous function of (ledger)", _accepts(None)),
     "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
     "spend_ledger_problem": ("a synchronous function of (given)", _accepts(None)),
     "spent_usd": ("a synchronous function of (ledger)", _accepts(None)),
@@ -437,9 +440,9 @@ NEEDS[CLAUDE_TRANSPORT] = {
                      lambda v: type(v) is tuple and len(v) > 0 and all(_str(d) for d in v)),
     "budget_problem": ("a synchronous function of (ledger, worst, stop_at)", _accepts(None, None, None)),
     "chat": ("a synchronous function of (body, price, ledger=, request_log=, kind=, label=, stop_at=, deadline_at=, "
-             "recheck=, qualification_path=, beside=)",
+             "recheck=, qualification_path=, beside=, policy=)",
              _accepts(None, None, ledger=None, request_log=None, kind=None, label=None, stop_at=None, deadline_at=None,
-                      recheck=None, qualification_path=None, beside=None)),
+                      recheck=None, qualification_path=None, beside=None, policy=None)),
     "content_of": ("a synchronous function of (reply)", _accepts(None)),
     "fixed_path_problem": ("a synchronous function of (given, canonical, what)", _accepts(None, None, None)),
     "has_key": ("a synchronous function of ()", _accepts()),
@@ -450,7 +453,9 @@ NEEDS[CLAUDE_TRANSPORT] = {
     "max_tokens_within": ("a synchronous function of (budget, prompt_est, price)", _accepts(None, None, None)),
     "own_file_problem": ("a synchronous function of (path)", _accepts(None)),
     "preflight_problem": ("a synchronous function of (body, qualification_path, price)", _accepts(None, None, None)),
+    "policy_problem": ("a synchronous function of (entries, worst, label, policy)", _accepts(None, None, None, None)),
     "prompt_tokens_estimate": ("a synchronous function of (body)", _accepts(None)),
+    "read_ledger": ("a synchronous function of (ledger)", _accepts(None)),
     "request_problem": ("a synchronous function of (body)", _accepts(None)),
     "snapshot_problem": ("a synchronous function of (prices, model)", _accepts(None, None)),
     "spend_ledger_path": ("a synchronous function of (beside=)", _accepts(beside=None)),
@@ -1704,22 +1709,55 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     return brief, given, None
 
 
+# a source that names no file: a URL, or a phrase that does not end like a file name ("the user's message of 3 May")
+NOT_A_FILE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+|(?=.*\s)(?!.*\.[A-Za-z][A-Za-z0-9]{0,7}$).+", re.DOTALL)
+
+
+def named_only(brief: dict) -> list[str]:
+    """The sources that name no file: the model does not get them, and the dispatcher says so."""
+    return [s for s in brief["sources"] if NOT_A_FILE.fullmatch(s) and not os.path.lexists(Path(brief["workspace"]) / s)]
+
+
 def source_attachments(brief: dict) -> list[tuple[str, str]]:
-    """Text of each brief source that is a file inside the workspace (bounded, secret-scanned)."""
+    """The text of each brief source that is a file, without named_only(). A ValueError names every source that is
+    missing, too large, outside the workspace, no regular file or not UTF-8 (such a source was left out without a word,
+    and the prompt was paid; review of 2026-12-24, A4), or that holds a secret."""
     br = _load("grok_brief_route", "brief_route.py")
     ws = Path(brief["workspace"]).resolve()
-    out = []
+    out, problems, named = [], [], named_only(brief)
     for s in brief["sources"]:
-        if br.path_problem(brief["workspace"], s):
+        if s in named:
             continue
-        p = (ws / s).resolve()
-        if not (p.is_relative_to(ws) and p.is_file()) or p.stat().st_size > SOURCE_MAX_BYTES:
-            continue
-        text = p.read_text(encoding="utf-8", errors="strict")
-        found = br.secret_classes({"content": text})
-        if found:
-            raise ValueError(f"source {s} holds a secret-shaped value ({', '.join(found)}); not sent")
-        out.append((s, text))
+        try:
+            if br.path_problem(brief["workspace"], s):
+                problems.append(f"{s}: outside the workspace")
+                continue
+            p = ws / s
+            if not os.path.lexists(p):
+                problems.append(f"{s}: no such file")
+            elif not p.resolve().is_relative_to(ws):
+                problems.append(f"{s}: a link that leads outside the workspace")
+            elif not p.is_file():
+                problems.append(f"{s}: not a regular file")
+            else:
+                with open(p, "rb") as f:
+                    data = f.read(SOURCE_MAX_BYTES + 1)
+                if len(data) > SOURCE_MAX_BYTES:
+                    problems.append(f"{s}: larger than {SOURCE_MAX_BYTES} bytes")
+                    continue
+                text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()   # as read_text() read it
+                found = br.secret_classes({"content": text})
+                if found:
+                    problems.append(f"{s} holds a secret-shaped value ({', '.join(found)}); not sent")
+                else:
+                    out.append((s, text))
+        except UnicodeError:
+            problems.append(f"{s}: not UTF-8 text")
+        except (OSError, ValueError, RuntimeError) as exc:   # RuntimeError: a loop of links (Python before 3.13)
+            problems.append(f"{s}: cannot be read ({type(exc).__name__})")
+    if problems:
+        raise ValueError("source " + problems[0] if len(problems) == 1 else
+                         f"{len(problems)} of the brief's {len(brief['sources'])} sources cannot be sent: " + "; ".join(problems))
     return out
 
 
@@ -1789,6 +1827,10 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
         return None, None, prob
     try:
         body = payload_for(brief, dec, real=True, profile=profile)
+        heat = body.get("temperature", 0)
+        if isinstance(heat, bool) or not isinstance(heat, (int, float)) or not 0 <= heat <= 2:  # a NaN too
+            return None, None, f"request-params temperature {str(heat)[:40]} is not a number from 0 to 2"
+        json.dumps(body, allow_nan=False)  # nor a NaN or an infinity inside "reasoning"
         est = OR.prompt_tokens_estimate(body)
     except (OSError, ValueError) as exc:
         return None, None, str(exc)
@@ -1817,7 +1859,9 @@ def real_plan(args, brief: dict, dec: dict, live_check: bool = True):
             return None, None, (f"request-params reasoning.max_tokens {rmt!r} must be a positive integer below "
                                 f"max_tokens {body['max_tokens']} (the worst case covers max_tokens only)")
         prob = OR.budget_problem(args.spend_ledger, worst, policy["allowances"]["stop-at-usd"])
-    except OR.BudgetError as exc:
+        # a preview, as budget_problem is: chat() asks again under the lock of the reservation
+        prob = prob or OR.policy_problem(OR.read_ledger(args.spend_ledger), worst, dec["task-id"], policy)
+    except (OR.BudgetError, OSError) as exc:
         return None, None, str(exc)
     if prob:
         return None, None, prob
@@ -2255,11 +2299,19 @@ def _strict_constant(name):
     raise ValueError(f"a bare {name}, which JSON does not have")
 
 
+def _strict_float(text):
+    value = float(text)
+    if not math.isfinite(value):  # 1e999, as openrouter.py's strict_loads
+        raise ValueError(f"a number out of range {text[:32]}")
+    return value
+
+
 def _strict_json(text: str):
     """json.loads, refusing what the standard does not allow or leaves ambiguous (GPT on bd4bff0, F2): NaN, Infinity
-    and -Infinity, and an object with two members of one name (Python keeps the last, so a duplicated finish_reason
-    could hide an explicit null). A ValueError, as for any malformed body."""
-    return json.loads(text, parse_constant=_strict_constant, object_pairs_hook=_strict_object)
+    and -Infinity, a number that Python can only read as one of them, and an object with two members of one name
+    (Python keeps the last, so a duplicated finish_reason could hide an explicit null). A ValueError, as for any malformed body."""
+    return json.loads(text, parse_constant=_strict_constant, parse_float=_strict_float,
+                      object_pairs_hook=_strict_object)
 
 
 def classify(meta: dict, data: bytes, model: str | None = None):
@@ -2611,7 +2663,7 @@ def send_child(argv) -> int:
         try:
             r = OR.chat(body, price, ledger=args.spend_ledger, request_log=args.request_log, kind="dispatch",
                         label=dec["task-id"], stop_at=args.policy_doc["allowances"]["stop-at-usd"],
-                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck, **extra)
+                        deadline_at=started + OR.CHAT_TIMEOUT_S, recheck=recheck, policy=args.policy_doc, **extra)
         except OR.RecheckRefused as exc:
             # a gate, the decision, the authorization's lifetime or the deadline failed after chat()'s waits: the same
             # child refusal as at child_verify, not a budget refusal (GPT round 15, N6). Nothing was sent: the
@@ -2802,6 +2854,8 @@ def main(argv=None) -> int:
               else "No request sent; no process started.")
         return REFUSED
 
+    if named_only(brief):
+        print(shown(f"Sources that name no file, so the model does not get them: {'; '.join(named_only(brief))}"))
     if not args.real_openrouter:
         mode = "MOCK only"
     elif bound_provider(dec) == "anthropic":

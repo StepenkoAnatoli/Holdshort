@@ -63,6 +63,9 @@ Every paid run needs the owner's explicit go, each time.
   inside `output_tokens`, which the adapter refuses above `max_tokens`, so the worst case
   (`max_tokens` × output price) covers it (A4). Thinking tokens above output tokens are refused.
 - **Money:**
+  - **The policy's limits.** With `policy=`, as `dispatch.py` passes it, the calls and the money in this ledger since the
+    policy was made count against its `calls-limit`, per-task cap and remaining allowance, under the reservation's lock
+    (`openrouter.py` `policy_problem`; review of 2026-12-24, A2).
   - **Reservation.** The worst case is reserved before the call: prompt upper bound × input + `max_tokens` ×
     output, × 1.25, at the policy price. That price must not be below the pinned rate.
   - **Settlement.** Anthropic reports no cost, so a call settles at its tokens × the pinned rate. Haiku's
