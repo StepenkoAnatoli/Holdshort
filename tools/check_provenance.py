@@ -43,13 +43,12 @@ merged branch, says that it holds only if the base was not fast-forwarded to tha
 the commit the branch was cut from covers all of the branch, and charges it with whatever it
 merged from the base since.
 
-`--repo` is best a checkout of the base: git takes the merge attributes (.gitattributes) for the
-result from the checkout it runs in, as a real merge there does. A merge driver of the local
-config that it names, or a .gitattributes file git does not track, can so hide a change that a
-merge elsewhere, on GitHub for one, would make. --repo is the repository judged whatever GIT_DIR
-and its like say; attributes and rename settings of this machine are not used. A repository with
-grafts (info/grafts) fails closed, and so does one whose info/attributes sets how files merge, once
-the base has moved on.
+The merge is made in an empty repository of its own, in a temporary directory: no config, merge
+driver or attributes of this machine or of --repo's `.git` take part, only the .gitattributes files
+the base tracks. So it is the merge a clone without any setup makes; one that a configured driver
+would make clean is a conflict here, or has that driver's paths merged as text. (Exception: a
+.gitattributes that gives itself another working-tree-encoding is read as it is stored.) --repo is judged
+whatever GIT_DIR and its like say, and one with grafts (info/grafts) fails closed.
 
 `--base` and `--merge-commit` are each resolved once, to a commit, before any check:
 an annotated tag is peeled to its commit; a name git can read two ways, a special
@@ -64,8 +63,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -98,32 +99,27 @@ COMMIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
 # What the caller's environment (a git hook's, say) can put in place of --repo's own: each is dropped.
 NOT_OF_THE_REPO = frozenset((
     "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX",  # another repository
-    "GIT_INDEX_FILE", "GIT_ATTR_SOURCE",  # other merge attributes
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",  # other objects: git reads some without checking ids
     "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",  # other parents, other objects
     "GIT_SHALLOW_FILE",  # another cut of the history, or the sign that it is cut taken away
     "GIT_REFERENCE_BACKEND",  # other refs
     "GIT_TEST_COMMIT_GRAPH",  # git's own test switch: it overrides core.commitGraph
 ))
-# GIT_CONFIG_* and GIT_CONFIG stay: they set what the user's own ~/.gitconfig can as well, and safe.directory often
-# comes that way. The settings known to change a merge's result are fixed here, over all of them: where attributes come
-# from (merge=union, say, hides a conflict), the default driver, renames. A driver of the config that a .gitattributes
-# names is the documented exception. core.commitGraph: the graph is a cache of commits' parents, believed unchecked.
-SETTINGS = ("core.commitGraph=false", "core.useReplaceRefs=false", "attr.tree=", "core.attributesFile=",
-            "merge.default=text", "merge.renames=true", "merge.directoryRenames=conflict", "merge.renameLimit=0",
-            "merge.renormalize=false")
+# Config, GIT_CONFIG_* included, is the user's as in any git command (safe.directory often comes that way): the commands
+# run in --repo read history, trees and refs, which no other setting changes. The one that merges reads none
+# (_merge_tree). core.commitGraph: the graph is a cache of commits' parents, believed unchecked.
+SETTINGS = ("-c", "core.commitGraph=false", "-c", "core.useReplaceRefs=false")
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    # The objects as they are, not a local replacement (refs/replace).
-    env = {k: v for k, v in os.environ.items() if k.upper() not in NOT_OF_THE_REPO}
-    env |= {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_ATTR_NOSYSTEM": "1"}
-    fixed = [part for setting in SETTINGS for part in ("-c", setting)]
+def _git(repo: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    if env is None:
+        env = {k: v for k, v in os.environ.items() if k.upper() not in NOT_OF_THE_REPO}
+    env = env | {"GIT_NO_REPLACE_OBJECTS": "1"}  # the objects as they are, not a local replacement (refs/replace)
     try:
-        return subprocess.run(["git", *fixed, *args], cwd=repo, env=env, capture_output=True, timeout=120)
+        return subprocess.run(["git", *SETTINGS, *args], cwd=repo, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
-    except subprocess.TimeoutExpired as e:  # a merge driver can hang; a traceback's exit code 1 reads as a violation
+    except subprocess.TimeoutExpired as e:  # a traceback's exit code 1 reads as a violation
         raise FailClosed(f"git {args[0]} did not finish within {e.timeout:g} s") from e
 
 
@@ -175,17 +171,67 @@ def _same_place(a, b) -> bool:
         return False
 
 
-def _info_lines(repo: Path, name: str) -> tuple[Path, list[bytes]]:
-    """The path of the repository's info/<name>, which no setting makes git ignore, and its lines, comments left out."""
-    path = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-path", f"info/{name}", what=f"{name} lookup",
+def _refuse_grafts(repo: Path) -> None:
+    """FailClosed where the repository has grafts (info/grafts): git then shows commits with parents they do not have,
+    and no setting makes it stop."""
+    path = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-path", "info/grafts", what="grafts lookup",
                                         text=None)))
     try:
-        lines = path.read_bytes().splitlines()
+        lines = [line.strip() for line in path.read_bytes().splitlines()]
     except FileNotFoundError:
-        return path, []
+        return
     except OSError as e:
-        raise FailClosed(f"{path} cannot be read ({e}): what git takes from it is unknown") from e
-    return path, [line for line in lines if line.strip() and not line.startswith(b"#")]
+        raise FailClosed(f"{path} cannot be read ({e}): whether the history is the real one is unknown") from e
+    if any(line and not line.startswith(b"#") for line in lines):
+        raise FailClosed(f"{path} gives commits other parents than they have: move it away and check again")
+
+
+def _merge_tree(repo: Path, base: str, tip: str) -> subprocess.CompletedProcess:
+    """`git merge-tree` of the two commits as a repository with nothing but their history would do it: run in one made
+    for it, without the user's, the system's or --repo's config (merge drivers, rename settings), attributes or
+    replacements. It has --repo's object directory, where the result's trees are written, and the .gitattributes files
+    `base` tracks, which a merge done on a checkout of `base` obeys."""
+    objects = os.path.realpath(Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-path", "objects",
+                                                          what="object directory lookup", text=None))))
+    # --full-tree: from a subdirectory, git lists that one alone, its names cut.
+    listed = _must(repo, "ls-tree", "-r", "-z", "--full-tree", base, what="base's attributes lookup",
+                   text=None).split(b"\0")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_") or k.upper() == "GIT_EXEC_PATH"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="check-provenance-", ignore_cleanup_errors=True) as made:
+            home, work = Path(made, "home"), Path(made, "work")
+            home.mkdir()
+            (home / "config").touch()
+            env |= {"HOME": str(home), "XDG_CONFIG_HOME": str(home), "GIT_CONFIG_GLOBAL": str(home / "config"),
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
+            kind = "sha1" if len(base) == 40 else "sha256"
+            done = _git(home, "init", "-q", "--template=", f"--object-format={kind}", str(work), env=env)
+            if done.returncode != 0:
+                return done
+            for entry in listed:
+                about, _, name = entry.partition(b"\t")
+                parts = name.split(b"/")
+                if parts[-1] != b".gitattributes" or not about.startswith(b"100"):  # git obeys no symlink there
+                    continue
+                if any(part.lower() in (b"", b".", b"..", b".git") or os.name == "nt" and set(part) & set(b"\\:")
+                       for part in parts):
+                    raise FailClosed(f"{name!r} in the base is no path a checkout can have")
+                file = Path(work, *(part.decode(**ti.GIT_PATH_TEXT) for part in parts))
+                file.parent.mkdir(parents=True, exist_ok=True)
+                with open(file, "xb") as f:
+                    f.write(_must(repo, "cat-file", "blob", about.split()[2].decode("ascii"), what=f"{name!r} lookup",
+                                  text=None))
+            env |= {"GIT_DIR": str(work / ".git"), "GIT_WORK_TREE": str(work), "GIT_OBJECT_DIRECTORY": objects}
+            # A tree that is missing (a partial clone's) is an empty one to some Gits, without a word: those the merge
+            # reads are looked for first, of the merge's base, or of all history where several are merged into one.
+            bases = _git(work, "merge-base", "--all", base, tip, env=env).stdout.decode("ascii", "replace").split()
+            read = ["--no-walk", base, tip, *bases] if len(bases) < 2 else [base, tip]
+            there = _git(work, "rev-list", "--objects", "--quiet", "--filter=blob:none", *read, env=env)
+            if there.returncode != 0:
+                return there
+            return _git(work, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip, env=env)
+    except (OSError, ValueError) as e:
+        raise FailClosed(f"no clean repository to merge in could be made ({e})") from e
 
 
 def _holds(repo: Path, commit: str, other: str) -> bool:
@@ -212,13 +258,9 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
         if _must(repo, "rev-parse", "--is-shallow-repository", what="shallow check").strip() != "false":
             raise FailClosed(f"{name!r} and {branch!r} have each gone on, and this clone's history is cut (shallow): "
                              f"what a merge would change cannot be told from it — run git fetch --unshallow")
-        done = _git(repo, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip)
+        done = _merge_tree(repo, base, tip)
         tree = done.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
         if done.returncode == 0 and ti.OBJECT_ID.fullmatch(tree):
-            path, attributes = _info_lines(repo, "attributes")
-            if any(b"merge" in line for line in attributes):
-                raise FailClosed(f"{path} sets how files merge, in this clone only: a merge elsewhere would not do the "
-                                 f"same — take its merge attributes out and check again")
             return base, tree, f"{name} and the result of merging the branch into it"
         if done.returncode == 1:
             raise FailClosed(f"{branch!r} does not merge into {name!r} without conflicts: no result to judge — "
@@ -227,11 +269,11 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
         if done.returncode == 129:  # usage: --write-tree is not known
             raise FailClosed(f"{name!r} has moved on since {branch!r}, and only Git 2.38 or later can say what merging "
                              f"it would change — merge {name!r} into the branch, or use a newer Git")
-        if done.returncode == 0:
-            raise FailClosed(f"git merge-tree printed no tree for {branch!r} merged into {name!r}: a merge driver that "
-                             f"prints does this")
-        raise FailClosed(f"merge of {branch!r} into {name!r} failed (exit {done.returncode}): "
-                         f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+        partial = _git(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
+        raise FailClosed(f"merge of {branch!r} into {name!r} gave no result (exit {done.returncode}): "
+                         f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}"
+                         + (" — a partial clone that lacks objects has to fetch them first"
+                            if partial.returncode == 0 else ""))
     line = _must(repo, "rev-list", "--first-parent", "--parents", base, what="base history").splitlines()
     since = set(_must(repo, "rev-list", "--ancestry-path", f"{tip}..{base}", what="base history").split())
     took = None
@@ -264,9 +306,10 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if branch != want or not slug:
         raise Violation(f"branch {branch!r} is not sr/<task-id>/<slug> for task {task_id!r} "
                         f"(want sr/{task_id}/<slug>)")
-    path, grafts = _info_lines(repo, "grafts")
-    if grafts:
-        raise FailClosed(f"{path} gives commits other parents than they have: move it away and check again")
+    if "GIT_QUARANTINE_PATH" in os.environ:
+        raise FailClosed("run by a hook that receives a push: its commits are not in the repository yet, nor are the "
+                         "branches moved — check once the push is in")
+    _refuse_grafts(repo)
     # for-each-ref prints full ref names in a fixed format; `git branch --list` is human output, which a repository's
     # color.branch or color.ui (always) wraps in color escapes, so an existing branch read as absent. The pattern
     # also matches the refs below the branch: the name is compared exactly (task_ids.git_ref_names).
@@ -365,4 +408,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    for name in ("SIGTERM", "SIGHUP"):  # so that _merge_tree cleans up
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:
+            signal.signal(getattr(signal, name), lambda signum, _frame: sys.exit(128 + signum))
     sys.exit(main())

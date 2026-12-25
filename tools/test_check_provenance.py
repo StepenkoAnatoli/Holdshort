@@ -33,18 +33,23 @@
        the branch's, however it came about
   P26. nothing to judge fails CLOSED: no commit, a conflict, no shared history, work the base has by a squash merge
   P27. --worktree through a symlink is the worktree it names
-  P31. a git that hangs, or whose merge driver prints into its answer, fails CLOSED with the reason
+  P31. a git that hangs fails CLOSED with the reason; it, or a signal that stops the check, leaves no temporary
+       directory; where none can be made the check fails CLOSED
   P32. in a shallow clone a moved base fails CLOSED, naming the remedy, and a merged branch or an unmoved base is judged
   P33. a replacement object does not stand in for the branch
   P34. grafts do not make a merge of an ordinary commit: a graft file the environment names is not read, the
        repository's own fails CLOSED; nor does a commit-graph that says so
-  P35. --repo is judged, whatever repository or objects the environment names, and no merge attributes, default driver
-       or directory-rename setting of this machine make a conflict a clean merge
+  P35. --repo is judged, whatever repository or objects the environment names; from a hook that receives a push it
+       fails CLOSED
   P36. --worktree is the directory it names, not one whose name differs by case, and has to exist; where git lists two
        worktrees there, it fails CLOSED
   P28. a base that got the branch inside another branch, or in an octopus merge, fails CLOSED
   P29. a git without `merge-tree --write-tree` fails CLOSED once the base has moved on, and judges the rest as any other
   P30. an edit taken back is no change, whether main was merged in between or not
+  P37. a merge is judged as a clone without any setup makes it: config, merge drivers, untracked and info/attributes,
+       a bare --repo, one on another branch and the environment change nothing, tracked .gitattributes count
+  P38. SHA-256 ids, alternates of alternates and a repository path with odd characters are judged; objects a partial
+       clone lacks fail CLOSED
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -55,9 +60,11 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -329,7 +336,7 @@ class Provenance(unittest.TestCase):
         self._judged(2, "without conflicts", "src/")
         _git(self.repo, "checkout", "-q", "--orphan", "apart", env=self.env)
         _git(self.repo, "commit", "-qm", "another root", env=self.env)
-        self._judged(2, "failed (exit", "src/", base="apart")
+        self._judged(2, "unrelated histories", "src/", base="apart")
         _git(self.repo, "checkout", "-q", "main", env=self.env)
         _git(self.repo, "reset", "-q", "--hard", cut, env=self.env)
         _git(self.repo, "merge", "-q", "--squash", BRANCH, env=self.env)
@@ -352,18 +359,51 @@ class Provenance(unittest.TestCase):
                 raise subprocess.TimeoutExpired(cmd, kw["timeout"])
             return real(cmd, **kw)
         err = io.StringIO()
-        with mock.patch.object(cp.subprocess, "run", run), contextlib.redirect_stderr(err):
+        (self.tmp / "t").mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp / "t")), \
+                mock.patch.object(cp.subprocess, "run", run), contextlib.redirect_stderr(err):
             code = cp.main(["--repo", str(self.repo), "--task-id", TASK, "--branch", BRANCH, "--permitted", "src/"])
         self.assertEqual((code, len(hung)), (2, 1), err.getvalue())
         self.assertIn("git merge-tree did not finish", err.getvalue())
+        self.assertEqual(list((self.tmp / "t").iterdir()), [])
 
-    @unittest.skipUnless(MERGE_TREE and os.name == "posix", "merge-tree, and a shell for the driver")
-    def test_p31_a_merge_driver_that_prints_is_named(self):
-        _git(self.repo, "config", "merge.loud.driver", "echo merging; true", env=self.env)
-        (self.repo / ".gitattributes").write_text("src/keep.py merge=loud\n")
-        self._commit("src/keep.py", "ours\n")
-        self._main_commits("src/keep.py", "theirs\n")
-        self._judged(2, "a merge driver that prints", "src/")
+    def test_p31_no_place_for_a_temporary_repository_fails_closed(self):
+        self._commit("src/a.py")
+        self._main_commits("n.txt")
+        with mock.patch.object(cp.tempfile, "TemporaryDirectory", side_effect=OSError(28, "No space left")), \
+                self.assertRaises(cp.FailClosed):
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signals and a shell")
+    def test_p31_a_stopped_check_leaves_nothing(self):
+        self._commit("src/a.py")
+        self._main_commits("n.txt")
+        fake, temp = self.tmp / "bin", self.tmp / "t"
+        fake.mkdir()
+        temp.mkdir()
+        (fake / "git").write_text(f'#!/bin/sh\ncase "$*" in *merge-tree*) : > "{self.tmp}/hung"; exec sleep 60;; esac\n'
+                                  f'exec "{shutil.which("git")}" "$@"\n')
+        (fake / "git").chmod(0o755)
+        signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+        for signum in signals:
+            with self.subTest(signum.name):
+                child = subprocess.Popen([sys.executable, str(TOOL), "--repo", str(self.repo), "--task-id", TASK,
+                                          "--branch", BRANCH, "--permitted", "src/"], stderr=subprocess.DEVNULL,
+                                         # one this process ignores (a background job's) would be ignored there too
+                                         preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in signals],
+                                         env=dict(os.environ, TMPDIR=str(temp), PATH=f"{fake}:{os.environ['PATH']}"))
+                try:
+                    end = time.monotonic() + 60
+                    while not (self.tmp / "hung").exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                    self.assertTrue(list(temp.iterdir()))
+                    child.send_signal(signum)
+                    self.assertNotEqual(child.wait(timeout=60), 0)
+                finally:
+                    child.kill()
+                    child.wait()
+                self.assertEqual(list(temp.iterdir()), [])
+                (self.tmp / "hung").unlink()
 
     # P32 ---------------------------------------------------------------------
     # The tester's repro: with the merge's base cut off, an older common commit, still reached through another branch,
@@ -442,7 +482,7 @@ class Provenance(unittest.TestCase):
                                 "--permitted", "src/"], capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("other parents than they have", r.stderr)
-        own.write_text("# none\n\n")
+        own.write_text("# none\n\n  # nor here\n")
         self._judged(0, "PROVED", "src/", "secret.txt", base=self._at("main~1"), moved=False)
 
     def test_p34_a_commit_graph_does_not_make_a_merge(self):
@@ -482,47 +522,218 @@ class Provenance(unittest.TestCase):
             with self.subTest(name), mock.patch.dict(os.environ, {name: str(value)}):
                 self._judged(1, "['secret.txt']", "src/", moved=False)
 
-    # With merge.directoryRenames=false a new file in a directory the base renamed merged clean, and was PROVED.
-    def test_p35_a_directory_rename_setting_does_not_change_what_the_merge_is(self):
-        for name in "ab":
-            self._main_commits(f"src/{name}.py", f"{name}\n" * 9)
-        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
-        self._commit("src/new.py")
-        _git(self.repo, "mv", "src", "moved", env=self.env)
-        _git(self.repo, "commit", "-qm", "move", env=self.env)
-        self._judged(2, "without conflicts", "src/")
-        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "merge.directoryRenames",
-                                          "GIT_CONFIG_VALUE_0": "false"}):
-            self._judged(2, "without conflicts", "src/")
+    def test_p35_a_hook_that_receives_a_push_is_told_why(self):
+        self._commit("src/a.py")
+        with mock.patch.dict(os.environ, {"GIT_QUARANTINE_PATH": str(self.tmp)}):
+            self._judged(2, "once the push is in", "src/", moved=False)
 
-    # With merge=union the branch's edit of secret.txt merged clean into the base's, left no trace, and was PROVED.
-    def test_p35_attributes_of_this_machine_do_not_hide_a_conflict(self):
-        self._main_commits("secret.txt", "".join(f"{n}\n" for n in range(20)))
-        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
-        self._commit("src/b.py")
-        self._commit("secret.txt", "".join(f"{n}\n" for n in range(20) if n != 10))
-        self._main_commits("secret.txt", "".join(f"{n if n != 10 else 'ten'}\n" for n in range(20)))
-        _git(self.repo, "checkout", "-q", "-b", "at", env=self.env)
-        self._main_commits(".gitattributes", "* merge=union\n")
-        _git(self.repo, "checkout", "-q", "main", env=self.env)
-        union = self.tmp / "xdg" / "git" / "attributes"
-        union.parent.mkdir(parents=True)
-        union.write_text("* merge=union\n")
-        self._judged(2, "without conflicts", "src/")
-        for key, value in (("attr.tree", "refs/heads/at"), ("core.attributesFile", str(union)),
-                           ("merge.default", "union")):
-            with self.subTest(key), mock.patch.dict(os.environ, {
-                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}):
-                self._judged(2, "without conflicts", "src/")
-        for name, value in (("GIT_ATTR_SOURCE", "refs/heads/at"), ("XDG_CONFIG_HOME", str(self.tmp / "xdg"))):
-            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
-                self._judged(2, "without conflicts", "src/")
-        own = self.repo / ".git" / "info" / "attributes"
-        own.parent.mkdir(exist_ok=True)
-        own.write_text("* merge=union\n")
-        self._judged(2, "sets how files merge", "src/")
-        own.write_text("# merge\n*.ipynb filter=strip\n")
-        self._judged(2, "without conflicts", "src/")
+    # P37 ---------------------------------------------------------------------
+    # Each setting of the caller's could make a conflict a clean merge, or the merge another one, and the branch was
+    # PROVED: pinning them one by one never ended. The verdict must be that of a real merge in a fresh clone.
+    def _repo(self, name: str, attributes: dict, ours: dict, theirs: dict, *init: str) -> Path:
+        """A repository with src/a, src/dir/b and out, 20 lines each, and these .gitattributes files; the branch edits
+        the lines `ours` names, main those of `theirs` ({file: line})."""
+        repo = self.tmp / name
+        _git(self.tmp, "init", "-q", "-b", "main", *init, str(repo), env=self.env)
+        for key in ("user.email", "user.name"):
+            _git(repo, "config", key, "t@t", env=self.env)
+
+        def commit(files: dict) -> None:
+            for file, text in files.items():
+                (repo / file).parent.mkdir(parents=True, exist_ok=True)
+                (repo / file).write_text(text, newline="\n")
+            _git(repo, "add", "-f", *files, env=self.env)
+            _git(repo, "commit", "-qm", "c", env=self.env)
+
+        def lines(edited: int = 0, by: str = "") -> str:
+            return "".join(f"{n}{by if n == edited else ''}\n" for n in range(1, 21))
+        commit({**{file: lines() for file in ("src/a", "src/dir/b", "out")}, **attributes})
+        _git(repo, "checkout", "-qb", BRANCH, env=self.env)
+        commit({file: lines(line, " ours") for file, line in ours.items()} | {"src/new": "x\n"})
+        _git(repo, "checkout", "-q", "main", env=self.env)
+        commit({file: lines(line, " theirs") for file, line in theirs.items()})
+        return repo
+
+    def _real(self, repo: Path) -> int:
+        """The verdict, for --permitted src/, on a merge in a fresh clone."""
+        with tempfile.TemporaryDirectory(dir=self.tmp) as td:
+            clone = Path(td, "clone")
+            _git(self.tmp, "clone", "-q", "-b", "main", str(repo), str(clone), env=self.env)
+            done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", "merge", "-q", "-m", "m",
+                                   f"origin/{BRANCH}"], cwd=clone, env=self.env, capture_output=True)
+            if done.returncode:
+                return 2
+            changed = _git(clone, "diff", "--name-only", "HEAD~1", "HEAD", env=self.env).stdout.split()
+            return 0 if all(name.startswith("src/") for name in changed) else 1
+
+    def _on(self, repo: Path, **kw) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                               "--permitted", "src/"], capture_output=True, text=True, timeout=120, **kw)
+
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p37_the_merge_is_the_one_a_fresh_clone_makes(self):
+        apart, same, inside = {"src/a": 5}, {"src/a": 5, "out": 5}, {"src/a": 15}
+
+        def config(*pairs):
+            return lambda repo: [_git(repo, "config", key, value, env=self.env) for key, value in pairs]
+
+        def info(text):
+            def write(repo):
+                (repo / ".git" / "info").mkdir(exist_ok=True)
+                (repo / ".git" / "info" / "attributes").write_text(text)
+            return write
+
+        def untracked(repo):
+            (repo / ".gitattributes").write_text("* merge=union\n")
+
+        def on_the_branch(repo):
+            _git(repo, "checkout", "-q", BRANCH, env=self.env)
+
+        def bare(repo):
+            _git(repo, "config", "core.bare", "true", env=self.env)
+        top = ".gitattributes"
+        cases = (  # name, .gitattributes, the branch's edits, main's edits, the setup, the verdict
+            ("plain", {}, apart, inside, None, 0),
+            ("a driver for text", {}, same, {"out": 15}, config(("merge.text.driver", "true")), 1),
+            ("a driver the base names", {top: "out merge=keep\n"}, same, {"out": 15},
+             config(("merge.keep.driver", "true")), 1),
+            ("a default driver", {}, same, {"out": 5}, config(("merge.default", "union")), 2),
+            ("attributes of another tree", {}, same, {"out": 5}, config(("attr.tree", BRANCH)), 2),
+            ("untracked attributes", {}, same, {"out": 5}, untracked, 2),
+            ("info/attributes", {}, same, {"out": 5}, info("* merge=union\n"), 2),
+            ("info undoes binary", {top: "src/a binary\n"}, apart, inside, info("src/a !binary diff\n"), 2),
+            ("info undoes binary otherwise", {top: "src/a binary\n"}, apart, inside, info("src/a -binary\n"), 2),
+            ("info sets a tracked macro", {top: "[attr]gen merge=union\n"}, apart, {"src/a": 5}, info("src/a gen\n"),
+             2),
+            ("info about other things", {}, apart, inside, info("docs/merge.md text\nmerge/* -diff\n  # x\n"), 0),
+            ("bare, no text merge", {top: "src/a -merge\n"}, apart, inside, bare, 2),
+            ("bare, union", {top: "src/a merge=union\n"}, apart, {"src/a": 5}, bare, 0),
+            ("another branch checked out", {top: "src/a -merge\n"}, apart, inside, on_the_branch, 2),
+            ("in a directory", {"src/dir/.gitattributes": "b merge=union\n"}, {"src/dir/b": 5}, {"src/dir/b": 5},
+             None, 0),
+            ("in a directory, for that one alone", {"src/.gitattributes": "* merge=union\n"}, same, {"out": 5}, None,
+             2),
+            ("a worktree set elsewhere", {top: "src/a -merge\n"}, apart, inside, config(("core.worktree", "..")), 2),
+            ("a rename limit", {}, apart, inside, config(("merge.renameLimit", "1"), ("merge.renames", "false")), 0),
+        )
+        for n, (name, attributes, ours, theirs, setup, verdict) in enumerate(cases):
+            with self.subTest(name):
+                repo = self._repo(f"case{n}", attributes, ours, theirs)
+                self.assertEqual(self._real(repo), verdict, "the real merge")
+                if setup:
+                    setup(repo)
+                for place in (repo, repo / "src"):  # any directory of the checkout is --repo
+                    r = self._on(place)
+                    self.assertEqual(r.returncode, verdict, f"{place}: {r.stdout}{r.stderr}")
+
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p37_links(self):
+        repo = self._repo("linked", {}, {"src/a": 5}, {"src/a": 5})
+        link, attributes = self.tmp / "elsewhere" / "l", repo / ".gitattributes"
+        link.parent.mkdir()
+        try:
+            link.symlink_to(repo / "src", target_is_directory=True)
+            attributes.symlink_to("* merge=union")  # what git stores for it: the text a file would hold
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"this platform makes no symlink here ({e!r})")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", "link", env=self.env)
+        self.assertEqual((self._real(repo), self._on(repo).returncode), (2, 2), "git obeys no linked .gitattributes")
+        _git(repo, "reset", "-q", "--hard", "HEAD~2", env=self.env)
+        self._main_of(repo, "out")
+        r = self._on(link)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _main_of(self, repo: Path, name: str) -> None:
+        (repo / name).write_text("theirs\n")
+        _git(repo, "commit", "-qam", name, env=self.env)
+
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p37_the_environment_and_a_rename_setting_change_nothing(self):
+        xdg = self.tmp / "xdg" / "git" / "attributes"
+        xdg.parent.mkdir(parents=True)
+        xdg.write_text("* merge=union\n")
+        repo = self._repo("env", {}, {"src/a": 5, "out": 5}, {"out": 5})
+        _git(repo, "checkout", "-q", "-b", "at", env=self.env)
+        (repo / ".gitattributes").write_text("* merge=union\n")
+        _git(repo, "add", ".", env=self.env)
+        _git(repo, "commit", "-qm", "at", env=self.env)
+        _git(repo, "checkout", "-q", "main", env=self.env)
+        for env in ({}, {"GIT_ATTR_SOURCE": "refs/heads/at"}, {"XDG_CONFIG_HOME": str(self.tmp / "xdg")},
+                    {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "merge.default", "GIT_CONFIG_VALUE_0": "union"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertEqual(self._on(repo).returncode, 2)
+        # With merge.directoryRenames=false a new file in a directory the base renamed merged clean.
+        repo = self._repo("moved", {}, {"src/a": 5}, {"out": 5})
+        _git(repo, "mv", "src", "moved", env=self.env)
+        _git(repo, "commit", "-qm", "move", env=self.env)
+        _git(repo, "config", "merge.directoryRenames", "false", env=self.env)
+        self.assertEqual((self._real(repo), self._on(repo).returncode), (2, 2))
+
+    # P38 ---------------------------------------------------------------------
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p38_ids_alternates_and_paths(self):
+        apart, inside = {"src/a": 5}, {"src/a": 15}
+        with self.subTest("SHA-256"):
+            repo = self._repo("sha256", {".gitattributes": "out -merge\n"}, apart, inside, "--object-format=sha256")
+            self.assertEqual(self._on(repo).returncode, 0)
+        repo = self._repo("it's a \u00e9 dir;x", {}, apart, inside)
+        with self.subTest("path"):
+            r = self._on(repo)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        for n in range(3):
+            shared = self.tmp / f"shared{n}"
+            _git(self.tmp, "clone", "-q", "--shared", str(repo), str(shared), env=self.env)
+            _git(shared, "branch", BRANCH, f"origin/{BRANCH}", env=self.env)
+            repo = shared
+            with self.subTest(f"{n + 1} alternates deep"):
+                r = self._on(repo)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    @unittest.skipUnless(MERGE_TREE, "git merge-tree --write-tree")
+    def test_p38_objects_a_partial_clone_lacks(self):
+        full = self._repo("full", {}, {"src/a": 5, "out": 5}, {"src/a": 15, "out": 5})
+        _git(full, "config", "uploadpack.allowFilter", "true", env=self.env)
+        _git(full, "config", "uploadpack.allowAnySHA1InWant", "true", env=self.env)
+        for kind in ("blob:none", "tree:0"):
+            with self.subTest(kind):
+                clone = self.tmp / kind.replace(":", "-")
+                _git(self.tmp, "clone", "-q", "--no-checkout", f"--filter={kind}", full.as_uri(), str(clone),
+                     env=self.env)
+                _git(clone, "branch", BRANCH, f"origin/{BRANCH}", env=self.env)
+                r = self._on(clone)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("partial clone", r.stderr)
+        # One directory's tree gone: git read it as an empty one, and the branch's edit in it was not seen.
+        repo = self._repo("hole", {}, {"src/a": 5}, {"out": 5})
+        tree = _git(repo, "rev-parse", f"{BRANCH}:src/dir", env=self.env).stdout.strip()
+        lost = repo / ".git" / "objects" / tree[:2] / tree[2:]
+        lost.chmod(0o644)
+        lost.unlink()
+        r = self._on(repo)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("partial clone", r.stderr)
+        # With two merge bases git merges those first, onto theirs: a tree only that one has is read too.
+        repo = self._repo("cross", {}, {"src/a": 5}, {"out": 5})
+        root, a, b = (_git(repo, "rev-parse", name, env=self.env).stdout.strip()
+                      for name in ("main~1", "main", BRANCH))
+        for name, other in ((BRANCH, a), ("main", b)):
+            _git(repo, "checkout", "-q", name, env=self.env)
+            _git(repo, "merge", "-q", "-m", "cross", other, env=self.env)
+            if name == BRANCH:
+                (repo / "src" / "later").write_text("x\n")
+                (repo / "src" / "dir" / "b").write_text("changed\n")
+            else:
+                (repo / "src" / "dir" / "c").write_text("changed\n")
+            _git(repo, "add", ".", env=self.env)
+            _git(repo, "commit", "-qm", "on", env=self.env)
+        self.assertEqual(self._on(repo).returncode, 0)
+        tree = _git(repo, "rev-parse", f"{root}^{{tree}}", env=self.env).stdout.strip()
+        lost = repo / ".git" / "objects" / tree[:2] / tree[2:]
+        lost.chmod(0o644)
+        lost.unlink()
+        r = self._on(repo)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
     # P36 ---------------------------------------------------------------------
     def test_p36_a_worktree_that_is_gone_or_listed_twice(self):
@@ -596,10 +807,10 @@ class Provenance(unittest.TestCase):
     def test_p29_an_old_git_judges_what_it_can(self):
         real = cp._git
 
-        def old(repo, *args):
+        def old(repo, *args, env=None):
             if args[0] == "merge-tree":
                 return subprocess.CompletedProcess(args, 129, b"", b"usage: git merge-tree <base-tree> <branch1>")
-            return real(repo, *args)
+            return real(repo, *args, env=env)
 
         def check(*permitted):
             return cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=list(permitted))

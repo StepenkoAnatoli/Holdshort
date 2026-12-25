@@ -36,8 +36,8 @@ blocker in one of two categories:
    branch, a squash merge it went on from, a fast-forward to a branch stacked on it) is
    not judged again unless `--base` is that commit. `--merge-commit` is only checked to
    hold the branch; for a merge into another line than `main`, name that line in `--base`.
-   A repository with grafts (`.git/info/grafts`) fails closed until they are moved away, and,
-   once the base has moved on, one whose `.git/info/attributes` sets how files merge.
+   A repository with grafts (`.git/info/grafts`) fails closed until they are moved away.
+   The merge is made without config, merge drivers or attributes other than the base's tracked ones.
 3. Exit 0 (`PROVED`) is source-inspection-level evidence for the record: quote the file
    list. Exit 1 (`VIOLATION`) is a blocking record naming the offenders. Exit 2
    (`FAIL-CLOSED`: branch absent, no merge to judge, git unreadable) is `unresolved` — absence is never clean.
