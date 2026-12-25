@@ -145,7 +145,8 @@ class BillingQualification(unittest.TestCase):
                     da.build_dispatch_fn(api_key="k", qualification_path=target, prices_path=prices)
 
     def test_synthetic_evidence_is_recognised_when_rewrapped_or_reencoded(self):
-        for body in (b"Synthetic\r\n  test only", "SYNTHETIC TEST ONLY: x".encode("utf-16")):
+        for body in (b"Synthetic\r\n  test only", "SYNTHETIC TEST ONLY: x".encode("utf-16"),
+                     json.dumps({"captured": "SYNTHETIC\r\n\tTEST ONLY"}).encode()):
             record = deepcopy(self.record)
             (Path(self.temp.name) / "rate.txt").write_bytes(body)
             for refs in (record["evidence_refs"], *(p["evidence_refs"] for p in record["profiles"].values())):
@@ -153,6 +154,21 @@ class BillingQualification(unittest.TestCase):
             self.save(record)
             with self.subTest(body=body), self.assertRaisesRegex(bq.BillingQualificationError, "synthetic test record"):
                 self.load()
+
+    def test_a_synthetic_note_is_recognised_however_it_is_wrapped(self):
+        for note in ("SYNTHETIC\nTEST ONLY", "synthetic\ttest only", "Reviewed.\r\nSynthetic\r\nTest\r\nOnly",
+                     "SYNTHETIC\u00a0TEST\u2028ONLY", "SYNTHETIC \n\t TEST  ONLY", ["SYNTHETIC\nTEST ONLY"],
+                     {"text": "SYNTHETIC\nTEST ONLY"}):
+            self.save(dict(self.record, note=note))
+            with self.subTest(note=note), self.assertRaisesRegex(bq.BillingQualificationError, "synthetic test record"):
+                self.load()
+        for note in ("Reviewed on 2 pages:\n\trates,\r\n\tlimits; no synthetic data. Test only cloud-C first.",
+                     r"see C:\new\test only", "", None):
+            self.save(dict(self.record, note=note))
+            with self.subTest(note=note):
+                self.assertEqual(self.load()["note"], note)
+        self.save({key: value for key, value in self.record.items() if key != "note"})
+        self.load()
 
     def test_evidence_that_turns_synthetic_stops_an_adapter_already_built(self):
         import dispatch_adapter as da

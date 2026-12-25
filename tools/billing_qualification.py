@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import time
 
 try:
@@ -48,8 +49,10 @@ def _positive_integer(value):
 
 
 def _refuse_synthetic(text, endpoint):
-    # Letter case, line wrapping and UTF-16 do not hide it.
-    if endpoint != SYNTHETIC_ENDPOINT and SYNTHETIC_TEXT.encode() in b" ".join(text.replace(b"\0", b"").upper().split()):
+    # Letter case, line wrapping and UTF-16 do not hide it. In JSON (the note, or a captured response) a line break, a
+    # tab or an unusual space is an escape, so an escape counts as a blank.
+    text = re.sub(rb"\\(?:[bfnrt]|u[0-9a-f]{4})", b" ", text.replace(b"\0", b""), flags=re.IGNORECASE)
+    if endpoint != SYNTHETIC_ENDPOINT and SYNTHETIC_TEXT.encode() in b" ".join(text.upper().split()):
         _refuse("a synthetic test record cannot qualify a real send")
 
 
