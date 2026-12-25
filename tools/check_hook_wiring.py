@@ -6,6 +6,8 @@ silently bypassable locally:
 
   * repo-local core.hooksPath != `.githooks` (unset, wrong, or global-only —
     the same stale-copy failure that motivated 97a7e83),
+  * the core.hooksPath git uses in this checkout is another one: a worktree's own
+    (extensions.worktreeConfig, `git config --worktree`) overrides the repo-local,
   * `.githooks/pre-commit` missing from the worktree or not a plain file,
   * hook lost its executable bit (the real failure 967a179 shipped once),
   * tracked mode in git is not 100755 (a future commit could ship an
@@ -99,6 +101,14 @@ def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
                         "to wire the pre-commit gate")
     elif normalized != ".githooks":
         problems.append(f"repo-local core.hooksPath is {configured!r}, expected '.githooks'")
+
+    else:
+        # What git uses here: the worktree's own config, where there is one, comes after the repo-local.
+        used = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root, capture_output=True)
+        effective = (used.stdout[:-1] if used.stdout.endswith(b"\n") else used.stdout).decode(**PATH_TEXT)
+        if used.returncode != 0 or effective.replace("\\", "/").rstrip("/") != ".githooks":
+            problems.append(f"core.hooksPath in effect is {effective!r}, not the repo-local '.githooks': a setting of "
+                            "this worktree (`git config --worktree`) or of git's command line overrides it")
 
     if not hook.exists():
         problems.append(f"{hook} missing from the worktree (deleted after wiring?)")

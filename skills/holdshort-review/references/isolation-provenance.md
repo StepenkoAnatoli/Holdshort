@@ -19,7 +19,7 @@ blocker in one of two categories:
 | --- | --- | --- |
 | Branch not named `sr/<task-id>/<slug>` for the brief's task, or task id invalid | Required check | Provenance unprovable — no host naming rule binds this diff to the brief |
 | Diff touches files outside `permitted-effects` | Safety / permission | Possible unauthorized effect (Gate 1); scope refused at review, not excused by intent |
-| Branch with no commit past the base, or sharing no history with it | Required check (`unresolved`, exit 2) | No work, or the base was fast-forwarded to the branch: nothing says where the branch began |
+| `--base` not an ancestor of the branch (re-homed diff) | Required check | Diff window hides provenance — the merge-base must be the claimed base |
 | Live worktree path not on the claimed branch | Required check | Work happened outside the claimed isolation, or the claim is stale |
 
 ## Procedure
@@ -28,16 +28,9 @@ blocker in one of two categories:
    `permitted-effects` prefixes. Missing triple = unresolved, not approval.
 2. Run `tools/check_provenance.py --repo … --task-id … --branch … --permitted …`
    (add `--worktree …` while the worktree is live, `--merge-commit …` after the merge).
-   Judged are the changes on the branch's own line since it left the base, without what
-   it merged from the base, so other workers' merges change nothing. When the tool says
-   the history does not settle it (exit 2), pass as `--base` the commit the branch was
-   cut from: `base_commit` in what `tools/spawn_worker.py` printed and recorded. That
-   also charges the branch with whatever it merged from the base since; if it did, name
-   the base's commit from before the fast-forward instead. Commits a fast-forward of the
-   base, or of the branch, passed over before the branch went on show only that way.
 3. Exit 0 (`PROVED`) is source-inspection-level evidence for the record: quote the file
-   list and the commit range. Exit 1 (`VIOLATION`) is a blocking record naming the offenders. Exit 2
-   (`FAIL-CLOSED`: branch absent, nothing past the base, git unreadable) is `unresolved` — absence is never clean.
+   list. Exit 1 (`VIOLATION`) is a blocking record naming the offenders. Exit 2
+   (`FAIL-CLOSED`: branch absent, git unreadable) is `unresolved` — absence is never clean.
 4. Record per [blocked-review.md](blocked-review.md): ID, category (table above),
    severity, revision, evidence (tool command + output), correction (re-scope the diff or
    re-do the work in the claimed isolation), disposition.

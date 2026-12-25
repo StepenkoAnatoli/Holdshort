@@ -150,6 +150,43 @@ class OnboardingPath(unittest.TestCase):
                 finally:
                     shutil.rmtree(c["tmp"], ignore_errors=True)
 
+    def test_what_overrides_or_misdirects_the_wiring_is_refused_before_anything_is_written(self):
+        ih = _load_module()
+        c = _fresh_clone(self.bare)
+
+        def git(cwd, *args):
+            return subprocess.run(["git", *args], cwd=cwd, env=c["env"], capture_output=True, text=True)
+
+        def install(root, **env):
+            out = io.StringIO()
+            with mock.patch.object(ih, "REPO_ROOT", root), \
+                    mock.patch.object(ih, "HOOK", root / ".githooks" / "pre-commit"), \
+                    mock.patch.dict(os.environ, env), redirect_stdout(out), redirect_stderr(out):
+                return ih.main(), out.getvalue()
+        try:
+            clone, tree, other = c["dst"], c["tmp"] / "tree", c["tmp"] / "other"
+            git(clone, "worktree", "add", "-q", "--detach", str(tree))
+            git(clone, "config", "extensions.worktreeConfig", "true")
+            git(tree, "config", "--worktree", "core.hooksPath", "/my/hooks")
+            code, said = install(tree)
+            self.assertEqual(code, 1, said)
+            self.assertIn("'/my/hooks'", said)
+            self.assertEqual(git(clone, "config", "--local", "core.hooksPath").stdout, "")
+            git(c["tmp"], "init", "-q", str(other))
+            code, said = install(clone, GIT_DIR=str(other / ".git"))
+            self.assertEqual(code, 1, said)
+            self.assertIn("another repository", said)
+            for repo in (clone, other):
+                self.assertEqual(git(repo, "config", "--local", "core.hooksPath").stdout, "")
+            self.assertEqual(install(clone, GIT_DIR=str(clone / ".git"))[0], 0, "a GIT_DIR that names this one is fine")
+            self.assertNotIn("replaced", install(clone)[1])
+            git(clone, "config", "core.hooksPath", ".husky")
+            code, said = install(clone)
+            self.assertEqual(code, 0, said)
+            self.assertIn("replaced the repository's own core.hooksPath, '.husky'", said)
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
     def test_a_directory_that_is_not_the_top_of_a_checkout_is_refused(self):
         ih = _load_module()
         c = _fresh_clone(self.bare)

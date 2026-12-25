@@ -60,6 +60,7 @@
        branch; one port goes to one worker, whichever registry entry comes first; of one task id, one spawn wins and
        the others remove nothing of it, with one registry or one each
   S44. a lock another holder keeps fails the spawn closed with nothing done; a killed holder's lock is free at once
+  S47. a lock can be taken by everyone who may write its directory, whatever the umask of the one who made it
   S45. a registry given through a symlink is the file it names, and stays so
   S46. the record names the commit the branch was cut from
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
@@ -1323,6 +1324,34 @@ class SpawnWorker(unittest.TestCase):
         began = time.monotonic()
         self._spawn(task_id="b4e0d2e3")
         self.assertLess(time.monotonic() - began, 60)
+
+    # S47 ---------------------------------------------------------------------
+    # The lock was made with its maker's umask: in a repository shared with a group, no second user could spawn.
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_s47_a_lock_in_a_shared_directory_is_open_to_those_who_share_it(self):
+        umask = os.umask(0o022)
+        try:
+            for mode, want in ((0o2775, 0o660), (0o755, 0o600), (0o1777, 0o666)):
+                with self.subTest(directory=oct(mode)):
+                    folder = self.tmp / f"d{mode:o}"
+                    folder.mkdir()
+                    folder.chmod(mode)
+                    with sw._exclusive(folder / "lock", "it"):
+                        pass
+                    self.assertEqual(stat.S_IMODE(os.stat(folder / "lock").st_mode), want)
+        finally:
+            os.umask(umask)
+        real = open
+
+        def read_only(path, mode="r", *a, **kw):
+            if "+" in mode and not isinstance(path, int):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, mode, *a, **kw)
+        lock = self.tmp / "d755" / "lock"
+        with mock.patch("builtins.open", read_only), mock.patch.object(sw, "LOCK_WAIT_S", 0.2), \
+                sw._exclusive(lock, "it"), self.assertRaises(sw.FailClosed):
+            with sw._exclusive(lock, "it"):
+                pass
 
     # S45 ---------------------------------------------------------------------
     def test_s45_a_registry_given_through_a_symlink_is_the_file_it_names(self):

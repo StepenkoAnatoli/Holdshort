@@ -41,8 +41,7 @@ The operating system releases both when the holder exits, however it exits; the 
 needs the lock file ignored too).
 A wait longer than LOCK_WAIT_S fails closed with nothing done.
 
-The record names the commit the branch was cut from (`base_commit`): the `--base` that
-`tools/check_provenance.py` can use whatever main does afterwards.
+The record names the commit the branch was cut from (`base_commit`), whatever main does later.
 
 Exit codes: 0 done (spawn prints the record JSON); 1 usage/collision/refusal with reason;
 2 fail-closed (git unreadable, registry corrupt, half-spawn rollback failed).
@@ -132,13 +131,39 @@ def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
     return tip
 
 
+def _open_lock(path: Path):
+    """The lock file, open. Whoever may write its directory (a repository shared with `git init --shared`, say) must be
+    able to lock it, whatever the umask of the one who made it: a new one is given the directory's write permissions,
+    and one that cannot be written is opened to read, which is enough to lock it."""
+    for wait in (0.05, 0.2, 1.0, None):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            pass
+        else:
+            if os.name == "posix":
+                who = stat.S_IMODE(os.stat(path.parent).st_mode) & 0o022
+                os.fchmod(fd, 0o600 | who | who << 1)
+            return open(fd, "r+b")
+        try:
+            return open(path, "r+b")
+        except PermissionError:
+            try:
+                return open(path, "rb")
+            except PermissionError:  # made this instant, and not given its permissions yet
+                if wait is None:
+                    raise
+                time.sleep(wait)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 @contextlib.contextmanager
 def _exclusive(path: Path, what: str):
     """Holds an exclusive lock on the file `path` (created if absent, and never removed: a waiter could hold the
     removed one). flock on POSIX, msvcrt.locking on Windows: both exclude other processes and other threads of this
     one, and the operating system releases them when the holder exits, killed or not."""
     try:
-        f = open(path, "a+b")
+        f = _open_lock(path)
     except OSError as e:
         raise FailClosed(f"the lock on {what} ({path}) cannot be opened ({e}) — nothing done") from e
     with f:
