@@ -86,6 +86,10 @@ Invariants under test (each one is a real failure mode, not decoration):
        target is never shown: a checkout with core.symlinks=false holds the link as a file of its target's text. A
        link the commit holds below an app root whose name is no store's is not read, as Path.rglob() does not read
        it, and a link of the checkout's own is still followed
+  A33. (review of f926e30e, B14) an expired row is named on every run and refuses nothing, a new string is refused as
+       before, and triage renews the row and keeps the others
+  A34. (same) a row that is not whole (no expiry, a text as rows were, a note that names a digest) fails CLOSED
+  A35. (same) the tracked baseline is whole
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -96,6 +100,7 @@ itself, and no test ever prints a credential-shaped value.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import errno
 import fnmatch
 import hashlib
@@ -124,6 +129,7 @@ spec.loader.exec_module(cads)
 FAKE = "github_pat_" + "A1b2C3d4E5" * 6
 PARTIAL = "github_pat_" + "11CL4M2GQ0"          # 11 chars after prefix: sub-threshold
 FAKE_ANTHROPIC = "sk-ant-" + "fake0123456789" + "abcdef0123"
+ROW = {"class": "x", "status": "fixture", "triaged": "2026-01-01", "expires": "2027-01-01", "note": "triaged"}
 
 
 def apfs_refused(e: OSError) -> bool:
@@ -260,7 +266,7 @@ class AppDbSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
             baseline = Path(td) / "b.json"
-            baseline.write_text(json.dumps({"digests": {digest: "pre-existing (triaged)"}}),
+            baseline.write_text(json.dumps({"digests": {digest: cads.new_row("github-pat-fine-grained", "fixture", "t")}}),
                                 encoding="utf-8")
             r = self._run(app, baseline)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -281,6 +287,75 @@ class AppDbSecrets(unittest.TestCase):
             doc = json.loads(baseline.read_text(encoding="utf-8"))
         self.assertIn(digest, doc["digests"])
         self.assertNotIn(FAKE, json.dumps(doc), "baseline must hold digests, never values")
+        self.assertEqual({k: doc["digests"][digest][k] for k in ("class", "status", "note")},
+                         {"class": "github-pat-fine-grained", "status": "unproven", "note": "unit-test triage"})
+        self.assertIn("WARNING — 1 baselined string(s) in these stores may be valid credentials", again.stdout)
+
+    # A33 (review of f926e30e, B14) ----------------------------------------
+    def _on(self, day: str, app: Path, baseline: Path, *extra: str) -> tuple[int, str]:
+        """The check as run on `day`: no test here depends on today's date."""
+        out = io.StringIO()
+        with mock.patch.object(cads, "_today", return_value=datetime.date.fromisoformat(day)), \
+                mock.patch.dict(os.environ), contextlib.redirect_stdout(out):
+            code = cads.run(cads.parse_args(["--baseline", str(baseline), "--db-dir", str(app), *extra]))
+        return code, out.getvalue()
+
+    def test_a33_an_expired_row_is_named_on_every_run_and_refuses_nothing(self):
+        digest, other = (hashlib.sha256(v.encode()).hexdigest() for v in (FAKE, FAKE_ANTHROPIC))
+        row = {**ROW, "class": "github-pat-fine-grained", "status": "unproven", "expires": "2026-03-01"}
+        named = f"EXPIRED ROW {digest[:8]} (github-pat-fine-grained): not proven revoked since 2026-01-01, expired " \
+                "2026-03-01; triage it"
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
+            baseline = Path(td) / "b.json"
+            gone = {"0" * 64: {**ROW, "note": "its text is gone"}}
+            baseline.write_text(json.dumps({"digests": {digest: row, **gone}}), encoding="utf-8")
+            for day, late in (("2026-03-01", False), ("2026-03-02", True), ("2026-03-03", True)):
+                code, said = self._on(day, app, baseline)
+                self.assertEqual((code, named in said), (0, late), said)
+                self.assertIn("1 baselined string(s) in these stores may be valid credentials", said)
+                self.assertNotIn("EXPIRED ROW 00000000", said)
+            self.assertIn("EXPIRED ROW 00000000 (x): recorded as fixture, not looked at since 2026-01-01",
+                          self._on("2027-01-02", app, baseline)[1])
+            # a new string is refused as before, beside the warning
+            make_app(Path(td), {"desktop-v2.db-wal": b"y " + FAKE_ANTHROPIC.encode()})
+            code, said = self._on("2026-03-02", app, baseline)
+            self.assertEqual((code, named in said, f"sha256={other[:16]}" in said), (1, True, True), said)
+            (app / "projects" / "p1" / "desktop-v2.db-wal").unlink()
+            # triage renews the expired row, leaves one that has not expired, and keeps the others
+            for day, status in (("2026-02-01", "unproven"), ("2026-03-02", "revoked")):
+                code, said = self._on(day, app, baseline, "--update-baseline", "--status", "revoked", "--note", "May")
+                rows = json.loads(baseline.read_text(encoding="utf-8"))["digests"]
+                self.assertEqual((code, rows[digest]["status"], rows["0" * 64]), (0, status, gone["0" * 64]), said)
+                self.assertEqual("1 row(s) that have not expired were left" in said, status == "unproven", said)
+            self.assertEqual(rows[digest]["triaged"], "2026-03-02")
+
+    def test_a34_a_row_that_is_not_whole_fails_closed(self):
+        good = {**ROW, "status": "unproven", "expires": "2026-03-01"}
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"harmless"})
+            baseline = Path(td) / "b.json"
+            for label, digest, row in (
+                    ("a text, the form it had", "0" * 64, "class=x; triaged"), ("no expiry", "0" * 64,
+                    {k: v for k, v in good.items() if k != "expires"}), ("a status of its own", "0" * 64,
+                    {**good, "status": "fine"}), ("too long", "0" * 64, {**good, "expires": "2026-04-02"}),
+                    ("no date", "0" * 64, {**good, "expires": "never"}), ("a short key", "0" * 63, good),
+                    ("a note that names a digest", "0" * 64, {**good, "note": "not the live token (" + "7e" * 4 + ")"})):
+                with self.subTest(label):
+                    baseline.write_text(json.dumps({"digests": {digest: row}}), encoding="utf-8")
+                    r = self._run(app, baseline)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("FAIL-CLOSED", r.stderr)
+            baseline.write_text(json.dumps({"digests": {}}), encoding="utf-8")
+            r = self._run(app, baseline, "--update-baseline", "--note", "the live one is " + "7e" * 4)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("it may name a digest", r.stderr)
+
+    def test_a35_the_tracked_baseline_is_whole(self):
+        rows = cads.load_baseline(cads.BASELINE_DEFAULT)
+        self.assertEqual({r["class"] for r in rows.values()} - {n for n, _ in cads.PATTERNS}, set())
+        text = cads.BASELINE_DEFAULT.read_text(encoding="utf-8")
+        self.assertNotIn("live gh token", text)
 
     # A6 -------------------------------------------------------------------
     def test_a6_home_override_cannot_shadow_real_store(self):
@@ -770,7 +845,7 @@ class AppDbSecrets(unittest.TestCase):
             for d in (checkout, machine):
                 d.mkdir()
             baseline = tmp / "b.json"
-            triaged = {hashlib.sha256(s.encode()).hexdigest(): "class=x; triaged on the machine"
+            triaged = {hashlib.sha256(s.encode()).hexdigest(): {**ROW, "status": "revoked"}
                        for s in (FAKE, FAKE_ANTHROPIC)}
             baseline.write_text(json.dumps({"note": "t", "digests": triaged}), encoding="utf-8")
             env = self._env(HOME=str(checkout))
@@ -1384,13 +1459,13 @@ class AppDbSecrets(unittest.TestCase):
     def test_a31_a_failed_baseline_write_leaves_the_baseline_as_it_was(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "baseline.json"
-            cads.save_baseline(path, {"0" * 64: "class=x; triaged"}, "first")
+            cads.save_baseline(path, {"0" * 64: ROW})
             before, listing = path.read_bytes(), sorted(os.listdir(td))
             with disk_full_on_write(), self.assertRaises(OSError):
-                cads.save_baseline(path, {"0" * 64: "class=x; triaged", "second": "class=y"}, "second")
+                cads.save_baseline(path, {"0" * 64: ROW, "1" * 64: ROW})
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(os.listdir(td)), listing)
-            self.assertEqual(cads.load_baseline(path), {"0" * 64: "class=x; triaged"})
+            self.assertEqual(cads.load_baseline(path), {"0" * 64: ROW})
 
     # A32 ------------------------------------------------------------------
     # GPT review of #203, round 3: a symlinked baseline was read through the link but replaced at the link itself, so
@@ -1401,12 +1476,12 @@ class AppDbSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "real").mkdir()
             target, alias = Path(td) / "real" / "baseline.json", Path(td) / "alias.json"
-            cads.save_baseline(target, {"0" * 64: "class=x; triaged"}, "first")
+            cads.save_baseline(target, {"0" * 64: ROW})
             alias.symlink_to(target)
-            cads.save_baseline(alias, {"0" * 64: "class=x; triaged", "second": "class=y"}, "second")
+            cads.save_baseline(alias, {"0" * 64: ROW, "1" * 64: ROW})
             self.assertTrue(alias.is_symlink(), "the alias must still be a link")
             self.assertEqual(alias.read_bytes(), target.read_bytes())
-            self.assertEqual(cads.load_baseline(target), {"0" * 64: "class=x; triaged", "second": "class=y"})
+            self.assertEqual(cads.load_baseline(target), {"0" * 64: ROW, "1" * 64: ROW})
             self.assertEqual(os.listdir(Path(td) / "real"), ["baseline.json"])
 
 if __name__ == "__main__":

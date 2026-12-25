@@ -11,11 +11,11 @@ so the next commit is refused while an untriaged token-shaped string sits in
 those stores.
 
 Exit codes (stop-the-line, matching check_secrets.py):
-  0  clean, or every hit is already in the baseline (triaged); never for a hit in a
+  0  clean, or every hit is in the baseline (triaged; an expired row is named on every run); never for a hit in a
      store the commit changes (--committed-tree), which no baseline entry covers
   1  NEW token-shaped hit(s) — refuse the commit; remove the leak source, or
      record the digest in the baseline after triage:
-     `--update-baseline --note "<why this one is known/acceptable>"`
+     `--update-baseline --status fixture|revoked|unproven --note "<why this one is known/acceptable>"`
   2  fail-closed — the scan corpus is incomplete: a store is unreadable,
      oversized or not a regular file (a FIFO, a device: never waited on, read_store()),
      or the baseline file is unreadable/malformed
@@ -83,6 +83,7 @@ another transcript.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -105,20 +106,11 @@ STORE_GLOB = "desktop-v2.*"
 BASELINE_DEFAULT = TOOLS / "app_db_secrets_baseline.json"
 MAX_BYTES = 512 * 1024 * 1024  # a store bigger than this is fail-closed, not skipped
 
-# GitHub credential families — the classes that genuinely leak through git/gh
-# workflows. `check_secrets.py`'s noisy generic matchers (key-assignment,
-# bearer-token) are deliberately NOT reused here: on opaque transcript blobs
-# they produce triage noise, and this check must stay fail-closed but precise.
-GITHUB_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("github-pat-fine-grained", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
-    ("github-pat-classic", re.compile(r"ghp_[A-Za-z0-9]{36}")),
-    ("github-oauth", re.compile(r"gho_[A-Za-z0-9]{36}")),
-    ("github-user-to-server", re.compile(r"ghu_[A-Za-z0-9]{36}")),
-    ("github-server-to-server", re.compile(r"ghs_[A-Za-z0-9]{36}")),
-    ("github-refresh", re.compile(r"ghr_[A-Za-z0-9]{36}")),
-]
+# The keys told by their own prefix. `check_secrets.py`'s matchers that go by a name before the value (key-assignment,
+# bearer-token, NAMED_PATTERNS) are deliberately NOT reused here: on opaque transcript blobs they produce triage noise,
+# and this check must stay fail-closed but precise.
 REUSED_FROM_CHECK_SECRETS = ("anthropic-key", "openai-style-key", "generic-sk-key")
-PATTERNS: list[tuple[str, re.Pattern[str]]] = GITHUB_PATTERNS + [
+PATTERNS: list[tuple[str, re.Pattern[str]]] = cs.PROVIDER_PATTERNS + [
     p for p in cs.PATTERNS if p[0] in REUSED_FROM_CHECK_SECRETS
 ]
 
@@ -277,32 +269,99 @@ def scan_store(path: Path) -> list[tuple[str, int, str]]:
     return hits
 
 
-def load_baseline(path: Path) -> dict[str, str]:
+# A row of the baseline passes one exact string, wherever it stands in a store of the machine: its key is the digest of
+# the whole string. The class adds nothing to that, and the store's path is not recorded, as this file is public and a
+# path names a project. What a row says, by its status, which also sets how long it stands before every run
+# asks for it to be triaged again:
+#   fixture   a string our own tests build
+#   revoked   a credential that was revoked; the text is still in the store
+#   unproven  no record that it was revoked: it may still be valid. Every run of this check that meets it says so.
+ROW_KEYS = {"class", "status", "triaged", "expires", "note"}
+LIFETIME_DAYS = {"fixture": 366, "revoked": 366, "unproven": 90}
+# 8 hex digits name a digest: a note that says which one is a live credential's tells a reader which to look for
+NAMES_A_DIGEST = re.compile(r"[0-9A-Fa-f]{8}")
+
+
+def _check_row(digest: str, row) -> None:
+    """ValueError where a row is not one that new_row() makes."""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("a key is not a sha256 digest in small letters")
+    name = f"row {digest[:8]}"
+    if not isinstance(row, dict) or set(row) != ROW_KEYS or not all(isinstance(v, str) for v in row.values()):
+        raise ValueError(f"{name} must hold exactly the texts {', '.join(sorted(ROW_KEYS))}")
+    if row["status"] not in LIFETIME_DAYS:
+        raise ValueError(f"{name}: status must be one of {', '.join(LIFETIME_DAYS)}")
+    try:
+        triaged, expires = (datetime.date.fromisoformat(row[k]) for k in ("triaged", "expires"))
+    except ValueError:
+        raise ValueError(f"{name}: triaged and expires must be dates (YYYY-MM-DD)") from None
+    if not 0 <= (expires - triaged).days <= LIFETIME_DAYS[row["status"]]:
+        raise ValueError(f"{name}: expires must be at most {LIFETIME_DAYS[row['status']]} days after triaged")
+    _check_note(row["note"])
+
+
+def _check_note(note: str) -> None:
+    if NAMES_A_DIGEST.search(note):
+        raise ValueError("a note must not hold 8 hex digits in a row: it may name a digest")
+
+
+def _today() -> datetime.date:
+    return datetime.date.today()
+
+
+def _expired(row: dict[str, str]) -> bool:
+    return _today().isoformat() > row["expires"]
+
+
+def new_row(name: str, status: str, note: str) -> dict[str, str]:
+    today = _today()
+    return {"class": name, "status": status, "triaged": today.isoformat(),
+            "expires": (today + datetime.timedelta(days=LIFETIME_DAYS[status])).isoformat(), "note": note}
+
+
+def load_baseline(path: Path) -> dict[str, dict[str, str]]:
+    """Every row of the baseline, expired ones too: a date never refuses a commit (_say_rows()). A row that is not whole
+    fails closed, as a baseline that cannot be read does."""
     if not path.is_file():
         return {}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        digests = doc.get("digests", {})
+        digests = json.loads(path.read_text(encoding="utf-8")).get("digests", {})
         if not isinstance(digests, dict):
             raise ValueError("'digests' must be an object")
-        return {str(k).lower(): str(v) for k, v in digests.items()}
+        for digest, row in digests.items():
+            _check_row(digest, row)
+        return digests
     except Exception as e:  # malformed baseline must fail closed, not disable checks
         raise FailClosed(f"baseline {path} is unreadable/malformed: {e}") from e
 
 
-def save_baseline(path: Path, digests: dict[str, str], note: str) -> None:
+def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
     doc = {
-        "note": ("Known, triaged token-shaped strings already present in the Freebuff app "
-                 "DB stores. Keyed by sha256 of the matched string, never the string itself. "
-                 "Remove entries once the underlying secret is revoked and the store cleaned. "
-                 "Add new ones only after triage: --update-baseline --note \"...\""),
+        "note": ("Triaged token-shaped strings in the Freebuff app DB stores, keyed by the sha256 of the string, never "
+                 "the string. Each row has a status (fixture, revoked, unproven) and expires; see "
+                 "docs/STORE_CLEANUP_AFTER_ROTATION.md. Add one after triage only: --update-baseline --status ... "
+                 "--note \"...\""),
         "digests": {k: digests[k] for k in sorted(digests)},
     }
-    if note:
-        doc["last_update_note"] = note
+    for digest, row in digests.items():
+        _check_row(digest, row)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
     _replace_atomically(path, lambda fh: fh.write(text))
+
+
+def _say_rows(baseline: dict[str, dict[str, str]], met: set[str]) -> None:
+    """What the baseline still asks for, on every run that reads a store; the exit code does not change. Every expired
+    row, by the start of its digest, and how many unproven strings are among those `met` in the stores."""
+    unproven = [baseline[d] for d in met & set(baseline) if baseline[d]["status"] == "unproven"]
+    if unproven:
+        _say(f"app_db_secrets: WARNING — {len(unproven)} baselined string(s) in these stores may be valid credentials (no "
+             "record that they were revoked). Revoke them: docs/STORE_CLEANUP_AFTER_ROTATION.md")
+    for digest, row in sorted(baseline.items()):
+        if _expired(row):
+            what = "not proven revoked" if row["status"] == "unproven" else f"recorded as {row['status']}, not looked at"
+            _say(f"app_db_secrets: WARNING — EXPIRED ROW {digest[:8]} ({row['class']}): {what} since {row['triaged']}, "
+                 f"expired {row['expires']}; triage it")
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
@@ -352,7 +411,10 @@ def parse_args(argv: list[str] | None = None):
                     help=f"baseline allowlist (default: {BASELINE_DEFAULT.name})")
     ap.add_argument("--update-baseline", action="store_true",
                     help="record the digests of all current hits, then exit 0 (use after triage)")
-    ap.add_argument("--note", default="", help="note to store alongside an --update-baseline run")
+    ap.add_argument("--note", default="", help="why the hits are known (never a digest), for --update-baseline")
+    ap.add_argument("--status", choices=tuple(LIFETIME_DAYS), default="unproven",
+                    help="what the hits of an --update-baseline run are: strings our tests build, revoked credentials, "
+                         "or neither proven (default); it decides how long the rows hold")
     ap.add_argument("--user-checkout", type=Path, default=None,
                     help="audit this checkout of the user's as the stash-based pre-commit hook "
                          "ran this check there (HOME, and relative paths in the environment); "
@@ -367,6 +429,10 @@ def parse_args(argv: list[str] | None = None):
     args = ap.parse_args(argv)
     if args.committed_tree is not None and args.db_dir is not None:
         ap.error("--committed-tree reads the app roots a --user-checkout run considers")
+    try:
+        _check_note(args.note)
+    except ValueError as e:
+        ap.error(str(e))
     return args
 
 
@@ -450,6 +516,16 @@ def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "use
     return stores
 
 
+def record(args, baseline: dict[str, dict[str, str]], hits: list[tuple[str, str]]) -> int:
+    """A row for each of the `hits` (class, digest) that has none, or one that expired; how many."""
+    new: dict[str, dict[str, str]] = {}
+    for name, digest in hits:
+        if digest not in baseline or _expired(baseline[digest]):
+            new.setdefault(digest, new_row(name, args.status, args.note))
+    save_baseline(args.baseline, {**baseline, **new})
+    return len(new)
+
+
 def run_committed(args) -> int:
     """--committed-tree: scan every store committed_stores() finds. A store the commit changes is the commit's, and
     every hit in it is new: a baseline entry triages a string at rest in the machine's own store, never one the
@@ -472,8 +548,10 @@ def run_committed(args) -> int:
               f"({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
         return 0
     baseline = load_baseline(args.baseline)
-    new_hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)
-                if mine or d not in baseline]
+    hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)]
+    new_hits = [h for h in hits if h[1] or h[5] not in baseline]
+    if not args.update_baseline:
+        _say_rows(baseline, {h[5] for h in hits if not h[1]})
     if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
         print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
@@ -487,13 +565,11 @@ def run_committed(args) -> int:
         for root in dict.fromkeys(root for _s, mine, root, *_ in new_hits if not mine):
             print("  triage: remove the leak source; if the string is known/acceptable, run")
             print(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "
-                  "--note \"...\"")
+                  "--status ... --note \"...\"")
         return 1
     if args.update_baseline:
-        for _store, _mine, _root, name, _offset, digest in new_hits:
-            baseline[digest] = f"class={name}; {args.note}" if args.note else f"class={name}"
-        save_baseline(args.baseline, baseline, args.note)
-        print(f"app_db_secrets: baseline updated — {len(new_hits)} digest(s) recorded in {args.baseline}")
+        added = record(args, baseline, [(name, digest) for *_, name, _offset, digest in hits])
+        print(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
         return 0
     print(f"app_db_secrets: the commit in {tree} is clean ({len(stores)} store(s))")
     return 0
@@ -538,24 +614,23 @@ def run(args) -> int:
         baseline = load_baseline(args.baseline)
         new_hits: list[tuple[Path, str, int, str]] = []
         baselined = 0
+        met: list[tuple[str, str]] = []
         for store in stores:
             for name, offset, digest in scan_store(store):
+                met.append((name, digest))
                 if digest in baseline:
                     baselined += 1
                 else:
                     new_hits.append((store, name, offset, digest))
         if args.update_baseline:
-            added = 0
-            for _store, name, _offset, digest in new_hits:
-                if digest not in baseline:
-                    # the class is recorded with every digest so triage can tell
-                    # a GitHub token from an Anthropic/sk- shape without re-scanning
-                    label = f"class={name}"
-                    baseline[digest] = f"{label}; {args.note}" if args.note else label
-                    added += 1
-            save_baseline(args.baseline, baseline, args.note)
+            added = record(args, baseline, met)
             _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
+            left = len({digest for _, digest in met}) - added
+            if left:
+                _say(f"app_db_secrets: {left} row(s) that have not expired were left as they were; after a revocation, "
+                     "edit the row (docs/STORE_CLEANUP_AFTER_ROTATION.md)")
             return 0
+        _say_rows(baseline, {digest for _, digest in met})
         if new_hits:
             _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
                  f"until triaged (app dir: {app_dir}):")
@@ -564,7 +639,7 @@ def run(args) -> int:
             if len(new_hits) > 20:
                 _say(f"  ... and {len(new_hits) - 20} more")
             _say("  triage: remove the leak source; if the string is known/acceptable, run")
-            _say("          python tools/check_app_db_secrets.py --update-baseline --note \"...\"")
+            _say("          python tools/check_app_db_secrets.py --update-baseline --status ... --note \"...\"")
             return 1
         _say(f"app_db_secrets: clean (0 new hits; {baselined} baselined in "
              f"{len(stores)} store(s), app dir: {app_dir})")

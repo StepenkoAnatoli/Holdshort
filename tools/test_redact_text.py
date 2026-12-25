@@ -26,6 +26,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from credential_samples import SAMPLES  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "redact_text.py"
 CHECK = REPO / "tools" / "check_app_db_secrets.py"
@@ -82,11 +85,13 @@ class Redact(unittest.TestCase):
             "openai-style-key": FAKE_OPENAI,
             "generic-sk-key": FAKE_GENERIC,
         }
+        per_class = {**{n: SAMPLES[n] for n, _ in cads.PATTERNS}, **per_class}
         for name, value in per_class.items():
             with self.subTest(cls=name):
                 red, hits = rt.redact("before " + value + " after")
-                self.assertNotIn(value, red)
-                self.assertIn("[REDACTED-" + name + "]", red)
+                # whole: nothing of the value stands beside its placeholder (FAKE_CLASSIC and the like are 40 long
+                # behind the prefix, and the pattern takes 36)
+                self.assertTrue(red == "before [REDACTED-" + name + "] after", "not whole")
                 self.assertIn(name, [h for h, _ in hits])
 
     # R3 -------------------------------------------------------------------

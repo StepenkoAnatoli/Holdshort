@@ -6,6 +6,25 @@ underlying value is dead, but the digest row must not be deleted blindly: if
 the store still holds the text, pruning re-arms the alert and the next commit
 fails. This procedure decides per digest, with the check itself as the oracle.
 
+## What a row says
+
+A row passes one exact string at rest in this machine's stores: its key is the sha256 of the whole string. It never
+passes a store that a commit holds. Each row has a `status` and an expiry. From the day after it, every run of the
+check on this machine names the row (`EXPIRED ROW ...; triage it`) until it is triaged once more. The exit code does not
+change, so a date never refuses a commit; a string with no row does, as before. `--update-baseline` renews the expired
+rows whose string is still in a store.
+
+| `status` | Meaning | Expires after at most |
+|---|---|---|
+| `fixture` | A string our own tests build | 366 days |
+| `revoked` | A credential that was revoked; the text is still in the store | 366 days |
+| `unproven` | No record that it was revoked. **It may still be valid**, and every run of the check that meets it says so | 90 days |
+
+A note says why the string is known. It never names a digest: a public note that calls one "the live token" tells a
+reader which to look for. The check refuses a note with 8 hex digits in a row, and a row without a status or an expiry.
+On 2026-12-25 the baseline held 13 `unproven` rows (10 GitHub fine-grained tokens, 1 Anthropic key, 2 other `sk-` keys),
+all in the stores since before the check was introduced (2026-10-11). They expire on 2027-03-25.
+
 ## 0. Preconditions (in order)
 
 1. The rotation is finished per `docs/CREDENTIAL_ROTATION_RUNBOOK.md` §3 —
@@ -22,9 +41,9 @@ outside the repo), then classify:
 | Case | Meaning | Action |
 |---|---|---|
 | A. Revoked and gone | Value revoked; app store no longer holds the text (expired by retention, thread deleted via the app's own data controls) | Prune the row (§2), re-run the check: exit 0 confirms |
-| B. Revoked but retained | Value revoked; the text is still in a live transcript the app owns | **Keep the row**, rewrite its note to `revoked <date>; retained text, inert` — the baseline now documents a dead secret, not a live one |
-| C. Fixture fragment | Note says TEST DATA / RAW-BYTE FRAGMENTS of our own synthetic fixtures | Prune only if the fixture text changed AND the re-run stays green; otherwise keep — our own rendered test output still trips the scanner by design |
-| D. Live or unknown | Underlying value not proven revoked, or provenance unclear | Do not touch. Rotate first (runbook §3), then re-enter this loop |
+| B. Revoked but retained | Value revoked; the text is still in a live transcript the app owns | **Keep the row**, set its `status` to `revoked` and its note to `revoked <date>; retained text, inert`, with new `triaged` and `expires` dates — the baseline now documents a dead secret, not a live one |
+| C. Fixture fragment | `status` is `fixture`: a string our tests build, or a part of one | Prune only if the fixture text changed AND the re-run stays green; otherwise keep — our own rendered test output still trips the scanner by design |
+| D. Live or unknown | `status` is `unproven`: underlying value not proven revoked, or provenance unclear | Do not touch. Rotate first (runbook §3), then re-enter this loop |
 
 Never prune to turn a red check green. A prune is valid only with a green
 re-run as proof (§2).
@@ -47,8 +66,8 @@ python tools/check_app_db_secrets.py   # exit 0 = case A confirmed, move on
 
 ## 3. Close-out
 
-- `last_update_note` must describe the latest disposition pass (what was
-  pruned, what was kept as case B/C, and the revocation dates).
+- Every kept row says what it is (case B or C) in its `status` and note, with the
+  revocation date.
 - Full gate green: `python tools/run_regression.py` → all checks PASS.
 - Commit the baseline with an audit-style message naming each pruned digest's
   prefix, its case (A/B/C), and the revocation evidence — same discipline as

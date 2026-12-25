@@ -4414,6 +4414,20 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
   ]);
 });
 
+// review of f926e30e, B3: a GitHub token, an AWS secret and an xAI key passed Gate 1. The samples are put together at run
+// time by tools/credential_samples.py, one for every class
+test('Gate 1: a synthetic credential of every class of tools/check_secrets.py is found and redacted, and ordinary text is no hit', () => {
+  const r = spawnSync('python3', ['-I', '-c', 'import sys, json; sys.path.insert(0, sys.argv[1]); import credential_samples as c; print(json.dumps([c.SAMPLES, c.ORDINARY]))', join(HERE, '..', '..', 'tools')], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const [samples, ordinary] = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(samples).sort(), route.SECRET_PATTERNS.map((p) => p.name).sort());
+  for (const [name, sample] of Object.entries(samples)) {
+    assert.ok(route.secretClassesOf(`x ${sample} y`).includes(name), name);
+    assert.deepEqual(route.secretClassesOf(route.redactText(`x ${sample} y`)), [], name);
+  }
+  for (const text of ordinary) assert.deepEqual(route.secretClassesOf(text), [], text);
+});
+
 // GPT review of #193, finding 1: the translation is checked over every code point, not a corpus. Each piece a pattern is
 // built from (a class, \s, a letter under (?i)) matches every code point Python's re matches with it, and \b's word
 // characters lie between the adapter's sure and possible sets, so no Python of any Unicode version flags what this misses

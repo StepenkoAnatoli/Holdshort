@@ -15,6 +15,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -24,25 +25,9 @@ sys.path.insert(0, str(TOOLS))
 import redaction  # noqa: E402
 import check_secrets as cs  # noqa: E402
 import check_app_db_secrets as appdb  # noqa: E402
+from credential_samples import KEY_BODY, MIXED, ORDINARY, SAMPLES, private_key  # noqa: E402
 
 REPO_ROOT = TOOLS.parent
-
-SAMPLES = {
-    "anthropic-key": "sk-ant-" + "fake0123456789" + "abcdef0123",
-    "openai-style-key": "sk-proj-" + "f" * 20,
-    "generic-sk-key": "sk-" + "x" * 30,
-    "github-pat-fine-grained": "github_pat_" + "f" * 24,
-    "github-pat-classic": "ghp_" + "a" * 36,
-    "github-oauth": "gho_" + "b" * 36,
-    "github-user-to-server": "ghu_" + "c" * 36,
-    "github-server-to-server": "ghs_" + "d" * 36,
-    "github-refresh": "ghr_" + "e" * 36,
-    "key-assignment": "api_key = " + "z" * 20,
-    # "Authoriz"+"ation" split: contiguous, the line "bearer-token":
-    # "Authorization…" would itself match the key-assignment pattern
-    "bearer-token": "Authoriz" + "ation: Bearer " + "t" * 20,
-}
-
 
 def scanner_hits(text: str) -> list:
     """(class) for anything either audited scanner would still flag."""
@@ -79,10 +64,11 @@ class Coverage(unittest.TestCase):
             out, findings = redaction.redact_text(sample)
             self.assertFalse(sample in out,
                              f"{name} value leaked (sha256={digest16(sample)}...)")
-            self.assertEqual(findings[0]["digest"],
-                             hashlib.sha256(sample.encode("utf-8")).hexdigest(), name)
+            self.assertEqual(len(findings), 1, name)
             self.assertEqual(findings[0]["class"], name)
-            self.assertIn(digest16(sample), out)  # triage handle is kept
+            matched = dict(redaction.PATTERNS)[name].search(sample)[0]
+            self.assertEqual(findings[0]["digest"], hashlib.sha256(matched.encode("utf-8")).hexdigest(), name)
+            self.assertIn(digest16(matched), out)  # triage handle is kept
 
     def test_idempotent(self):
         for name, sample in SAMPLES.items():
@@ -152,6 +138,97 @@ class Coverage(unittest.TestCase):
         out, findings = redaction.redact_obj({sample: "v"})
         self.assertEqual(len(findings), 1)
         self.assertEqual(scanner_hits(json.dumps(out)), [])
+
+
+class NothingIsLeft(unittest.TestCase):
+    """Review of f926e30e, B3: a pattern's match can end before its credential does, and what stood after it stayed
+    behind the marker."""
+
+    def _only(self, text: str, left: str) -> None:
+        out, findings = redaction.redact_text(text)
+        shape = redaction.MARKER.format(cls=findings[0]["class"], digest=findings[0]["digest"][:16])
+        # the texts hold a credential's shape: a message names the class, never the text
+        self.assertTrue(out == left.replace("<>", shape), f"{findings[0]['class']}: not whole, or more than it")
+        self.assertEqual(len(findings), 1)
+
+    def test_every_sample_goes_whole_and_its_surroundings_stay(self):
+        for name, sample in SAMPLES.items():
+            with self.subTest(cls=name):
+                self._only("see " + sample + " then", "see " + ("aws_" if name == "aws-secret-key" else
+                                                             "CLIENT" if name == "named-secret" else "") + "<> then")
+
+    def test_a_value_goes_on_past_what_its_pattern_takes(self):
+        aws = "wJa1rXUtnF3MI/K7MD+NG/" + "bPxRfiCYq2w3e4r5t6"      # 13 characters, then "/": 27 of 40 stayed
+        word = "Tr0ub4dorAnd3" + "!x$y,z(1)"
+        for text, left in (
+                ("secret = " + aws + "\nnext", "<>\nnext"),
+                ('{"token": "' + aws + '", "n": 1}', '{"<>", "n": 1}'),
+                ("password=" + word + " next", "<> next"),
+                ('password: "' + "Tr0ub4dorAnd3" + ' with \\" and spaces", next', '<>", next'),
+                ("password='" + "Tr0ub4dorAnd3" + ' "quoted"' + "' next", "<>' next"),
+                ("password='" + "Tr0ub4dorAnd3" + "!x next", "<> next"),                # never closed
+                ("curl -H 'Authoriz" + "ation: Bearer " + MIXED * 2 + "+/x==' url", "curl -H '<>' url"),
+                ("password: '" + "Tr0ub4dorAnd3''x9' next", "<>' next"),                  # YAML's quote
+                ("password='" + "Tr0ub4dorAnd3'\\''x9' next", "<>' next"),                 # the shell's
+                (json.dumps({"a": json.dumps({"my_token": MIXED * 3, "n": 1})}), '{"a": "{\\"my<>\\", \\"n\\": 1}"}'),
+                (json.dumps("x\n" + SAMPLES["google-auth-key"]), '"x\\n<>"'),
+                ("ghp_" + MIXED * 9 + ", next", "<>, next"),
+                ("ghs_" + MIXED * 4 + "_" + MIXED + ".", "<>."),
+                ("https://x/?key=" + SAMPLES["google-api-key"] + "&n=1", "https://x/?key=<>&n=1")):
+            with self.subTest(shape=left):
+                self._only(text, left)
+
+    def test_a_private_key_goes_with_its_body(self):
+        whole = private_key("OPENSSH ")
+        for label, text, left in (
+                ("block", "a\n" + whole + "\nb", "a\n<>\nb"),
+                ("in JSON", json.dumps({"k": whole, "n": 1}), '{"k": "<>", "n": 1}'),
+                ("CRLF", "a\r\n" + private_key("", "\r\n") + "\r\nb", "a\r\n<>\r\nb"),
+                ("quoted", private_key("EC ", "\n> ") + "\nb", "<>\nb"),
+                ("two", private_key() + "\n" + private_key("RSA ") + "\nb", None),
+                ("cut off", whole[:whole.index("-----END")].rstrip() + "\n\n## b", "<>\n\n## b"),
+                ("numbered, cut off", "".join(f"{n:6}\t{x}\n" for n, x in enumerate(whole.splitlines()[:5], 1)) + "b", "     1\t<>\nb"),
+                ("logged, cut off", "".join(f"2026-12-25 INFO {x}\n" for x in whole.splitlines()[:4]) + "b", "2026-12-25 INFO <>\nb"),
+                ("short lines, cut off", whole.split("\n")[0] + "\n" + "\n".join([MIXED * 3] * 4), "<>"),
+                ("cut off in JSON", json.dumps(whole[:120]), '"<>"'),
+                ("cut off in its first line", whole[:whole.index(KEY_BODY) + 12], "<>"),
+                ("encrypted, cut off", whole.replace(KEY_BODY, "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES,00\n\n" + KEY_BODY)
+                 .split("-----END")[0].rstrip(), "<>")):
+            with self.subTest(label):
+                out, _ = redaction.redact_text(text)
+                for line in KEY_BODY.splitlines():
+                    self.assertFalse(line[:12] in out, "a line of the key is left")
+                if left is not None:
+                    self._only(text, left)
+
+    def test_matches_that_overlap_are_one(self):
+        # the second begins inside the first and ends after it
+        text = "token=" + MIXED + "xx;" + SAMPLES["github-pat-classic"] + " b"
+        self._only(text, "<> b")
+
+    def test_a_value_beside_its_key_in_an_object(self):
+        word = "Tr0ub4dorAnd3" + "!x"
+        out, findings = redaction.redact_obj({"password": word, "n": [{"client_secret": MIXED * 3}],
+                                              "token": "short", "tokens": MIXED * 3, "note": "password rules"})
+        self.assertEqual([f["class"] for f in findings], ["key-assignment", "named-secret"])
+        self.assertTrue(out["password"].startswith("[REDACTED:") and out["n"][0]["client_secret"].startswith("[REDACTED:"))
+        self.assertEqual((out["token"], out["note"]), ("short", "password rules"))
+        self.assertTrue(out["tokens"] == MIXED * 3)
+        self.assertEqual(scanner_hits(json.dumps(out)), [])
+
+    def test_ordinary_text_stays(self):
+        for text in ORDINARY:
+            with self.subTest(text=text):
+                self.assertEqual(redaction.redact_text(text), (text, []))
+
+    def test_time_is_linear(self):
+        head = "-----BEGIN " + "PRIVATE " + "KEY-----\n"
+        for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30):
+            text = unit * (400_000 // len(unit))
+            began = time.monotonic()
+            redaction.redact_text(text)
+            # 0.1 s; 6 s where each match read on to the end of the run they share
+            self.assertLess(time.monotonic() - began, 3)
 
 
 class CLI(unittest.TestCase):

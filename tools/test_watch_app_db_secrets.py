@@ -46,6 +46,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from credential_samples import SAMPLES  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "watch_app_db_secrets.py"
 CHECK = REPO / "tools" / "check_app_db_secrets.py"
@@ -178,7 +181,7 @@ class Watcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
             baseline = Path(td) / "b.json"
-            baseline.write_text(json.dumps({"digests": {digest: "class=github-pat-fine-grained; triaged"}}))
+            baseline.write_text(json.dumps({"digests": {digest: cads.new_row("github-pat-fine-grained", "fixture", "t")}}))
             r = self._run(app, "--once", "--baseline", str(baseline),
                           "--state", str(Path(td) / "s.json"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -248,8 +251,9 @@ class Watcher(unittest.TestCase):
         for name, pat in cads.PATTERNS:
             prefix = watch.literal_prefix(pat.pattern)
             self.assertTrue(prefix, f"{name} lost its literal prefix")
-            self.assertIsNotNone(pat.search(prefix + "A" * 40),
-                                 f"{name}: derived prefix {prefix!r} must begin a real match")
+            match = pat.search("x " + SAMPLES[name] + " y")
+            self.assertIsNotNone(match, name)
+            self.assertTrue(match[0].startswith(prefix), f"{name}: derived prefix {prefix!r} must begin a real match")
 
         text = f"nothing to see {PARTIAL} plus {FAKE} and {FAKE_ANTHROPIC}"
         self.assertFalse(watch.prefilter_hit("no shapes here at all", prefixes))

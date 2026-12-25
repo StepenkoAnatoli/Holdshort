@@ -102,7 +102,8 @@ def literal_prefix(pattern: str) -> str | None:
             continue
         if pattern[i] in LITERAL_CHARS:
             out = []
-            while i < len(pattern) and pattern[i] in LITERAL_CHARS:
+            while i < len(pattern) and (pattern[i] in LITERAL_CHARS or pattern.startswith("\\.", i)):
+                i += pattern[i] == "\\"         # an escaped dot is a dot
                 out.append(pattern[i])
                 i += 1
             return "".join(out)

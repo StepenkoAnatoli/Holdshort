@@ -102,6 +102,45 @@ class EnvGuard(unittest.TestCase):
         hits = [n for n, p in cs.PATTERNS if p.search(leaked)]
         self.assertIn("key-assignment", hits)
 
+    def test_scan_refuses_every_class_and_never_shows_the_value(self):
+        # review of f926e30e, B3: a tracked file with a GitHub token, an AWS secret and an xAI key was "clean (0 hits)"
+        from credential_samples import KEY_BODY, SAMPLES
+        self.assertEqual(set(SAMPLES), {n for n, _ in cs.PATTERNS})
+        with tempfile.TemporaryDirectory() as td:
+            for name, sample in SAMPLES.items():
+                with self.subTest(cls=name):
+                    (Path(td) / "leak.txt").write_text(f"a line\nx: {sample} y\n", encoding="utf-8")
+                    with mock.patch.object(cs, "ROOT", Path(td)), \
+                            mock.patch.object(cs, "tracked_files", return_value=["leak.txt"]):
+                        hits = cs.scan()
+                    self.assertTrue(any(h.startswith(f"leak.txt:2: {name}: ") for h in hits), f"{name} not refused")
+                    shown = "\n".join(hits)
+                    for part in (sample, sample[-12:], *KEY_BODY.splitlines()):
+                        self.assertFalse(part in shown, f"{name}: the scan shows the value")
+
+    def test_ordinary_text_is_no_hit(self):
+        from credential_samples import ORDINARY
+        for text in ORDINARY:
+            self.assertEqual([n for n, p in cs.PATTERNS if p.search(text)], [], text)
+
+    def test_a_named_value_is_found_however_it_is_assigned(self):
+        aws, value = "wJa1rXUtnF3MI/K7MD+NG/" + "bPxRfiCYq2w3e4r5t6", "A1b2C3d4E5" * 3
+        for form in ('os.environ["AWS_SECRET_ACCESS_KEY"] = "<>"', 'aws_secret_access_key => "<>"', 'secretAccessKey := "<>"',
+                     'setdefault("AWS_SECRET_ACCESS_KEY", "<>")', "aws configure set aws_secret_access_key <>",
+                     "--secret-access-key <>", "<SecretAccessKey><></SecretAccessKey>", 'x: "{\\"SecretAccessKey\\": \\"<>\\"}"'):
+            with self.subTest(form):
+                self._whole(form, aws, "aws-secret-key")
+        for form in ('os.environ["OPENAI_API_KEY"] = "<>"', "OPENAI_API_KEY=<>", 'client_secret = "<>"', 'clientSecret: "<>"',
+                     "openaiApiKey: '<>'", 'accessToken="<>"', "//registry.npmjs.org/:_authToken=<>", "x-api-key: <>",
+                     "SECRET_KEY=<>", "API_KEYS=<>", '"db_password" => "<>"', 'x: "{\\"access_token\\": \\"<>\\"}"'):
+            with self.subTest(form):
+                self._whole(form, value, "named-secret")
+
+    def _whole(self, form, value, name):
+        line = form.replace("<>", value)
+        self.assertIn(name, [n for n, p in cs.PATTERNS if p.search(line)])
+        self.assertFalse(value[-8:] in cs.without_credentials(line), "a part of the value is left")
+
     def test_clean_tree_scans_clean(self):
         # full real scan must be clean at the time this test runs (tracked files only)
         self.assertEqual(cs.scan(), [], f"unexpected hits: {cs.scan()}")
