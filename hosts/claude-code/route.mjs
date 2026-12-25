@@ -677,7 +677,8 @@ function inside(dir, path) {
 function storeOf(stores, dir) {
   if (!stores.has(dir)) {
     try {
-      stores.set(dir, { records: readLedger(dir), catMap: categoryMap(dir) });
+      const records = readLedger(dir);
+      stores.set(dir, { records, catMap: categoryMap(dir, records) });
     } catch (e) {
       stores.set(dir, { error: e instanceof RouterError ? e.message : e?.code ?? 'error' });
     }
@@ -765,6 +766,8 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // holds, is counted by learn and refused here (fourteenth break test of #193: H10; this said an outcome is counted only
   // where it can be cited). A decision file naming another Brief than its ledger decision is no longer one of them: learn
   // counts that outcome as unknown (the class of R56-F1; GPT review of #193, round 57: R57-F1)
+  const changed = editedFile(m, dec.seq);
+  if (changed) return `decision file ${changed.file} in ${join(dir, 'decisions')} was changed after it was decided: ${changed.why}; restore it`;
   const decFile = decisionFileOf(store.records, m, disp);
   if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
   if (!decFile) {
@@ -786,6 +789,38 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
     return `the decision of ${ref.task} carries no difficulty tier, so the line must say 'would be ${ref.tier} by the table'`;
   }
   return null;
+}
+
+// a grade entry against the run it names, under "evidence": "typed": null when trace/calibration-<n>/observations.json,
+// under the directory the typed references resolve against (E1), grades the profile (its model and effort, as rate reads an
+// observation) in that category at that tier with that grade, as many times as the entry says; else the reason. Only the
+// entry's form was read, so 'calibration-99: build-core@T3 PASS (n=1)' typed beside a qualification supported it, and a
+// request blocked at Gate 2 was delegated (review of f926e30e: B6-3)
+function gradeProblem([, n, category, tier, grade, count], pr, baseDir, stores) {
+  const run = `calibration-${n}`;
+  const at = `trace/${run}/observations.json`;
+  const path = join(baseDir, 'trace', run, 'observations.json');
+  if (!stores.has(path)) {
+    let read;
+    try {
+      read = !existsSync(path) ? { error: `${at} does not exist (resolved against the policy file's directory ${baseDir}): a grade entry names a run the trace holds` }
+        : !inside(baseDir, path) ? { error: `${at} leaves the policy file's directory ${baseDir}` } : { obs: readObservations(path, at, 'it supports no grade entry').obs };
+    } catch (e) { read = { error: e instanceof RouterError ? e.message : `${at} cannot be read (${e?.code ?? 'error'})` }; }
+    stores.set(path, read);
+  }
+  const { obs, error } = stores.get(path);
+  if (error) return error;
+  let found = 0;
+  // absent only, as rate reads them: a null one is no category and no tier
+  const given = (v, absent) => (v === undefined ? absent : v);
+  for (const [key, o] of Object.entries(obs)) {
+    const { model, effort } = observed(key, o);
+    if (model !== pr.model || effort !== pr.effort) continue;
+    for (const task of CALIBRATION_TASKS) {
+      if (task.grade(o) === grade.toLowerCase() && given(task.category(o).value, task.fixed) === category && given(task.tier(o), 'T1') === (tier ?? 'T1')) found += 1;
+    }
+  }
+  return found === Number(count) ? null : `${at} grades ${pr.model} at effort ${pr.effort} ${grade} for ${category}@${tier ?? 'T1'} ${found} time${found === 1 ? '' : 's'}, not ${count}`;
 }
 
 function validatePolicy(p, baseDir, frozen = false) {
@@ -836,6 +871,7 @@ function validatePolicy(p, baseDir, frozen = false) {
   const stores = new Map();
   // per profile, what its typed evidence supports (E2): PASS grade entries and resolved references, by category and tier
   const supports = new Map();
+  const grades = [];
   for (const [i, pr] of p.profiles.entries()) {
     // and a profile is one: a null one was read for its id, with the same TypeError (R52-A1)
     if (pr === null || typeof pr !== 'object' || Array.isArray(pr)) fail(`profiles[${i}] must be an object (a profile); got ${pr === null ? 'null' : Array.isArray(pr) ? 'a list' : typeof pr}`);
@@ -887,6 +923,7 @@ function validatePolicy(p, baseDir, frozen = false) {
       const m = CALIBRATION_ENTRY.exec(e);
       if (!m) fail(`profile ${pr.id} evidence '${e}' is not 'calibration-<n>: <category> PASS|PARTIAL|FAIL (n=<k>)'`);
       if (!Object.hasOwn(p.categories, m[2])) fail(`profile ${pr.id} evidence '${e}' names unknown category '${m[2]}'`);
+      grades.push([pr, e, m]);
       // a PARTIAL or FAIL grade supports nothing (E2); a tierless grade is T1
       if (m[4] === 'PASS') typedSupport.push({ category: m[2], tier: tierRank(m[3] ?? 'T1') });
     }
@@ -912,6 +949,11 @@ function validatePolicy(p, baseDir, frozen = false) {
         if (supports.get(pr.id).some((s) => s.category === q.category && s.tier >= k)) continue;
         fail(`profile ${pr.id} qualified-for '${c}' has no typed evidence behind it (a PASS grade entry or an accepted outcome reference for ${q.category}${tiered ? ` at T${Math.max(k, 1)} or above` : ''}; free text supports nothing)`);
       }
+    }
+    // and every grade entry, the lead's too (E3 exempts it from E2 alone), is one its run gave
+    for (const [pr, line, m] of baseDir === null ? [] : grades) {
+      const why = gradeProblem(m, pr, baseDir, stores);
+      if (why) fail(`profile ${pr.id} evidence '${line}' cannot be resolved: ${why}`);
     }
   }
   if (p['usage-windows'] !== undefined) validateUsageWindows(p['usage-windows'], fail);
@@ -1088,12 +1130,23 @@ const outRate = (policy, pr) => {
   const r = policy.prices[pr.model]?.output_rate_per_mtok;
   return Number.isFinite(r) && r >= 0 ? r : null;
 };
+// the policy's opt-ins with the request's own. A request opts its own task in to speculative (the policy says the default,
+// README 'Enforced vs advisory') or out of it, and asks for a human gate the policy does not set. It cannot take away or
+// change a gate the policy sets (spec-v2 §8.2: a requested human checkpoint remains binding), nor raise the nesting depth
+// (§8.3: the host policy may), and a key that is no opt-in, a misspelt human-gate say, is refused, not dropped (review of
+// f926e30e: B6-4: hostOptIns {"human-gate": "none"} printed HumanGate: none under a policy of approval-required)
+const OPT_INS = ['speculative', 'nested-allowed', 'max-nesting-depth', 'human-gate'];
 function optInsOf(policy, override) {
-  const o = { ...policy['host-opt-ins'], ...(override ?? {}) };
+  const stray = Object.keys(override ?? {}).find((k) => !OPT_INS.includes(k));
+  if (stray !== undefined) throw invalid(`hostOptIns has a key that is no host opt-in (${redactText(stray)}); it takes ${OPT_INS.join(', ')}`);
+  const own = { ...policy['host-opt-ins'] };
+  const o = { ...own, ...(override ?? {}) };
   if (typeof o.speculative !== 'boolean') throw invalid('host opt-in speculative must be boolean');
   if (typeof o['nested-allowed'] !== 'boolean') throw invalid('host opt-in nested-allowed must be boolean');
   if (![0, 1, 2].includes(o['max-nesting-depth'])) throw invalid('host opt-in max-nesting-depth must be 0, 1 or 2');
   if (!HUMAN_GATES.includes(o['human-gate'])) throw invalid(`host opt-in human-gate must be one of ${HUMAN_GATES.join(', ')}`);
+  if ((own['human-gate'] ?? 'none') !== 'none' && o['human-gate'] !== own['human-gate']) throw invalid(`hostOptIns human-gate ${o['human-gate']} would replace the policy's ${own['human-gate']}: a human gate the policy sets binds every request; leave it out, or change the policy`);
+  if ([0, 1, 2].includes(own['max-nesting-depth'])) o['max-nesting-depth'] = Math.min(o['max-nesting-depth'], own['max-nesting-depth']);
   return o;
 }
 
@@ -1230,7 +1283,7 @@ function validateRequest(r, policy, depth) {
   if (isoMs(r.now) === null) fail(`now must be ${ISO_TIME}`);
   if (r.candidates !== undefined && (!isStrArray(r.candidates) || r.candidates.length === 0 || new Set(r.candidates).size !== r.candidates.length)) fail('candidates must be a non-empty list of distinct ids');
   if (r.allowDirect !== undefined && typeof r.allowDirect !== 'boolean') fail('allowDirect');
-  if (r.hostOptIns !== undefined && (typeof r.hostOptIns !== 'object' || r.hostOptIns === null)) fail('hostOptIns');
+  if (r.hostOptIns !== undefined && (typeof r.hostOptIns !== 'object' || r.hostOptIns === null || Array.isArray(r.hostOptIns))) fail('hostOptIns');
   if (r.uncertainty !== undefined && typeof r.uncertainty !== 'string') fail('uncertainty');
   if (r.requiredIsolation !== undefined && !ISOLATION.includes(r.requiredIsolation)) fail('requiredIsolation');
   // D3: the form is checked under any policy; the floor only under an enforced one (requestTier)
@@ -1241,14 +1294,117 @@ function validateRequest(r, policy, depth) {
   }
 }
 
+// a permitted effect is text the worker reads: a path or a pattern, at times with a note after it ('docs/** (the
+// definitions)') or several paths. Gate 1 and the tier floor read one text of it, whole, never cut: compatibility forms as
+// the characters they stand for (a full-width '＊' is a '*'; one can stand for eighteen, which hid what followed them when
+// the text was cut after: second test of the review's fixes), without quotes (Markdown's backquotes too). null when that is
+// longer than a path can be
+const MAX_EFFECT = 4096;
+const MAX_EFFECTS = 1000000;   // the characters of one request's entries together, and those its {a,b} groups expand to
+// and no longer run of combining marks than Unicode's Stream-Safe Text Format has (UAX #15): NFKC sorts each run
+const STACKED = /\p{M}{31}/u;
+const effectText = (effect) => {
+  if (effect.length > MAX_EFFECT || STACKED.test(effect)) return null;
+  const text = effect.normalize('NFKC');
+  return text.length > MAX_EFFECT ? null : text.replace(/["'`\u2018-\u201f\u2039\u203a\u00ab\u00bb]/g, '');
+};
+// each entry counts ten more than its characters, so their number is bounded too
+const effectsLength = (effects) => effects.reduce((n, p) => n + p.length + 10, 0);
+// where another path can begin inside a word: past a separator, a '(' before a path's first character ('a.ts(/etc/x)',
+// '@(.git)/x') or another bracket but for a folder's own ('app/(..)photo'), and a '+' ('a.ts+b.ts') but for a route's ('_auth+/login.tsx')
+const LISTED = ',;|\u3001\u060c\u061b';
+const CUTS = new RegExp(`[${LISTED}=:<>&]+|(?!(?<=[\\\\/)]|^)\\(\\.{1,3}\\))\\((?=[(<[{!\\\\/~.])|\\+(?![\\\\/($])`);
+const MARKS = new RegExp(`[${LISTED}=:<>&]+`);
+const DRIVES = new RegExp(`[${LISTED}=<>&]+`);
+const wordsOf = (text) => text.split(/\s+/).filter(Boolean);
+// text without what it begins or ends in, by a loop: a pattern tries every character of a long run
+function without(text, marks) {
+  let end = text.length;
+  while (end > 0 && marks.includes(text[end - 1])) end -= 1;
+  return text.slice(0, end);
+}
+// a name or a path without the brackets and marks of the text around it
+const bare = (x) => without(x.replace(/^[(<[{!]+/, ''), ')>]}!?');
+
 // the floor (D3, proposal Item 1 rule 1): the mechanical part of the tier predicates, from the request's structural
-// fields only. The edit set is permittedEffects without the architecture map; docs-mechanical is always T1
+// fields only. The edit set is permittedEffects without the architecture map; docs-mechanical is always T1. It is counted
+// in files, not entries (review of f926e30e: B15): 'src/**' alone was one, at the floor T1. An entry with a pattern (*, ? or
+// a {a,b} group), a folder's closing slash or the repository itself ('.') names files no one can count from the text, so it
+// reads as more than three. One that names several paths is that many: each item between commas, semicolons and '|', and
+// the pieces in it that end as a file's name does ('b.ts', not 'v1.2'); in a note after the path, '(...)', only what has a
+// slash too, since a note names libraries and calls ('uses req.body'). One Gate 1 denies for its length reads as more
+// than three. What the text does not tell reads as one file, the lead's to judge: a folder without its slash, names with no extension between
+// spaces, a file a note names alone, and a [...] (a file name's in 'app/[id]/page.tsx')
+const LIST = new RegExp(`[${LISTED}]`);
+const CLOSERS = ')>]}!?.:';
+const isFileWord = (w) => /\.[A-Za-z][A-Za-z0-9_-]*$/.test(without(bare(w), CLOSERS));
+const filePieces = (text) => wordsOf(text).flatMap((w) => w.split(CUTS)).filter(isFileWord);
+// a folder's closing slash ('src/', 'src/.', 'src/:') or the repository ('.'); slashes alone between two words are neither
+const isFolder = (w) => /^[(<[{!]*\.(?:[)>\]}!?:][)>\]}!?.:]*)?$/.test(w) || /[^\\/][\\/]+$/.test(without(bare(w), CLOSERS));
+// asked of the text as it stands: a '?' that ends it is a pattern too ('src/file?')
+// a text without the spaces in its {a, b} groups
+function joined(text) {
+  let depth = 0;
+  return [...literal(text)].map((c) => {
+    if (c === '{') depth += 1;
+    else if (c === '}') depth -= 1;
+    return depth > 0 && /\s/.test(c) ? '' : c;
+  }).join('');
+}
+const hasPattern = (x) => /[*?]/.test(x) || (x.match(/\{[^{}]*\}/g) ?? []).some((g) => g.includes('..')) || literal(x).includes('{');
+// an entry's notes and what is left without them: a note is a '(...)' of its own, whatever brackets it holds
+// ('(calls init(), load())'), with the punctuation that follows it
+function notesOf(text) {
+  const notes = [];
+  let rest = '';
+  let depth = 0;
+  let from = 0;   // where what is not yet told begins
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '(') {
+      if (depth === 0 && (i === 0 || /\s/.test(text[i - 1]))) { rest += text.slice(from, i); from = i; depth = 1; } else if (depth > 0) depth += 1;
+    } else if (text[i] === ')' && depth > 0) {
+      depth -= 1;
+      if (depth > 0) continue;
+      let end = i + 1;
+      while ('.:!?'.includes(text[end] || ' ')) end += 1;
+      if (end < text.length && !/[\s,;|]/.test(text[end])) continue;   // '(auth)/page.tsx' is a path
+      notes.push(text.slice(from + 1, i));
+      rest += ' ';
+      from = end;
+      i = end - 1;
+    }
+  }
+  return { notes, rest: (rest + text.slice(from)).trim() };
+}
+function editSize(entry) {
+  const read = effectText(entry);
+  if (read === null) return Infinity;
+  // a pasted list's '* ' before a path, the 'w/' of 'w/ tests' and a tag ('<br/>', '<Header/>') are no pattern and no folder
+  const [mark, next = ''] = wordsOf(read);
+  const item = mark === '*' && /^[^(]/.test(next) && (/[\\/]/.test(next) || isFileWord(next.split(LIST)[0])) ? read.replace('*', ' ') : read;
+  const text = item.replace(/(?<=[\s(])w\/(?=\s+[\p{L}0-9])/gu, 'with').replace(/(?<=[\s(])<(?:br|hr|img|input|div|span|[A-Z][A-Za-z0-9.]*)\/>/g, ' ');
+  // an entry in brackets as a whole is its path
+  const { notes, rest } = notesOf(text);
+  const [path, note] = rest ? [rest, notes.join(' ')] : [notes.join(' '), ''];
+  if (hasPattern(rest || text) || wordsOf(path).flatMap((w) => w.split(LIST)).some(isFolder)) return Infinity;
+  // in a note, a pattern or a folder by its slash, or '**': '(is this right?)' and '(*important*)' are neither
+  const words = wordsOf(joined(note));
+  const noted = words.filter((w) => /[^\\/][\\/]/.test(w));
+  if (words.some((w) => w.split(LIST).some((x) => without(bare(x), CLOSERS) === '**')) || noted.some((w) => hasPattern(w) || w.split(LIST).some(isFolder))) return Infinity;
+  return Math.max(1, path.split(LIST).filter((x) => x.trim()).reduce((n, x) => n + Math.max(1, filePieces(x).length), 0) + filePieces(noted.join(' ')).length);
+}
+const isMap = (p) => /^\s*\S*ARCHITECTURE\.md$/.test(p) && editSize(p) === 1;
 function tierFloor(r) {
   if (r.category === 'docs-mechanical') return { tier: 'T1', reason: 'docs-mechanical is always T1' };
-  const edits = r.permittedEffects.filter((p) => !p.endsWith('ARCHITECTURE.md')).length;
+  // not read past what Gate 1 reads
+  if (effectsLength(r.permittedEffects) > MAX_EFFECTS) return { tier: 'T3', reason: `permittedEffects hold more than ${MAX_EFFECTS} characters` };
+  const sizes = r.permittedEffects.map((p, i) => [isMap(p) ? 0 : editSize(p), `permittedEffects[${i}]`]);
+  const edits = sizes.reduce((n, [size]) => n + size, 0);
+  const open = sizes.filter(([size]) => size === Infinity).map(([, at]) => at);
   const t3 = [];
   if (r.uncertainty === 'high') t3.push('uncertainty high');
-  if (edits > 3) t3.push(`edit set of ${edits} files, more than three`);
+  if (open.length) t3.push(`${open.join(', ')} ${open.length === 1 ? 'is' : 'are each'} a pattern or a folder, so more than three files cannot be ruled out`);
+  else if (edits > 3) t3.push(`edit set of ${edits} files, more than three`);
   if (t3.length) return { tier: 'T3', reason: t3.join('; ') };
   if (edits === 3) return { tier: 'T2', reason: 'edit set of exactly three files' };
   return { tier: 'T1', reason: `edit set of ${edits} file${edits === 1 ? '' : 's'}` };
@@ -2759,13 +2915,15 @@ const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf
 // and was refused at its own T3 (GPT review of #193, round 55: R55-F1). The reference check and learn read it alike:
 // learn fell back to the task's latest decision file wherever the decision had no file at its seq, so an outcome whose
 // citation is refused as untold was counted at a later decision's tier (thirteenth break test of #193: F9)
+// the edited file at a decision's seq (editOf), when no other file there is as decided: no hand-walked file stands for it
+const editedFile = (entry, seq) => (entry.edited && Object.hasOwn(entry.edited, seq) && !Object.hasOwn(entry.declared, seq) ? entry.edited[seq][0] : null);
 function decisionFileOf(records, entry, disp, byTask = null) {
   if (!entry || typeof entry !== 'object') return null;
   const dec = decisionOf(records, disp, byTask);
   if (!dec) return null;
   const filed = (seq) => entry.declared && Object.hasOwn(entry.declared, seq);
   if (filed(dec.seq)) return { dec, filed: true, category: entry.categories[dec.seq], tier: entry.tiers[dec.seq], declared: entry.declared[dec.seq], brief: entry.briefs[dec.seq] };
-  if (Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
+  if (editedFile(entry, dec.seq) || Object.hasOwn(disp, 'decision-seq') || !entry.hand) return null;
   if (firstDecision(records, disp['task-id'], byTask) !== dec) return null;
   if (handRefusal(records, disp['task-id'], entry, byTask) !== null) return null;
   return { dec, filed: false, category: entry.hand.category, tier: entry.hand.tier, declared: entry.hand.declared, brief: entry.hand.brief ?? null };
@@ -2784,11 +2942,11 @@ const namesItsBrief = (f) => f.brief === (f.dec['brief-fingerprint'] ?? null);
 // R56-F1). A hand-walked file that names no Brief stands only for a first decision recorded without one: route.mjs
 // dispatches only under a decision that records its Brief (a delegate or speculative one), so every dispatch under that
 // decision was written by hand, as the committed hand walks' were. That such a file is that decision's, and not
-// another's, is the hand walks' own record, which route.mjs takes on trust and does not check: with a later decision of
-// the task recorded without a Brief too and the first decision's file gone, a Brief-less copy of the later decision's
-// file stands for the first, at the copy's tier, though under an enforced policy the ledger records the first
-// decision's tier, and the copy's ledger-before names the later decision's place in the ledger. route.mjs reads neither,
-// for a filed decision either (fifteenth break test of #193: H3). With `byTask` (learn's), worked out once per task and
+// another's, is the hand walks' own record, which route.mjs takes on trust: with a later decision of the task recorded
+// without a Brief too and the first decision's file gone, a Brief-less copy of the later decision's file stands for the
+// first where both decisions record one difficulty tier or none. A tier other than the one the ledger records for the
+// first decision is refused (review of f926e30e: B15; before, such a copy stood at its own tier: fifteenth break test of
+// #193: H3). With `byTask` (learn's), worked out once per task and
 // entry (R55-F2); `where` names the ledger
 function handRefusal(records, task, entry, byTask = null, where = '') {
   const work = () => {
@@ -2799,6 +2957,7 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     const n = unfiledDecisions(records, task, entry, byTask);
     if (n !== 1) return `the task's hand-walked file stands for its first decision only when that is the task's one decision with no file at its ledger seq, and ${task} has ${n}${where}`;
     const brief = entry.hand.brief ?? null;
+    if (editedFile(entry, first.seq)) return `the task's first decision, seq ${first.seq}, has its own file, which was changed after it was decided`;
     const recorded = first['brief-fingerprint'] ?? null;
     if (brief === null && recorded !== null) return `the task's hand-walked file names no Brief, and its first decision, seq ${first.seq}, records one${where}: a hand-walked file that names none stands only for a decision recorded without one, as the hand walks were`;
     // and one that names a Brief where the first decision records none: "another Brief than ... records" said it records
@@ -2811,6 +2970,7 @@ function handRefusal(records, task, entry, byTask = null, where = '') {
     // left the copy naming a Brief only the first decision's file could, and it was read at the later decision's tier
     const twin = brief === null ? undefined : decisionsOfTask(records, task, byTask).find((r) => r !== first && (r['brief-fingerprint'] ?? null) === brief);
     if (twin) return `the task's hand-walked file names the Brief its decision seq ${twin.seq} records as well${where}, so it does not tell which decision it is`;
+    if (entry.hand.declared !== (first['difficulty-tier'] ?? null)) return `the task's hand-walked file declares ${entry.hand.declared ?? 'no tier'}, and its first decision, seq ${first.seq}, records ${first['difficulty-tier'] ?? 'none'}${where}`;
     return null;
   };
   const t = byTask?.get(task);
@@ -2867,7 +3027,7 @@ function counters(st, calls = st.callsUsed, repairs = st.repairsUsed) {
 // per task: the category and the difficulty tier from its decision files (D7), and the category and tier of each decision
 // by its ledger seq, so an outcome counts in the category and at the tier of the decision its dispatch was made under. A
 // decision without a tier (every one before host-policy-5, or under an untiered policy) counts at T1
-function categoryMap(traceDir) {
+function categoryMap(traceDir, records) {
   const dir = join(traceDir, 'decisions');
   // a task id is a key of its own: the map has no prototype, so an id named like a member of Object.prototype
   // ("constructor", "toString", "valueOf"), which TASK_ID admits, is that task's entry, not the inherited member (eleventh
@@ -2879,6 +3039,7 @@ function categoryMap(traceDir) {
   // R43-4; before, the file whose name sorted last set the task's category and tier). A hand-walked file, which has no
   // ledger seq, is compared with the task's other hand-walked files
   const first = new Map();
+  const ledger = new Map(records.filter((r) => r.kind === 'decision').map((r) => [`${r.seq} ${r['task-id']}`, r]));
   if (!existsSync(dir)) return map;
   for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
     let bytes;
@@ -2886,17 +3047,26 @@ function categoryMap(traceDir) {
     let j;
     try { j = JSON.parse(bytes.toString('utf8')); } catch { throw new RouterError(4, `decision file ${f} is unparseable`); }
     if (nestsDeeper(j, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `decision file ${f} ${nestedMore(MAX_TRACE_JSON_DEPTH)}`);
-    if (!(isStr(j?.request?.taskId) && isStr(j.request.category))) continue;
+    if (!isStr(j?.request?.taskId)) continue;
+    const seq = isInt(j['ledger-seq'], 1) ? j['ledger-seq'] : 0;
+    const key = `${seq} ${j.request.taskId}`;
+    // a filed decision's category and tier count outcomes and back typed references, so they are read only as decided. An
+    // edited file tells nothing, whatever it holds now, and is compared with no other file: its decision's outcomes are
+    // unknown, for that decision alone, unless a copy as decided stands beside it (decisionFileOf), and rate names the
+    // file. It refused every command on the trace, decide of any other task included. A file without a ledger seq is
+    // hand-walked, unless it holds the digest only decide writes: then its seq was taken out
+    const rec = ledger.get(key);
+    const edited = seq || Object.hasOwn(j, 'inputs-sha256') ? editOf(j, rec) ?? (rec ? null : strayOf(j, records)) : null;
+    if (!edited && !isStr(j.request.category)) continue;
     const t = j.decision?.['difficulty-tier'];
-    if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
+    if (!edited && t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
-    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null });
+    const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null, edited: {} });
+    if (edited) { (entry.edited[seq] ??= []).push({ file: f, why: edited, seq, task: j.request.taskId, filed: Boolean(rec) }); continue; }
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
     // in an earlier decision's category, and a hand-walked file named to sort after the task's own outranked them)
-    const seq = isInt(j['ledger-seq'], 1) ? j['ledger-seq'] : 0;
-    const key = `${seq} ${j.request.taskId}`;
     const was = first.get(key);
     // and in the Brief it records, which a reference checks against its ledger decision (R48-2)
     const brief = j['brief-fingerprint'] ?? null;
@@ -3113,9 +3283,161 @@ function proposalText(p) {
 // ---------------------------------------------------------------------------------------------
 // the five gates
 // ---------------------------------------------------------------------------------------------
+// the isolation the work needs, which a request's requiredIsolation only raises (gates.md: the lattice is a lower bound
+// the host may only strengthen). It replaced the computed one, so a delegate decided with requiredIsolation "none" was
+// handed a Brief of isolation none (review of f926e30e: B6-1)
 function requiredIsolation(ctx, kind) {
-  if (ctx.req.requiredIsolation) return ctx.req.requiredIsolation;
-  return kind === 'direct' && ctx.category?.risk === 'low' ? 'none' : 'worktree+branch';
+  const need = kind === 'direct' && ctx.category?.risk === 'low' ? 'none' : 'worktree+branch';
+  const asked = ctx.req.requiredIsolation ?? 'none';
+  return ISOLATION.indexOf(asked) > ISOLATION.indexOf(need) ? asked : need;
+}
+
+// why a permitted effect is no path inside the repository, or null (gates.md Gate 1: an unknown path is denied). Only a
+// leading '/', a drive letter and a '..' were refused, so ~/.ssh/config, $HOME/.netrc, a UNC path and .git/hooks/pre-commit
+// passed (review of f926e30e: B6-2). Each piece of each word is read, as a shell would give it (its {a,b} groups expanded)
+// and as Windows and macOS read a name; a note is read as the path is, since a path can stand in it. It is text, never
+// looked up, and no sandbox: README 'Permitted effects' gives what it does not see
+// `work` is one request's: the characters its {a,b} groups may still expand to, and the names already read
+const effectWork = () => ({ left: MAX_EFFECTS, names: new Set() });
+// a word's {a,b} groups expanded, the innermost first, or null past work.left; {a..z}, a range, is any text ('*')
+function alternatives(word, work) {
+  const done = [];
+  const todo = [literal(word.replace(/\{[^{}\\/,]*\}/g, (g) => (g.includes('..', 2) ? '*' : g)))];
+  while (todo.length) {
+    const w = todo.pop();
+    const g = w.match(/\{[^{}]*\}/);
+    if (!g) { done.push(w.replaceAll('\u0001', '{').replaceAll('\u0002', '}')); continue; }
+    for (const x of g[0].slice(1, -1).split(',')) {
+      const next = w.slice(0, g.index) + x + w.slice(g.index + g[0].length);
+      work.left -= next.length + 1;
+      if (work.left < 0) return null;
+      todo.push(next);
+    }
+  }
+  return done;
+}
+// a word whose braces that are no group, a pair with no comma of its own ('{x}') or one without its other, are marked as
+// text, so '{src/{x},.git}' is read as the group it is. The marks are control characters, which no entry that passes holds
+function literal(word) {
+  const out = [...word];
+  const open = [];
+  for (const [i, c] of out.entries()) {
+    if (c === '{') open.push({ i, comma: false });
+    else if (c === ',' && open.length) open.at(-1).comma = true;
+    else if (c === '}') {
+      const o = open.pop();
+      if (o?.comma) continue;
+      out[i] = '\u0002';
+      if (o) out[o.i] = '\u0001';
+    }
+  }
+  for (const o of open) out[o.i] = '\u0001';
+  return out.join('');
+}
+// whether a name that begins with '.' and holds a pattern matches `text`: * and an extended group (+(x), one in another
+// too) stand for any text, ? and a [...] class for one character. Neighbouring stars are one. The name is 64 characters
+// at most
+const globs = new Map();   // the answers, by what is left of a name: few, since any other character than .git's ends it
+// a ']' that begins a class is in it ('[]g]') or closes an empty one: read both ways
+const nameMatches = (name, text) => [/\[[!^]?\]?(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g, /\[(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g].some((c) => globMatches(name.replace(c, '?'), text));
+function globMatches(name, text) {
+  let x = name;
+  for (let was = ''; was !== x;) { was = x; x = x.replace(/[?*+@!]\([^()]*\)/g, '*'); }
+  x = x.replace(/\*+/g, '*').toLowerCase();
+  if (/[^.git*?]/.test(x) || x.replaceAll('*', '').length > text.length) return false;
+  const key = `${text} ${x}`;
+  if (!globs.has(key)) globs.set(key, new RegExp(`^${x.replaceAll('.', '\\.').replaceAll('*', '.*').replaceAll('?', '.')}$`).test(text));
+  return globs.get(key);
+}
+// a name without the closing brackets that close nothing in it, and the marks after them ('.git*)', '.[.])!')
+function closed(name) {
+  let x = name;
+  for (;;) {
+    const at = ')>]}'.indexOf(x.at(-1) ?? ' ');
+    if (at >= 0 ? x.split(')>]}'[at]).length <= x.split('(<[{'[at]).length : !'!.:'.includes(x.at(-1) ?? ' ')) return x;
+    x = x.slice(0, -1);
+  }
+}
+const OUTSIDE = 'is outside the repository (unknown path, default deny)';
+const GIT_DIR = "names git's own directory (.git: its hooks and config run commands and are in no commit; default deny)";
+// one step of a path: '(..)photo' is a folder's name (a Next.js intercepting route); Windows drops the dots a name ends in
+function nameProblem(raw) {
+  const name = bare(raw);
+  // with a full stop after the bracket too: 'src/a.ts (..).'
+  if (/^\.\.(?:[)>\]}!?][)>\]}!?.]*)?$/.test(name)) return OUTSIDE;
+  if (/^(?:\.git|git~[0-9]+)$/i.test(without(name, ')>]}!?.'))) return GIT_DIR;
+  const pattern = raw.replace(/^[(<[{!]+/, '');
+  if (!pattern.startsWith('.') || !/[*?[(]/.test(pattern)) return null;
+  if (pattern.length > 64) return GIT_DIR;
+  const read = [pattern, closed(pattern)];   // as it stands, and without the brackets of the text around it
+  return read.some((x) => nameMatches(x, '.git')) ? GIT_DIR : read.some((x) => nameMatches(x, '..')) ? OUTSIDE : null;
+}
+// an amount, as in '~5', '~1,000', '~5/6': it begins with a digit, and only a number stands after a slash
+const AMOUNT = /^[0-9][^\\/]*(?:\/[0-9][^\\/A-Za-z_]*)*$/;
+function wordProblem(w, at, work) {
+  // a drive: C:\x and C:x, past a separator too, and C: as the entry's first word (later, 'a:' is a note's)
+  if (/^[(<[{!]*[A-Za-z]:(?:.|$)/.test(w) && (at === 0 || !w.endsWith(':'))) return OUTSIDE;
+  if (w.split(DRIVES).some((x) => /^[(<[{!]*[A-Za-z]:./.test(x))) return OUTSIDE;
+  // the entry begins with a slash
+  if (at === 0 && /^[(<[{!]*[\\/]/.test(w)) return OUTSIDE;
+  // the word whole too, and less cut, for a class or a group that holds a cut ('.[[:alpha:]]it', 'a.ts,.git?(.x)')
+  for (const piece of new Set([...w.split(CUTS), ...w.split(MARKS), ...w.split(LIST), w])) {
+    const path = piece.replace(/^[(<[{!]+/, '');
+    // '..' in brackets inside a word, whatever follows ('a(..)*'); at a step's start it is a folder's name ('(..)photo')
+    if (/^\.\.[)>\]}!?]/.test(piece)) return OUTSIDE;
+    // an absolute path, a UNC path, one from the drive's root, what follows a URL's scheme; a variable; a home directory, ~, ~/x, ~user or ~user/x, but for an amount past the entry's start
+    // ('~5', '~5/6', '~40%', '~1,000'): it begins with a digit, and only a number stands after a slash
+    if (/^[\\/]/.test(path) || /^\$[A-Za-z_]/.test(path)) return OUTSIDE;
+    if (path.startsWith('~') && (at === 0 || !AMOUNT.test(path.slice(1)))) return OUTSIDE;
+    for (const raw of [...path.split(/[\\/]/), ...path.replace(/\\/g, '').split('/')]) {
+      if (work.names.has(raw)) continue;   // read already, and no problem
+      const why = nameProblem(raw);
+      if (why) return why;
+      work.names.add(raw);
+    }
+  }
+  return null;
+}
+const EXPANDS = `the {a,b} groups of the request's permitted effects expand to more than ${MAX_EFFECTS} characters in all (unknown paths, default deny)`;
+export function effectProblem(effect, work = effectWork()) {
+  // the entry's own start and steps first, as they stand
+  if (!isStr(effect) || effect.trim() === '' || /^(?:[\\/]|[A-Za-z]:)/.test(effect) || effect.split(/[\\/]/).includes('..')) return OUTSIDE;
+  const text = effectText(effect);
+  if (text === null && STACKED.test(effect)) return 'holds more than 30 combining marks in a row (unknown path, default deny)';
+  if (text === null) return `is longer than ${MAX_EFFECT} characters (unknown path, default deny)`;
+  // a command or a variable a shell replaces wherever it stands; a $name only where a path begins, since file names hold
+  // one ('app/routes/$id.tsx')
+  if (/\$[{(]|%[A-Za-z_][A-Za-z0-9_()]*%/.test(text)) return OUTSIDE;
+  // slashes alone between two words are no path ('read / write', 'src/a.ts // refactor'); at the entry's end they are. Nor
+  // is a '~' before a number of its own ('~ 5 lines')
+  const read = wordsOf(text).filter((w, i, all) => i === 0 || i === all.length - 1 || !(/^[\\/]+$/.test(w) || (/^[(<[{!]*~$/.test(w) && AMOUNT.test(all[i + 1]))));
+  if (!read.length) return OUTSIDE;   // quotes alone name no path
+  for (const [at, word] of read.entries()) {
+    // as it is written first: a reader takes 'src/{a,~/x}' for two paths, where a shell gives src/~/x
+    const why = wordProblem(word, at, work);
+    if (why) return why;
+    const words = alternatives(word, work);
+    if (words === null) return EXPANDS;
+    if (words.length === 1 && words[0] === word) continue;
+    for (const w of words) {
+      const whyOf = wordProblem(w, at, work);
+      if (whyOf) return whyOf;
+    }
+  }
+  // a joiner between two letters of a script that uses one, or in an emoji, is a file name's; full-width letters are
+  // ASCII's, so the text is asked as it is read too
+  if ([effect, text].some((x) => /[\p{Cc}\p{Cf}]/u.test(x.replace(/(?<=\P{ASCII})[\u200c\u200d](?=\P{ASCII})/gu, '')))) return 'holds a control or invisible character (unknown path, default deny)';
+  return null;
+}
+// the first denied effect's reason, or null: nothing after it is read. A reason that is the whole request's names no entry
+function effectsProblem(effects) {
+  if (effectsLength(effects) > MAX_EFFECTS) return `the request's permitted effects hold more than ${MAX_EFFECTS} characters in all (unknown paths, default deny)`;
+  const work = effectWork();
+  for (const p of effects) {
+    const why = effectProblem(p, work);
+    if (why) return why === EXPANDS ? why : `permitted effect '${p}' ${why}`;
+  }
+  return null;
 }
 
 function gate1(ctx, pr, id, kind) {
@@ -3134,9 +3456,9 @@ function gate1(ctx, pr, id, kind) {
   if (!pr) return `unknown profile '${id}' (default deny)`;
   if (!ctx.category) return `unknown category '${ctx.req.category}' (default deny)`;
   if (!a.destinations.some((d) => d.split(/\s/)[0] === PROVIDER)) return `destination ${PROVIDER} not covered by authorization`;
-  for (const p of ctx.req.permittedEffects) {
-    if (!isStr(p) || p.startsWith('/') || /^[A-Za-z]:/.test(p) || p.split(/[\\/]/).includes('..')) return `permitted effect '${p}' is outside the repository (unknown path, default deny)`;
-  }
+  // once for the request, not once per candidate
+  if (ctx.effects === undefined) ctx.effects = effectsProblem(ctx.req.permittedEffects);
+  if (ctx.effects) return ctx.effects;
   const rules = a['project-stop-rules'];
   const stop = ctx.req.projectStop;
   if (stop.redSuite) return `project stop: ${rules[0]}`;
@@ -3588,13 +3910,15 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
-  const d = computeDecision(req, policy, records, categoryMap(traceDir), { readings });
+  const d = computeDecision(req, policy, records, categoryMap(traceDir, records), { readings });
   const st = taskState(records, req.taskId, policy);
   const seq = st.lastSeq + 1;
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
   // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
   // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
-  const stored = requestSecretFindings(req).length ? redactDeep(req) : req;
+  // and as the file will hold it: a library caller's request can hold what JSON writes as something else (a Date, any
+  // object with toJSON), and a digest of the object was then not the file's, which dispatch and every later decide refuse
+  const stored = JSON.parse(JSON.stringify(requestSecretFindings(req).length ? redactDeep(req) : req));
   const file = {
     request: stored,
     'inputs-sha256': sha256(canonicalJson(stored)),
@@ -3628,6 +3952,25 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
 // ---------------------------------------------------------------------------------------------
 // dispatch, outcome, status, rate
 // ---------------------------------------------------------------------------------------------
+// whether a decision file is still the one decide wrote, by what tells it: its request by its inputs-sha256, and its
+// difficulty tier by the ledger's decision record (`rec`, when there is one); null when it is, else what differs. Neither
+// was read, so a request edited after its decision was dispatched as decided, and a tier edited from T1 to T3 counted the
+// outcome, and backed a typed reference, at T3 (review of f926e30e: B15). It tells an edit, not one that writes the digest
+// anew: the ledger holds no category
+function editOf(j, rec) {
+  if (j['inputs-sha256'] !== sha256(canonicalJson(j.request))) return 'its request is not the one its inputs-sha256 names';
+  if (rec && (j['brief-fingerprint'] ?? null) !== (rec['brief-fingerprint'] ?? null)) return "its brief-fingerprint is not its ledger decision's";
+  const tier = j.decision?.['difficulty-tier'];
+  if (tier !== undefined && !TIERS.includes(tier)) return 'its difficulty-tier is not T1, T2 or T3';
+  if (rec && (tier ?? null) !== (rec['difficulty-tier'] ?? null)) return "its difficulty-tier is not its ledger decision's";
+  return null;
+}
+// the same for a file without a ledger seq, or at one that is no decision of its task's: the tier and the Brief it names together are one of its task's decisions'
+function strayOf(j, records) {
+  const of = records.filter((r) => r.kind === 'decision' && r['task-id'] === j.request.taskId);
+  const same = (r, k, v) => (r[k] ?? null) === (v ?? null);
+  return !of.length || of.some((r) => same(r, 'difficulty-tier', j.decision?.['difficulty-tier']) && same(r, 'brief-fingerprint', j['brief-fingerprint'])) ? null : "its difficulty-tier and brief-fingerprint are no ledger decision's of its task";
+}
 // the decision file behind a ledger decision record: the stored request is what the recheck re-walks
 function storedDecision(traceDir, taskId, dec) {
   const path = join(traceDir, 'decisions', `${taskId}-${dec.seq}.json`);
@@ -3640,6 +3983,9 @@ function storedDecision(traceDir, taskId, dec) {
   if (j?.['ledger-seq'] !== dec.seq || j.request?.taskId !== taskId || (j['brief-fingerprint'] ?? null) !== dec['brief-fingerprint']) {
     throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json does not match ledger decision seq ${dec.seq}`);
   }
+  // and its Brief, the one handed to the worker, is the one its brief-fingerprint, which the ledger holds, names
+  const edited = editOf(j, dec) ?? ((j.brief == null ? null : briefFingerprint(j.brief)) === (j['brief-fingerprint'] ?? null) ? null : 'its Brief is not the one its brief-fingerprint names');
+  if (edited) throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json was changed after it was decided: ${edited}; decide again`);
   return j;
 }
 
@@ -3652,7 +3998,14 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
   // of a speculative set) are its own consumption, not changed evidence; dispatch counts them against the slots itself
   const own = (r) => r['task-id'] === taskId && r.kind === 'dispatch' && r['decision-seq'] === dec.seq;
   // the stop rules are re-walked with the lead's current state, never the snapshot taken at decide time
-  const again = decision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings }, MAX_TRACE_JSON_DEPTH - 1);
+  let again;
+  try {
+    again = decision({ ...stored.request, now, projectStop }, policy, records.filter((r) => !own(r)), {}, { probe: deviation ? profileId : null, readings }, MAX_TRACE_JSON_DEPTH - 1);
+  } catch (e) {
+    // a stored request the current rules no longer take (a tier below its floor) is a route that no longer holds
+    if (e instanceof RouterError && e.code === 2) throw refused(`pre-dispatch recheck refused ${profileId} (decision seq ${dec.seq}): ${e.message}; decide again`);
+    throw e;
+  }
   if (deviation) {
     // a deviation is allowed only to a profile that passes Gates 1-4 on the same request (spec-v2 §11.2, §11.10, §12)
     const p = again.probe;
@@ -4013,6 +4366,27 @@ function taskCategory(policy, task, o, where) {
   return c;
 }
 
+// a calibration run's observations, an object of them, with the bytes they were read from. A read error (a directory, no
+// permission) refuses the run like an unparseable file: exit 4, never a stack trace (P2-1)
+function readObservations(path, at, refusal) {
+  let bytes;
+  try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `${at} is unreadable (${e.code ?? e.message}); ${refusal} (${path})`); }
+  let obs;
+  try { obs = JSON.parse(bytes); } catch { throw new RouterError(4, `${at} is unparseable; ${refusal} (${path})`); }
+  if (nestsDeeper(obs, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `${at} ${nestedMore(MAX_TRACE_JSON_DEPTH)}; ${refusal} (${path})`);
+  if (!isObject(obs)) throw new RouterError(4, `${at} is not an object of observations (${path})`);
+  for (const [key, o] of Object.entries(obs)) {
+    if (!isObject(o)) throw new RouterError(4, `${at}: observation ${JSON.stringify(key)} is not an object; ${refusal} (${path})`);
+  }
+  return { obs, bytes };
+}
+// whose an observation is: a profile's model (any of its own tasks' usage, never the grader's) at the effort its name ends in
+function observed(key, o) {
+  const model = Object.entries(o.usage ?? {}).filter(([t]) => t !== 'grade').map(([, u]) => u).find((u) => isStr(u?.model))?.model;
+  const name = isStr(o.profile) ? o.profile : key;
+  return { name, model, effort: name.split('-').pop() };
+}
+
 function calibrationEvidence(policy, traceDir) {
   if (!existsSync(traceDir)) return null;
   const dirs = readdirSync(traceDir).map((d) => [d, /^calibration-([1-9]\d*)$/.exec(d)]).filter(([d, m]) => m && existsSync(join(traceDir, d, 'observations.json')))
@@ -4023,22 +4397,11 @@ function calibrationEvidence(policy, traceDir) {
   const seen = {};
   for (const run of dirs) {
     const path = join(traceDir, run, 'observations.json');
-    // a read error (a directory, no permission) refuses the run like an unparseable file: exit 4, never a stack trace (P2-1)
-    let bytes;
-    try { bytes = readRegular(path).bytes; } catch (e) { throw new RouterError(4, `${run}/observations.json is unreadable (${e.code ?? e.message}); refusing to rate (${path})`); }
-    let obs;
-    try { obs = JSON.parse(bytes); } catch { throw new RouterError(4, `${run}/observations.json is unparseable; refusing to rate (${path})`); }
-    if (nestsDeeper(obs, MAX_TRACE_JSON_DEPTH)) throw new RouterError(4, `${run}/observations.json ${nestedMore(MAX_TRACE_JSON_DEPTH)}; refusing to rate (${path})`);
-    if (!obs || typeof obs !== 'object' || Array.isArray(obs)) throw new RouterError(4, `${run}/observations.json is not an object of observations (${path})`);
-    for (const [key, o] of Object.entries(obs)) {
-      if (!o || typeof o !== 'object' || Array.isArray(o)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} is not an object; refusing to rate (${path})`);
-    }
+    const { obs, bytes } = readObservations(path, `${run}/observations.json`, 'refusing to rate');
     runs.push({ run, 'observations-sha256': sha256(bytes) });
     for (const [key, o] of Object.entries(obs)) {
-      // an observation is a profile's model (any of its own tasks' usage, never the grader's) at the effort its name ends in
-      const model = Object.entries(o?.usage ?? {}).filter(([t]) => t !== 'grade').map(([, u]) => u).find((u) => isStr(u?.model))?.model;
-      const name = isStr(o?.profile) ? o.profile : key;
-      const pr = policy.profiles.find((p) => p.model === model && p.effort === name.split('-').pop());
+      const { name, model, effort } = observed(key, o);
+      const pr = policy.profiles.find((p) => p.model === model && p.effort === effort);
       const label = pr ? pr.id : `${name} (no policy profile)`;
       for (const task of CALIBRATION_TASKS) {
         const v = o[task.key];
@@ -4097,7 +4460,8 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
     const path = relative(policyDir, join(resolve(traceDir), 'outcomes', `${o.task}-${o.seq}.json`)).split(sep).join('/');
     return `outcome: ${o.task} ${category}${o.declared ? `@${o.declared}` : ''} accepted ${isoOf(o.ms).slice(0, 10)} (${path})`;
   };
-  const { stats, proposals } = learn(policy, records, categoryMap(traceDir), reference);
+  const catMap = categoryMap(traceDir, records);
+  const { stats, proposals } = learn(policy, records, catMap, reference);
   const learned = usage ? usageLearning(policy['usage-windows'], usage.readings, records) : null;
   const usageProposals = learned ? learned.proposals : [];
   const calibration = calibrationEvidence(policy, traceDir);
@@ -4130,7 +4494,9 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   for (const h of headroom) lines.push(`PROPOSAL profiles.${h.profile}.headroom-tested: ${h.from} -> ${h.to} (accepted outcome ${h.task} completed ${h.tokens} tokens); not applied — the lead ratifies by editing host-policy.json`);
   for (const p of usageProposals) lines.push(`PROPOSAL usage-windows.windows.${p.window}.utilization-per-mtok: ${p.from} -> ${p.to} (${p.reason}); not applied — the lead ratifies by editing host-policy.json`);
   for (const f of flags) lines.push(`FLAG ${f.profile}: ${f.reason}`);
-  if (!proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
+  const altered = Object.values(catMap).flatMap((m) => Object.entries(m.edited).flatMap(([seq, files]) => files.map((x) => ({ ...x, alone: editedFile(m, seq) !== null }))));
+  for (const x of altered) lines.push(`FLAG decision file ${x.file} was changed after it was decided: ${x.why}; ${!x.filed ? 'it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown' : x.alone ? 'the outcomes of that decision count as unknown until the file is restored' : `another file holds ${x.task}'s decision seq ${x.seq} as decided, and the outcomes of that decision count by it`}`);
+  if (!altered.length && !proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
   return { stats: doc, proposals, headroomProposals: headroom, usageProposals, flags, statsPath, text: `${lines.join('\n')}\n` };
 }
 
@@ -4221,6 +4587,12 @@ export function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// whether this file is the program node was given, by its real path: Node resolves the links of the path it runs, so
+// through a symlink (to the file or to a folder above it) the path given is not this module's, and the command exited 0
+// having done nothing (review of f926e30e: B15)
+function isProgram(path) {
+  try { return realpathSync(path) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+if (process.argv[1] && isProgram(process.argv[1])) {
   process.exitCode = main();
 }
