@@ -146,8 +146,9 @@ A refusal stops the rebase, but `git rebase --continue` then keeps that commit a
 with its old message, ungated. A step that stopped for a conflict is committed by
 `git rebase --continue` ungated too, with the step's own message (for a `reword`, the
 new one, which git asks for then).
-In a sparse checkout that leaves out `.githooks`, git finds no hook and commits without the
-gate.
+In a sparse checkout that leaves out `.githooks`, or a worktree on a commit older than it,
+git finds no hook and commits without the gate. Linked worktrees share this setting: run
+the installer once, in any of them, a bare clone's included.
 The hook runs the gate in a temporary worktree checked out from that content, so
 untracked files, unstaged changes and a merge, cherry-pick, revert or rebase in
 progress are left as they are. Content staged while the gate runs refuses the
@@ -404,8 +405,8 @@ changes have synthetic process and crash coverage, not live-provider qualificati
 Corrupt persisted task state now blocks dispatch and preserves the original file.
 Recovery still needs an authoritative reconciliation process. Shared-resource
 plans can be required when creating and launching a worker; these checks track
-declared ports within one registry and do not reserve operating-system resources
-or coordinate simultaneous registry writers.
+declared ports within one registry and do not reserve operating-system resources.
+Simultaneous spawns and cleanups on one machine run one after the other.
 See the [integration notes](docs/REMAINING_BRANCH_INTEGRATION.md) for the optional
 worker checks and the exact scope of these fixes.
 

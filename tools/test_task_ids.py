@@ -125,7 +125,8 @@ class TaskIds(unittest.TestCase):
     # T1 ----------------------------------------------------------------------
     def test_t1_format(self):
         self.assertTrue(ti.valid("a3f9"), "the companions' example must validate")
-        for bad in ("A3F9", "a3f9!", "a3", "xyz", "", "a" * 3, "b" * 17, "sr/a3f9/x", "a3f9 "):
+        for bad in ("A3F9", "a3f9!", "a3", "xyz", "", "a" * 3, "b" * 17, "sr/a3f9/x", "a3f9 ",
+                    "a3f9\n", "\na3f9"):  # "$" matched before a final newline, and the branch name held it
             self.assertFalse(ti.valid(bad), f"{bad!r} must be refused")
 
     # T2 ----------------------------------------------------------------------
