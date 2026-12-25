@@ -29,6 +29,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List
 
@@ -147,6 +148,21 @@ CSV_FIELDS = ["slot", "cell_id", "arm", "planned_task_id", "task_category", "rep
 OBS_RENDERED_FIELDS = ("slot", "repeat", *EMPTY_OBS)
 
 
+def _is_other(path: Path, data: bytes) -> bool:
+    """Whether the file holds something else than `data`. One that holds only its beginning may be another run's of
+    this tool, still being written: it is given a second."""
+    for wait in (0.05,) * 20 + (0,):
+        found = path.read_bytes()
+        if found == data or not data.startswith(found):
+            return found != data
+        time.sleep(wait)
+    return True
+
+
+def _made(paths: List[Path]) -> str:
+    return f"made: {', '.join(ascii(str(p)) for p in paths)}" if paths else "nothing written"
+
+
 def main(argv: List[str] = None) -> int:
     ap = argparse.ArgumentParser(description="Generate the live-fill 20-cell tracking skeleton (§8)")
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "tools"))
@@ -160,26 +176,44 @@ def main(argv: List[str] = None) -> int:
     w = csv.DictWriter(rendered, fieldnames=CSV_FIELDS)
     w.writeheader()
     w.writerows(csv_rows(sheet))
-    files = {out / "live_fill_sheet.json": json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-             out / "live_fill_sheet.csv": rendered.getvalue()}
-    # Both files are looked at before either is written.
-    try:
-        kept = [] if args.force else [path for path, text in files.items()
-                                      if os.path.lexists(path) and path.read_bytes() != text.encode("utf-8")]
-    except OSError as e:
-        print(f"live_fill_sheet: REFUSED - a file already there cannot be read ({e}); nothing written",
-              file=sys.stderr)
-        return 1
-    if kept:
-        print(f"live_fill_sheet: REFUSED - {' and '.join(ascii(str(p)) for p in kept)} already there and not the "
-              "empty skeleton, so it may hold recorded observations; nothing written. Move it away, or pass --force "
-              "to replace it", file=sys.stderr)
-        return 1
-    for path, text in files.items():
-        path.write_text(text, encoding="utf-8", newline="")
+    text = json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    files = {out / "live_fill_sheet.json": text.encode("utf-8"),
+             out / "live_fill_sheet.csv": rendered.getvalue().encode("utf-8")}
+    if args.force:
+        for path, data in files.items():
+            path.write_bytes(data)
+    else:
+        # Both files are looked at before either is made, and one that is there is never opened for writing: an import
+        # that fills it between the look and a write would lose its observations. "x" makes a file or fails.
+        made = []
+        try:
+            kept = [path for path, data in files.items() if os.path.lexists(path) and _is_other(path, data)]
+            for path, data in files.items():
+                if kept:
+                    break
+                try:
+                    f = open(path, "xb")
+                except FileExistsError:  # the skeleton, or a file that came since the look
+                    kept += [path] if _is_other(path, data) else []
+                    continue
+                try:
+                    with f:
+                        f.write(data)
+                except OSError:
+                    path.unlink()  # a part of the skeleton, which no import reads
+                    raise
+                made.append(path)
+        except OSError as e:
+            print(f"live_fill_sheet: REFUSED - a file cannot be read or made ({e}); {_made(made)}", file=sys.stderr)
+            return 1
+        if kept:
+            print(f"live_fill_sheet: REFUSED - {' and '.join(ascii(str(p)) for p in kept)} already there and not the "
+                  f"empty skeleton, so it may hold recorded observations; {_made(made)}. Move it away, or pass --force "
+                  "to replace it", file=sys.stderr)
+            return 1
 
     n_slots = sum(len(c["observations"]) for c in sheet["cells"].values())
-    print(f"live_fill_sheet: {len(sheet['cells'])} cells / {n_slots} slots written to "
+    print(f"live_fill_sheet: {len(sheet['cells'])} cells / {n_slots} slots in "
           f"{out}/live_fill_sheet.json + .csv (all fields not_measured; tallied by "
           f"tools/live_fill_tally.py)")
     return 0

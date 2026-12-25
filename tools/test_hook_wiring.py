@@ -127,6 +127,16 @@ class HookWiring(unittest.TestCase):
                        check=True)
         self.assertEqual(chw.wiring_problems_for(self.root), [])
 
+    def test_the_same_directory_written_with_a_dot_is_fine(self):
+        import install_hooks
+        for value, ours in (("./.githooks", True), (".//.githooks/.", True), ("/.githooks", False),
+                            ("../.githooks", False), ("x/../.githooks", False), ("", False), (".", False)):
+            with self.subTest(value=value):
+                _wire(self.root)
+                subprocess.run(["git", "config", "core.hooksPath", value], cwd=self.root, check=True)
+                self.assertEqual(chw.wiring_problems_for(self.root) == [], ours)
+                self.assertEqual(install_hooks._is_ours(value, self.root), ours)
+
     @unittest.skipIf(os.name == "nt", "a backslash separates directories there")
     def test_a_trailing_backslash_is_another_name(self):
         subprocess.run(["git", "config", "core.hooksPath", ".githooks\\"], cwd=self.root, check=True)

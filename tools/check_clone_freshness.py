@@ -167,12 +167,18 @@ def unwatched_files(root: Path) -> list[str] | None:
 def machine_ignored(root: Path) -> list[str]:
     """Untracked files no .gitignore of the repository ignores but a rule of this machine does. A note only, so a
     git that cannot say gives none."""
-    seen = _git(root, "ls-files", "--others", "--directory", "--no-empty-directory", "-z",
-                "--exclude-per-directory=.gitignore")
-    shown = _git(root, "ls-files", "--others", "--directory", "--no-empty-directory", "-z", "--exclude-standard")
-    if seen.returncode != 0 or shown.returncode != 0:
+    listed = [_git(root, "ls-files", "-z", *args) for args in (
+        ("--others", "--exclude-per-directory=.gitignore"), ("--others", "--exclude-standard"), ("--cached",))]
+    if any(out.returncode != 0 for out in listed):
         return []
-    return sorted(set(filter(None, seen.stdout.split("\x00"))) - set(shown.stdout.split("\x00")))
+    untracked, visible, tracked = (set(filter(None, out.stdout.split("\x00"))) for out in listed)
+
+    def folders(path: str) -> list[str]:
+        return [path[:i + 1] for i, c in enumerate(path) if c == "/"]
+    # A directory that holds nothing but hidden files is named once.
+    mixed = {folder for path in visible | tracked for folder in folders(path)}
+    return sorted({next((folder for folder in folders(path) if folder not in mixed), path)
+                   for path in untracked - visible})
 
 
 @dataclass

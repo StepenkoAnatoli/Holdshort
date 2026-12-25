@@ -61,7 +61,7 @@
        the others remove nothing of it, with one registry or one each
   S44. a lock another holder keeps fails the spawn closed with nothing done; a killed holder's lock is free at once
   S47. a lock can be taken by everyone who may write its directory, whatever the umask of the one who made it
-  S45. a registry given through a symlink is the file it names, and stays so
+  S45. a registry given through a symlink is the file it names, and stays so, `link/..` included
   S46. the record names the commit the branch was cut from
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
@@ -1386,6 +1386,16 @@ class SpawnWorker(unittest.TestCase):
         self.assertEqual(sorted(json.loads(self.reg.read_text())["workers"]), ["a3f9c1d2", "b4e0d2e3"])
         sw.cleanup(self.repo, link, "a3f9c1d2", env=self.env)
         self.assertEqual(sorted(json.loads(self.reg.read_text())["workers"]), ["b4e0d2e3"])
+        # link/.. is the parent of what the link names, not the link's own: another registry, and another root.
+        deep, near = self.tmp / "far" / "deep", self.tmp / "near"
+        deep.mkdir(parents=True)
+        near.mkdir()
+        (near / "link").symlink_to(deep, target_is_directory=True)
+        rec = self._spawn(task_id="c5f1e3f4", registry_path=near / "link" / ".." / "r.json",
+                          wt_root=near / "link" / ".." / "wts")
+        if os.name != "nt":  # Windows itself folds link\\.. first
+            self.assertTrue((self.tmp / "far" / "r.json").is_file())
+            self.assertTrue(os.path.samefile(Path(rec["path"]).parent, self.tmp / "far" / "wts"))
 
     # S46 ---------------------------------------------------------------------
     def test_s46_the_record_names_the_commit_the_branch_was_cut_from(self):

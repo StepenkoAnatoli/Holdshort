@@ -205,6 +205,16 @@ class CloneFreshness(unittest.TestCase):
         self.assertIn("note: 1 untracked path(s) hidden by an ignore rule of this machine", out.stdout)
         self.assertIn(".DS_Store", out.stdout)
 
+    def test_a_file_this_machine_ignores_beside_a_visible_one_is_named(self):
+        with open(self.work / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("\n*.key\n/cache/\n")
+        for name in ("new/seen.txt", "new/hidden.key", "new/only/a.key", "new/only/b/c.key", "cache/a", "cache/deep/b"):
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_text("x\n", encoding="utf-8")
+        out = self._check()
+        self.assertIn("note: 3 untracked path(s) hidden", out.stdout)
+        self.assertIn("  cache/\n  new/hidden.key\n  new/only/\n", out.stdout)
+
     def test_stale_tracking_ref_flagged_without_fetch(self):
         # The exact silent-drift bug: HEAD still equals the local origin/main,
         # but the remote has moved on and this clone has no idea — the new tip

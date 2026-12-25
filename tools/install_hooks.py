@@ -58,7 +58,7 @@ def _is_ours(value: str, root: Path) -> bool:
     A backslash separates directories on Windows only: elsewhere ".githooks\\" is another name."""
     if os.name == "nt":
         value = value.replace("\\", "/")
-    if value.rstrip("/") == ".githooks":
+    if not value.startswith("/") and [part for part in value.split("/") if part not in ("", ".")] == [".githooks"]:
         return True
     value = os.path.expanduser(value)
     return os.path.isabs(value) and os.path.realpath(value) == os.path.realpath(root / ".githooks")

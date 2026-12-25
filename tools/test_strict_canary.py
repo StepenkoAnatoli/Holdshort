@@ -4679,6 +4679,34 @@ class StoppedRun(unittest.TestCase):
                 self.assertTrue(api.pr_closed)
                 self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-42")), 1)
 
+    # A signal that came once the probe was over was recorded, and the run still said PASS.
+    def test_a_run_told_to_stop_during_cleanup_does_not_pass(self):
+        api = FakeApi()
+        real = api.call
+
+        def call(m, path, body=None):
+            if m == "DELETE":
+                canary.stop(signal.SIGTERM)
+            return real(m, path, body)
+        api.call = call
+        canary = sc.StrictCanary(api, REPO, run_id="42", poll_timeout=3.0, sleep=lambda _s: None, monotonic=Clock())
+        self.assertEqual(canary.run(), 1)
+        self.assertIn("stopped by SIGTERM after the probe", canary.failure)
+        self.assertNotIn("PASS", sc.render(canary))
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_a_stop_while_the_report_is_printed_does_not_pass(self):
+        real, out = sc.render, io.StringIO()
+
+        def render(canary):
+            canary.stop(signal.SIGTERM)
+            return real(canary)
+        with mock.patch.object(sc.StrictCanary, "run", lambda c: setattr(c, "probing", False) or 0), \
+                mock.patch.object(sc, "render", render), mock.patch.dict(os.environ, {"GH_TOKEN": "x"}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(sc.main(["--repo", REPO, "--run-id", "42"]), 1)
+        self.assertIn("FAIL", out.getvalue().splitlines()[-1])
+
     def test_an_ignored_signal_stays_ignored_and_every_handler_is_put_back(self):
         before = {s: signal.getsignal(s) for s in sc.STOP_SIGNALS}
         seen = {}
@@ -4745,17 +4773,35 @@ class StoppedRun(unittest.TestCase):
 class Sweep(unittest.TestCase):
     """--sweep closes what the one run it names left behind, and nothing it cannot show to be that run's."""
 
-    def leftover(self, refreshed: bool = False, message: str | None = None, **knobs) -> FakeApi:
+    MARKED, FOLDER, BASE_TREE = "8" * 40, "9" * 40, hashlib.sha1(BASE.encode()).hexdigest()
+
+    def leftover(self, refreshed: bool = False, message: str | None = None, parents=(BASE,), text: str | None = None,
+                 beside=(), in_folder=(), listings=None, unrelated=(), **knobs) -> FakeApi:
+        """What run 7-1 left: a marker commit on BASE. `beside` and `in_folder` are more entries of its tree and of
+        the marker's folder, `listings` more trees, `unrelated` commits main does not contain."""
         test = self
+        data = (sc.marker_text("7-1", "0123456789abcdef") if text is None else text).encode()
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        readme = ("README.md", "blob", "ff" * 20)
 
         class Left(FakeApi):
+            tree_listing = {test.MARKED: [readme, ("canary", "tree", test.FOLDER), *beside],
+                            test.FOLDER: [("strict-probe.md", "blob", blob), *in_folder], **(listings or {})}
+
             def call(self, method, path, body=None):
                 if method == "GET" and path.endswith((f"/git/commits/{HEAD1}", f"/git/commits/{HEAD2}")):
                     self.calls.append((method, path, body))
                     if path.endswith(HEAD2):
-                        return 200, {"message": "Merge main", "parents": [{"sha": s} for s in self.refresh_parents]}
+                        return 200, {"message": "Merge main", "tree": {"sha": "7" * 40},
+                                     "parents": [{"sha": s} for s in self.refresh_parents]}
                     return 200, {"message": sc.marker_message("7-1", "0123456789abcdef") if message is None
-                                 else message, "parents": [{"sha": BASE}]}
+                                 else message, "tree": {"sha": test.MARKED}, "parents": [{"sha": p} for p in parents]}
+                if method == "GET" and "/pulls?" in path and "strict-probe-7-1&" not in path:
+                    self.calls.append((method, path, body))
+                    return 200, []
+                if method == "GET" and any(f"/compare/{sha}..." in path for sha in unrelated):
+                    self.calls.append((method, path, body))
+                    return 200, {"status": "diverged"}
                 if method == "GET" and "/git/ref/heads/" in path and not path.endswith("strict-probe-7-1"):
                     self.calls.append((method, path, body))
                     return 404, {}
@@ -4798,13 +4844,21 @@ class Sweep(unittest.TestCase):
 
         def not_an_update(api):
             api.refresh_parents = [HEAD1, "e" * 40]
-            api.ancestor_status = "diverged"
+        nonce = "0123456789abcdef"
         for name, api, change in (
                 ("a commit of someone's", self.leftover(message="fix: work"), None),
                 ("another run's marker", self.leftover(message=sc.marker_message("8-1", "0" * 16)), None),
                 ("another pull request beside it", self.leftover(), other_pr),
                 ("another title", self.leftover(), not_ours),
-                ("a merge of something else", self.leftover(refreshed=True), not_an_update)):
+                ("a merge of something else", self.leftover(refreshed=True, unrelated=("e" * 40,)), not_an_update),
+                # The message alone was taken for the marker: work committed under such a message was deleted.
+                ("work beside the marker", self.leftover(beside=[("work.py", "blob", "1" * 40)]), None),
+                ("work in the marker's folder", self.leftover(in_folder=[("work.py", "blob", "1" * 40)]), None),
+                ("work in the marker file", self.leftover(text=sc.marker_text("7-1", nonce) + "notes\n"), None),
+                ("another nonce in the file", self.leftover(text=sc.marker_text("7-1", "f" * 16)), None),
+                ("a parent that is not main's", self.leftover(unrelated=(BASE,)), None),
+                ("a merge under the marker's message", self.leftover(parents=(BASE, TIP)), None),
+                ("an update of such a commit", self.leftover(refreshed=True, unrelated=(BASE,)), None)):
             with self.subTest(name):
                 if change:
                     change(api)
@@ -4812,6 +4866,64 @@ class Sweep(unittest.TestCase):
                 self.assertEqual(code, 1, lines)
                 self.assertIn("nothing was changed", lines[0])
                 self.assert_untouched(api)
+
+    def test_the_workflow_files_a_marker_carries_must_be_ones_main_had(self):
+        github, theirs = "a1" * 20, "a2" * 20
+        tip_tree = hashlib.sha1(TIP.encode()).hexdigest()
+        api = self.leftover(listings={github: [("workflows", "tree", theirs)],
+                                      self.BASE_TREE: [("README.md", "blob", "ff" * 20), (".github", "tree", github)]})
+        code, lines = self.sweep(api)
+        self.assertEqual(code, 0, f"main has none any more: {lines}")
+        for name, main_has, want in (("main's", theirs, 0), ("someone's", "a3" * 20, 1)):
+            with self.subTest(name):
+                api = self.leftover(beside=[(".github", "tree", github)], listings={
+                    github: [("workflows", "tree", theirs)], "b1" * 20: [("workflows", "tree", main_has)],
+                    tip_tree: [(".github", "tree", "b1" * 20)]})
+                code, lines = self.sweep(api)
+                self.assertEqual(code, want, lines)
+                if want:
+                    self.assert_untouched(api)
+
+    # The branch was looked for first, and "nothing is left" said, with the pull request still open.
+    def test_a_pull_request_whose_branch_is_gone_is_closed_by_the_same_rule(self):
+        for name, api, want in (("its own", self.leftover(), 0), ("its own, refreshed", self.leftover(True), 0),
+                                ("work", self.leftover(beside=[("work.py", "blob", "1" * 40)]), 1)):
+            with self.subTest(name):
+                api.ref_exists = False
+                code, lines = sc.sweep(api, REPO, "7-1", poll_timeout=0.02, poll_interval=0.01)
+                self.assertEqual(code, want, lines)
+                self.assertEqual([(m, p.rsplit("/", 1)[1]) for m, p, _ in api.calls if m != "GET"],
+                                 [] if want else [("PATCH", "99")])
+
+    def test_one_404_for_the_branch_is_not_its_absence(self):
+        api, answers = self.leftover(), [(404, {})]
+        real = api.call
+        api.call = lambda m, p, body=None: answers.pop() if answers and "/git/ref/" in p else real(m, p, body)
+        code, lines = sc.sweep(api, REPO, "7-1", poll_timeout=5.0, poll_interval=0.01)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(len(api.calls_matching("DELETE", "strict-probe-7-1")), 1)
+
+    def test_a_commit_that_cannot_be_read_changes_nothing(self):
+        for refreshed, needle in ((False, f"/git/trees/{self.FOLDER}"), (True, "/commits/main"),
+                                  (True, "/compare/" + "e" * 40)):
+            with self.subTest(needle):
+                api = self.leftover(refreshed)
+                api.refresh_parents = [HEAD1, "e" * 40]
+                real = api.call
+                api.call = lambda m, p, body=None: (500, {}) if needle in p else real(m, p, body)
+                with mock.patch.object(sc, "READ_RETRY_DELAYS", (0, 0, 0)):
+                    code, lines = self.sweep(api)
+                self.assertEqual(code, 3, lines)
+                self.assertIn("could not be read", lines[0])
+                self.assert_untouched(api)
+
+    def test_the_commit_a_probe_builds_is_accepted(self):
+        api = FakeApi()
+        probe = sc.StrictCanary(api, REPO, run_id="7-1", poll_timeout=6.0, sleep=lambda _s: None, monotonic=Clock())
+        self.assertEqual(probe.run(), 0)
+        left = self.leftover(message=api.marker_commits[0]["message"], text=api.trees[0]["tree"][0]["content"])
+        code, lines = self.sweep(left)
+        self.assertEqual(code, 0, lines)
 
     def test_a_run_that_left_nothing_is_done(self):
         api = self.leftover()

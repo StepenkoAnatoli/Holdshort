@@ -326,7 +326,8 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
         raise Refused("profile must name the exact identity tuple for the worker (a non-empty string)")
     # Both paths made absolute once, against the caller's directory: git runs in the repository, so a relative
     # worktree root was one place for Python's checks and the Brief's write and another for `git worktree add`.
-    wt_root = Path(os.path.abspath(wt_root))
+    # `link/..` is the parent of what the link names; abspath() would take the link's own.
+    wt_root = Path(os.path.realpath(wt_root) if ".." in Path(wt_root).parts else os.path.abspath(wt_root))
     registry_path = _registry_file(registry_path)
     if not registry_path.name or _path_kind(registry_path) in ("dir", "unknown"):
         raise Refused(f"registry path {registry_path} names no file that can be written — nothing created")
@@ -340,9 +341,9 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
 
 
 def _registry_file(path: Path) -> Path:
-    """The registry's one file, absolute; a symlink is followed to the file it names: a lock beside the link, and a
-    replace of the link itself, would each have split one registry in two."""
-    return Path(os.path.realpath(path) if os.path.islink(path) else os.path.abspath(path))
+    """The registry's one file, absolute, its links followed as the system follows them: a lock beside a link, a
+    replace of the link itself, or `link/..` folded before the link is read would each split one registry in two."""
+    return Path(os.path.realpath(path))
 
 
 def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, registry_path: Path, *,

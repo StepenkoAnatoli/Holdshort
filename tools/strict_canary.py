@@ -103,7 +103,8 @@ Stopped runs
 SIGTERM, SIGINT and, where they exist, SIGHUP and SIGBREAK end the probe and
 then clean up as step 6 says, without its long waits: a cancelled GitHub Actions
 job is given about 10 seconds. The run has no verdict and exits 1. Later signals
-do not stop that cleanup. A write whose answer the signal cut off counts as one
+do not stop that cleanup. One that comes when the probe is over changes no step,
+but the run never exits 0. A write whose answer the signal cut off counts as one
 whose answer was lost. A runner signals the step's shell, which passes nothing
 on, so there the tool must be started with `exec` for this to work.
 
@@ -114,10 +115,15 @@ A run killed outright (SIGKILL, a lost runner) cleans up nothing. For that:
 
 --sweep closes the pull request and deletes the branch of the one run it names,
 canary/strict-probe-RUN_ID, under step 6's rules, and only when the branch is at
-that run's marker commit or an update-branch merge of it. It must not name a run
-still in progress. There is no way to sweep every leftover, and an ordinary run
-sweeps none and does not look for any: a leftover kept on purpose stays until
-someone names it.
+that run's marker commit or an update-branch merge of it. A marker commit is known
+by its message (the run, a nonce), its one parent, a commit of main, and its
+change: the marker file alone, to the text for that run and nonce, and at most
+the workflow files, to those of one of main's last 200 commits. A leftover older
+than that, or than an edit of that text in this tool, is yours to remove. A pull
+request whose branch is gone is closed under the same rule. RUN_ID must not be
+a run still in progress. There is no way to sweep every leftover, and an
+ordinary run sweeps none and does not look for any: a leftover kept on purpose
+stays until someone names it.
 
 Exit status
 -----------
@@ -188,6 +194,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -223,6 +230,8 @@ STALE_BASE_DEPTH = 2
 #: workflow change within STALE_BASE_DEPTH would otherwise block every run (#293
 #: on main, 2026-12-21). The same bound holds for a base to overlay them on.
 STALE_BASE_SCAN = 20
+# How far back --sweep looks on main for the workflow files a leftover marker commit carries.
+SWEEP_MAIN_SCAN = 200
 
 #: Must equal the branch-protection required context, which is also the CI job's
 #: check-run name. Nothing here pins that name again — if it drifts, step 3's
@@ -848,6 +857,12 @@ class StrictCanary:
             self._fail(str(exc))
         finally:
             self._cleanup()
+        return self.verdict()
+
+    def verdict(self) -> int:
+        """The run's exit code. A run told to stop never passes, not even one whose probe was done by then."""
+        if self.ok and self.stopped_by:
+            self._fail(f"stopped by {self.stopped_by} after the probe, before the run ended")
         if self.ok:
             return 0
         # A failed cleanup outranks "cannot probe": something may be left behind.
@@ -1915,65 +1930,124 @@ def list_leftovers(api, repo: str) -> tuple[int, list[str]]:
     return 0, lines
 
 
+def _blob_id(text: str, length: int) -> str:
+    """The id git gives a file of this text, in a repository whose ids have `length` hex digits."""
+    data = text.encode("utf-8")
+    return hashlib.new("sha1" if length == 40 else "sha256", b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _marker_doubt(left: StrictCanary, sha: str) -> str | None:
+    """Why the commit `sha` cannot be shown to be the marker commit of `left`'s run, or None: its message names the
+    run and a nonce, its one parent is a commit of main, and all it changes there is the marker file, to the text with
+    that run and nonce, and at most the workflow files, to those main had in its last SWEEP_MAIN_SCAN first-parent
+    commits (_overlay_base). ProbeError when a read fails."""
+    status, payload = left._get(f"/repos/{left.repo}/git/commits/{sha}", f"git/commits/{sha[:7]}")
+    left._require(status == 200, f"GET git/commits/{sha[:7]} -> HTTP {status}")
+    message = _field(payload, "message")
+    named = re.fullmatch(re.escape(marker_message(left.run_id, "@")).replace("@", "([0-9a-f]{16})"),
+                         message if isinstance(message, str) else "")
+    if named is None:
+        return f"{sha[:7]} does not have that run's marker message"
+    parents = _field(payload, "parents")
+    if not (isinstance(parents, list) and len(parents) == 1 and is_commit_id(_field(parents[0], "sha"))):
+        return f"{sha[:7]} does not have one parent"
+    base = parents[0]["sha"]
+    status, tip = left._get(f"/repos/{left.repo}/commits/main", "commits/main")
+    tip = _field(tip, "sha")
+    left._require(status == 200 and is_commit_id(tip), f"GET commits/main -> HTTP {status}, or no commit id")
+    if base != tip:
+        status, compare = left._get(f"/repos/{left.repo}/compare/{base}...{tip}", f"compare/{base[:7]}...{tip[:7]}")
+        left._require(status in (200, 404), f"GET compare/{base[:7]}...{tip[:7]} -> HTTP {status}")
+        if status == 404 or _field(compare, "status") not in ("ahead", "identical"):
+            return f"{sha[:7]}'s parent {base[:7]} is not a commit of main"
+
+    folder, name = MARKER_PATH.split("/")
+
+    def split(tree: str) -> tuple[dict, tuple | None, str | None]:
+        """(everything else, the marker file's entry, the workflow files' tree)"""
+        rest, workflows = left._split_tree(tree)
+        marker = None
+        if folder in rest and rest[folder][0] == "040000":
+            inner = left._tree_entries(rest.pop(folder)[1])
+            marker = inner.pop(name, None)
+            rest.update({f"{folder}/{other}": entry for other, entry in inner.items()})
+        return rest, marker, workflows
+
+    tree, _ = left._tree_and_first_parent(sha)
+    base_tree, _ = left._tree_and_first_parent(base)
+    rest, marker, workflows = split(tree)
+    base_rest, _, base_workflows = split(base_tree)
+    if marker is None or marker != ("100644", _blob_id(marker_text(left.run_id, named[1]), len(marker[1]))):
+        return f"{sha[:7]}'s {MARKER_PATH} is not the text this version of the tool writes for that run and nonce"
+    if rest != base_rest:
+        return f"{sha[:7]} changes more than {MARKER_PATH}"
+    if workflows != base_workflows:
+        at: str | None = tip
+        for _ in range(SWEEP_MAIN_SCAN):
+            if at is None or at == base:
+                break
+            main_tree, before = left._tree_and_first_parent(at)
+            if left._split_tree(main_tree)[1] == workflows:
+                return None
+            at = before
+        return f"{sha[:7]} changes {WORKFLOWS_PATH} to what main did not have in its last {SWEEP_MAIN_SCAN} commits"
+    return None
+
+
 def sweep(api, repo: str, run_id: str, **polling) -> tuple[int, list[str]]:
     """(exit code, report): closes the pull request and deletes the branch the run `run_id` left behind. Only what
-    can be shown to be that run's: the branch at its marker commit (whose message names the run and a nonce), or at a
-    merge of main onto it, and at most one open pull request heading it, with the canary's own title and base. In any
-    other case nothing is changed."""
+    can be shown to be that run's: the branch at its marker commit (_marker_doubt), or at a merge of main onto it, and
+    at most one open pull request heading it, with the canary's own title and base. Where the branch is gone, the pull
+    request's own head is judged the same way. In any other case nothing is changed."""
     left = StrictCanary(api, repo, run_id=run_id, **polling)
 
     def done(code: int, text: str) -> tuple[int, list[str]]:
         return code, [f"strict-canary: sweep of {left.branch}: {text}"]
-
-    path = f"/repos/{repo}/git/ref/heads/{left.branch}"
-    status, ref = left._quiet_get(path)
-    if status == 404:
-        # A run id as GitHub shows it lacks the attempt this name ends in.
-        code, listed = list_leftovers(api, repo)
-        attempts = [name for name in listed if name.startswith(f"  {ascii(left.branch)[:-1]}-")]
-        if code or attempts:
-            return done(3 if code else 1, "no such branch, but " + (listed[0] if code else
-                        f"that run's attempts left {'; '.join(name.strip() for name in attempts)}"))
-        return done(0, "no such branch, so nothing is left")
-    head = _field(_field(ref, "object", {}) or {}, "sha")
-    if status != 200 or not is_commit_id(head):
-        return done(3, f"the branch could not be read (HTTP {status}); nothing was changed")
-
-    def commit(sha: str) -> object:
-        status, payload = left._quiet_get(f"/repos/{repo}/git/commits/{sha}")
-        return payload if status == 200 else None
-
-    marker = re.compile(re.escape(marker_message(run_id, "@")).replace("@", "[0-9a-f]{16}"))
-
-    def is_marker(payload) -> bool:
-        message = _field(payload, "message")
-        return isinstance(message, str) and marker.fullmatch(message) is not None
-
-    tip = commit(head)
-    if tip is None:
-        return done(3, f"its commit {head[:7]} could not be read; nothing was changed")
-    if not is_marker(tip):
-        parents = _field(tip, "parents")
-        first = _field(parents[0], "sha") if isinstance(parents, list) and parents else None
-        if not is_commit_id(first) or not is_marker(commit(first)):
-            return done(1, f"it is at {head[:7]}, which is not that run's marker commit or an update of it; nothing "
-                           "was changed")
-        why = left._update_provenance(head, first, left._main_tip())
-        if why is not None:
-            return done(1, f"it is not shown to be that run's: {why}; nothing was changed")
 
     owner = repo.split("/", 1)[0]
     query = urllib.parse.quote(f"{owner}:{left.branch}", safe=":/")
     status, pulls = left._quiet_get(f"/repos/{repo}/pulls?head={query}&state=open&per_page=100")
     if status != 200 or not isinstance(pulls, list):
         return done(3, f"its open pull requests could not be listed (HTTP {status}); nothing was changed")
+    status, ref = left._quiet_get(f"/repos/{repo}/git/ref/heads/{left.branch}")
+    if status == 404 and pulls:  # GitHub closes a deleted branch's pull request, so the 404 may be a lagging read
+        status, ref, _ = left._confirm_read(lambda: left._quiet_get(f"/repos/{repo}/git/ref/heads/{left.branch}"),
+                                            lambda st, _ref: st == 200)
+    there = status != 404
+    if not there and not pulls:
+        # A run id as GitHub shows it lacks the attempt this name ends in.
+        code, listed = list_leftovers(api, repo)
+        attempts = [name for name in listed if name.startswith(f"  {ascii(left.branch)[:-1]}-")]
+        if code or attempts:
+            return done(3 if code else 1, "no such branch, but " + (listed[0] if code else
+                        f"that run's attempts left {'; '.join(name.strip() for name in attempts)}"))
+        return done(0, "no such branch and no open pull request of it, so nothing is left")
     for pull in pulls:
         if not (positive_int(_field(pull, "number")) and _field(pull, "title") == pr_title(run_id)
                 and _field(_field(pull, "base", {}) or {}, "ref") == "main") or len(pulls) > 1:
             return done(1, "a pull request that is not shown to be that run's heads it "
                            f"(#{ascii(_field(pull, 'number'))[:20]}); nothing was changed")
+    head = _field(_field(ref, "object", {}) or {}, "sha") if there else \
+        _field(_field(pulls[0], "head", {}) or {}, "sha")
+    if status not in (200, 404) or not is_commit_id(head):
+        return done(3, f"its head could not be read (HTTP {status}); nothing was changed")
+    # A read that fails is no evidence against the branch: it raises here, as in the probe.
+    left._provenance_read = lambda path: left._get(path, path.split(f"/{repo}/", 1)[-1])
+    try:
+        doubt = _marker_doubt(left, head)
+        if doubt is not None:
+            _, first = left._tree_and_first_parent(head)
+            if first is not None and _marker_doubt(left, first) is None:  # an update of it, or something on top
+                tip = left._main_tip()
+                left._require(tip is not None, "main's tip could not be read")
+                doubt = left._update_provenance(head, first, tip)
+    except (ProbeError, TransportError) as exc:
+        return done(3, f"its commits could not be read ({exc}); nothing was changed")
+    if doubt is not None:
+        return done(1, f"it is not shown to be that run's: {doubt}; nothing was changed")
+
     left.pr = pulls[0]["number"] if pulls else None
-    left.branch_created, left.owned_head = True, head
+    left.branch_created, left.owned_head = there, head
     left._cleanup()
     code, lines = done(0 if left.ok else 1, "done" if left.ok else f"NOT finished: {left.failure}")
     return code, lines + [f"  done {entry}" for entry in left.cleanup]
@@ -2097,7 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
             if signal.getsignal(signum) != signal.SIG_IGN:  # one the caller ignores (nohup's SIGHUP) stays ignored
                 before[signum] = signal.getsignal(signum)
                 signal.signal(signum, canary.stop)
-        code = canary.run()
+        code = canary.run() or canary.verdict()
         _say(render(canary))
     except Interrupted as exc:  # before the probe began: nothing was written
         _say(f"strict-canary: FAIL — stopped by {exc} before the probe began")
@@ -2105,6 +2179,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         for signum, handler in before.items():
             signal.signal(signum, handler)
+    if code == 0 and canary.stopped_by:  # while the report was printed
+        code = canary.verdict()
+        _say(f"strict-canary: FAIL — {canary.failure}")
     return code
 
 
