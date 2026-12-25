@@ -53,8 +53,15 @@ def _line(out: bytes) -> str:
     return (out[:-1] if out.endswith(b"\n") else out).decode(**PATH_TEXT)
 
 
-def _is_ours(value: str) -> bool:
-    return value.replace("\\", "/").rstrip("/") == ".githooks"
+def _is_ours(value: str, root: Path) -> bool:
+    """Whether a core.hooksPath names `root`'s own .githooks: by that name, or by an absolute path that leads there.
+    A backslash separates directories on Windows only: elsewhere ".githooks\\" is another name."""
+    if os.name == "nt":
+        value = value.replace("\\", "/")
+    if value.rstrip("/") == ".githooks":
+        return True
+    value = os.path.expanduser(value)
+    return os.path.isabs(value) and os.path.realpath(value) == os.path.realpath(root / ".githooks")
 
 
 def _say(text: str = "", **kw) -> None:
@@ -115,7 +122,7 @@ def main() -> int:
     #    not running in this checkout.
     scoped = git(["config", "-z", "--show-scope", "--get-all", "core.hooksPath"], raw=True).stdout.split(b"\0")
     for scope, value in zip(scoped[::2], scoped[1::2]):
-        if scope in (b"worktree", b"command") and not _is_ours(value.decode(**PATH_TEXT)):
+        if scope in (b"worktree", b"command") and not _is_ours(value.decode(**PATH_TEXT), REPO_ROOT):
             print(f"install_hooks: effective hooksPath is {value.decode(**PATH_TEXT)!r}, not .githooks "
                   f"({scope.decode()} config) — refusing; nothing was wired", file=sys.stderr)
             return 1
@@ -128,13 +135,13 @@ def main() -> int:
         return 1
 
     configured = _line(git(["config", "core.hooksPath"], raw=True).stdout)
-    if not _is_ours(configured):
+    if not _is_ours(configured, REPO_ROOT):
         git(["config", "--local", "core.hooksPath", _line(before.stdout)] if before.returncode == 0 else
             ["config", "--local", "--unset", "core.hooksPath"])
         print(f"install_hooks: effective hooksPath is {configured!r}, not .githooks — "
               "refusing to claim success; the repo-local value was put back", file=sys.stderr)
         return 1
-    if before.returncode == 0 and not _is_ours(_line(before.stdout)):
+    if before.returncode == 0 and not _is_ours(_line(before.stdout), REPO_ROOT):
         _say(f"install_hooks: NOTE — this replaced the repository's own core.hooksPath, {_line(before.stdout)!r}: "
              "the hooks there no longer run.")
 

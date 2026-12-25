@@ -133,27 +133,35 @@ def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
 
 def _open_lock(path: Path):
     """The lock file, open. Whoever may write its directory (a repository shared with `git init --shared`, say) must be
-    able to lock it, whatever the umask of the one who made it: a new one is given the directory's write permissions,
-    and one that cannot be written is opened to read, which is enough to lock it."""
+    able to lock it, whatever the umask of the one who made it, and so must a repository's owner after one spawn by
+    root: a new one is given the directory's write permissions and is readable by all, and one that cannot be written is
+    opened to read, which is enough to lock it. Only a regular file is taken, and opening it never waits (a FIFO's
+    would)."""
+    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     for wait in (0.05, 0.2, 1.0, None):
         try:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o666)
         except FileExistsError:
             pass
         else:
             if os.name == "posix":
                 who = stat.S_IMODE(os.stat(path.parent).st_mode) & 0o022
-                os.fchmod(fd, 0o600 | who | who << 1)
+                os.fchmod(fd, 0o644 | who)
             return open(fd, "r+b")
         try:
-            return open(path, "r+b")
+            fd = os.open(path, os.O_RDWR | flags)
         except PermissionError:
             try:
-                return open(path, "rb")
+                fd = os.open(path, os.O_RDONLY | flags)
             except PermissionError:  # made this instant, and not given its permissions yet
                 if wait is None:
                     raise
                 time.sleep(wait)
+                continue
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return open(fd, "rb")
     raise AssertionError("unreachable")  # pragma: no cover
 
 

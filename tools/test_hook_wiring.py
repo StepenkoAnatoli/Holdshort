@@ -120,6 +120,18 @@ class HookWiring(unittest.TestCase):
         subprocess.run(["git", "config", "--worktree", "core.hooksPath", "/my/hooks"], cwd=self.root, check=True)
         self.assertTrue(any("'/my/hooks'" in p for p in chw.wiring_problems_for(self.root)))
 
+    def test_a_worktrees_own_path_to_the_same_hooks_is_fine(self):
+        _wire(self.root)
+        subprocess.run(["git", "config", "extensions.worktreeConfig", "true"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "--worktree", "core.hooksPath", str(self.root / ".githooks")], cwd=self.root,
+                       check=True)
+        self.assertEqual(chw.wiring_problems_for(self.root), [])
+
+    @unittest.skipIf(os.name == "nt", "a backslash separates directories there")
+    def test_a_trailing_backslash_is_another_name(self):
+        subprocess.run(["git", "config", "core.hooksPath", ".githooks\\"], cwd=self.root, check=True)
+        self.assertTrue(any("hooksPath" in p for p in chw.wiring_problems_for(self.root)))
+
     def test_global_only_hooks_path_is_not_accepted(self):
         # repo-local stays unset; a *global* value must not count as wiring.
         # GIT_CONFIG_GLOBAL isolation: that config exists and has hooksPath,

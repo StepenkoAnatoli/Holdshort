@@ -1331,7 +1331,7 @@ class SpawnWorker(unittest.TestCase):
     def test_s47_a_lock_in_a_shared_directory_is_open_to_those_who_share_it(self):
         umask = os.umask(0o022)
         try:
-            for mode, want in ((0o2775, 0o660), (0o755, 0o600), (0o1777, 0o666)):
+            for mode, want in ((0o2775, 0o664), (0o755, 0o644), (0o1777, 0o666)):
                 with self.subTest(directory=oct(mode)):
                     folder = self.tmp / f"d{mode:o}"
                     folder.mkdir()
@@ -1341,17 +1341,36 @@ class SpawnWorker(unittest.TestCase):
                     self.assertEqual(stat.S_IMODE(os.stat(folder / "lock").st_mode), want)
         finally:
             os.umask(umask)
-        real = open
+        real = os.open
 
-        def read_only(path, mode="r", *a, **kw):
-            if "+" in mode and not isinstance(path, int):
+        def read_only(path, flags, *a, **kw):  # as root's lock is to the repository's owner
+            if flags & os.O_RDWR and not flags & os.O_CREAT:
                 raise PermissionError(13, "Permission denied", str(path))
-            return real(path, mode, *a, **kw)
+            return real(path, flags, *a, **kw)
         lock = self.tmp / "d755" / "lock"
-        with mock.patch("builtins.open", read_only), mock.patch.object(sw, "LOCK_WAIT_S", 0.2), \
+        with mock.patch.object(sw.os, "open", read_only), mock.patch.object(sw, "LOCK_WAIT_S", 0.2), \
                 sw._exclusive(lock, "it"), self.assertRaises(sw.FailClosed):
             with sw._exclusive(lock, "it"):
                 pass
+        # A FIFO opened to read waits for a writer, past any LOCK_WAIT_S: refused at once, in a process of its own.
+        fifo = self.tmp / "d755" / "fifo"
+        os.mkfifo(fifo)
+        code = ("import importlib.util, os, pathlib, sys\n"
+                "s = importlib.util.spec_from_file_location('sw', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "real = os.open\n"
+                "def ro(p, f, *a):\n"
+                "    if f & os.O_RDWR and not f & os.O_CREAT: raise PermissionError(13, 'no', str(p))\n"
+                "    return real(p, f, *a)\n"
+                "if sys.argv[3] == 'ro': os.open = ro\n"
+                "try:\n"
+                "    with m._exclusive(pathlib.Path(sys.argv[2]), 'it'): pass\n"
+                "except m.FailClosed as e: print(e)\n")
+        for way in ("ro", "rw"):
+            done = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo), way], capture_output=True,
+                                  text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                  timeout=30)
+            self.assertIn("not a regular file", done.stdout, done.stderr)
 
     # S45 ---------------------------------------------------------------------
     def test_s45_a_registry_given_through_a_symlink_is_the_file_it_names(self):

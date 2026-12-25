@@ -75,6 +75,17 @@ def local_config_value(key: str, root: Path) -> str | None:
     return value if out.returncode == 0 and value else None
 
 
+def _is_ours(value: str, root: Path) -> bool:
+    """Whether a core.hooksPath names `root`'s own .githooks: by that name, or by an absolute path that leads there.
+    A backslash separates directories on Windows only: elsewhere ".githooks\\" is another name."""
+    if os.name == "nt":
+        value = value.replace("\\", "/")
+    if value.rstrip("/") == ".githooks":
+        return True
+    value = os.path.expanduser(value)
+    return os.path.isabs(value) and os.path.realpath(value) == os.path.realpath(root / ".githooks")
+
+
 def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
     """All Layer-1 wiring problems in `root`'s checkout (empty = wired)."""
     problems: list[str] = []
@@ -95,18 +106,17 @@ def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
     hook = root / ".githooks" / "pre-commit"
 
     configured = local_config_value("core.hooksPath", root)
-    normalized = configured.replace("\\", "/").rstrip("/") if configured else None
-    if normalized is None:
+    if configured is None:
         problems.append("repo-local core.hooksPath is unset — run `python tools/install_hooks.py` "
                         "to wire the pre-commit gate")
-    elif normalized != ".githooks":
+    elif not _is_ours(configured, root):
         problems.append(f"repo-local core.hooksPath is {configured!r}, expected '.githooks'")
 
     else:
         # What git uses here: the worktree's own config, where there is one, comes after the repo-local.
         used = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root, capture_output=True)
         effective = (used.stdout[:-1] if used.stdout.endswith(b"\n") else used.stdout).decode(**PATH_TEXT)
-        if used.returncode != 0 or effective.replace("\\", "/").rstrip("/") != ".githooks":
+        if used.returncode != 0 or not _is_ours(effective, root):
             problems.append(f"core.hooksPath in effect is {effective!r}, not the repo-local '.githooks': a setting of "
                             "this worktree (`git config --worktree`) or of git's command line overrides it")
 
