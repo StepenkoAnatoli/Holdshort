@@ -543,6 +543,112 @@ class LiveFill(unittest.TestCase):
                     self.assertIn(f"{cell_id}: observation lacks {field}, which its CSV row needs",
                                   tally.check_integrity(broken, PRICES))
 
+    # The generator wrote its empty skeleton over whatever was there, so running it again lost a recorded sheet.
+    def test_the_generator_never_replaces_a_sheet_that_is_not_empty(self):
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return gen.main(["--out-dir", str(d), *args]), err.getvalue()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            both = (d / "live_fill_sheet.json", d / "live_fill_sheet.csv")
+            self.assertEqual(run()[0], 0)
+            empty = [p.read_bytes() for p in both]
+            self.assertEqual(run()[0], 0, "over the empty skeleton it still runs")
+            for filled in both:
+                with self.subTest(filled=filled.name):
+                    recorded = filled.read_bytes().replace(b"not_measured", b"1.5", 1)
+                    filled.write_bytes(recorded)
+                    other = both[1 - both.index(filled)]
+                    other.unlink()
+                    code, err = run()
+                    self.assertEqual(code, 1)
+                    self.assertIn(filled.name, err)
+                    self.assertEqual(filled.read_bytes(), recorded)
+                    self.assertFalse(other.exists(), "neither file is written")
+                    self.assertEqual(run("--force")[0], 0)
+                    self.assertEqual([p.read_bytes() for p in both], empty)
+
+    # The files were looked at, then written: an import between the two lost what it had recorded.
+    def test_an_import_while_the_generator_runs_loses_nothing(self):
+        real_read = Path.read_bytes
+        for there, csv_there in ((True, True), (False, True), (False, False)):  # which empty skeletons are there
+            with self.subTest(there=there, csv_there=csv_there), tempfile.TemporaryDirectory() as td:
+                sheet = Path(td, "live_fill_sheet.json")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    self.assertEqual(gen.main(["--out-dir", td]), 0)
+                    recorded = sheet.read_bytes().replace(b"not_measured", b"1.5", 1)
+                    if not there:
+                        sheet.unlink()
+                    if not csv_there:
+                        Path(td, "live_fill_sheet.csv").unlink()
+
+                    def fill():
+                        Path(td, "new").write_bytes(recorded)
+                        os.replace(Path(td, "new"), sheet)
+
+                    def read(path):  # the last look, before anything is written
+                        data = real_read(path)
+                        if there and path.name.endswith(".csv"):
+                            fill()
+                        return data
+
+                    lexists = os.path.lexists
+
+                    def look(path):
+                        found = lexists(path)
+                        if not there and str(path).endswith(".csv"):
+                            fill()
+                        return found
+                    with mock.patch.object(Path, "read_bytes", read), mock.patch.object(gen.os.path, "lexists", look):
+                        code = gen.main(["--out-dir", td])
+                self.assertEqual(sheet.read_bytes(), recorded)
+                self.assertEqual(code, 1, out.getvalue())
+                self.assertIn("nothing written", out.getvalue())
+
+    # A second run found the first one's half-written file and refused it as one that may hold observations.
+    def test_a_half_written_skeleton_is_waited_for_and_a_failed_one_named(self):
+        with tempfile.TemporaryDirectory() as td:
+            sheet, out = Path(td, "live_fill_sheet.json"), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                self.assertEqual(gen.main(["--out-dir", td]), 0)
+                whole = sheet.read_bytes()
+                sheet.write_bytes(whole[:100])
+                with mock.patch.object(gen.time, "sleep", lambda _s: sheet.write_bytes(whole)):
+                    self.assertEqual(gen.main(["--out-dir", td]), 0, out.getvalue())
+                sheet.write_bytes(whole[:100])
+                with mock.patch.object(gen.time, "sleep"):
+                    self.assertEqual(gen.main(["--out-dir", td]), 1)
+                self.assertEqual(sheet.read_bytes(), whole[:100])
+                recorded, real = whole.replace(b"not_measured", b"1.5", 1), open
+
+                class Full:  # the disk fills part-way
+                    def __init__(self, f):
+                        self.f = f
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        self.f.close()
+                        if replaced:  # another process puts its own file there, as an import does
+                            Path(td, "new").write_bytes(recorded)
+                            os.replace(Path(td, "new"), sheet)
+
+                    def write(self, data):
+                        self.f.write(data[:100])
+                        raise OSError(errno.ENOSPC, "No space left on device (injected)")
+                # The failed file was deleted by its path, whatever was there by then.
+                for replaced in (False, True):
+                    sheet.unlink()
+                    with mock.patch.object(gen, "open", lambda path, mode: Full(real(path, mode)), create=True):
+                        self.assertEqual(gen.main(["--out-dir", td]), 1)
+                    self.assertEqual(sheet.read_bytes(), recorded if replaced else whole[:100])
+                    said = out.getvalue().splitlines()[-1]
+                    self.assertIn(ascii(str(sheet)), said)
+                    self.assertIn("unfinished skeleton", said)
+
     # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
     # stay one implementation.
     def test_the_atomic_replace_copies_are_one_implementation(self):

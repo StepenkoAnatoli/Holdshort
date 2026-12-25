@@ -26,6 +26,8 @@ tools/live_fill_sheet.csv
 Thumbs.db
 .DS_Store
 tools/task_state/
+# the lock tools/spawn_worker.py keeps beside a worker registry
+.*.json.lock
 
 # --- tool byproducts created when HOME/XDG point inside the repo ---
 # `.githooks/pre-commit` sets HOME to the root of the checkout the gate runs in

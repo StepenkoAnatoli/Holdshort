@@ -20,8 +20,13 @@ three questions it implies each print a finding when the answer is not "yes":
   * the local origin/main tracking ref vs that same live tip — a stale ref
     means this clone's local view of main is not main (the bug above);
   * the worktree — tracked changes and untracked files (`git status -z`, so a
-    path with spaces cannot smear the report), plus commits reachable from a
-    local branch but from NO remote at all: work that exists only here.
+    path with spaces cannot smear the report), whatever the repository's config
+    hides (status.showUntrackedFiles, a submodule's `ignore`), and files whose
+    index entry tells git not to look (assume-unchanged, or skip-worktree with
+    the file there); plus commits reachable from a local branch but from NO
+    remote at all, and stash entries: work that exists only here. Files hidden
+    by an ignore rule of this machine (.git/info/exclude, core.excludesFile)
+    are a note, not a finding: .DS_Store and an editor's files are listed there.
 
 Read-only by design: never fetches, never writes a ref, never touches the
 worktree. A freshness checker that mutates the clone it measures would make
@@ -119,7 +124,9 @@ def worktree_changes(root: Path) -> tuple[list[str] | None, list[str] | None]:
     NUL-separated so a path containing a space or a quote arrives intact; a
     rename's original path (a second field) is skipped rather than reported.
     """
-    out = _git(root, "status", "--porcelain", "-z")
+    # Named in full, as config changes each default: status.showUntrackedFiles=no hid untracked files, and a
+    # submodule's `ignore` hid its changes, so the clone was reported clean.
+    out = _git(root, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
     if out.returncode != 0:
         return None, None
     tracked: list[str] = []
@@ -138,6 +145,42 @@ def worktree_changes(root: Path) -> tuple[list[str] | None, list[str] | None]:
     return tracked, untracked
 
 
+def unwatched_files(root: Path) -> list[str] | None:
+    """Tracked files `git status` does not look at: assume-unchanged ones, and skip-worktree ones that are there (a
+    sparse checkout's absent ones are not). None when git cannot say."""
+    out = _git(root, "ls-files", "-v", "-z", "--full-name", ":/")
+    if out.returncode != 0:
+        return None
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return None
+    found = []
+    for entry in out.stdout.split("\x00"):
+        tag, path = entry[:1], entry[2:]
+        if tag.islower():
+            found.append(f"{path} (assume-unchanged)")
+        elif tag == "S" and (Path(top.stdout.rstrip("\r\n")) / path).exists():
+            found.append(f"{path} (skip-worktree)")
+    return found
+
+
+def machine_ignored(root: Path) -> list[str]:
+    """Untracked files no .gitignore of the repository ignores but a rule of this machine does. A note only, so a
+    git that cannot say gives none."""
+    listed = [_git(root, "ls-files", "-z", *args) for args in (
+        ("--others", "--exclude-per-directory=.gitignore"), ("--others", "--exclude-standard"), ("--cached",))]
+    if any(out.returncode != 0 for out in listed):
+        return []
+    untracked, visible, tracked = (set(filter(None, out.stdout.split("\x00"))) for out in listed)
+
+    def folders(path: str) -> list[str]:
+        return [path[:i + 1] for i, c in enumerate(path) if c == "/"]
+    # A directory that holds nothing but hidden files is named once.
+    mixed = {folder for path in visible | tracked for folder in folders(path)}
+    return sorted({next((folder for folder in folders(path) if folder not in mixed), path)
+                   for path in untracked - visible})
+
+
 @dataclass
 class Report:
     root: Path
@@ -152,6 +195,9 @@ class Report:
     dirty_tracked: list = field(default_factory=list)
     dirty_untracked: list = field(default_factory=list)
     never_pushed: list = field(default_factory=list)  # on no remote at all
+    unwatched: list = field(default_factory=list)     # tracked files git status does not look at
+    stashes: list = field(default_factory=list)
+    machine_ignored: list = field(default_factory=list)  # a note, not a problem
     problems: list = field(default_factory=list)
     cannot_determine: str = ""
 
@@ -241,7 +287,31 @@ def inspect(root: Path, *, offline: bool = False) -> Report:
         r.problems.append(_bullets(
             f"worktree is not clean: {', '.join(parts)}:", tracked + untracked))
 
+    unwatched = unwatched_files(root)
+    if unwatched is None:
+        r.cannot_determine = "git ls-files failed — worktree state unknown"
+        return r
+    if unwatched:
+        r.unwatched = unwatched
+        r.problems.append(_bullets(
+            f"{len(unwatched)} tracked file(s) git was told not to look at, so changes in them do not show:",
+            unwatched))
+    r.machine_ignored = machine_ignored(root)
+
+    stashes = _git(root, "stash", "list", "--format=%gd %gs")
+    if stashes.returncode != 0:
+        r.cannot_determine = "git stash list failed — local-only work unknown"
+        return r
+    r.stashes = [line for line in stashes.stdout.splitlines() if line.strip()]
+    if r.stashes:
+        r.problems.append(_bullets(
+            f"{len(r.stashes)} stash entr{'y' if len(r.stashes) == 1 else 'ies'} -- local-only work that this "
+            "clone would take with it:", r.stashes))
+
     never = _log_list(root, "--branches", "--not", "--remotes")
+    if never is None:
+        r.cannot_determine = "git log failed — local-only commits unknown"
+        return r
     if never:
         r.never_pushed = never
         r.problems.append(_bullets(
@@ -253,6 +323,14 @@ def inspect(root: Path, *, offline: bool = False) -> Report:
 
 def main(root: Path | None = None, offline: bool = False) -> int:
     r = inspect(root or REPO_ROOT, offline=offline)
+    code = _print_report(r, offline)
+    if code != 2 and r.machine_ignored:
+        _say("  note: " + _bullets(f"{len(r.machine_ignored)} untracked path(s) hidden by an ignore rule of this "
+                                   "machine, not of the repository:", r.machine_ignored))
+    return code
+
+
+def _print_report(r: Report, offline: bool) -> int:
     if r.cannot_determine:
         print(f"clone_freshness: FAIL-CLOSED — {r.cannot_determine}", file=sys.stderr)
         if not offline:

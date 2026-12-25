@@ -165,6 +165,56 @@ class CloneFreshness(unittest.TestCase):
         self.assertIn("README.md", out.stdout)
         self.assertIn("untracked file with spaces.txt", out.stdout)
 
+    # Each of these was reported "worktree clean, no local-only commits".
+    def test_untracked_files_config_hides_are_flagged(self):
+        _git(self.work, "config", "status.showUntrackedFiles", "no", env=self.env)
+        (self.work / "new.txt").write_text("x\n", encoding="utf-8")
+        out = self._check()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("?? new.txt", out.stdout)
+
+    def test_a_stash_is_local_only_work(self):
+        (self.work / "README.md").write_text("changed\n", encoding="utf-8")
+        _git(self.work, "stash", "push", "-q", "-m", "half done", env=self.env)
+        out = self._check()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("1 stash entry", out.stdout)
+        self.assertIn("half done", out.stdout)
+
+    def test_tracked_files_git_was_told_not_to_look_at_are_flagged(self):
+        for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"),
+                           ("--skip-worktree", "--no-skip-worktree")):
+            with self.subTest(flag=flag):
+                _git(self.work, "update-index", flag, "README.md", env=self.env)
+                (self.work / "README.md").write_text("changed\n", encoding="utf-8")
+                out = self._check()
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn(f"README.md ({flag[2:]})", out.stdout)
+                _git(self.work, "update-index", undo, "README.md", env=self.env)
+                _git(self.work, "checkout", "-q", "--", "README.md", env=self.env)
+        _git(self.work, "update-index", "--skip-worktree", "README.md", env=self.env)
+        (self.work / "README.md").unlink()  # as a sparse checkout leaves it
+        self.assertEqual(self._check().returncode, 0)
+
+    def test_files_only_this_machine_ignores_are_a_note(self):
+        with open(self.work / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("\n.DS_Store\n")
+        (self.work / ".DS_Store").write_text("x\n", encoding="utf-8")
+        out = self._check()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("note: 1 untracked path(s) hidden by an ignore rule of this machine", out.stdout)
+        self.assertIn(".DS_Store", out.stdout)
+
+    def test_a_file_this_machine_ignores_beside_a_visible_one_is_named(self):
+        with open(self.work / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("\n*.key\n/cache/\n")
+        for name in ("new/seen.txt", "new/hidden.key", "new/only/a.key", "new/only/b/c.key", "cache/a", "cache/deep/b"):
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_text("x\n", encoding="utf-8")
+        out = self._check()
+        self.assertIn("note: 3 untracked path(s) hidden", out.stdout)
+        self.assertIn("  cache/\n  new/hidden.key\n  new/only/\n", out.stdout)
+
     def test_stale_tracking_ref_flagged_without_fetch(self):
         # The exact silent-drift bug: HEAD still equals the local origin/main,
         # but the remote has moved on and this clone has no idea — the new tip

@@ -11,10 +11,13 @@ What it does:
   2. Verifies a conflicting GLOBAL core.hooksPath does not silently win —
      repo-local config always overrides global, but we still warn explicitly
      so the operator knows another toolchain's hooks exist.
+     A linked worktree (of a clone, or of a bare repository) wires the config it
+     shares with the others: git reads the relative `.githooks` in the checkout
+     each commit is made in, so every worktree of the repository is then gated.
   3. Syntax-checks the hook script and confirms `bash` exists to run it.
 
-Fail-closed: any verification failure exits non-zero and leaves config
-unchanged (or explicitly reported), never half-wired.
+Fail-closed: any verification failure exits non-zero and leaves the config as
+it was, never half-wired.
 """
 from __future__ import annotations
 
@@ -43,6 +46,24 @@ def git(args: list[str], cwd: Path = None, raw: bool = False) -> subprocess.Comp
                           env=os.environ, **({} if raw else PATH_TEXT))
 
 
+def _line(out: bytes) -> str:
+    """The value git printed, as the bytes it holds, with only git's "\\n" after it removed. .strip() also removed the
+    whitespace a value may end in, so ".githooks " (a directory with no hooks in it: git runs no gate) was claimed as
+    wired; text mode turned a "\\r" in it into "\\n", with the same result."""
+    return (out[:-1] if out.endswith(b"\n") else out).decode(**PATH_TEXT)
+
+
+def _is_ours(value: str, root: Path) -> bool:
+    """Whether a core.hooksPath names `root`'s own .githooks: by that name, or by an absolute path that leads there.
+    A backslash separates directories on Windows only: elsewhere ".githooks\\" is another name."""
+    if os.name == "nt":
+        value = value.replace("\\", "/")
+    if not value.startswith("/") and [part for part in value.split("/") if part not in ("", ".")] == [".githooks"]:
+        return True
+    value = os.path.expanduser(value)
+    return os.path.isabs(value) and os.path.realpath(value) == os.path.realpath(root / ".githooks")
+
+
 def _say(text: str = "", **kw) -> None:
     """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
     (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
@@ -59,38 +80,33 @@ def _say(text: str = "", **kw) -> None:
 
 
 def main() -> int:
-    if not (REPO_ROOT / ".git").is_dir():
-        print("install_hooks: not a git repository — nothing to wire", file=sys.stderr)
+    # git says whether this is a checkout: a linked worktree's .git is a file. It must be the checkout's top, as an
+    # export of these files inside another repository would otherwise wire that repository.
+    top = git(["rev-parse", "--show-toplevel"], raw=True)
+    found = _line(top.stdout)
+    if top.returncode != 0 or not found or not os.path.samefile(found, REPO_ROOT):
+        _say("install_hooks: not a git repository — nothing to wire"
+             + (f" ({top.stderr.decode(**PATH_TEXT).strip()})" if top.returncode != 0 else
+                " (this directory is not the top of a git checkout)"), file=sys.stderr)
         return 2
     if not HOOK.is_file():
         print("install_hooks: .githooks/pre-commit missing — aborting (it is the tracked, "
               "fail-closed gate; refusing to install a weaker substitute)", file=sys.stderr)
         return 1
 
-    # 1) Repo-local hooksPath (overrides any global value for this repo only).
-    r = git(["config", "--local", "core.hooksPath", ".githooks"])
-    if r.returncode != 0:
-        print(f"install_hooks: could not set local core.hooksPath: {r.stderr}", file=sys.stderr)
+    # Everything that can refuse is looked at before the config is written.
+    # The variables that point git at a repository (a GIT_DIR left in the environment) must point at this one: git
+    # takes the current directory for that repository's checkout, so the check above passes and its config was written.
+    own = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")}
+    here = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=REPO_ROOT, env=own, capture_output=True)
+    used = git(["rev-parse", "--git-common-dir"], raw=True)
+    places = [os.path.realpath(os.path.join(REPO_ROOT, _line(p.stdout))) for p in (here, used)]
+    if here.returncode != 0 or used.returncode != 0 or places[0] != places[1]:
+        print("install_hooks: GIT_DIR or GIT_COMMON_DIR names another repository than this checkout's — unset it; "
+              "nothing was wired", file=sys.stderr)
         return 1
 
-    # The effective value as the bytes git holds, with only git's "\n" after it removed. .strip() also removed the
-    # whitespace a value may end in, so ".githooks " (a directory with no hooks in it: git runs no gate) was claimed
-    # as wired; text mode turned a "\r" in it into "\n", with the same result.
-    out = git(["config", "core.hooksPath"], raw=True).stdout
-    configured = (out[:-1] if out.endswith(b"\n") else out).decode(**PATH_TEXT)
-    if configured.replace("\\", "/").rstrip("/") != ".githooks":
-        print(f"install_hooks: effective hooksPath is {configured!r}, not .githooks — "
-              "refusing to claim success", file=sys.stderr)
-        return 1
-
-    # 2) Surface a conflicting global hooksPath (would apply to OTHER repos,
-    #    but tells the operator where the machine's global hooks come from).
-    g = git(["config", "--global", "core.hooksPath"], cwd=REPO_ROOT)
-    if g.returncode == 0 and g.stdout.strip():
-        _say(f"install_hooks: NOTE — global core.hooksPath is {g.stdout.strip()!r}; "
-             "this repo now overrides it with .githooks (repo-local wins).")
-
-    # 3) Hook must be bash-parseable and bash must exist.
+    # 1) Hook must be bash-parseable and bash must exist.
     try:
         probe = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, **PATH_TEXT)
     except FileNotFoundError:
@@ -101,6 +117,40 @@ def main() -> int:
     if probe.returncode != 0:
         print(f"install_hooks: hook script syntax check failed:\n{probe.stderr}", file=sys.stderr)
         return 1
+
+    # 2) A value that overrides the repo-local one (this worktree's own, or git's command line) would leave the hook
+    #    not running in this checkout.
+    scoped = git(["config", "-z", "--show-scope", "--get-all", "core.hooksPath"], raw=True).stdout.split(b"\0")
+    for scope, value in zip(scoped[::2], scoped[1::2]):
+        if scope in (b"worktree", b"command") and not _is_ours(value.decode(**PATH_TEXT), REPO_ROOT):
+            print(f"install_hooks: effective hooksPath is {value.decode(**PATH_TEXT)!r}, not .githooks "
+                  f"({scope.decode()} config) — refusing; nothing was wired", file=sys.stderr)
+            return 1
+
+    # 3) Repo-local hooksPath (overrides any global value for this repo only).
+    before = git(["config", "--local", "--get", "core.hooksPath"], raw=True)
+    r = git(["config", "--local", "core.hooksPath", ".githooks"])
+    if r.returncode != 0:
+        print(f"install_hooks: could not set local core.hooksPath: {r.stderr}", file=sys.stderr)
+        return 1
+
+    configured = _line(git(["config", "core.hooksPath"], raw=True).stdout)
+    if not _is_ours(configured, REPO_ROOT):
+        git(["config", "--local", "core.hooksPath", _line(before.stdout)] if before.returncode == 0 else
+            ["config", "--local", "--unset", "core.hooksPath"])
+        print(f"install_hooks: effective hooksPath is {configured!r}, not .githooks — "
+              "refusing to claim success; the repo-local value was put back", file=sys.stderr)
+        return 1
+    if before.returncode == 0 and not _is_ours(_line(before.stdout), REPO_ROOT):
+        _say(f"install_hooks: NOTE — this replaced the repository's own core.hooksPath, {_line(before.stdout)!r}: "
+             "the hooks there no longer run.")
+
+    # 4) Surface a conflicting global hooksPath (would apply to OTHER repos,
+    #    but tells the operator where the machine's global hooks come from).
+    g = git(["config", "--global", "core.hooksPath"], cwd=REPO_ROOT)
+    if g.returncode == 0 and g.stdout.strip():
+        _say(f"install_hooks: NOTE — global core.hooksPath is {g.stdout.strip()!r}; "
+             "this repo now overrides it with .githooks (repo-local wins).")
 
     _say("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
          "Every `git commit` now runs the full regression gate on this clone. A merge git "
