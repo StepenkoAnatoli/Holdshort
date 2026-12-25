@@ -6,7 +6,7 @@
   P3. a wrongly named branch is a VIOLATION even when the diff is in scope
   P4. an invalid task id is a VIOLATION, not a crash
   P5. a missing branch fails CLOSED (exit 2) — absence is never "clean"
-  P6. a rebased base (base not an ancestor) is a VIOLATION — diff re-homing caught
+  P6. a base that moved on (another worker merged) neither fails a good branch nor hides a bad one
   P7. --worktree verifies the live checkout binding; a stale path is a VIOLATION
   P8. a repository path and a changed file whose names are not UTF-8 are proved, matched exactly
       against --permitted, and printed on a strict UTF-8 console (any locale)
@@ -27,6 +27,16 @@
        nothing fail CLOSED as --base and as --merge-commit
   P22. an annotated release tag at the base proves (the tag is peeled to its commit)
   P23. P8 holds with git's trace (GIT_TRACE=1) on stderr
+  P24. a merged branch gives the verdict it gave before; a fast-forwarded base fails CLOSED, never "no files changed",
+       and the commit the branch was cut from, given as --base, still judges it
+  P25. a branch that merged main is not charged with main's work; what a merge or an undone edit takes from the base is
+       the branch's, however it came about
+  P26. nothing to judge fails CLOSED: no commit, a conflict, no shared history, work the base has by a squash merge
+  P27. --worktree through a symlink is the worktree it names
+  P31. a git that hangs, or whose merge driver prints into its answer, fails CLOSED with the reason
+  P28. a base that got the branch inside another branch, or in an octopus merge, fails CLOSED
+  P29. a git without `merge-tree --write-tree` fails CLOSED once the base has moved on, and judges the rest as any other
+  P30. an edit taken back is no change, whether main was merged in between or not
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -39,6 +49,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -105,6 +116,19 @@ def _as_given(parent: Path, name: str) -> None:
         raise unittest.SkipTest(f"this platform cannot name a file {name!r} ({e!r})")
     if not kept:
         raise unittest.SkipTest(f"this platform does not keep the name {name!r} as given")
+
+
+def _can_merge_trees() -> bool:
+    """Whether this git has `merge-tree --write-tree` (2.38): it answers 129, its usage, where it does not.
+    Asked as the tool asks: with two arguments fewer an old git takes the option for a tree, and answers 128."""
+    with tempfile.TemporaryDirectory() as td:
+        env = _env(Path(td))
+        _git(Path(td), "init", "-q", env=env)
+        return subprocess.run(["git", "merge-tree", "--write-tree", "-z", "--no-messages", "x", "y"], cwd=td, env=env,
+                              capture_output=True).returncode != 129
+
+
+MERGE_TREE = _can_merge_trees()
 
 
 class Provenance(unittest.TestCase):
@@ -187,16 +211,205 @@ class Provenance(unittest.TestCase):
         self.assertIn("FAIL-CLOSED", r.stderr)
 
     # P6 ----------------------------------------------------------------------
-    def test_p6_rehomed_base_is_violation(self):
+    # The base had to be an ancestor of the branch, so a good branch became a violation once another worker merged.
+    def test_p6_a_base_that_moved_on_changes_no_verdict(self):
         self._commit("src/keep.py", "base\nchange\n")
         _git(self.repo, "checkout", "-qb", "other-base", env=self.env)
         (self.repo / "unrelated.txt").write_text("x\n")
         _git(self.repo, "add", ".", env=self.env)
         _git(self.repo, "-c", "user.email=t@t", "-c", "user.name=t",
              "commit", "-qm", "other", env=self.env)
-        r = self._run("--permitted", "src/", "--base", "other-base")
+        self._judged(0, "src/keep.py", "src/", base="other-base")
+        self._judged(1, "['src/keep.py']", "docs/", base="other-base")
+
+    def _judged(self, code: int, says: str, *permitted: str, base: str = "main", moved: bool = True):
+        """The verdict and a part of its text; where the base moved on (`moved`), an old git's fail-closed one."""
+        r = self._run(*[arg for prefix in permitted for arg in ("--permitted", prefix)], "--base", base)
+        if moved and not MERGE_TREE:
+            code, says = 2, "Git 2.38"
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertIn(says, r.stdout + r.stderr)
+
+    def _merge(self, where: Path, what: str, *how: str) -> None:
+        _git(where, "merge", "-q", *(how or ("--no-ff",)), "-m", "merge", what, env=self.env)
+
+    def _main_commits(self, name: str, body: str = "x\n") -> str:
+        (self.repo / name).write_text(body)
+        _git(self.repo, "add", ".", env=self.env)
+        _git(self.repo, "commit", "-qm", name, env=self.env)
+        return self._at("HEAD")
+
+    def _at(self, name: str) -> str:
+        return _git(self.repo, "rev-parse", name, env=self.env).stdout.strip()
+
+    # P24 ---------------------------------------------------------------------
+    # Once main was fast-forwarded to the branch the two were one commit, the diff empty, and a branch that was a
+    # VIOLATION before the merge was PROVED "(no files changed)" after it.
+    def test_p24_a_merge_does_not_change_the_verdict(self):
+        cut = self._at("main")
+        self._commit("secret.txt")
+        self._judged(1, "['secret.txt']", "src/", moved=False)
+        self._main_commits("between.txt")
+        self._merge(self.repo, BRANCH)
+        for later in ("one.txt", "two.txt"):  # and again once main has moved on
+            self._judged(1, "['secret.txt']", "src/", moved=False)
+            self._judged(0, "if main was fast-forwarded to a branch that made this merge", "secret.txt", moved=False)
+            self._main_commits(later)
+        _git(self.repo, "reset", "-q", "--hard", cut, env=self.env)
+        _git(self.repo, "merge", "-q", "--ff-only", BRANCH, env=self.env)
+        for permitted in ("src/", "secret.txt"):
+            self._judged(2, "fast-forwarded", permitted, moved=False)
+        self._judged(1, "['secret.txt']", "src/", base=cut, moved=False)
+        self._judged(0, "secret.txt", "secret.txt", base=cut, moved=False)
+
+    # P25 ---------------------------------------------------------------------
+    def test_p25_the_bases_work_is_not_the_branchs_unless_it_takes_it_away(self):
+        self._commit("src/a.py")
+        self._main_commits("theirs.txt")
+        self._merge(self.wt, "main")
+        self._commit("src/b.py")
+        self._judged(0, "src/a.py, src/b.py", "src/", moved=False)
+        self.assertNotIn("note:", self._run("--permitted", "src/").stdout, "not merged: nothing to doubt")
+        self._main_commits("more.txt")
+        self._judged(0, "src/a.py, src/b.py", "src/")
+        self._merge(self.wt, "main", "-s", "ours")  # drops more.txt from what main becomes
+        self._judged(1, "['more.txt']", "src/", moved=False)
+
+    def test_p25_a_merge_that_dropped_the_bases_work_on_a_side_branch(self):
+        # The break test of the first reading of this check: PROVED, though merging the branch deleted c/other.
+        self._commit("src/one.py")
+        _git(self.wt, "branch", "remote", env=self.env)
+        self._main_commits("other.txt")
+        _git(self.wt, "checkout", "-q", "remote", env=self.env)
+        self._merge(self.wt, "main")
+        _git(self.wt, "checkout", "-q", BRANCH, env=self.env)
+        _git(self.wt, "commit", "-q", "--amend", "-m", "again", env=self.env)
+        self._merge(self.wt, "remote", "-s", "ours")
+        self._judged(1, "['other.txt']", "src/", moved=False)
+
+    def test_p25_a_pull_of_a_remote_that_merged_main(self):
+        self._commit("src/one.py")
+        _git(self.wt, "branch", "remote", env=self.env)
+        self._main_commits("other.txt")
+        _git(self.wt, "checkout", "-q", "remote", env=self.env)
+        self._merge(self.wt, "main")
+        _git(self.wt, "checkout", "-q", BRANCH, env=self.env)
+        self._commit("src/two.py")
+        self._merge(self.wt, "remote")
+        self._judged(0, "src/one.py, src/two.py", "src/", moved=False)
+
+    def test_p25_a_merge_that_would_revert_another_branch(self):
+        _git(self.repo, "checkout", "-q", "-b", "o", env=self.env)
+        self._main_commits("README.md", "o's\n")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        self._main_commits("later.txt")
+        self._commit("src/a.py")
+        self._merge(self.wt, "o", "-s", "ours")
+        self._merge(self.wt, "main")
+        self._merge(self.repo, "o")
+        self._judged(1, "['README.md']", "src/")
+
+    # P26 ---------------------------------------------------------------------
+    def test_p26_nothing_to_judge_fails_closed(self):
+        cut = self._at("main")
+        self._judged(2, "no commit past base", "src/", moved=False)
+        self._commit("src/keep.py", "ours\n")
+        self._main_commits("src/keep.py", "theirs\n")
+        self._judged(2, "without conflicts", "src/")
+        _git(self.repo, "checkout", "-q", "--orphan", "apart", env=self.env)
+        _git(self.repo, "commit", "-qm", "another root", env=self.env)
+        self._judged(2, "failed (exit", "src/", base="apart")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        _git(self.repo, "reset", "-q", "--hard", cut, env=self.env)
+        _git(self.repo, "merge", "-q", "--squash", BRANCH, env=self.env)
+        _git(self.repo, "commit", "-qm", "squashed", env=self.env)
+        self._judged(2, "changes nothing", "src/")
+        self._judged(0, "src/keep.py", "src/", base=cut, moved=False)
+        self._main_commits("src/keep.py", "edited since\n")
+        self._judged(2, "a squash or rebase merge), give --base the commit", "src/")
+
+    # P31 ---------------------------------------------------------------------
+    # A traceback exits 1, which reads as a violation.
+    def test_p31_a_git_that_hangs_fails_closed(self):
+        with mock.patch.object(cp.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 120)), \
+                self.assertRaises(cp.FailClosed) as refused:
+            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
+        self.assertIn("did not finish", str(refused.exception))
+
+    @unittest.skipUnless(MERGE_TREE and os.name == "posix", "merge-tree, and a shell for the driver")
+    def test_p31_a_merge_driver_that_prints_is_named(self):
+        _git(self.repo, "config", "merge.loud.driver", "echo merging; true", env=self.env)
+        (self.repo / ".gitattributes").write_text("src/keep.py merge=loud\n")
+        self._commit("src/keep.py", "ours\n")
+        self._main_commits("src/keep.py", "theirs\n")
+        self._judged(2, "a merge driver that prints", "src/")
+
+    # P27 ---------------------------------------------------------------------
+    def test_p27_a_worktree_named_through_a_symlink(self):
+        self._commit("src/keep.py")
+        link = self.tmp / "link"
+        try:
+            link.symlink_to(self.tmp, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"this platform makes no symlink here ({e!r})")
+        r = self._run("--permitted", "src/", "--worktree", str(link / "wt"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._run("--permitted", "src/", "--worktree", str(link / "repo"))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("ancestor", r.stderr)
+        self.assertIn("is not on", r.stderr)
+
+    # P28 ---------------------------------------------------------------------
+    def test_p28_a_branch_merged_inside_another_fails_closed(self):
+        self._commit("src/a.py")
+        _git(self.repo, "checkout", "-q", "-b", "b", env=self.env)
+        self._main_commits("b.txt")
+        self._merge(self.repo, BRANCH)
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        self._merge(self.repo, "b")
+        self._judged(2, "not of it alone", "src/", moved=False)
+        _git(self.repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        _git(self.repo, "checkout", "-q", "-B", "b", env=self.env)
+        self._main_commits("b.txt")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        self._main_commits("later.txt")  # or git makes a merge of two, from a head it can fast-forward
+        _git(self.repo, "merge", "-q", "-m", "octopus", BRANCH, "b", env=self.env)
+        self._judged(2, "not of it alone", "src/", moved=False)
+
+    # P29 ---------------------------------------------------------------------
+    def test_p29_an_old_git_judges_what_it_can(self):
+        real = cp._git
+
+        def old(repo, *args):
+            if args[0] == "merge-tree":
+                return subprocess.CompletedProcess(args, 129, b"", b"usage: git merge-tree <base-tree> <branch1>")
+            return real(repo, *args)
+
+        def check(*permitted):
+            return cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=list(permitted))
+        with mock.patch.object(cp, "_git", old):
+            self._commit("src/a.py")
+            self.assertEqual(check("src/")["files"], ["src/a.py"])
+            self._main_commits("theirs.txt")
+            with self.assertRaises(cp.FailClosed) as refused:
+                check("src/")
+            self.assertIn("Git 2.38", str(refused.exception))
+            self._merge(self.wt, "main")
+            self.assertEqual(check("src/")["files"], ["src/a.py"])
+            self._merge(self.repo, BRANCH)
+            self.assertEqual(check("src/")["files"], ["src/a.py"])
+            self.assertRaises(cp.Violation, check, "docs/")
+
+    # P30 ---------------------------------------------------------------------
+    def test_p30_an_edit_taken_back_is_no_change(self):
+        for merge_between in (False, True):
+            with self.subTest(merge_between=merge_between):
+                self._commit("README.md", "mine\n")
+                if merge_between:
+                    self._main_commits("theirs.txt")
+                    self._merge(self.wt, "main")
+                _git(self.wt, "rm", "-q", "README.md", env=self.env)
+                self._commit(f"src/{merge_between}.py")
+                self._judged(0, f"src/{merge_between}.py", "src/", moved=False)
 
     # P7 ----------------------------------------------------------------------
     def test_p7_worktree_binding_checked(self):
@@ -257,8 +470,10 @@ class Provenance(unittest.TestCase):
                             "--permitted", "src/", "--worktree", str(wt)],
                            capture_output=True, timeout=120, env=dict(self.env, PYTHONIOENCODING="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
-                                   b"src/caf\\udce9.py\n")
+        first, second = r.stdout.splitlines()
+        self.assertEqual(first, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
+                                b"src/caf\\udce9.py")
+        self.assertRegex(second, rb"^check_provenance: compared main and the branch: [0-9a-f]{12}\.\.[0-9a-f]{12}$")
 
     # P9 ----------------------------------------------------------------------
     # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 repository path,

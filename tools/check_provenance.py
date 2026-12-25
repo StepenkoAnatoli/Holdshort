@@ -11,21 +11,46 @@ Checks, in order (first failure decides):
   1. task id valid (`tools/task_ids.py` format) and branch named exactly
      `sr/<task-id>/<slug>` with a non-empty slug
   2. branch exists in the repo (fail-closed when git is unreadable)
-  3. the diff `merge-base(base, branch)..branch` touches only `--permitted` path
-     prefixes (repeatable; empty = nothing may change); renaming the diff away
-     with `--base` tricks is refused: base must be an ancestor of the branch
+  3. merging the branch changes only `--permitted` path prefixes of the base (repeatable;
+     empty = nothing may change). The question is asked of git, not read off the history:
+     - not merged yet: the result of merging it into the base now (`git merge-tree
+       --write-tree`, which touches no ref, index or worktree, and adds objects) against
+       the base. Where the
+       branch holds the whole base, that result is the branch itself. A merge that
+       conflicts has no result to judge: fail-closed. So has a base that moved on under
+       Git before 2.38, which cannot say: merge the base into the branch, or use a newer Git
+     - merged: the merge commit on the base's first-parent line that took this branch's tip
+       in, against its first parent. A base that was fast-forwarded to the branch, or that
+       got it inside another branch, holds no such commit: fail-closed, and `--base` with
+       the commit the branch was cut from judges it
+     A merge that changes nothing is fail-closed too, never "no files changed": the work is
+     absent, or the base has it already (a squash merge). So a task that may change
+     nothing is never proved, only not refuted
   4. when `--worktree` is given, it must still exist and `git worktree list` must
      show it on exactly this branch (a removed post-merge worktree is fine —
      pass `--worktree ""` after cleanup and the ledger merge commit is checked
-     instead when `--merge-commit` is given)
+     instead when `--merge-commit` is given). Paths are compared with links resolved,
+     as git lists them
+
+Judged is what this merge changes. Work of the branch that the base took in by an earlier
+merge, or by a squash merge the branch then went on from, is part of the base by then, and is
+not judged again; nor is what a later commit of the branch took back. A base fast-forwarded to
+another branch that held some of this one's commits looks, to git, like one this branch was cut
+from: they are not judged either. The PROVED report names the two trees compared and, for a
+merged branch, says that it holds only if the base was not fast-forwarded to that merge. `--base` with
+the commit the branch was cut from covers all of the branch, and charges it with whatever it
+merged from the base since.
+
+`--repo` is best a checkout of the base: git takes the merge attributes (.gitattributes) for the
+result from the checkout it runs in, as a real merge there does.
 
 `--base` and `--merge-commit` are each resolved once, to a commit, before any check:
 an annotated tag is peeled to its commit; a name git can read two ways, a special
 revision name (HEAD, FETCH_HEAD, ...) and a name that names no commit fail closed.
 
 Exit 0 proven; 1 provenance violation (names the offending files/branch);
-2 fail-closed (missing branch, a --base or --merge-commit git can read two ways, that is
-special or that names no commit, unreadable git, bad args).
+2 fail-closed (missing branch, a merge with no result to judge, a --base or --merge-commit git
+can read two ways, that is special or that names no commit, unreadable git, bad args).
 """
 from __future__ import annotations
 
@@ -68,6 +93,8 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
+    except subprocess.TimeoutExpired as e:  # a merge driver can hang; a traceback's exit code 1 reads as a violation
+        raise FailClosed(f"git {args[0]} did not finish within {e.timeout:g} s") from e
 
 
 def _must(repo: Path, *args: str, what: str, text: dict | None = ti.GIT_PATH_TEXT) -> str | bytes:
@@ -109,6 +136,63 @@ def _say(text: str = "", **kw) -> None:
     print(text, **kw)
 
 
+def _place(path) -> str:
+    """A worktree's path as git lists it: absolute, links resolved (macOS's /tmp is one), case folded on Windows."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _holds(repo: Path, commit: str, other: str) -> bool:
+    """Whether `commit` is `other` or one of its ancestors."""
+    found = _git(repo, "merge-base", "--is-ancestor", commit, other)
+    if found.returncode not in (0, 1):
+        raise FailClosed(f"history check failed (exit {found.returncode}): "
+                         f"{found.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+    return found.returncode == 0
+
+
+MERGED = "the merge"  # how the judged merge of a merged branch is named in a report
+
+
+def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> tuple[str, str, str]:
+    """(the tree or commit before the merge, the one after it, what they are) for the merge of `tip` into `base`;
+    FailClosed when there is none to judge. `name` and `branch` are for the messages."""
+    if _holds(repo, base, tip) and base != tip:
+        return base, tip, f"{name} and the branch"
+    cut = "give --base the commit the branch was cut from"
+    if not _holds(repo, tip, base):
+        done = _git(repo, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip)
+        tree = done.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
+        if done.returncode == 0 and ti.OBJECT_ID.fullmatch(tree):
+            return base, tree, f"{name} and the result of merging the branch into it"
+        if done.returncode == 1:
+            raise FailClosed(f"{branch!r} does not merge into {name!r} without conflicts: no result to judge — "
+                             f"merge {name!r} into the branch and check again; if {name!r} already has the branch's "
+                             f"work (a squash or rebase merge), {cut}")
+        if done.returncode == 129:  # usage: --write-tree is not known
+            raise FailClosed(f"{name!r} has moved on since {branch!r}, and only Git 2.38 or later can say what merging "
+                             f"it would change — merge {name!r} into the branch, or use a newer Git")
+        if done.returncode == 0:
+            raise FailClosed(f"git merge-tree printed no tree for {branch!r} merged into {name!r}: a merge driver that "
+                             f"prints does this")
+        raise FailClosed(f"merge of {branch!r} into {name!r} failed (exit {done.returncode}): "
+                         f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
+    line = _must(repo, "rev-list", "--first-parent", "--parents", base, what="base history").splitlines()
+    since = set(_must(repo, "rev-list", "--ancestry-path", f"{tip}..{base}", what="base history").split())
+    took = None
+    for entry in line:  # newest first: the last one that holds the tip took it in
+        commit, *parents = entry.split()
+        if commit == tip:
+            raise FailClosed(f"{branch!r} has no commit past base {name!r}: it holds no work, or the base was "
+                             f"fast-forwarded to it, and then no commit says what it brought — {cut}")
+        if commit not in since:
+            break
+        took = commit, parents
+    if took is None or took[1][1:] != [tip]:
+        raise FailClosed(f"base {name!r} got {branch!r} in a merge that is not of it alone, which does not say what it "
+                         f"brought — {cut}")
+    return took[1][0], took[0], f"{MERGED} {took[0][:12]} and its first parent"
+
+
 def expected_branch(task_id: str, slug: str) -> str:
     return ti.branch_for(task_id, slug)  # ValueError on bad id/slug -> caller maps
 
@@ -142,10 +226,7 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     # The branch's own ref: git resolves a short name to refs/tags/<name> before refs/heads/<name>, so a tag named as
     # the branch stood in for it.
     tip = _must(repo, "rev-parse", "--verify", f"refs/heads/{branch}", what="branch resolve").strip()
-    mb = _must(repo, "merge-base", base_sha, tip, what="merge-base").strip()
-    if mb != base_sha:
-        raise Violation(f"base {base!r} is not an ancestor of {branch!r} — "
-                        f"re-homing the diff base hides provenance")
+    before, after, judged = _merge_to_judge(repo, base_sha, tip, base, branch)
     # diff-tree is plumbing: it reads none of the diff UI config `git diff` does (diff.renames, diff.relative,
     # diff.ignoreSubmodules), and names each path from the root wherever --repo is in the checkout. Under
     # diff.relative `git diff` in a subdirectory listed only the changes below it. --ignore-submodules=none overrides
@@ -155,12 +236,16 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     # listed only a renamed file's new path, so a file moved from outside --permitted to inside it was proved and the
     # deletion went unseen. Each side of a rename (or copy) is listed as its own path.
     touched = sorted(ti.git_records(_must(repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
-                                          "--ignore-submodules=none", mb, tip, what="diff", text=None)))
+                                          "--ignore-submodules=none", before, after, what="diff", text=None)))
     offenders = [f for f in touched
                  if not any(f == p or f.startswith(p.rstrip("/") + "/") for p in permitted)]
     if offenders:
         raise Violation(f"{len(offenders)} file(s) outside permitted-effects "
-                        f"{permitted}: {offenders[:10]}")
+                        f"{permitted}: {offenders[:10]} (between {judged})")
+    if not touched:
+        raise FailClosed(f"merging {branch!r} into {base!r} changes nothing: it holds no work, took its work back, or "
+                         f"the base has it already (a squash merge) — to judge the branch itself, give --base the "
+                         f"commit it was cut from")
     if worktree:
         # plain `--porcelain` (no `-z`, which older Git releases reject), parsed line by line as
         # host_dry_run.py and guard_launch.py do: an unparsed worktree can only fail the claim
@@ -169,11 +254,11 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         current = None
         for line in ti.git_lines(listed):
             if line.startswith("worktree "):
-                current = os.path.normcase(os.path.normpath(line[9:]))
+                current = _place(line[9:])
                 here[current] = None
             elif line.startswith("branch ") and current is not None:
                 here[current] = line[7:]
-        claimed = os.path.normcase(os.path.normpath(worktree))
+        claimed = _place(worktree)
         if claimed not in here:
             raise Violation(f"worktree {worktree!r} not listed on this checkout")
         if here[claimed] != f"refs/heads/{branch}":
@@ -182,7 +267,7 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
         msg = _must(repo, "log", "-1", "--pretty=%H %s", merge, what="merge lookup", text=COMMIT_TEXT)
         if tip not in _must(repo, "log", "--pretty=%H", merge, what="merge history"):
             raise Violation(f"merge commit {merge_commit!r} does not contain {branch!r}")
-    return {"task_id": task_id, "branch": branch, "base": base,
+    return {"task_id": task_id, "branch": branch, "base": base, "before": before, "after": after, "judged": judged,
             "files": touched, "worktree": worktree or None,
             "merge_commit": merge_commit or None}
 
@@ -207,8 +292,12 @@ def main(argv: list[str] | None = None) -> int:
     except FailClosed as e:
         print(f"check_provenance: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
-    files = ", ".join(report["files"]) if report["files"] else "(no files changed)"
+    files = ", ".join(report["files"])
     _say(f"check_provenance: PROVED {report['branch']} touches only {args.permitted}: {files}")
+    _say(f"check_provenance: compared {report['judged']}: {report['before'][:12]}..{report['after'][:12]}")
+    if report["judged"].startswith(MERGED):  # git's history does not tell such a base from any other
+        _say(f"check_provenance: note: if {report['base']} was fast-forwarded to a branch that made this merge, this "
+             f"does not hold: check again with --base the commit the branch was cut from")
     return 0
 
 
