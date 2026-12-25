@@ -7244,6 +7244,8 @@ class ReviewOf20261224(Base):
         (self.ws / ("hunter2" + "@x.txt")).write_text("x")   # nor does the hint name what the line withholds
         self.assertNotIn("hunter2", self.outputs(at + "x.txt section 3")[1])
         self.assertIn("(a URL, example.com)", self.outputs("https://example.com:8080/spec?x=1")[1])
+        # a one-letter scheme is a Windows drive: C://work/spec.md was a URL, and the call was paid without the file
+        self.assertEqual([self.outputs(x)[2:] for x in ("C://work/spec.md", "https://example.com/x", "file:///x")], [(3, 0), (0, 1), (0, 1)])
 
     def test_a4_an_honest_source_is_no_login(self):
         names = ("log/2026-12-24T10:20:30@main.txt", "docs/run:a@b.txt", "node_modules/@types/x.d.ts", "a?b#c.txt", "mail bob@example.com.txt")

@@ -326,7 +326,7 @@ def secret_classes(b: dict) -> list[str]:
 # a source is a file of the workspace, unless it is a URL or begins with this mark. Nothing is guessed from its form: a missing
 # "project files/settings.properties" was taken for a phrase, and the call was paid (GPT on c30ac860, 3)
 NOTE = "note: "
-SOURCE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+SOURCE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+://\S+")  # C:// is a drive
 # a URL with a login: anything before the @ of its host, but git@ and an image before its digest (docker://node:20@sha256:...). What only looks like one (bob:x@y) cannot be told from
 # Talk:Foo@bar or log/10:20@main.txt, so it is not refused; source_label() shows no source that could hold one
 URL_LOGIN = re.compile(r"://(?!git@[^\s/?#@]*(?:[\s/?#]|$))[^\s/?#]*@(?!sha256:)")
