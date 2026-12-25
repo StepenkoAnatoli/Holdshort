@@ -1,7 +1,6 @@
 ---
 name: holdshort-eval-prep
 description: Prepare an evaluation preregistration and cost-per-verified-success comparison plan for Holdshort trials. Use when designing a pilot, drafting frozen thresholds, or assembling the economic comparison protocol. Prepares documents only; never authorizes, schedules, or runs paid trials, and never substitutes author-supplied numbers for owner-approved values.
-license: MIT
 metadata:
   version: "1.1.0"
   previous: "1.0.0"

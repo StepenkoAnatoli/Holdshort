@@ -12,6 +12,10 @@ Checked patterns (conservative; a hit names file:line):
   * OpenAI-style keys:   sk-proj-...
   * key assignment:      (api_?key|secret|token|password)\\s*[=:]\\s*["']?[A-Za-z0-9_\\-]{12,}
   * raw authorization headers with bearer tokens
+  * PROVIDER_PATTERNS: keys told by their own prefix (GitHub, xAI, AWS key ids, private-key blocks, Google, Slack,
+    GitLab, npm, PyPI, Hugging Face, Groq, Stripe)
+  * NAMED_PATTERNS: an AWS secret or another opaque value, told by the name it is assigned to
+A hit names the class and shows its line with the credential replaced, never the credential.
 
 Scope: all git-tracked files via `git ls-files -z` (untracked local files are
 out of scope — .env is untracked by design). Known-binary extensions (.png,
@@ -29,6 +33,7 @@ Designed as a stop-the-line check, not advisory output.
 """
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import subprocess
@@ -37,7 +42,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-PATTERNS = [
+BASE_PATTERNS = [
     ("anthropic-key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("openai-style-key", re.compile(r"sk-proj-[A-Za-z0-9_\-]{16,}")),
     # Bounded by \b or a non-ASCII neighbour. Unicode \b counts a letter such as an e-acute as part of the word, so a
@@ -51,6 +56,278 @@ PATTERNS = [
         r"""(?i)\b(api_?key|secret|token|password)\b['"\s]*[=:]\s*["']?[A-Za-z0-9_\-]{12,}""")),
     ("bearer-token", re.compile(r"(?i)authorization['\"]?\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9_\-\.]{16,}")),
 ]
+# Keys told by their own prefix. Each pattern begins with it, in one case: the watcher's prefilter is derived from it. None asks for a
+# boundary before a prefix that is distinctive by itself: in JSON-escaped text a key after a line break follows the
+# "n" of its "\n", a word character.
+GITHUB_PATTERNS = [
+    ("github-pat-fine-grained", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+    ("github-pat-classic", re.compile(r"ghp_[A-Za-z0-9]{36}")),
+    ("github-oauth", re.compile(r"gho_[A-Za-z0-9]{36}")),
+    ("github-user-to-server", re.compile(r"ghu_[A-Za-z0-9]{36}")),
+    ("github-server-to-server", re.compile(r"ghs_[A-Za-z0-9]{36}")),
+    ("github-refresh", re.compile(r"ghr_[A-Za-z0-9]{36}")),
+]
+PROVIDER_PATTERNS = GITHUB_PATTERNS + [
+    # an installation token that is a JWT behind the app's id: its "_" ends the run of 36 above
+    ("github-app-jwt", re.compile(r"ghs_[0-9]+_eyJ[A-Za-z0-9_\-]{20,}")),
+    ("xai-key", re.compile(r"xai-[A-Za-z0-9]{40,}")),
+    ("aws-access-key-id", re.compile(r"(?<![A-Z0-9])AKIA[A-Z2-7]{16}(?![A-Za-z0-9])")),
+    ("aws-session-key-id", re.compile(r"(?<![A-Z0-9])ASIA[A-Z2-7]{16}(?![A-Za-z0-9])")),
+    # the header line alone: scan() reads line by line, and the body is on the lines after it
+    ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    ("google-api-key", re.compile(r"AIza[A-Za-z0-9_\-]{35}")),
+    ("google-auth-key", re.compile(r"AQ\.Ab[A-Za-z0-9_\-]{40,}")),
+    ("google-client-key", re.compile(r"GOCSPX-[A-Za-z0-9_\-]{28}")),
+    ("google-oauth-access", re.compile(r"ya29\.(?:[a-z]\.)?[A-Za-z0-9_\-]{20,}")),
+    ("slack-key", re.compile(r"xox[a-z]-[A-Za-z0-9\-]{10,}")),
+    ("slack-app-key", re.compile(r"xapp-[0-9]-[A-Za-z0-9\-]{20,}")),
+    ("slack-webhook", re.compile(r"hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/]{20,}")),
+    ("gitlab-pat", re.compile(r"glpat-[A-Za-z0-9_\-]{20,}")),
+    # a capital is asked for, as check_credential_hygiene.py does: a name such as hf_internationalbusinessmachines
+    # has none
+    ("npm-key", re.compile(r"npm_(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{36}")),
+    ("huggingface-key", re.compile(r"hf_(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{30,}")),
+    ("pypi-key", re.compile(r"pypi-[A-Za-z0-9_\-]{50,}")),
+    ("groq-key", re.compile(r"gsk_[A-Za-z0-9]{40,}")),
+    ("stripe-key", re.compile(r"sk_live_[A-Za-z0-9]{20,}")),
+    ("stripe-restricted-key", re.compile(r"rk_live_[A-Za-z0-9]{20,}")),
+]
+# A value told by the name it is assigned to. The older key-assignment asks for a \b before the word, so OPENAI_API_KEY=
+# and clientSecret: are not its. Not found: a name and a value on two lines or in two fields (`name:`, `value:`).
+NAMED_PATTERNS = [
+    # 40 characters of base64 are no shape by themselves: a git commit id has it. What separates the two is any run of
+    # signs or white space (`["..."] =`, `=>`, `--secret-access-key ...`, `<SecretAccessKey>`)
+    ("aws-secret-key", re.compile(
+        r"""(?i)secret[_\-. ]?(?:access[_\-. ]?)?key[\\'"\]\s=:,>|\-]+[A-Za-z0-9/+]{40,}""")),
+    # a digit is asked for, and a run of 16 letters and digits: get_installation_token(...), make_csrf_token_v2_for(...),
+    # my-app-2024-prod-cert and a UUID are names
+    ("named-secret", re.compile(
+        r"""(?i)(?:[a-z0-9_\-](?:secret|token|password)|api[_\-]?keys?|secret[_\-]?key)[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)"""
+        r"""\s*[\\'"]*(?=[a-z_\-+]*[0-9])(?=[a-z0-9_\-+]*[a-z0-9]{16})[a-z0-9_\-+]{20,}""")),
+    # random base64url with a "_" or "-" in every run of 16: small and capital letters and two digits
+    ("named-secret-mixed", re.compile(
+        r"""(?:[A-Za-z0-9_\-](?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\-]?(?:[Kk]eys?|KEYS?)"""
+        r"""|(?:[Ss]ecret|SECRET)[_\-]?(?:[Kk]ey|KEY))[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)\s*[\\'"]*(?=[A-Z0-9_\-+]*[a-z])"""
+        r"""(?=[a-z0-9_\-+]*[A-Z])(?=(?:[A-Za-z_\-+]*[0-9]){2})[A-Za-z0-9_\-+]{20,}""")),
+]
+# hosts/claude-code/route.mjs holds a copy of this list, names, sources and order; its suite compares the two
+PATTERNS = BASE_PATTERNS + PROVIDER_PATTERNS + NAMED_PATTERNS
+
+# What a match may leave of its credential. A pattern says that a credential is there, not where it ends: its class or
+# its count stops short of the end (`ghp_` and 36, a base64 value at its first "/", a password at its first "!"), and a
+# private key's header stands before all of the key. credential_spans() reads on to the end.
+_ASSIGNED = {"key-assignment", "bearer-token"} | {name for name, _ in NAMED_PATTERNS}
+_TOKEN_REST = re.compile(r"[A-Za-z0-9_\-]*(?:[.+/~%][A-Za-z0-9_\-]+)*=*")
+_ASSIGNED_VALUE = re.compile(r"[A-Za-z0-9_\-./+]+\Z")
+_QUOTED_REST = {
+    '"': re.compile(r"""(?:\\.|[^\\\n"])*(?=")"""),
+    # YAML's and the shell's quote inside single quotes: '' and '\''
+    "'": re.compile(r"""(?:\\.|[^\\\n']|'\\''|'')*(?=')"""),
+}
+_ESCAPED_QUOTED_REST = re.compile(r"""[^\\\n]*(?=\\+["'])""")      # \"...\" inside a string of JSON
+# to white space or a quote; a backslash ends it only as the escape of one of these
+_BARE_REST = re.compile(r"""(?:[^\s"'`\\]|\\[^\snrt"'`])*""")
+_KEY_BEGIN = dict(PROVIDER_PATTERNS)["private-key"]
+_KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_KEY_MAX = 1 << 16
+# no "+" here or in _KEY_BARE: it is a character of base64, and a run of it would be read in every way there is
+_KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
+_KEY_LINE = r"[A-Za-z0-9+/]{16,}=*(?![A-Za-z0-9_.\-])"
+_KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\n\\]*))+")
+_KEY_LAST_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]+=*")
+_KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)[^\n\\]{0,80}[^A-Za-z0-9+/=\n\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
+_KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
+_KEY_BREAK = re.compile(r"\n|\\n")
+_KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
+_HEX = re.compile(r"[0-9a-fA-F]+")
+_KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
+_KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
+
+
+def _holds_key_text(line: str) -> bool:
+    """A line of a key's body, whatever stands before or after it: 40 characters of base64 that are no hex digest."""
+    return any(not _HEX.fullmatch(run[0]) for run in _KEY_RUN.finditer(line))
+
+
+def _last_key_run(line: str) -> int:
+    return max(run.end() for run in _KEY_RUN.finditer(line) if not _HEX.fullmatch(run[0]))
+
+
+def _short_key_runs(line: str) -> list[str]:
+    """The same where a key is wrapped short: 16 characters, with a small letter, a capital and a digit."""
+    return [run[0] for run in re.finditer(r"[A-Za-z0-9+/]{16,}", line)
+            if all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9]"))]
+
+
+class _KeyMarks:
+    """Where private keys begin and end in a text."""
+
+    def __init__(self, text: str) -> None:
+        self.begins = [m.start() for m in _KEY_BEGIN.finditer(text)]
+        self.ends = [m.span() for m in _KEY_END.finditer(text)]
+
+
+def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
+    """Where the short last line ends that stands behind the lines of key text from `begin` to `cut`, or `cut`."""
+    if text[cut - 1] == "=":        # the padding ends the body
+        return cut
+    begun = max(text.rfind("\n", begin, cut) + 1, text.rfind("\\n", begin, cut) + 2, begin)
+    plain = _KEY_BARE.fullmatch(text, begun, cut) or re.compile(_KEY_FIELD).match(text, begun, cut)
+    last = (_KEY_LAST_LINE if plain else _KEY_LAST_PREFIXED).match(text, cut, stop)
+    return last.end() if last else cut
+
+
+def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
+    """Where the private key whose header line ends at `end` ends. Its lines may stand behind a log's prefix, in quotes,
+    in JSON or in markup, so what tells them is the base64 they hold. At its END line, where key text goes on from the
+    header to it (up to 32 other lines before each line of it or its fields: a record of ten lines for each line of the key), or where
+    nothing else stands between. Else after the last line of key text: the key is cut off, or a log quotes a header, and
+    the lines after that are not the key's."""
+    at = bisect.bisect_left(marks.begins, end)
+    stop = marks.begins[at] if at < len(marks.begins) else len(text)
+    at = bisect.bisect_left(marks.ends, (end, 0))
+    closed = at < len(marks.ends) and marks.ends[at][0] <= min(stop, end + _KEY_MAX)
+    if closed:
+        others, found, bare = 0, False, True
+        for line in _KEY_BREAK.split(text[end:marks.ends[at][0]]):
+            bare = bare and bool(_KEY_BARE.fullmatch(line))
+            if _holds_key_text(line) or _short_key_runs(line) or re.search(_KEY_FIELD, line):
+                others, found = 0, True
+            else:
+                others += 1
+                if others > 32 and not bare:
+                    break
+        else:
+            if found or bare:
+                return marks.ends[at][1]
+    lines = _KEY_LINES.match(text, end, stop)
+    cut = lines.end() if lines else end
+    # the same for lines that _KEY_LINES does not know: two others before each, five after a field. A key on one line
+    # (JSON) is broken by "\\n"; elsewhere that belongs to the line it stands in
+    line_end = text.find("\n", end, stop)
+    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n")
+    pos, others, most = end, 0, 2
+    while pos < stop and others <= most:
+        brk = breaks.search(text, pos, stop)
+        line = text[pos:brk.start() if brk else stop]
+        if _holds_key_text(line):
+            # what stands behind it in its line goes too: more of the key can be there. A record with more lines in it,
+            # a string of JSON, goes only to the end of that one
+            inner = [m.start() for m in _KEY_BREAK.finditer(line, _last_key_run(line))]
+            cut, others, most = max(cut, pos + (inner[0] if len(inner) > 1 else len(line))), 0, 2
+        else:
+            others += pos > end
+            if re.search(_KEY_FIELD, line):
+                others, most = 0, 5
+        pos = brk.end() if brk else stop
+    if cut == end:
+        last = _KEY_ONLY_LINE.match(text, end, stop)
+        return last.end() if last else end
+    return max(_key_last_line(text, end, at, stop) for at in {cut, lines.end() if lines else cut})
+
+
+def _credential_end(name: str, m: re.Match[str], marks: _KeyMarks) -> int:
+    """Where the credential that `m`, a match of the pattern `name`, begins ends in its text. Where that cannot be told
+    more is taken rather than less."""
+    text, end = m.string, m.end()
+    if name == "private-key":
+        return _key_end(text, end, marks)
+    if name not in _ASSIGNED:
+        return _TOKEN_REST.match(text, end).end()
+    value = _ASSIGNED_VALUE.search(m[0])
+    quote = m[0][value.start() - 1] if value and value.start() else ""
+    rest = _QUOTED_REST.get(quote)
+    if rest and m[0][:value.start() - 1].endswith("\\"):
+        rest = _ESCAPED_QUOTED_REST
+    closed = rest.match(text, end) if rest else None
+    return (closed or _BARE_REST.match(text, end)).end()
+
+
+_JWT_REST = re.compile(r"[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+){0,2}")
+
+
+def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
+    """The runs of key text up to `stop` behind the header line, which ends at `begin`, of a key that is not told by all
+    of its body (_is_body): of 16 characters in the lines of key text that follow the header directly, and of 40 that
+    begin in the 1,024 behind it. Each holds a small letter, a capital, and a digit or a "+": a name, a path of words
+    and a digest do not."""
+    lines = _KEY_LINES.match(text, begin, stop)
+    direct, window = lines.end() if lines else begin, min(begin + 1024, stop)
+    return [run[0] for run in re.compile(r"[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
+            if (run.start() < direct or len(run[0]) >= 40 and run.start() < window)
+            and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]"))]
+
+
+def _is_body(between: str) -> bool:
+    """Is what stands between a header and an END line a key's body: a field, or one run of base64, in each line? Else
+    a log or a store quotes the two apart from each other, or a wrapper stands around each line. The characters of
+    base64 and the line breaks can be escaped, as JSON and URLs do it, and that more than once."""
+    plain = re.sub(r"\\{1,16}/|(?:\\{1,16}u00|%(?:25){0,4})2[bfBF]", "/", between)
+    plain = re.sub(r"(?:\\{1,16}u00|%(?:25){0,4})3[dD]", "=", plain)
+    lines = re.split(r"[\r\n]|\\{1,16}(?:[rn]|u000[adAD])|%(?:25){0,4}0[adAD]", plain)
+    return all(_KEY_BARE.fullmatch(line.lstrip(" >|=")) or re.match(_KEY_FIELD, line) for line in lines)
+
+
+def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = None) -> str:
+    """What tells the credential that `m`, a match of the pattern `name`, begins from every other: what a digest is taken
+    of. That is the match, but where that can be the same for two credentials. A private key's is its header: the key is
+    told by all up to its END line, where nothing but its body stands between. Else, as where it is cut off, by the
+    header and _cut_off_key_text(), and a header with none of that stands for itself. An app token's goes no further
+    than its JWT's header: it is told by all its parts. A value told by its name is told by the whole of it, to `end`."""
+    text, begin = m.string, m.end()
+    if name == "private-key":
+        at = bisect.bisect_left(marks.begins, begin)
+        stop = marks.begins[at] if at < len(marks.begins) else len(text)
+        at = bisect.bisect_left(marks.ends, (begin, 0))
+        if at < len(marks.ends) and marks.ends[at][0] <= min(stop, begin + _KEY_MAX) and _is_body(text[begin:marks.ends[at][0]]):
+            return text[m.start():marks.ends[at][1]]
+        return "\n".join([m[0], *_cut_off_key_text(text, begin, stop)])
+    if name == "github-app-jwt":
+        return text[m.start():_JWT_REST.match(text, begin).end()]
+    return text[m.start():end] if name in _ASSIGNED and end is not None else m[0]
+
+
+def credential_matches(text: str, patterns) -> list[tuple[str, int, str]]:
+    """(class, start, _identity()) for every match in `text`, those that overlap too."""
+    marks: _KeyMarks | None = None
+    found = []
+    for name, pat in patterns:
+        for m in pat.finditer(text):
+            marks = marks or _KeyMarks(text)
+            found.append((name, m.start(), _identity(name, m, marks)))
+    return found
+
+
+def credential_spans(text: str, patterns=None) -> list[tuple[int, int, str, str]]:
+    """(start, end, class, _identity()) for each credential in `text`, in order and apart from each other, whole to its
+    end. Of the matches that overlap, the first, longest and most specific gives the class, and the span covers them
+    all."""
+    found = []
+    marks: _KeyMarks | None = None
+    for rank, (name, pat) in enumerate(PATTERNS if patterns is None else patterns):
+        end = -1
+        for m in pat.finditer(text):
+            marks = marks or _KeyMarks(text)
+            if m.end() > end:   # else inside the credential before it, which is read to its end once
+                end = _credential_end(name, m, marks)
+            found.append((m.start(), -m.end(), rank, end, name, m))
+    spans: list[tuple[int, int, str, str]] = []
+    for start, _, _, end, name, m in sorted(found, key=lambda f: f[:3]):
+        if spans and start < spans[-1][1]:
+            first = spans[-1]
+            spans[-1] = (first[0], max(first[1], end), *first[2:])
+        else:
+            spans.append((start, end, name, _identity(name, m, marks, end)))
+    return spans
+
+
+def without_credentials(text: str) -> str:
+    """`text` with each credential replaced by its class."""
+    out, pos = [], 0
+    for start, end, name, _ in credential_spans(text):
+        out += [text[pos:start], f"[{name}]"]
+        pos = end
+    return "".join(out) + text[pos:]
 
 _SKIP_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".zip", ".pdf", ".woff", ".woff2", ".ico"}
 _SKIP_DIRS = (".git/", "__pycache__/")
@@ -174,12 +451,14 @@ def scan() -> list[str]:
                 "or add its extension to _SKIP_EXTENSIONS if it is genuinely binary"
             ) from e
         for name, pat in PATTERNS:
+            if not pat.search(text):    # what matches in a line matches in the text
+                continue
             for i, line in enumerate(text.splitlines(), 1):
                 # skip the scanner's own literal pattern definitions
                 if SELF_PATH in rel and ("re.compile(r" in line or "re.compile(" in line):
                     continue
                 if pat.search(line):
-                    snippet = line.strip()
+                    snippet = without_credentials(line).strip()
                     if len(snippet) > 120:
                         snippet = snippet[:117] + "..."
                     hits.append(f"{rel}:{i}: {name}: {snippet}")

@@ -416,7 +416,9 @@ regression gate and watcher proof. Merge only after the required checks pass
 against the current base. Keep project-specific consumer code and credential
 inventories in their own repositories.
 
-See [LICENSE](LICENSE) for the license grant and its stated scope.
+See [LICENSE](LICENSE) for the license grant and its stated scope. LICENSE decides: the
+`license:` field of `skills/holdshort/SKILL.md` is out of date and stays only until the
+next manifest version, because the frozen comparison manifests pin that file.
 
 ## Support the project
 

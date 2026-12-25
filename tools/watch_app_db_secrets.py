@@ -102,7 +102,8 @@ def literal_prefix(pattern: str) -> str | None:
             continue
         if pattern[i] in LITERAL_CHARS:
             out = []
-            while i < len(pattern) and pattern[i] in LITERAL_CHARS:
+            while i < len(pattern) and (pattern[i] in LITERAL_CHARS or pattern.startswith("\\.", i)):
+                i += pattern[i] == "\\"         # an escaped dot is a dot
                 out.append(pattern[i])
                 i += 1
             return "".join(out)
@@ -132,11 +133,8 @@ def scan_text(text: str, prefixes: list[str] | None) -> list[tuple[str, int, str
     """(class, offset, digest) hits in one store's text — identical to scan_store's result."""
     if not prefilter_hit(text, prefixes):
         return []
-    hits: list[tuple[str, int, str]] = []
-    for name, pat in cads.PATTERNS:
-        for m in pat.finditer(text):
-            hits.append((name, m.start(), hashlib.sha256(m.group(0).encode("latin-1")).hexdigest()))
-    return hits
+    return [(name, start, hashlib.sha256(what.encode("latin-1")).hexdigest())
+            for name, start, what in cads.cs.credential_matches(text, cads.PATTERNS)]
 
 
 def scan_stores(stores: list[Path], max_bytes: int | None = None) \

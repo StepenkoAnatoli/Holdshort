@@ -429,7 +429,35 @@ export const SECRET_PATTERNS = [
   ['openai-style-key', 'sk-proj-[A-Za-z0-9_\\-]{16,}'],
   ['generic-sk-key', '(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\\-]{24,}(?:\\b|(?=[^\\x00-\\x7f]))'],
   ['key-assignment', '(?i)\\b(api_?key|secret|token|password)\\b[\'"\\s]*[=:]\\s*["\']?[A-Za-z0-9_\\-]{12,}'],
-  ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}']
+  ['bearer-token', '(?i)authorization[\'\\"]?\\s*[:=]\\s*[\'\\"]?bearer\\s+[A-Za-z0-9_\\-\\.]{16,}'],
+  ['github-pat-fine-grained', 'github_pat_[A-Za-z0-9_]{20,}'],
+  ['github-pat-classic', 'ghp_[A-Za-z0-9]{36}'],
+  ['github-oauth', 'gho_[A-Za-z0-9]{36}'],
+  ['github-user-to-server', 'ghu_[A-Za-z0-9]{36}'],
+  ['github-server-to-server', 'ghs_[A-Za-z0-9]{36}'],
+  ['github-refresh', 'ghr_[A-Za-z0-9]{36}'],
+  ['github-app-jwt', 'ghs_[0-9]+_eyJ[A-Za-z0-9_\\-]{20,}'],
+  ['xai-key', 'xai-[A-Za-z0-9]{40,}'],
+  ['aws-access-key-id', '(?<![A-Z0-9])AKIA[A-Z2-7]{16}(?![A-Za-z0-9])'],
+  ['aws-session-key-id', '(?<![A-Z0-9])ASIA[A-Z2-7]{16}(?![A-Za-z0-9])'],
+  ['private-key', '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'],
+  ['google-api-key', 'AIza[A-Za-z0-9_\\-]{35}'],
+  ['google-auth-key', 'AQ\\.Ab[A-Za-z0-9_\\-]{40,}'],
+  ['google-client-key', 'GOCSPX-[A-Za-z0-9_\\-]{28}'],
+  ['google-oauth-access', 'ya29\\.(?:[a-z]\\.)?[A-Za-z0-9_\\-]{20,}'],
+  ['slack-key', 'xox[a-z]-[A-Za-z0-9\\-]{10,}'],
+  ['slack-app-key', 'xapp-[0-9]-[A-Za-z0-9\\-]{20,}'],
+  ['slack-webhook', 'hooks\\.slack\\.com/(?:services|workflows|triggers)/[A-Za-z0-9/]{20,}'],
+  ['gitlab-pat', 'glpat-[A-Za-z0-9_\\-]{20,}'],
+  ['npm-key', 'npm_(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{36}'],
+  ['huggingface-key', 'hf_(?=[a-z0-9]*[A-Z])[A-Za-z0-9]{30,}'],
+  ['pypi-key', 'pypi-[A-Za-z0-9_\\-]{50,}'],
+  ['groq-key', 'gsk_[A-Za-z0-9]{40,}'],
+  ['stripe-key', 'sk_live_[A-Za-z0-9]{20,}'],
+  ['stripe-restricted-key', 'rk_live_[A-Za-z0-9]{20,}'],
+  ['aws-secret-key', '(?i)secret[_\\-. ]?(?:access[_\\-. ]?)?key[\\\\\'"\\]\\s=:,>|\\-]+[A-Za-z0-9/+]{40,}'],
+  ['named-secret', '(?i)(?:[a-z0-9_\\-](?:secret|token|password)|api[_\\-]?keys?|secret[_\\-]?key)[\\\\\'"\\]\\s]*(?:=>|:=|[=:>]|[\'"],)\\s*[\\\\\'"]*(?=[a-z_\\-+]*[0-9])(?=[a-z0-9_\\-+]*[a-z0-9]{16})[a-z0-9_\\-+]{20,}'],
+  ['named-secret-mixed', '(?:[A-Za-z0-9_\\-](?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\\-]?(?:[Kk]eys?|KEYS?)|(?:[Ss]ecret|SECRET)[_\\-]?(?:[Kk]ey|KEY))[\\\\\'"\\]\\s]*(?:=>|:=|[=:>]|[\'"],)\\s*[\\\\\'"]*(?=[A-Z0-9_\\-+]*[a-z])(?=[a-z0-9_\\-+]*[A-Z])(?=(?:[A-Za-z_\\-+]*[0-9]){2})[A-Za-z0-9_\\-+]{20,}']
 ].map(([name, python]) => Object.freeze({ name, python, re: pythonRegex(python) }));
 
 // the pattern names that match a string, in pattern order
@@ -473,15 +501,27 @@ export function secretFindings(value) {
 }
 
 // a string with every credential-shaped span replaced by '[redacted: <class>]'; a string that still matches after that
-// (a span only a later pattern's replacement exposes) is replaced whole
+// (a span only a later pattern's replacement exposes) is replaced whole. A pattern stops short of its credential's end,
+// so more goes with it: from a private key's header, or a value in quotes, all that follows; a value without quotes, to
+// white space or a quote; a key told by its prefix, to the end of its run (a "/" ends it: a path's next name)
+const ASSIGNED_CLASSES = ['key-assignment', 'bearer-token', 'aws-secret-key', 'named-secret', 'named-secret-mixed'];
+// the private key first: a value that stands right before its header would take the header with it
+const isKey = (p) => p.name === 'private-key';
+const REDACTIONS = [...SECRET_PATTERNS.filter(isKey), ...SECRET_PATTERNS.filter((p) => !isKey(p))].map((p) => [p.name, new RegExp(`${p.re.source}${isKey(p) ? '[^]*'
+  : ASSIGNED_CLASSES.includes(p.name) ? '(?:(?<=["\'][A-Za-z0-9_.+\\/\\-]+)[^]*|[^\\s"\'`]*)'
+    : '[A-Za-z0-9_\\-]*(?:[.+~%][A-Za-z0-9_\\-]+)*=*'}`, `${p.re.flags}g`)]);
 export function redactText(s) {
   let out = s;
-  for (const p of SECRET_PATTERNS) out = out.replace(new RegExp(p.re.source, `${p.re.flags}g`), `[redacted: ${p.name}]`);
+  for (const [name, re] of REDACTIONS) out = out.replace(re, `[redacted: ${name}]`);
   return secretClassesOf(out).length ? '[redacted]' : out;
 }
 // a JSON value with every finding of secretFindings redacted: a scalar whose line with its key is credential-shaped is
 // replaced whole, and a redacted key takes the first of '<text>', '<text> #2', ... that no other key holds, so two keys
 // that redact alike both stay and no entry is lost (break test of #193: H14)
+// where a value held a credential already, its key's name alone decides: PROBE is a value that every such name makes one
+const PROBE = 'A1b2C3d4E5F6g7H8i9J0';
+const namedClassesOf = (k, x) => (isScalar(x) ? SECRET_PATTERNS.filter((p) => ASSIGNED_CLASSES.includes(p.name)
+  && (p.re.exec(`${JSON.stringify(k)}: ${JSON.stringify(x)}`)?.index ?? Infinity) < JSON.stringify(k).length).map((p) => p.name) : []);
 function redactDeep(v) {
   if (typeof v === 'string') return redactText(v);
   if (Array.isArray(v)) return v.map(redactDeep);
@@ -497,7 +537,8 @@ function redactDeep(v) {
         taken.add(key);
       }
       const value = redactDeep(x);
-      const pair = pairClassesOf(key, value);
+      // the value its key names is judged as it was given: what was redacted in it may be that value's start
+      const pair = typeof value === 'string' && /^\[redacted[^\]]*\]$/.test(value) ? [] : [...new Set([...namedClassesOf(key, x), ...(typeof x === 'string' && value !== x ? namedClassesOf(key, PROBE) : []), ...pairClassesOf(key, value)])];
       return [key, pair.length ? `[redacted: ${pair.join(', ')}]` : value];
     }));
   }
@@ -4489,7 +4530,9 @@ function checkArgv(argv) {
 }
 // what route.mjs prints, each line redacted as check_secrets.py reads it: text that is no command-line word (a path built
 // from the working directory, a value read from a file) is printed without a credential-shaped span (round 3)
-const print = (stream, text) => stream.write(String(text).split('\n').map(redactText).join('\n'));
+// a private key before the lines are taken apart, as it goes on over those after its header
+const PRIVATE_KEY = REDACTIONS[0];
+const print = (stream, text) => stream.write(String(text).replace(PRIVATE_KEY[1], `[redacted: ${PRIVATE_KEY[0]}]\n`).split('\n').map(redactText).join('\n'));
 
 export function main(argv = process.argv.slice(2)) {
   const out = (text) => print(process.stdout, text);

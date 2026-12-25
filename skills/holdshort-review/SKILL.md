@@ -1,7 +1,6 @@
 ---
 name: holdshort-review
 description: Evidence-backed blocker review of routing decisions and routing artifacts, including their isolation, ownership, and feedback-loop claims. Use when reviewing a Holdshort route decision, skill release, or routing-policy amendment for unresolved safety, permission, authority, required-check, accounting or license blockers. Produces a review record, never a score-based permission or merge verdict, and never re-selects routes.
-license: MIT
 metadata:
   version: "1.1.0"
   previous: "1.0.0"
