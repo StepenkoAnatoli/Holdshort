@@ -64,8 +64,11 @@ class OwnerCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="owner-"))
         self.addCleanup(shutil.rmtree, self.tmp)
         self.clock = [1760000000.0]
+        def send(*args):  # a mocked real send: a dry run keeps its mirrors apart from the pilot's store
+            return 10_000, 1_000
+        send.max_tokens, send.count_tokens = 1_000, lambda *args: 0
         self.d = ld.LiveDispatcher(
-            PRICES, self.tmp / "ledger.jsonl",
+            PRICES, self.tmp / "ledger.jsonl", dispatch_fn=send, confirm_egress=True,
             now_fn=lambda: self.clock[0],
             task_store=self.tmp / "task_state")
         self.wd = self.tmp / "watchdog.json"
@@ -80,7 +83,7 @@ class OwnerCase(unittest.TestCase):
         e = self.d.attempt(task_id, profile, "req", work_bound=0.01,
                            review_bound=0.01, expected_in=10000,
                            expected_out=1000, review_calls=0)
-        self.assertEqual(e.decision, "simulated")  # no egress: a dry run
+        self.assertEqual(e.decision, "dispatched")
         self.clock[0] += 1.0
         return e
 

@@ -443,6 +443,15 @@ class PilotClose(unittest.TestCase):
         self.assertEqual((totals["total_spend_usd"], totals["simulated_cost_usd"]), (.0015, .0015))
         self.assertAlmostEqual(totals["headroom_usd"], totals["cap_pilot_usd"] - .003, places=6)
 
+    def test_a_real_send_beside_a_dry_run_still_completes_its_task(self):
+        dry = dict(e("T", "cloud-C", "dispatched", 10_000, 1_000, 0.0015), reservation_id="r", transport_started_at=None)
+        reserved = dict(dry, decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None)
+        real = e("T", "cloud-S", "dispatched", 1_000, 100, pc.pr.recompute_cost(PRICES, "cloud-S", 1_000, 100))
+        for rows, disposition in (([reserved, dry], "simulated"), ([reserved, dry, real], "completed")):
+            closure = pc.close_ledger(PRICES, rows)
+            self.assertEqual(closure["closures"][0]["disposition"], disposition)
+            self.assertEqual(closure["pilot_totals"]["completed"], int(disposition == "completed"))
+
     def test_cli_uses_authority_without_optional_store(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = self._authority_fixture(directory)

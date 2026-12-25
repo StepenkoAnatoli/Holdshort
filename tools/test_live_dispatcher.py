@@ -249,6 +249,53 @@ with tempfile.TemporaryDirectory() as td:
             check(f"T10 an unmarked {name} ledger {'accepts' if allowed else 'refuses'} egress={other}",
                   (e.decision != "blocked:budget-state") is allowed, e.reason)
 
+# T10 (cont.) a dry run leaves a pilot's task store and an unused ledger alone ---------------
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    store = tmp / "task_state"
+    bounds = dict(work_bound=0.01, review_bound=0.01, expected_in=1_000, expected_out=1_000)
+    send = dict(dispatch_fn=fake_dispatch, confirm_egress=True)
+    for name in ("dry.jsonl", "dry-2.jsonl"):
+        e = ld.LiveDispatcher(prices(), tmp / name, task_store=store).attempt("warm", "cloud-C", "req", **bounds)
+        check(f"T10 a dry run leaves the task store alone ({name})", e.decision == "simulated" and not store.exists(), e.reason)
+    e = ld.LiveDispatcher(prices(), tmp / "dry.jsonl", task_store=store).attempt("warm", "cloud-S", "req", **bounds)
+    check("T10 a restarted dry run resumes from its ledger", (e.decision, e.attempt_no) == ("simulated", 2), e.reason)
+    live = ld.LiveDispatcher(prices(), tmp / "pilot.jsonl", task_store=store, **send)
+    e = live.attempt("live-001", "cloud-C", "req", **bounds)
+    check("T10 the pilot can use that store afterwards", e.decision == "dispatched", e.reason)
+    closer = ld.LiveDispatcher(prices(), tmp / "pilot.jsonl", task_store=store)  # sends nothing, closes the pilot's task
+    e = closer.complete_verification("live-001", evidence_ref="local")
+    check("T10 a closer without egress keeps the pilot's store", (e.decision, e.dry_run) == ("verification-complete", False)
+          and json.loads((store / "live-001.json").read_text())["spent"] > 0, e.reason)
+
+    # the way out that the refusal names works as printed: another ledger, the same store
+    way_out = dict(task_store=tmp / "way_out")
+    ld.LiveDispatcher(prices(), tmp / "once.jsonl", **way_out).attempt("live-001", "cloud-C", "req", **bounds)
+    e = ld.LiveDispatcher(prices(), tmp / "once.jsonl", **way_out, **send).attempt("live-001", "cloud-C", "req", **bounds)
+    check("T10 the refusal names the way out", e.decision == "blocked:budget-state" and "another --ledger" in e.reason, e.reason)
+    e = ld.LiveDispatcher(prices(), tmp / "next.jsonl", **way_out, **send).attempt("live-001", "cloud-C", "req", **bounds)
+    check("T10 the way out works", e.decision == "dispatched", e.reason)
+
+    # a refused attempt binds nothing, either way round
+    keep = dict(task_store=tmp / "unused_store")
+    for name, first, second, decision in (("dry", {}, send, "dispatched"), ("real", send, {}, "simulated"),
+                                          ("dry, with a store", keep, {**send, **keep}, "dispatched")):
+        path = tmp / f"refused-{name}.jsonl"
+        e = ld.LiveDispatcher(prices(), path, **first).attempt("bad", "cloud-XYZ", "req", **bounds)
+        check("T10 the refusal is recorded", e.decision == "unknown-profile" and e.dry_run is (first is not send)
+              and len(entries(path)) == 1)
+        e = ld.LiveDispatcher(prices(), path, **second).attempt("good", "cloud-C", "req", **bounds)
+        check(f"T10 a refused attempt ({name}) leaves the ledger open to {decision}", e.decision == decision, e.reason)
+
+    # but a pilot's ledger that claimed its task store is not given to a dry run: no other ledger could use that store
+    keep, path = dict(task_store=tmp / "claimed_store"), tmp / "claimed.jsonl"
+    ld.LiveDispatcher(prices(), path, **send, **keep).attempt("bad", "cloud-XYZ", "req", **bounds)
+    e = ld.LiveDispatcher(prices(), path, **keep).attempt("good", "cloud-C", "req", **bounds)
+    check("T10 a dry run cannot take a pilot's ledger that claimed its store",
+          e.decision == "blocked:budget-state" and "another --ledger" in e.reason, e.reason)
+    e = ld.LiveDispatcher(prices(), path, **send, **keep).attempt("good", "cloud-C", "req", **bounds)
+    check("T10 the pilot goes on there", e.decision == "dispatched", e.reason)
+
 # T10 (cont.) an interrupted dry run does not stop its ledger for good -----------------------
 with tempfile.TemporaryDirectory() as td:
     tmp = Path(td)

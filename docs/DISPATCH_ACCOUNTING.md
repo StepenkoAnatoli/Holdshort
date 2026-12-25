@@ -32,11 +32,22 @@ reservations, priced from the expected token counts, and settles with decision
 and `usage_status` `simulated`; `dispatched` and `observed` are for real sends
 only. Every row of a dry run carries `dry_run: true`.
 
-A ledger holds real sends or dry runs, never both. The first attempt binds it,
-and an attempt of the other kind returns `blocked:budget-state` and records
-nothing, so a dry run cannot debit a pilot. A ledger written before this rule is
-bound by its rows: a `dispatched` row with a null `transport_started_at` was a
-dry run, and a ledger with any real or undecidable send stays a real one.
+A ledger holds real sends or dry runs, never both. The first reservation binds
+it (a refused attempt binds nothing), and an attempt of the other kind returns
+`blocked:budget-state` and records nothing, so a dry run cannot debit a pilot.
+A dry run given a pilot's `--task-store` neither writes to it nor claims it: its
+own ledger holds its state. A ledger that already claimed a task store is for
+real sends, even before the first one.
+
+The way out, when a pilot's ledger was bound by a dry run (the pilot command run
+once without `--confirm-egress`, say): repeat the command with a new `--ledger`
+and the same `--task-store`, and use that ledger for the whole pilot. If a
+version before this rule ran the dry run, it claimed the task store too: pass a
+new `--task-store` as well. Never delete a ledger that holds real sends.
+
+A ledger written before this rule is bound by its rows: a `dispatched` row with
+a null `transport_started_at` was a dry run, and a ledger with any real or
+undecidable send stays a real one.
 `pilot_report.py` and `pilot_close.py` count dry runs only as `simulated_*`,
 never as dispatches or spend, and `live_fill_tally.py` refuses them as
 observations.

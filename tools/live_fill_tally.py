@@ -137,7 +137,8 @@ def observation_problems(obs, prices):
     elif latency != UNKNOWN_LATENCY:
         problems.append("transport latency requires both start and finish evidence")
     if pr.is_dry_run(entry):
-        problems.append("a dry run sent nothing, so it is not a measured observation")
+        problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it: move"
+                        " the sheet and its .csv aside and import again from a ledger of real sends)")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -401,7 +402,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         excluded = {"verification-complete", "dispatch-cancelled", "task-abandoned",
                     "blocked-verified", "blocked-abandoned", "blocked-uncertain"}
         for line, event in enumerate(entries, 1):
-            if (line in invalid_rows or event.get("purpose", "work") != "work"
+            if (line in invalid_rows or is_dry_run(event) or event.get("purpose", "work") != "work"
                     or event.get("decision") in excluded):
                 continue
             trial = event["task_id"]
@@ -444,6 +445,8 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
                 "verification-complete", "dispatch-cancelled", "task-abandoned",
                 "blocked-verified", "blocked-abandoned", "blocked-uncertain")):
             continue  # acceptance evidence is not an additional model trial
+        if e.get("dry_run") is True and not str(e.get("decision")).startswith(("simulated", "dispatch")):
+            continue  # a refused dry run in a pilot's ledger is no trial of the pilot
         if is_dry_run(e):
             _finding("dry-run", "a dry run sent nothing, so it is not a measured observation")
             continue

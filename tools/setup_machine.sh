@@ -24,7 +24,7 @@
 #      - §2 dry-run cloud-C dispatch -> simulated, ledger line written, exit 0
 #      - §2 dry-run cloud-XYZ -> unknown-profile (Gate-4 fail-closed), exit 1
 #   6. SESSION-CLOSE proof (runbook §5, the --with-sheet single command):
-#      pilot_close --with-sheet on the dry-run ledger -> closures + totals +
+#      pilot_close --with-sheet on a mocked-send ledger -> closures + totals +
 #      mechanically-filled live-fill sheet in one artifact; accounting intact,
 #      sheet tally clean, idempotent re-run, ALL artifacts temp.
 #   All artifacts are temp; nothing is committed or pushed.

@@ -35,7 +35,10 @@ PRICES = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
 
 def fresh_dispatcher(tmp: Path, now_fn) -> ld.LiveDispatcher:
     prices = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
-    return ld.LiveDispatcher(prices, tmp / "ledger.jsonl", now_fn=now_fn,
+    def send(*args):  # a mocked real send: a dry run keeps its mirrors apart from the pilot's store
+        return 10_000, 1_000
+    send.max_tokens, send.count_tokens = 1_000, lambda *args: 0
+    return ld.LiveDispatcher(prices, tmp / "ledger.jsonl", now_fn=now_fn, dispatch_fn=send, confirm_egress=True,
                              task_store=tmp / "task_state")
 
 
@@ -61,7 +64,7 @@ class TaskPersistence(unittest.TestCase):
             for _ in range(2):
                 e = d1.attempt("L-1", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                                expected_in=10_000, expected_out=1_000, review_calls=0)
-                self.assertEqual(e.decision, "simulated")
+                self.assertEqual(e.decision, "dispatched")
             # Process 2 (fresh dispatcher instance = simulated restart, same store):
             d2 = fresh_dispatcher(tmp, lambda: now)
             st = d2._task("L-1")
@@ -93,7 +96,7 @@ class TaskPersistence(unittest.TestCase):
             d2 = fresh_dispatcher(tmp, lambda: t0 + 250.0)  # restarted 250s later
             e = d2.attempt("L-2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                            expected_in=1_000, expected_out=1_000)
-            self.assertEqual(e.decision, "simulated", "still within the 300s whole-task window")
+            self.assertEqual(e.decision, "dispatched", "still within the 300s whole-task window")
 
             d3 = fresh_dispatcher(tmp, lambda: t0 + 300.0)  # restarted at equality
             e = d3.attempt("L-2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
@@ -265,7 +268,7 @@ class TaskPersistence(unittest.TestCase):
             first = d.attempt("a/b", "cloud-C", "req", work_bound=.01,
                               review_bound=.01, expected_in=1000, expected_out=1000,
                               review_calls=0)
-            self.assertEqual(first.decision, "simulated")
+            self.assertEqual(first.decision, "dispatched")
             second = d.attempt("a_b", "cloud-C", "req", work_bound=.01,
                                review_bound=.01, expected_in=1000, expected_out=1000,
                                review_calls=0)

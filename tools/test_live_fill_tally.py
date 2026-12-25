@@ -111,7 +111,9 @@ class LiveFill(unittest.TestCase):
                 sheet = self.sheet()
                 rows = [row] if row["decision"] == "blocked-gate4" else [reserved, row]
                 findings = tally.import_from_ledger(sheet, rows, self.assignments(), PRICES)
-                self.assertEqual([f["kind"] for f in findings], ["dry-run"])
+                # a refused dry run may stand in a pilot's ledger: no trial, and no finding that would fail every close
+                self.assertEqual([f["kind"] for f in findings],
+                                 [] if row["decision"] == "blocked-gate4" else ["dry-run"])
                 self.assertEqual(tally.tally_summary(sheet, PRICES)["observations_recorded"], 0)
 
     def test_csv_headers_are_unique_and_preserve_planned_task(self):

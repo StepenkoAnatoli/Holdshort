@@ -37,7 +37,9 @@ ASSIGNMENTS_DEFAULT = REPO_ROOT / "tools" / "live_fill_assignments.json"
 
 def disposition_of(task_row: dict) -> str:
     outcome = task_row.get("outcome", "")
-    if task_row.get("simulated_attempts") and outcome in ("dispatched", "verified", "awaiting-verification"):
+    simulated = task_row.get("simulated_attempts", 0)
+    sent = task_row.get("physical_dispatches", task_row.get("attempts", 0) - simulated)
+    if simulated and not sent and outcome in ("dispatched", "verified", "awaiting-verification"):
         return "simulated"  # a dry run sent nothing, so it completed nothing
     if outcome in ("dispatched", "verified"):
         return "completed"

@@ -188,8 +188,24 @@ class ClassBreaker2(unittest.TestCase):
             with self.assertRaises(cb.FailClosed):
                 cb.record(led, task_id="t", task_class="auth", outcome="needs_human")
             led.write_text(json.dumps({"task-id": "t", "class": "auth", "outcome": "Blocked"}) + "\n", encoding="utf-8")
-            with self.assertRaises(cb.FailClosed):
-                cb.read_ledger(led)
+            self.assertEqual(cb.read_ledger(led)[0]["outcome"], "Blocked")  # an older ledger stays readable
+
+    def test_c11_an_older_ledgers_unknown_word_is_counted_and_said(self):
+        _, report = cb.recompute(entries(["abandoned"] + ["accepted"] * 9), AUTH, dict(TABLE))
+        self.assertIn("within threshold", report["auth"]["decision"])
+        self.assertEqual((report["auth"]["n"], report["auth"]["unknown_outcomes"]), (10, 1))
+        table, report = cb.recompute(entries(["abandoned"] * 5 + ["accepted"] * 5), AUTH, dict(TABLE))
+        self.assertIn("undecided", report["auth"]["decision"])
+        self.assertIn("5 unknown", report["auth"]["decision"])
+        self.assertEqual(table["classes"], TABLE["classes"])
+        with tempfile.TemporaryDirectory() as td:
+            led = Path(td) / "L.jsonl"
+            led.write_text("".join(json.dumps(e) + "\n" for e in entries(["abandoned"] + ["accepted"] * 3)), encoding="utf-8")
+            r = subprocess.run([sys.executable, str(TOOL), "recompute", "--ledger", str(led), "--auth",
+                                str(write(Path(td), "A.json", AUTH)), "--table", str(write(Path(td), "T.json", TABLE)),
+                                "--out", str(Path(td) / "T2.json")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("1 unknown outcome word", r.stdout)
 
 
 if __name__ == "__main__":

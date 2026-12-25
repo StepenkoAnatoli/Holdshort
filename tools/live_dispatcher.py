@@ -41,9 +41,9 @@ except ImportError:  # direct import when repo root on path
     from tools.task_persistence import TaskStateStore, ResumableTasks, CorruptState
 
 try:
-    from dispatch_budget import BudgetStore, BudgetStateError, money, totals
+    from dispatch_budget import BudgetStore, BudgetStateError, money, read_authority, totals
 except ImportError:
-    from tools.dispatch_budget import BudgetStore, BudgetStateError, money, totals
+    from tools.dispatch_budget import BudgetStore, BudgetStateError, money, read_authority, totals
 
 try:
     from task_state_owner import TaskStateOwner, authority_view
@@ -84,6 +84,25 @@ def _holds_real_attempts(events) -> Optional[bool]:
         else:
             return True
     return found
+
+
+def _dry_ledger(doc) -> Optional[bool]:
+    """Whether a ledger holds dry runs (True) or real sends (False); None while it holds no attempt."""
+    if "dry_run" in doc:
+        return doc["dry_run"]
+    real = _holds_real_attempts(doc["events"])
+    return None if real is None else not real
+
+
+def _ledger_kind(ledger_path) -> Optional[bool]:
+    """_dry_ledger() of a ledger on disk; None when there is none, or it is unreadable (the first transaction reports it)."""
+    ledger = Path(ledger_path).resolve()
+    if not ledger.with_name(ledger.name + ".budget.sqlite3").exists():
+        return None
+    try:
+        return _dry_ledger(read_authority(ledger))
+    except BudgetStateError:
+        return None
 
 
 def _priceable(profile: Any) -> bool:
@@ -178,10 +197,19 @@ class LiveDispatcher:
         self.now_fn, self.dispatch_fn = now_fn, dispatch_fn
         self.confirm_egress = confirm_egress
         self.shadow = bool(shadow)
+        given_store = task_store
+        dry_ledger = _ledger_kind(ledger_path)
+        if dry_ledger or (dry_ledger is None and not confirm_egress):
+            # A ledger of dry runs neither claims the pilot's task store nor leaves counters in it, not even when it
+            # refuses a real send; the ledger is its own state. An instance without egress that reports, reconciles or
+            # closes a pilot still keeps the pilot's mirrors.
+            task_store = None
         self._tasks = {}
         self._resumer = (ResumableTasks(TaskStateStore(Path(task_store), now_fn=now_fn))
                          if task_store is not None else None)
-        self.budget = BudgetStore(ledger_path, asdict(self.caps), task_store)
+        self.budget = BudgetStore(ledger_path, asdict(self.caps), given_store)
+        if task_store is None:
+            self.budget.task_store = None  # not claimed or mirrored; the ledger's identity still names the given one
         self.budget.apply_receipt = self._settle_receipt
         # Sole read path (ADR-0001). The dispatcher never read the host
         # watchdog's state, and v1 of the owner does not change that: no
@@ -237,23 +265,34 @@ class LiveDispatcher:
                 task = doc["tasks"][task_id]
         return self._remember(task)
 
-    def _bind_kind(self, doc):
+    def _check_kind(self, doc):
         """A ledger holds real sends or dry runs, never both: a dry run cannot debit a pilot, and simulated spend can
-        neither fill nor pass for a pilot's accounting. The first attempt binds the ledger."""
-        dry_run = not self.confirm_egress
-        if "dry_run" not in doc:
-            real = _holds_real_attempts(doc["events"])
-            doc["dry_run"] = dry_run if real is None else not real
-        if doc["dry_run"] != dry_run:
+        neither fill nor pass for a pilot's accounting. The first reservation binds the ledger; a refused attempt
+        holds nothing, so it binds nothing. A ledger that already claimed a task store is a pilot's before its first
+        send: a dry run in it would leave the store claimed by a ledger that no real send can use."""
+        dry_run, dry_ledger = not self.confirm_egress, _dry_ledger(doc)
+        if dry_ledger is None and dry_run and self._claimed_store(doc):
+            dry_ledger = False
+        if dry_ledger not in (None, dry_run):
             raise BudgetStateError(
-                "this ledger holds real sends; a dry run needs its own ledger" if dry_run else
-                "this ledger holds dry runs; a real send needs its own ledger")
+                "this ledger is for real sends; give a dry run another --ledger" if dry_run else
+                "this ledger holds dry runs; give real sends another --ledger (the --task-store can stay, unless a"
+                " version before this rule used it for a dry run)")
+
+    def _claimed_store(self, doc) -> bool:
+        store = doc["identity"].get("task_store")
+        try:
+            owner = json.loads((Path(store) / ".dispatch-budget-owner.json").read_text(encoding="utf-8")) if store else None
+        except FileNotFoundError:
+            return False
+        return owner == {"budget": str(self.budget.path)}
 
     def _record(self, doc, task, profile, decision, reason, **kwargs):
         kwargs.setdefault("review_reserved_usd", float(money(task["review_reserved"])))
         kwargs.setdefault("review_calls_reserved", task["review_calls_reserved"])
         kwargs.setdefault("mode", "shadow" if self.shadow else "enforce")
-        kwargs.setdefault("dry_run", doc.get("dry_run", False))
+        dry_ledger = _dry_ledger(doc)
+        kwargs.setdefault("dry_run", not self.confirm_egress if dry_ledger is None else dry_ledger)
         entry = LedgerEntry(self.now_fn(), task["task_id"], task["attempts"], profile,
                             0, 0, 0.0, decision, reason, **kwargs)
         BudgetStore.event(doc, asdict(entry))
@@ -278,7 +317,7 @@ class LiveDispatcher:
             return (money(rates[0]) * in_toks + money(rates[1]) * out_toks) / Decimal("1000000")
 
     def _check(self, doc, task, profile, work, review, purpose, review_calls):
-        self._bind_kind(doc)
+        self._check_kind(doc)
         def reject(decision, reason):
             return self._record(doc, task, profile, decision, reason, purpose=purpose)
         # Shadow labels observations; it never overrides authorization, terminal
@@ -350,7 +389,7 @@ class LiveDispatcher:
         # The task's own mirror is read first: a corrupt one is `blocked:state-corrupt`, whatever the ledger's kind.
         self.owner.read_mirror(task_id)
         with self.budget.transaction() as doc:
-            self._bind_kind(doc)
+            self._check_kind(doc)
         st = self._task(task_id)
         profile = deepcopy(self.prices["profiles"].get(profile_id))
         if profile is None:
@@ -410,6 +449,7 @@ class LiveDispatcher:
             blocked = self._check(doc, task, profile_id, reserve, review, purpose, review_calls)
             if blocked:
                 return blocked
+            doc["dry_run"] = not self.confirm_egress
             previous = {name: task[name] for name in
                         ("last_profile", "repairs", "review_reserved", "review_calls_reserved")}
             if purpose == "work":

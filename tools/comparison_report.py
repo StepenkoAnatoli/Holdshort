@@ -91,8 +91,8 @@ T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8
 
 
 def t_quantile(df: int) -> float:
-    """The 0.975 quantile, that of the nearest tabled df at or below it, so never too small: the normal 1.96 is the
-    limit, below every finite df's quantile."""
+    """The 0.975 quantile, that of the nearest tabled df at or below it, so not too small beyond the table's
+    three decimals: the normal 1.96 is the limit, below every finite df's quantile."""
     return T975[max(d for d in T975 if d <= df)]
 
 
