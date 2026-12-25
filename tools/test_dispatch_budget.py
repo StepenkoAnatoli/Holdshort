@@ -252,6 +252,42 @@ class DispatchBudget(unittest.TestCase):
                         child.terminate()
                     child.join(timeout=MP_REAP)
 
+    def test_an_empty_owner_file_refuses_and_never_crashes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "tasks"
+            store.mkdir()
+            owner = store / ".dispatch-budget-owner.json"
+            owner.touch()  # a peer of an older version between creating and writing it, or its crash
+            send, calls = transport()
+            d = dispatcher(folder, send)
+            self.assertIsNone(d.owner.read("one"))
+            self.assertEqual(d.attempt("one", "p", "x", work_bound=.1, review_bound=0).decision, "blocked:budget-state")
+            self.assertEqual((calls, owner.read_bytes()), ([], b""))
+
+    def test_the_owner_file_appears_whole_and_once(self):
+        for links in (True, False):
+            with self.subTest(links=links), tempfile.TemporaryDirectory() as folder:
+                store = Path(folder) / "tasks"
+                binding = store / ".dispatch-budget-owner.json"
+                link, seen = os.link, []
+
+                def spy(source, target):
+                    seen.append((binding.exists(), json.loads(Path(source).read_text(encoding="utf-8"))))
+                    if not links:
+                        raise OSError("no hard links here")
+                    link(source, target)
+                send, _ = transport(1)
+                with patch.object(os, "link", side_effect=spy):
+                    self.assertEqual(dispatcher(folder, send).attempt("one", "p", "x", work_bound=.1, review_bound=0).decision,
+                                     "dispatched")
+                expected = {"budget": str((Path(folder) / "ledger.jsonl").resolve()) + ".budget.sqlite3"}
+                self.assertEqual(seen, [(False, expected)])
+                self.assertEqual(json.loads(binding.read_text(encoding="utf-8")), expected)
+                self.assertEqual([p.name for p in store.iterdir() if ".tmp" in p.name], [])
+                other = ld.LiveDispatcher(prices(), Path(folder) / "other.jsonl", now_fn=lambda: 1000, dispatch_fn=send,
+                                          confirm_egress=True, task_store=store)
+                self.assertEqual(other.attempt("two", "p", "x", work_bound=.1, review_bound=0).decision, "blocked:budget-state")
+
     def test_process_crash_retains_attempt_cash_and_review_until_receipt(self):
         context = mp.get_context("spawn")
         with tempfile.TemporaryDirectory() as folder:

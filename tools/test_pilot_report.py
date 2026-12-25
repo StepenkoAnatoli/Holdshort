@@ -158,7 +158,7 @@ class PilotReport(unittest.TestCase):
 
     def _dry_run_fixture(self, directory):
         import live_dispatcher as ld
-        ledger = Path(directory) / "dry.jsonl"
+        ledger = Path(directory) / "l.dry-run.jsonl"
         dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
         dispatcher.attempt("dry-task", "cloud-C", "synthetic", work_bound=.01, review_bound=.02,
                            expected_in=10000, expected_out=1000)

@@ -198,7 +198,7 @@ DRY_TMP="$(mktemp -d)" || die "mktemp -d"
 RC=$?
 if [ "$RC" -ne 0 ]; then cat "$DRY_TMP/dry.json" >&2; die "cloud-C dry-run must exit 0 (got $RC)"; fi
 grep -q '"decision": "simulated"' "$DRY_TMP/dry.json" || { cat "$DRY_TMP/dry.json" >&2; die "dry-run JSON missing 'simulated'"; }
-grep -q '"decision": "simulated"' "$DRY_TMP/dryrun_ledger.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl" >&2; die "ledger line not written"; }
+grep -q '"decision": "simulated"' "$DRY_TMP/dryrun_ledger.jsonl.dry-run.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl.dry-run.jsonl" >&2; die "ledger line not written"; }
 echo "    PASS — cloud-C simulated, nothing sent, and ledger line written (exit 0)"
 
 "$PY" tools/live_dispatcher.py \
@@ -208,7 +208,7 @@ echo "    PASS — cloud-C simulated, nothing sent, and ledger line written (exi
 RC=$?
 if [ "$RC" -ne 1 ]; then cat "$DRY_TMP/gate4.json" >&2; die "cloud-XYZ must be Gate-4 refused with exit 1 (got $RC)"; fi
 grep -q '"decision": "unknown-profile"' "$DRY_TMP/gate4.json" || { cat "$DRY_TMP/gate4.json" >&2; die "Gate-4 JSON missing 'unknown-profile'"; }
-grep -q '"decision": "unknown-profile"' "$DRY_TMP/dryrun_ledger.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl" >&2; die "refusal not recorded in ledger"; }
+grep -q '"decision": "unknown-profile"' "$DRY_TMP/dryrun_ledger.jsonl.dry-run.jsonl" || { cat "$DRY_TMP/dryrun_ledger.jsonl.dry-run.jsonl" >&2; die "refusal not recorded in ledger"; }
 echo "    PASS — unknown-profile Gate-4 fail-closed (exit 1, ledger records it)"
 
 # ---------------------------------------------------------------------

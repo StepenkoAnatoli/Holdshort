@@ -6,7 +6,7 @@ a replayable mirror. Missing suffixes are recovered, divergent/partial mirrors
 are preserved and block execution. An existing legacy ledger is never treated
 as a fresh pilot: it needs reconciliation before it can acquire an authority.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import hmac
@@ -22,6 +22,9 @@ try:
     import redaction
 except ImportError:
     from tools import redaction
+
+
+OWNER_FILE = ".dispatch-budget-owner.json"  # in a task store: the one budget authority that may use it
 
 
 class BudgetStateError(RuntimeError):
@@ -168,7 +171,8 @@ def _unlock(handle):
 
 
 class BudgetStore:
-    def __init__(self, ledger_path, caps, task_store=None):
+    def __init__(self, ledger_path, caps, task_store=None, *, dry_run=False):
+        self.dry_run = dry_run
         self.ledger = Path(ledger_path).resolve()
         self.path = self.ledger.with_name(self.ledger.name + ".budget.sqlite3")
         self.task_store = Path(task_store).resolve() if task_store else None
@@ -290,27 +294,46 @@ class BudgetStore:
         if self.task_store is None:
             return
         self.task_store.mkdir(parents=True, exist_ok=True)
-        binding = self.task_store / ".dispatch-budget-owner.json"
+        binding = self.task_store / OWNER_FILE
         expected = {"budget": str(self.path)}
-        try:
-            with binding.open("x", encoding="utf-8") as handle:
-                json.dump(expected, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            if json.loads(binding.read_text(encoding="utf-8")) != expected:
-                raise BudgetStateError("task store belongs to another pilot authority")
+        if not binding.exists():
+            # Written whole under another name, then linked into place: no reader meets it empty, a crash leaves none
+            # half-written, and of two authorities only one can link.
+            temporary = self.task_store / f"{OWNER_FILE}.tmp-{uuid.uuid4().hex}"
+            try:
+                self._write_owner(temporary, expected)
+                try:
+                    os.link(temporary, binding)
+                except FileExistsError:
+                    pass  # another authority was first; compared below
+                except OSError:  # no hard links on this file system
+                    with suppress(FileExistsError):
+                        self._write_owner(binding, expected)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if json.loads(binding.read_text(encoding="utf-8")) != expected:
+            raise BudgetStateError("task store belongs to another pilot authority")
+
+    @staticmethod
+    def _write_owner(path, expected):
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(expected, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     def _initial(self):
         if self.ledger.exists() and self.ledger.stat().st_size:
             raise BudgetStateError("legacy ledger has no budget authority; reconcile before dispatch")
         if self.task_store is not None:
             for path in self.task_store.glob("*.json"):
+                if path.name == OWNER_FILE:
+                    continue  # no task; _bind_store() judges it
                 state = json.loads(path.read_text(encoding="utf-8"))
                 if (not isinstance(state, dict) or state.get("attempts", 0) != 0
                         or money(state.get("spent", 0)) != 0):
                     raise BudgetStateError("legacy task counters require reconciliation")
-        return {"schema_version": 1, "identity": self.identity, "tasks": {}, "events": []}
+        return {"schema_version": 1, "identity": self.identity, "tasks": {}, "events": [],
+                **({"dry_run": True} if self.dry_run else {})}
 
     def _mirror(self, doc):
         # Compare parsed records so a line-ending change cannot reset accounting.
@@ -343,6 +366,11 @@ class BudgetStore:
             row = connection.execute("SELECT payload FROM authority WHERE id=1").fetchone()
             doc = decode(row[0]) if row else self._initial()
             validate(doc)
+            if doc.get("dry_run", False) is not self.dry_run:
+                # Before anything is recovered or written: a dry run settles an interrupted attempt at zero, which would
+                # erase a real send whose cost is unknown.
+                raise BudgetStateError("this ledger holds real sends, but its name is reserved for dry runs; preserved"
+                                       if self.dry_run else "this ledger holds dry runs; give real sends another --ledger")
             if self.task_store is None and isinstance(doc.get("identity"), dict):
                 # An optional JSON mirror is not part of whether a pilot exists.
                 self.identity["task_store"] = doc["identity"].get("task_store")

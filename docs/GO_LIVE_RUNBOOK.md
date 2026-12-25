@@ -77,8 +77,8 @@ Create a new temporary directory each time you repeat this warm-up. A ledger's
 SQLite authority retains attempts and deadlines even for dry runs. Reusing a
 prior warm-up ledger correctly resumes its counters; it does not start a fresh
 probe. Keep real pilot state separate and preserve it for reconciliation. The
-dispatcher enforces that: a ledger holds real sends or dry runs, never both, and
-without `--ledger` a dry run uses `tools/dry_run.ledger.jsonl`, not the pilot's.
+dispatcher books a dry run in `<ledger>.dry-run.jsonl`, never in the ledger
+itself.
 
 ## 3. Live dispatch — qualified configuration, both flags required
 

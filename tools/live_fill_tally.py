@@ -138,7 +138,7 @@ def observation_problems(obs, prices):
         problems.append("transport latency requires both start and finish evidence")
     if pr.is_dry_run(entry):
         problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it: move"
-                        " the sheet and its .csv aside and import again from a ledger of real sends)")
+                        " the sheet and its .csv aside, remove the dry run's assignment and import again)")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -435,6 +435,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         row["observation_ts"] = origin.get("transport_finished_at") or origin["ts"]
         sampling_entries.append((line, row))
     current_lines = {idx for idx, _ in effective}
+    sent = {row["task_id"] for _, row in sampling_entries if not is_dry_run(row)}
     for idx, (_, obs) in imported.items():
         if idx not in current_lines:
             findings.append({"line": idx, "task_id": obs["task_id"], "kind": "missing-source-evidence",
@@ -445,10 +446,11 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
                 "verification-complete", "dispatch-cancelled", "task-abandoned",
                 "blocked-verified", "blocked-abandoned", "blocked-uncertain")):
             continue  # acceptance evidence is not an additional model trial
-        if e.get("dry_run") is True and not str(e.get("decision")).startswith(("simulated", "dispatch")):
-            continue  # a refused dry run in a pilot's ledger is no trial of the pilot
         if is_dry_run(e):
-            _finding("dry-run", "a dry run sent nothing, so it is not a measured observation")
+            # Never placed. A finding only where the sheet expects this task to have been measured: an older version's
+            # pilot ledger can hold its own warm-up, whose rows nobody may edit.
+            if tid in assignments and tid not in sent:
+                _finding("dry-run", "a dry run sent nothing, so it is not a measured observation; remove its assignment")
             continue
         if any(e.get(field) is None for field in ("input_tokens", "output_tokens", "cost_usd")):
             _finding("unknown-usage", "unsettled dispatch is not a completed measured observation")

@@ -422,7 +422,7 @@ class PilotClose(unittest.TestCase):
     def test_a_dry_run_closes_as_simulated_with_no_spend(self):
         import live_dispatcher as ld
         with tempfile.TemporaryDirectory() as directory:
-            ledger = Path(directory) / "dry.jsonl"
+            ledger = Path(directory) / "l.dry-run.jsonl"
             d = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
             d.attempt("dry", "cloud-C", "synthetic", work_bound=.01, review_bound=.02, expected_in=10000, expected_out=1000)
             d.complete_verification("dry", evidence_ref="local-check")
