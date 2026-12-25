@@ -36,6 +36,12 @@
   P31. a git that hangs, or whose merge driver prints into its answer, fails CLOSED with the reason
   P32. in a shallow clone a moved base fails CLOSED, naming the remedy, and a merged branch or an unmoved base is judged
   P33. a replacement object does not stand in for the branch
+  P34. grafts do not make a merge of an ordinary commit: a graft file the environment names is not read, the
+       repository's own fails CLOSED; nor does a commit-graph that says so
+  P35. --repo is judged, whatever repository or objects the environment names, and no merge attributes, default driver
+       or directory-rename setting of this machine make a conflict a clean merge
+  P36. --worktree is the directory it names, not one whose name differs by case, and has to exist; where git lists two
+       worktrees there, it fails CLOSED
   P28. a base that got the branch inside another branch, or in an octopus merge, fails CLOSED
   P29. a git without `merge-tree --write-tree` fails CLOSED once the base has moved on, and judges the rest as any other
   P30. an edit taken back is no change, whether main was merged in between or not
@@ -44,8 +50,11 @@ isolated git config, no network.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -333,10 +342,20 @@ class Provenance(unittest.TestCase):
     # P31 ---------------------------------------------------------------------
     # A traceback exits 1, which reads as a violation.
     def test_p31_a_git_that_hangs_fails_closed(self):
-        with mock.patch.object(cp.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 120)), \
-                self.assertRaises(cp.FailClosed) as refused:
-            cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"])
-        self.assertIn("did not finish", str(refused.exception))
+        self._commit("src/a.py")
+        self._main_commits("n.txt")
+        real, hung = subprocess.run, []
+
+        def run(cmd, **kw):
+            if "merge-tree" in cmd:  # only the merge hangs, as one with a driver can
+                hung.append(cmd)
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return real(cmd, **kw)
+        err = io.StringIO()
+        with mock.patch.object(cp.subprocess, "run", run), contextlib.redirect_stderr(err):
+            code = cp.main(["--repo", str(self.repo), "--task-id", TASK, "--branch", BRANCH, "--permitted", "src/"])
+        self.assertEqual((code, len(hung)), (2, 1), err.getvalue())
+        self.assertIn("git merge-tree did not finish", err.getvalue())
 
     @unittest.skipUnless(MERGE_TREE and os.name == "posix", "merge-tree, and a shell for the driver")
     def test_p31_a_merge_driver_that_prints_is_named(self):
@@ -387,6 +406,160 @@ class Provenance(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "GIT_NO_REPLACE_OBJECTS"}
         with mock.patch.dict(os.environ, env, clear=True):
             self._judged(1, "['secret.txt']", "src/", moved=False)
+
+    # P34 ---------------------------------------------------------------------
+    # The base took the branch's files in as an ordinary commit with more in it; a graft, or a commit-graph, shows that
+    # commit as a merge of the branch, whose first parent already had the rest.
+    def _pretended_merge(self) -> tuple:
+        """(the commit, its real parent, the commit a merge of the branch would have as its first parent)"""
+        parent = self._at("main")
+        self._commit("src/a.py")
+        for name in ("secret.txt", "src/a.py"):
+            (self.repo / name).write_text("change\n")
+        _git(self.repo, "add", ".", env=self.env)
+        _git(self.repo, "commit", "-qm", "all at once", env=self.env)
+        _git(self.repo, "checkout", "-q", "-b", "aside", parent, env=self.env)
+        self._main_commits("secret.txt", "change\n")
+        aside = self._at("aside")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        return self._at("main"), parent, aside
+
+    def test_p34_a_graft_does_not_make_a_merge(self):
+        commit, _, aside = self._pretended_merge()
+        graft = f"{commit} {aside} {self._at(BRANCH)}\n"
+        named = self.tmp / "grafts"
+        named.write_text(graft)
+        before = self._run("--permitted", "src/")
+        with mock.patch.dict(os.environ, {"GIT_GRAFT_FILE": str(named)}):
+            r = self._run("--permitted", "src/")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (before.returncode, before.stdout, before.stderr))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        own = self.repo / ".git" / "info" / "grafts"
+        own.parent.mkdir(exist_ok=True)
+        own.write_text(graft)
+        for repo in (self.repo, self.wt):
+            r = subprocess.run([sys.executable, str(TOOL), "--repo", str(repo), "--task-id", TASK, "--branch", BRANCH,
+                                "--permitted", "src/"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("other parents than they have", r.stderr)
+        own.write_text("# none\n\n")
+        self._judged(0, "PROVED", "src/", "secret.txt", base=self._at("main~1"), moved=False)
+
+    def test_p34_a_commit_graph_does_not_make_a_merge(self):
+        if len(self._at("main")) != 40:
+            self.skipTest("the graph is edited as one of SHA-1 ids")
+        commit, parent, aside = self._pretended_merge()
+        self._main_commits("later.txt")  # git reads the commit it starts from itself, the ones behind it in the graph
+        self._judged(2, "", "src/")
+        _git(self.repo, "-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable", env=self.env)
+        graph = self.repo / ".git" / "objects" / "info" / "commit-graph"
+        data = bytearray(graph.read_bytes())
+        chunks = {bytes(data[at:at + 4]): int.from_bytes(data[at + 4:at + 12], "big")
+                  for at in range(8, 8 + 12 * (data[6] + 1), 12)}
+        count = int.from_bytes(data[chunks[b"OIDF"] + 1020:chunks[b"OIDF"] + 1024], "big")
+        ids = [bytes(data[chunks[b"OIDL"] + 20 * i:chunks[b"OIDL"] + 20 * i + 20]).hex() for i in range(count)]
+        entry = chunks[b"CDAT"] + 36 * ids.index(commit)
+        self.assertEqual(int.from_bytes(data[entry + 20:entry + 24], "big"), ids.index(parent))
+        for at, other in ((20, aside), (24, self._at(BRANCH))):
+            data[entry + at:entry + at + 4] = ids.index(other).to_bytes(4, "big")
+        level = int.from_bytes(data[entry + 28:entry + 36], "big") + (1 << 34)  # one more than its new parents'
+        data[entry + 28:entry + 36] = level.to_bytes(8, "big")
+        graph.chmod(0o644)
+        graph.write_bytes(data)
+        seen = _git(self.repo, "-c", "core.commitGraph=true", "rev-list", "--parents", "main", env=self.env)
+        self.assertIn(" ".join([commit, aside, self._at(BRANCH)]), seen.stdout, "git believes the graph")
+        self._judged(2, "", "src/")
+
+    # P35 ---------------------------------------------------------------------
+    def test_p35_the_environment_names_no_other_repository(self):
+        self._commit("src/a.py")
+        good = self.tmp / "good"
+        _git(self.tmp, "clone", "-q", str(self.repo), str(good), env=self.env)
+        _git(good, "branch", BRANCH, f"origin/{BRANCH}", env=self.env)
+        self._commit("secret.txt")
+        for name, value in (("GIT_DIR", good / ".git"), ("GIT_COMMON_DIR", good / ".git"),
+                            ("GIT_OBJECT_DIRECTORY", good / ".git" / "objects")):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: str(value)}):
+                self._judged(1, "['secret.txt']", "src/", moved=False)
+
+    # With merge.directoryRenames=false a new file in a directory the base renamed merged clean, and was PROVED.
+    def test_p35_a_directory_rename_setting_does_not_change_what_the_merge_is(self):
+        for name in "ab":
+            self._main_commits(f"src/{name}.py", f"{name}\n" * 9)
+        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+        self._commit("src/new.py")
+        _git(self.repo, "mv", "src", "moved", env=self.env)
+        _git(self.repo, "commit", "-qm", "move", env=self.env)
+        self._judged(2, "without conflicts", "src/")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "merge.directoryRenames",
+                                          "GIT_CONFIG_VALUE_0": "false"}):
+            self._judged(2, "without conflicts", "src/")
+
+    # With merge=union the branch's edit of secret.txt merged clean into the base's, left no trace, and was PROVED.
+    def test_p35_attributes_of_this_machine_do_not_hide_a_conflict(self):
+        self._main_commits("secret.txt", "".join(f"{n}\n" for n in range(20)))
+        _git(self.wt, "reset", "-q", "--hard", "main", env=self.env)
+        self._commit("src/b.py")
+        self._commit("secret.txt", "".join(f"{n}\n" for n in range(20) if n != 10))
+        self._main_commits("secret.txt", "".join(f"{n if n != 10 else 'ten'}\n" for n in range(20)))
+        _git(self.repo, "checkout", "-q", "-b", "at", env=self.env)
+        self._main_commits(".gitattributes", "* merge=union\n")
+        _git(self.repo, "checkout", "-q", "main", env=self.env)
+        union = self.tmp / "xdg" / "git" / "attributes"
+        union.parent.mkdir(parents=True)
+        union.write_text("* merge=union\n")
+        self._judged(2, "without conflicts", "src/")
+        for key, value in (("attr.tree", "refs/heads/at"), ("core.attributesFile", str(union)),
+                           ("merge.default", "union")):
+            with self.subTest(key), mock.patch.dict(os.environ, {
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value}):
+                self._judged(2, "without conflicts", "src/")
+        for name, value in (("GIT_ATTR_SOURCE", "refs/heads/at"), ("XDG_CONFIG_HOME", str(self.tmp / "xdg"))):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                self._judged(2, "without conflicts", "src/")
+        own = self.repo / ".git" / "info" / "attributes"
+        own.parent.mkdir(exist_ok=True)
+        own.write_text("* merge=union\n")
+        self._judged(2, "sets how files merge", "src/")
+        own.write_text("# merge\n*.ipynb filter=strip\n")
+        self._judged(2, "without conflicts", "src/")
+
+    # P36 ---------------------------------------------------------------------
+    def test_p36_a_worktree_that_is_gone_or_listed_twice(self):
+        self._commit("src/keep.py")
+        other = self.tmp / "other"
+        _git(self.repo, "worktree", "add", "-q", "--detach", str(other), "main", env=self.env)
+        shutil.rmtree(other)
+        try:
+            other.symlink_to(self.wt, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"this platform makes no symlink here ({e!r})")
+        r = self._run("--permitted", "src/", "--worktree", str(self.wt))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("git worktree prune", r.stderr)
+        other.unlink()
+        self.assertEqual(self._run("--permitted", "src/", "--worktree", str(self.wt)).returncode, 0)
+        shutil.rmtree(self.wt)
+        r = self._run("--permitted", "src/", "--worktree", str(self.wt))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("does not exist", r.stderr)
+
+    # Names were folded on Windows, where a directory can be set to tell Worker from worker.
+    def test_p36_a_worktree_whose_name_differs_by_case_is_another(self):
+        self._commit("src/keep.py")
+        other = self.tmp / "WT"
+        try:
+            _git(self.repo, "worktree", "add", "-q", "--detach", str(other), "main", env=self.env)
+        except AssertionError:
+            self.skipTest("this directory does not tell WT from wt")
+        with mock.patch.object(cp.os.path, "normcase", str.lower):
+            for place, right in ((self.wt, True), (other, False)):
+                with self.subTest(place=place.name):
+                    try:
+                        cp.check(self.repo, task_id=TASK, branch=BRANCH, permitted=["src/"], worktree=str(place))
+                        self.assertTrue(right)
+                    except cp.Violation as e:
+                        self.assertFalse(right, e)
 
     # P27 ---------------------------------------------------------------------
     def test_p27_a_worktree_named_through_a_symlink(self):

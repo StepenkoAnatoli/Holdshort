@@ -45,8 +45,11 @@ merged from the base since.
 
 `--repo` is best a checkout of the base: git takes the merge attributes (.gitattributes) for the
 result from the checkout it runs in, as a real merge there does. A merge driver of the local
-config (merge=ours, say), or a .gitattributes file git does not track, can so hide a change that
-a merge elsewhere, on GitHub for one, would make.
+config that it names, or a .gitattributes file git does not track, can so hide a change that a
+merge elsewhere, on GitHub for one, would make. --repo is the repository judged whatever GIT_DIR
+and its like say; attributes and rename settings of this machine are not used. A repository with
+grafts (info/grafts) fails closed, and so does one whose info/attributes sets how files merge, once
+the base has moved on.
 
 `--base` and `--merge-commit` are each resolved once, to a commit, before any check:
 an annotated tag is peeled to its commit; a name git can read two ways, a special
@@ -92,12 +95,32 @@ class Violation(RuntimeError):
 COMMIT_TEXT = {"encoding": "utf-8", "errors": "replace"}
 
 
+# What the caller's environment (a git hook's, say) can put in place of --repo's own: each is dropped.
+NOT_OF_THE_REPO = frozenset((
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX",  # another repository
+    "GIT_INDEX_FILE", "GIT_ATTR_SOURCE",  # other merge attributes
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",  # other objects: git reads some without checking ids
+    "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",  # other parents, other objects
+    "GIT_SHALLOW_FILE",  # another cut of the history, or the sign that it is cut taken away
+    "GIT_REFERENCE_BACKEND",  # other refs
+    "GIT_TEST_COMMIT_GRAPH",  # git's own test switch: it overrides core.commitGraph
+))
+# GIT_CONFIG_* and GIT_CONFIG stay: they set what the user's own ~/.gitconfig can as well, and safe.directory often
+# comes that way. The settings known to change a merge's result are fixed here, over all of them: where attributes come
+# from (merge=union, say, hides a conflict), the default driver, renames. A driver of the config that a .gitattributes
+# names is the documented exception. core.commitGraph: the graph is a cache of commits' parents, believed unchecked.
+SETTINGS = ("core.commitGraph=false", "core.useReplaceRefs=false", "attr.tree=", "core.attributesFile=",
+            "merge.default=text", "merge.renames=true", "merge.directoryRenames=conflict", "merge.renameLimit=0",
+            "merge.renormalize=false")
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    # The objects as they are, not a local replacement (refs/replace), and attributes from the checkout, not from a
-    # tree the caller's environment names: either can make another branch of the one that is judged.
-    env = {k: v for k, v in os.environ.items() if k != "GIT_ATTR_SOURCE"} | {"GIT_NO_REPLACE_OBJECTS": "1"}
+    # The objects as they are, not a local replacement (refs/replace).
+    env = {k: v for k, v in os.environ.items() if k.upper() not in NOT_OF_THE_REPO}
+    env |= {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_ATTR_NOSYSTEM": "1"}
+    fixed = [part for setting in SETTINGS for part in ("-c", setting)]
     try:
-        return subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, timeout=120)
+        return subprocess.run(["git", *fixed, *args], cwd=repo, env=env, capture_output=True, timeout=120)
     except OSError as e:
         raise FailClosed(f"git unavailable ({e})") from e
     except subprocess.TimeoutExpired as e:  # a merge driver can hang; a traceback's exit code 1 reads as a violation
@@ -143,9 +166,26 @@ def _say(text: str = "", **kw) -> None:
     print(text, **kw)
 
 
-def _place(path) -> str:
-    """A worktree's path as git lists it: absolute, links resolved (macOS's /tmp is one), case folded on Windows."""
-    return os.path.normcase(os.path.realpath(path))
+def _same_place(a, b) -> bool:
+    """Whether two paths name one directory, asked of the file system: links are followed, and a case-sensitive
+    directory on Windows can hold both `Worker` and `worker`. One that is gone is none."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _info_lines(repo: Path, name: str) -> tuple[Path, list[bytes]]:
+    """The path of the repository's info/<name>, which no setting makes git ignore, and its lines, comments left out."""
+    path = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-path", f"info/{name}", what=f"{name} lookup",
+                                        text=None)))
+    try:
+        lines = path.read_bytes().splitlines()
+    except FileNotFoundError:
+        return path, []
+    except OSError as e:
+        raise FailClosed(f"{path} cannot be read ({e}): what git takes from it is unknown") from e
+    return path, [line for line in lines if line.strip() and not line.startswith(b"#")]
 
 
 def _holds(repo: Path, commit: str, other: str) -> bool:
@@ -175,6 +215,10 @@ def _merge_to_judge(repo: Path, base: str, tip: str, name: str, branch: str) -> 
         done = _git(repo, "merge-tree", "--write-tree", "-z", "--no-messages", base, tip)
         tree = done.stdout.split(b"\0")[0].decode("ascii", "replace").strip()
         if done.returncode == 0 and ti.OBJECT_ID.fullmatch(tree):
+            path, attributes = _info_lines(repo, "attributes")
+            if any(b"merge" in line for line in attributes):
+                raise FailClosed(f"{path} sets how files merge, in this clone only: a merge elsewhere would not do the "
+                                 f"same — take its merge attributes out and check again")
             return base, tree, f"{name} and the result of merging the branch into it"
         if done.returncode == 1:
             raise FailClosed(f"{branch!r} does not merge into {name!r} without conflicts: no result to judge — "
@@ -220,6 +264,9 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
     if branch != want or not slug:
         raise Violation(f"branch {branch!r} is not sr/<task-id>/<slug> for task {task_id!r} "
                         f"(want sr/{task_id}/<slug>)")
+    path, grafts = _info_lines(repo, "grafts")
+    if grafts:
+        raise FailClosed(f"{path} gives commits other parents than they have: move it away and check again")
     # for-each-ref prints full ref names in a fixed format; `git branch --list` is human output, which a repository's
     # color.branch or color.ui (always) wraps in color escapes, so an existing branch read as absent. The pattern
     # also matches the refs below the branch: the name is compared exactly (task_ids.git_ref_names).
@@ -259,21 +306,25 @@ def check(repo: Path, *, task_id: str, branch: str, permitted: list[str],
                          f"the base has it already (a squash merge) — to judge the branch itself, give --base the "
                          f"commit it was cut from")
     if worktree:
+        if not os.path.isdir(worktree):
+            raise Violation(f"worktree {worktree!r} does not exist")
         # plain `--porcelain` (no `-z`, which older Git releases reject), parsed line by line as
         # host_dry_run.py and guard_launch.py do: an unparsed worktree can only fail the claim
         listed = _must(repo, "worktree", "list", "--porcelain", what="worktree list", text=None)
-        here = {}
-        current = None
+        here = []  # the branch, or None, of each listed worktree that is the claimed one
+        current = False
         for line in ti.git_lines(listed):
             if line.startswith("worktree "):
-                current = _place(line[9:])
-                here[current] = None
-            elif line.startswith("branch ") and current is not None:
-                here[current] = line[7:]
-        claimed = _place(worktree)
-        if claimed not in here:
+                current = _same_place(line[9:], worktree)
+                here += [None] if current else []
+            elif line.startswith("branch ") and current:
+                here[-1] = line[7:]
+        if not here:
             raise Violation(f"worktree {worktree!r} not listed on this checkout")
-        if here[claimed] != f"refs/heads/{branch}":
+        if len(here) > 1:  # a link stands where one was removed
+            raise FailClosed(f"git lists {len(here)} worktrees at {worktree!r}: run git worktree prune, or remove the "
+                             f"link that stands for one of them, and check again")
+        if here != [f"refs/heads/{branch}"]:
             raise Violation(f"worktree {worktree!r} is not on {branch!r}")
     if merge_commit:
         msg = _must(repo, "log", "-1", "--pretty=%H %s", merge, what="merge lookup", text=COMMIT_TEXT)
