@@ -491,6 +491,32 @@ class LiveFill(unittest.TestCase):
                     self.assertIn(f"{cell_id}: observation lacks {field}, which its CSV row needs",
                                   tally.check_integrity(broken, PRICES))
 
+    # The generator wrote its empty skeleton over whatever was there, so running it again lost a recorded sheet.
+    def test_the_generator_never_replaces_a_sheet_that_is_not_empty(self):
+        def run(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return gen.main(["--out-dir", str(d), *args]), err.getvalue()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            both = (d / "live_fill_sheet.json", d / "live_fill_sheet.csv")
+            self.assertEqual(run()[0], 0)
+            empty = [p.read_bytes() for p in both]
+            self.assertEqual(run()[0], 0, "over the empty skeleton it still runs")
+            for filled in both:
+                with self.subTest(filled=filled.name):
+                    recorded = filled.read_bytes().replace(b"not_measured", b"1.5", 1)
+                    filled.write_bytes(recorded)
+                    other = both[1 - both.index(filled)]
+                    other.unlink()
+                    code, err = run()
+                    self.assertEqual(code, 1)
+                    self.assertIn(filled.name, err)
+                    self.assertEqual(filled.read_bytes(), recorded)
+                    self.assertFalse(other.exists(), "neither file is written")
+                    self.assertEqual(run("--force")[0], 0)
+                    self.assertEqual([p.read_bytes() for p in both], empty)
+
     # The policy lives in four call sites through three copies (each secret check stays self-contained): they must
     # stay one implementation.
     def test_the_atomic_replace_copies_are_one_implementation(self):

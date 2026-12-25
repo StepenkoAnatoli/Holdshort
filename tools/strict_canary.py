@@ -98,12 +98,34 @@ be on `main`. So is this run's pull request found merged after its create
 answer was lost, though this run sent no merge. The marker is one inert line, so the blast radius is a revertible
 commit and the failure itself is the alarm.
 
+Stopped runs
+------------
+SIGTERM, SIGINT and, where they exist, SIGHUP and SIGBREAK end the probe and
+then clean up as step 6 says, without its long waits: a cancelled GitHub Actions
+job is given about 10 seconds. The run has no verdict and exits 1. Later signals
+do not stop that cleanup. A write whose answer the signal cut off counts as one
+whose answer was lost. A runner signals the step's shell, which passes nothing
+on, so there the tool must be started with `exec` for this to work.
+
+A run killed outright (SIGKILL, a lost runner) cleans up nothing. For that:
+
+    python tools/strict_canary.py --list-leftovers   # reads only
+    python tools/strict_canary.py --sweep RUN_ID     # that one run's
+
+--sweep closes the pull request and deletes the branch of the one run it names,
+canary/strict-probe-RUN_ID, under step 6's rules, and only when the branch is at
+that run's marker commit or an update-branch merge of it. It must not name a run
+still in progress. There is no way to sweep every leftover, and an ordinary run
+sweeps none and does not look for any: a leftover kept on purpose stays until
+someone names it.
+
 Exit status
 -----------
 0  every assertion held — Layer 3 is live.
 1  the probe ran and the verdict is not PASS: a refusal with an unexpected
    status, a state that never becomes `behind`, a merge that succeeds, or a
    cleanup that fails. An inconclusive canary must never read as a passing one.
+   A run stopped by a signal is exit 1 too, clean or not.
    A cleanup failure is exit 1 even when the probe itself stopped with exit 3:
    a throwaway head with a green check may be left behind, which needs a person.
 2  misconfiguration — no token at all, a --timeout or --poll-interval that is
@@ -148,6 +170,10 @@ Exit status
    unresolved) and the diagnostic check-runs listing added to a failed positive
    control (one that never answers is said so; the verdict stays).
 
+--sweep exits 0 when nothing of that run is left, 1 when something is and was
+not removed, 3 when GitHub did not say. --list-leftovers exits 0 when the list
+was read, whatever it holds, and 3 otherwise.
+
 Token
 -----
 `GH_TOKEN` (or `GITHUB_TOKEN`), needing `contents: write` (throwaway branch
@@ -169,6 +195,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import sys
 import time
 import urllib.error
@@ -183,6 +210,7 @@ DEFAULT_REPO = "StepenkoAnatoli/Holdshort"
 #: canary-owned.
 MARKER_PATH = "canary/strict-probe.md"
 WORKFLOWS_PATH = ".github/workflows"
+BRANCH_PREFIX = "canary/strict-probe-"
 
 #: How far behind `main` the throwaway head is cut from, where that commit
 #: qualifies (see _pick_base): a couple of commits back makes the staleness
@@ -246,6 +274,15 @@ SYNTHETIC_DISCLOSURE = (
     "which is what makes the merge refusal attributable to strict mode instead "
     "of to a check that never reported."
 )
+
+
+class Interrupted(BaseException):
+    """A signal asked the run to stop. Not an Exception, so that no handler of ordinary failures takes it."""
+
+
+#: What asks a run to stop. SIGKILL cannot be handled. Windows has no SIGHUP, and others no SIGBREAK.
+STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
+                     if hasattr(signal, name))
 
 
 class TransportError(RuntimeError):
@@ -602,6 +639,10 @@ def marker_text(run_id: str, nonce: str = "") -> str:
     )
 
 
+def marker_message(run_id: str, nonce: str) -> str:
+    return f"canary: disposable strict-mode probe marker (run {run_id}, nonce {nonce})"
+
+
 def pr_title(run_id: str) -> str:
     return f"[canary] strict-mode stale-base refusal probe ({run_id}) — throwaway, auto-closed"
 
@@ -646,7 +687,7 @@ class StrictCanary:
         self.api = api
         self.repo = repo
         self.run_id = run_id or default_run_id()
-        self.branch = f"canary/strict-probe-{self.run_id}"
+        self.branch = f"{BRANCH_PREFIX}{self.run_id}"
         # Only this invocation knows it: it makes the marker commit's sha this
         # run's own, the evidence cleanup needs after a lost create.
         self.nonce = secrets.token_hex(8)
@@ -678,6 +719,9 @@ class StrictCanary:
         # once the ref is created, then the head update-branch was seen to move
         # it to. A delete needs a fresh read at exactly this head.
         self.owned_head: str | None = None
+        # Set while update-branch may be moving the branch: (main's tip before it). Where a signal ended the wait for
+        # the new head, cleanup judges the head it finds as _refresh would have.
+        self.refresh_pending: tuple[str | None] | None = None
         # Sticky: once any step leaves ownership in doubt, no later read can
         # authorise a delete. Separate from cleanup_failed (a failed close of
         # this run's own, identified pull request is not an ownership doubt).
@@ -689,6 +733,8 @@ class StrictCanary:
         self.pr_create_unknown = False
         self.blocked = False
         self.unavailable = False  # blocked because GitHub did not answer a read
+        self.probing = True  # a stop signal ends the probe; once False, it only shortens the cleanup
+        self.stopped_by: str | None = None  # the first stop signal's name
 
     # ---------------------------------------------------------------- plumbing
 
@@ -705,7 +751,7 @@ class StrictCanary:
 
     def _pause(self, deadline: float) -> None:
         """Sleep one poll interval, but never past the deadline."""
-        self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic())))
+        self._sleep(max(0.0, min(self.poll_interval, deadline - self._monotonic(), 1.0 if self.stopped_by else math.inf)))
 
     def _retrying_get(self, path: str) -> tuple[int, object]:
         """GET `path`, trying again after a 5xx or a transport failure, at most
@@ -715,7 +761,8 @@ class StrictCanary:
         asking again is safe, which is not true of any write."""
         for attempt in range(READ_ATTEMPTS):
             if attempt:
-                self._sleep(READ_RETRY_DELAYS[attempt - 1])
+                self._sleep(min(READ_RETRY_DELAYS[attempt - 1], 1.0) if self.stopped_by
+                            else READ_RETRY_DELAYS[attempt - 1])
             try:
                 status, payload = self.api.call("GET", path)
             except TransportError:
@@ -777,9 +824,22 @@ class StrictCanary:
 
     # ------------------------------------------------------------------ probe
 
+    def stop(self, signum: int, _frame=None) -> None:
+        """The handler of a stop signal: the first one ends the probe, and run() then cleans up; any other, and one
+        that comes during cleanup, only keeps that cleanup from waiting long."""
+        if self.stopped_by is None:
+            self.stopped_by = signal.Signals(signum).name
+            if self.probing:
+                raise Interrupted(self.stopped_by)
+
     def run(self) -> int:
         try:
-            self._probe()
+            try:
+                self._probe()
+            finally:
+                self.probing = False  # from here a signal raises nothing, so nothing cuts the cleanup short
+        except Interrupted as exc:
+            self._fail(f"stopped by {exc} before a verdict")
         except EnvironmentBlocked as exc:
             self.blocked = True
             self.unavailable = isinstance(exc, GitHubUnavailable)
@@ -1048,18 +1108,19 @@ class StrictCanary:
         self._step("branch-free", self.branch)
 
     def _create_branch(self) -> None:
-        try:
-            status, payload = self.api.call(
-                "POST",
-                f"/repos/{self.repo}/git/refs",
-                {"ref": f"refs/heads/{self.branch}", "sha": self.head},
-            )
-        except TransportError:
-            # The branch may exist although no answer came back.
-            self.branch_create_unknown = self.head
-            raise
-        if status >= 500:
-            self.branch_create_unknown = self.head
+        # Unknown until an answer settles it: a lost answer, a 5xx or a signal that cuts the call off leaves it so,
+        # and cleanup then looks for the branch.
+        self.branch_create_unknown = self.head
+        status, payload = self.api.call(
+            "POST",
+            f"/repos/{self.repo}/git/refs",
+            {"ref": f"refs/heads/{self.branch}", "sha": self.head},
+        )
+        if 200 <= status < 300:
+            self.owned_head = self.head
+            self.branch_created = True
+        if status < 500:
+            self.branch_create_unknown = None
         self._require_overlay_allowed("the throwaway branch", status, payload)
         if status in (401, 403):
             raise EnvironmentBlocked(
@@ -1068,8 +1129,6 @@ class StrictCanary:
                 "differ from main's"
             )
         self._require(200 <= status < 300, f"POST git/refs -> HTTP {status}: {payload}")
-        self.branch_created = True
-        self.owned_head = self.head
         self._step("branch-created", self.branch)
 
     def _create_marker_commit(self, base: str) -> None:
@@ -1102,8 +1161,7 @@ class StrictCanary:
             "POST",
             f"/repos/{self.repo}/git/commits",
             {
-                "message": f"canary: disposable strict-mode probe marker (run {self.run_id}, "
-                           f"nonce {self.nonce})",
+                "message": marker_message(self.run_id, self.nonce),
                 "tree": tree_sha,
                 "parents": [base],
             },
@@ -1273,6 +1331,7 @@ class StrictCanary:
         return []
 
     def _open_pr(self, base: str) -> None:
+        self.pr_create_unknown = True  # until an answer settles it, as for the branch
         try:
             status, payload = self.api.call(
                 "POST",
@@ -1287,12 +1346,14 @@ class StrictCanary:
         except TransportError as exc:
             # The pull request may be open although no answer came back; a 2xx
             # status line before the body was lost shows that it is.
-            self.pr_create_unknown = True
             if exc.status is not None and 200 <= exc.status < 300:
                 self.pr_created_unnumbered = True
             raise
-        if status >= 500:
-            self.pr_create_unknown = True
+        number = _field(payload, "number")
+        if 200 <= status < 300 and positive_int(number):
+            self.pr = number
+        if status < 500 and not 200 <= status < 300:
+            self.pr_create_unknown = False
         if status in (401, 403):
             raise EnvironmentBlocked(
                 f"cannot open the throwaway pull request (HTTP {status}): either the token lacks "
@@ -1302,13 +1363,10 @@ class StrictCanary:
                 "setting, or point this job at a dedicated token via `CANARY_TOKEN`."
             )
         self._require(200 <= status < 300, f"POST pulls -> HTTP {status}: {payload}")
-        number = _field(payload, "number")
-        if not positive_int(number):
+        if self.pr is None:
             # Created, but this run cannot name it: cleanup looks it up.
-            self.pr_create_unknown = True
             self.pr_created_unnumbered = True
             raise ProbeError(f"POST pulls -> HTTP {status} but the pull request carried no number ({payload})")
-        self.pr = number
         self.pr_url = _field(payload, "html_url")
         self._step("pr-opened", f"#{self.pr} {self.pr_url or ''}".strip())
 
@@ -1320,6 +1378,7 @@ class StrictCanary:
             f"the merge may have been applied before the answer was lost — check main for "
             f"{MARKER_PATH} and revert the canary merge if it is there"
         )
+        self.merge_unknown = True  # until an answer settles it: a signal can cut the wait for it off
         try:
             status, payload = self.api.call(
                 "PUT",
@@ -1331,24 +1390,24 @@ class StrictCanary:
                 # The status line said the merge was accepted; only the body
                 # was lost. That is the regression itself, not an unknown.
                 self.merged = True
+                self.merge_unknown = False
                 raise ProbeError(
                     f"PROTECTION REGRESSED: the merge of a stale head was ACCEPTED (HTTP "
                     f"{exc.status}, pull request #{self.pr}; the response body was then lost). "
                     f"Strict mode is not being enforced. The marker {MARKER_PATH} may now be on "
                     "main — revert the canary merge."
                 ) from exc
-            self.merge_unknown = True
             raise ProbeError(f"inconclusive: the merge attempt got no answer ({exc}); {may_have_merged}") from exc
         message = str(payload.get("message", "")) if isinstance(payload, dict) else ""
-        if _is_server_error(status):
-            self.merge_unknown = True
+        self.merged = 200 <= status < 300
+        self.merge_unknown = _is_server_error(status)
+        if self.merge_unknown:
             raise ProbeError(
                 f"inconclusive: the merge attempt answered HTTP {status} ({message!r}), not the "
                 f"strict-mode refusal ({MERGE_REFUSED_STATUS}); {may_have_merged}"
             )
 
-        if 200 <= status < 300:
-            self.merged = True
+        if self.merged:
             raise ProbeError(
                 f"PROTECTION REGRESSED: the merge of a stale head was ACCEPTED (HTTP {status}, "
                 f"pull request #{self.pr}). Strict mode is not being enforced. The marker "
@@ -1428,6 +1487,7 @@ class StrictCanary:
 
     def _refresh(self) -> str:
         main_before = self._main_tip()
+        self.refresh_pending = (main_before,)
         status, payload = self.api.call(
             "PUT",
             f"/repos/{self.repo}/pulls/{self.pr}/update-branch",
@@ -1479,20 +1539,22 @@ class StrictCanary:
             # leave it in place and report why.
             self.ownership_unresolved = True
             self.ownership_reason = f"the refreshed head is not shown to be this run's update-branch: {reason}"
+        self.refresh_pending = None
         self.head = new_head
         return new_head
 
     def _confirm_read(self, read, present) -> tuple[int, object, int]:
         """Read until `present(status, payload)` holds, the answer is neither
-        200 nor 404, or poll_timeout has passed. One not-found or empty answer
-        is not taken as absence. Returns the last status, payload and the
+        200 nor 404, or poll_timeout has passed (after a stop signal, once two
+        reads were made). One not-found or empty answer is not taken as absence. Returns the last status, payload and the
         number of reads. Read-only: nothing is created."""
         deadline = self._monotonic() + self.poll_timeout
         reads = 0
         while True:
             status, payload = read()
             reads += 1
-            if status not in (200, 404) or present(status, payload) or self._monotonic() >= deadline:
+            if status not in (200, 404) or present(status, payload) or self._monotonic() >= deadline \
+                    or (self.stopped_by and reads >= 2):
                 return status, payload, reads
             self._pause(deadline)
 
@@ -1780,6 +1842,9 @@ class StrictCanary:
         )
         seen = _field(_field(ref, "object", {}) or {}, "sha") if status == 200 else None
         expected = self.owned_head
+        if self.stopped_by and self.refresh_pending and expected and is_commit_id(seen) and seen != expected \
+                and self._update_provenance(seen, expected, *self.refresh_pending) is None:
+            expected = seen
         if status != 200 or not expected or seen != expected:
             self._unresolved(
                 f"branch {self.branch} not deleted: it reads HTTP {status}"
@@ -1825,6 +1890,93 @@ class StrictCanary:
         except TransportError as exc:
             self.cleanup_failed = True
             return 0, {"message": str(exc)}
+
+
+def list_leftovers(api, repo: str) -> tuple[int, list[str]]:
+    """(exit code, report): the canary branches there are, read only. One may be a run's that is still going."""
+    reader = StrictCanary(api, repo, run_id="list")
+    names: list[str] = []
+    for page in range(1, CHECK_RUN_MAX_PAGES + 1):
+        status, refs = reader._quiet_get(
+            f"/repos/{repo}/git/matching-refs/heads/{BRANCH_PREFIX}?per_page=100&page={page}")
+        if status != 200 or not isinstance(refs, list):
+            return 3, [f"strict-canary: the branches could not be listed (HTTP {status}, or a malformed answer)"]
+        found = [ref for ref in (_field(entry, "ref") for entry in refs) if isinstance(ref, str)]
+        new = [ref[len("refs/heads/"):] for ref in found
+               if ref.startswith(f"refs/heads/{BRANCH_PREFIX}") and ref[len("refs/heads/"):] not in names]
+        names += new
+        if len(refs) < 100 or not new:
+            break
+    lines = [f"strict-canary: {len(names)} canary branch(es) on {repo}"]
+    lines += [f"  {ascii(name)}: --sweep {name[len(BRANCH_PREFIX):]}" if run_id_error(name[len(BRANCH_PREFIX):]) is None
+              else f"  {ascii(name)}: not a canary's name; left to you" for name in names]
+    if names:
+        lines.append("  Nothing was changed. One may belong to a run still in progress, or be kept on purpose.")
+    return 0, lines
+
+
+def sweep(api, repo: str, run_id: str, **polling) -> tuple[int, list[str]]:
+    """(exit code, report): closes the pull request and deletes the branch the run `run_id` left behind. Only what
+    can be shown to be that run's: the branch at its marker commit (whose message names the run and a nonce), or at a
+    merge of main onto it, and at most one open pull request heading it, with the canary's own title and base. In any
+    other case nothing is changed."""
+    left = StrictCanary(api, repo, run_id=run_id, **polling)
+
+    def done(code: int, text: str) -> tuple[int, list[str]]:
+        return code, [f"strict-canary: sweep of {left.branch}: {text}"]
+
+    path = f"/repos/{repo}/git/ref/heads/{left.branch}"
+    status, ref = left._quiet_get(path)
+    if status == 404:
+        # A run id as GitHub shows it lacks the attempt this name ends in.
+        code, listed = list_leftovers(api, repo)
+        attempts = [name for name in listed if name.startswith(f"  {ascii(left.branch)[:-1]}-")]
+        if code or attempts:
+            return done(3 if code else 1, "no such branch, but " + (listed[0] if code else
+                        f"that run's attempts left {'; '.join(name.strip() for name in attempts)}"))
+        return done(0, "no such branch, so nothing is left")
+    head = _field(_field(ref, "object", {}) or {}, "sha")
+    if status != 200 or not is_commit_id(head):
+        return done(3, f"the branch could not be read (HTTP {status}); nothing was changed")
+
+    def commit(sha: str) -> object:
+        status, payload = left._quiet_get(f"/repos/{repo}/git/commits/{sha}")
+        return payload if status == 200 else None
+
+    marker = re.compile(re.escape(marker_message(run_id, "@")).replace("@", "[0-9a-f]{16}"))
+
+    def is_marker(payload) -> bool:
+        message = _field(payload, "message")
+        return isinstance(message, str) and marker.fullmatch(message) is not None
+
+    tip = commit(head)
+    if tip is None:
+        return done(3, f"its commit {head[:7]} could not be read; nothing was changed")
+    if not is_marker(tip):
+        parents = _field(tip, "parents")
+        first = _field(parents[0], "sha") if isinstance(parents, list) and parents else None
+        if not is_commit_id(first) or not is_marker(commit(first)):
+            return done(1, f"it is at {head[:7]}, which is not that run's marker commit or an update of it; nothing "
+                           "was changed")
+        why = left._update_provenance(head, first, left._main_tip())
+        if why is not None:
+            return done(1, f"it is not shown to be that run's: {why}; nothing was changed")
+
+    owner = repo.split("/", 1)[0]
+    query = urllib.parse.quote(f"{owner}:{left.branch}", safe=":/")
+    status, pulls = left._quiet_get(f"/repos/{repo}/pulls?head={query}&state=open&per_page=100")
+    if status != 200 or not isinstance(pulls, list):
+        return done(3, f"its open pull requests could not be listed (HTTP {status}); nothing was changed")
+    for pull in pulls:
+        if not (positive_int(_field(pull, "number")) and _field(pull, "title") == pr_title(run_id)
+                and _field(_field(pull, "base", {}) or {}, "ref") == "main") or len(pulls) > 1:
+            return done(1, "a pull request that is not shown to be that run's heads it "
+                           f"(#{ascii(_field(pull, 'number'))[:20]}); nothing was changed")
+    left.pr = pulls[0]["number"] if pulls else None
+    left.branch_created, left.owned_head = True, head
+    left._cleanup()
+    code, lines = done(0 if left.ok else 1, "done" if left.ok else f"NOT finished: {left.failure}")
+    return code, lines + [f"  done {entry}" for entry in left.cleanup]
 
 
 def _merged(pull) -> bool:
@@ -1897,6 +2049,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="seconds between polls. --timeout and --poll-interval must be finite "
                              "and positive; no other floor or ceiling is imposed (owner decision)")
     parser.add_argument("--api-root", default=API_ROOT, help="for tests/GHES")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list-leftovers", action="store_true",
+                      help="only list the canary branches there are; changes nothing")
+    mode.add_argument("--sweep", metavar="RUN_ID", default=None,
+                      help="only close the pull request and delete the branch that one run left behind; never a run "
+                           "still in progress")
     args = parser.parse_args(argv)
 
     problem = polling_error(args.timeout, args.poll_interval) or target_error(args.repo, args.api_root)
@@ -1904,10 +2062,12 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"strict-canary: {problem} — refusing to start", file=sys.stderr)
         return 2
     run_id = args.run_id
-    if run_id is not None and run_id_error(run_id):
-        _say(f"strict-canary: {run_id_error(run_id)} — refusing to start", file=sys.stderr)
-        return 2
-    if run_id is None:
+    for option, value in (("--run-id", run_id), ("--sweep", args.sweep)):
+        if value is not None and run_id_error(value):
+            _say(f"strict-canary: {run_id_error(value).replace('--run-id', option)} — refusing to start",
+                 file=sys.stderr)
+            return 2
+    if run_id is None and args.sweep is None and not args.list_leftovers:
         try:
             run_id = default_run_id()
         except ValueError as exc:
@@ -1924,15 +2084,27 @@ def main(argv: list[str] | None = None) -> int:
               "refusing to start", file=sys.stderr)
         return 2
 
-    canary = StrictCanary(
-        GitHub(token, api_root=args.api_root),
-        args.repo,
-        run_id=run_id,
-        poll_timeout=args.timeout,
-        poll_interval=args.poll_interval,
-    )
-    code = canary.run()
-    _say(render(canary))
+    api = GitHub(token, api_root=args.api_root)
+    if args.list_leftovers or args.sweep is not None:
+        code, lines = (list_leftovers(api, args.repo) if args.list_leftovers else
+                       sweep(api, args.repo, args.sweep, poll_timeout=args.timeout, poll_interval=args.poll_interval))
+        _say("\n".join(lines))
+        return code
+    canary = StrictCanary(api, args.repo, run_id=run_id, poll_timeout=args.timeout, poll_interval=args.poll_interval)
+    before = {}
+    try:
+        for signum in STOP_SIGNALS:
+            if signal.getsignal(signum) != signal.SIG_IGN:  # one the caller ignores (nohup's SIGHUP) stays ignored
+                before[signum] = signal.getsignal(signum)
+                signal.signal(signum, canary.stop)
+        code = canary.run()
+        _say(render(canary))
+    except Interrupted as exc:  # before the probe began: nothing was written
+        _say(f"strict-canary: FAIL — stopped by {exc} before the probe began")
+        code = 1
+    finally:
+        for signum, handler in before.items():
+            signal.signal(signum, handler)
     return code
 
 

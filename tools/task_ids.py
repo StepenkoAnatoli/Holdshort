@@ -35,7 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-TASK_ID_RE = re.compile(r"^[0-9a-f]{4,16}$")
+TASK_ID_RE = re.compile(r"[0-9a-f]{4,16}")  # matched whole (fullmatch): "$" also matches before a final "\n"
 DEFAULT_HEX_CHARS = 8       # 32 bits per mint
 DEFAULT_RETRIES = 32
 MAX_SLUG = 64
@@ -43,7 +43,7 @@ MAX_SLUG = 64
 
 def valid(task_id: str) -> bool:
     """True when `task_id` matches the specified format."""
-    return bool(TASK_ID_RE.match(task_id or ""))
+    return bool(TASK_ID_RE.fullmatch(task_id or ""))
 
 
 def mint(n_hex_chars: int = DEFAULT_HEX_CHARS) -> str:

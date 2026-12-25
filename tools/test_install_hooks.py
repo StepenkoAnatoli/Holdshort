@@ -118,6 +118,53 @@ class OnboardingPath(unittest.TestCase):
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
 
+    # A linked worktree's .git is a file, and the tool asked for a directory: it refused every linked worktree, so one
+    # of a bare clone, which has no other checkout to run it in, could not be wired and committed with no gate.
+    def test_wires_a_linked_worktree_of_a_clone_and_of_a_bare_clone(self):
+        ih = _load_module()
+        for kind in ("clone", "bare"):
+            with self.subTest(of=kind):
+                c = _fresh_clone(self.bare)
+                try:
+                    source = c["dst"]
+                    if kind == "bare":
+                        source = c["tmp"] / "bare.git"
+                        subprocess.run(["git", "clone", "-q", "--bare", str(self.bare), str(source)], env=c["env"],
+                                       check=True)
+                    trees = [c["tmp"] / "one", c["tmp"] / "two"]
+                    for tree in trees:
+                        subprocess.run(["git", "worktree", "add", "-q", "--detach", str(tree)], cwd=source,
+                                       env=c["env"], check=True, capture_output=True)
+                    with mock.patch.object(ih, "REPO_ROOT", trees[0]), \
+                            mock.patch.object(ih, "HOOK", trees[0] / ".githooks" / "pre-commit"), \
+                            redirect_stdout(io.StringIO()):
+                        self.assertEqual(ih.main(), 0)
+                    for tree in trees:  # the hook of the worktree committed in runs, and refuses here
+                        (tree / ".githooks" / "pre-commit").write_text("#!/bin/sh\necho ran-here >&2\nexit 1\n",
+                                                                       encoding="utf-8")
+                        done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                               "commit", "--allow-empty", "-m", "x"], cwd=tree, env=c["env"],
+                                              capture_output=True, text=True)
+                        self.assertNotEqual(done.returncode, 0)
+                        self.assertIn("ran-here", done.stderr)
+                finally:
+                    shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    def test_a_directory_that_is_not_the_top_of_a_checkout_is_refused(self):
+        ih = _load_module()
+        c = _fresh_clone(self.bare)
+        try:
+            for root in (c["dst"] / "tools", c["tmp"]):
+                with self.subTest(root=root.name), mock.patch.object(ih, "REPO_ROOT", root), \
+                        redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(ih.main(), 2)
+                    self.assertIn("not a git repository", err.getvalue())
+            got = subprocess.run(["git", "config", "--local", "core.hooksPath"], cwd=c["dst"], env=c["env"],
+                                 capture_output=True)
+            self.assertEqual(got.stdout, b"", "nothing was wired")
+        finally:
+            shutil.rmtree(c["tmp"], ignore_errors=True)
+
     def test_refuses_on_missing_hook_file(self):
         c = _fresh_clone(self.bare)
         try:
@@ -465,6 +512,37 @@ class SetupMachineProofCause(unittest.TestCase):
         # The stub check_secrets.py then stops the run on purpose.
         self.assertIn("check_secrets not clean", out)
         self.assert_checkout_untouched()
+
+    # With a .env there, the keyless proof is skipped and its temporary directory never made; the last cleanup named it
+    # all the same, and `set -u` ended a run whose every proof had passed with exit 127.
+    def test_a_checkout_with_a_dotenv_runs_to_the_end(self):
+        tools = self.root / "tools"
+        (tools / "check_secrets.py").write_text("pass\n", encoding="utf-8")
+        for name in ("live_dispatcher.py", "pilot_close.py", "gen_live_fill_sheet.py", "live_fill_tally.py"):
+            (tools / name).write_text(
+                "import json, pathlib, sys\n"
+                "a = sys.argv\n"
+                "if a[0].endswith('pilot_close.py'):\n"
+                "    seen = pathlib.Path(a[a.index('--sheet') + 1])\n"
+                "    again = seen.exists()\n"
+                "    seen.write_text('x', encoding='utf-8')\n"
+                "    print(json.dumps({'live_fill_sheet': {'integrity_ok': True, 'problems': [],\n"
+                "        'ledger_lines_placed': 0 if again else 2, 'ledger_lines_unplaced': [],\n"
+                "        'observations_recorded': 2, 'sheet_action': 'loaded-existing' if again else 'generated'},\n"
+                "        'pilot_totals': {'accounting_status': 'intact', 'tasks_closed': 2, 'blocked': 1},\n"
+                "        'closures': []}))\n"
+                "    sys.exit(0)\n"
+                "known = 'cloud-C' in a\n"
+                "line = json.dumps({'decision': 'dispatched' if known else 'unknown-profile'})\n"
+                "print(line)\n"
+                "with open(a[a.index('--ledger') + 1], 'a', encoding='utf-8') as f: f.write(line + '\\n')\n"
+                "sys.exit(0 if known else 1)\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text(".env\n", encoding="utf-8")
+        (self.root / ".env").write_text("", encoding="utf-8")
+        code, out = self.run_setup(clean=_GATE_PASS, with_key=_SECRET_REFUSAL)
+        self.assertIn("skipping the no-key refusal proof", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("setup_machine: DONE", out)
 
     def test_personal_commit_signing_does_not_break_the_proof_commits(self):
         self.personal.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n",

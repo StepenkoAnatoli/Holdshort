@@ -14,13 +14,20 @@ and is only filled from real dispatches. The tally tool (tools/live_fill_tally.p
 reads the JSON back and reports per-cell/per-arm fill status vs. the §8 rules.
 
 Regenerate with:  python tools/gen_live_fill_sheet.py [--out-dir tools]
+
+A sheet or CSV already there that is not this empty skeleton may hold recorded
+observations, which nothing else keeps: it is left as it is and the tool exits
+1. `--force` replaces it. `pilot_close --with-sheet` and `live_fill_tally
+--import` fill an existing sheet; this tool never does.
 """
 from __future__ import annotations
 
 import argparse
 from copy import deepcopy
 import csv
+import io
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List
@@ -143,17 +150,33 @@ OBS_RENDERED_FIELDS = ("slot", "repeat", *EMPTY_OBS)
 def main(argv: List[str] = None) -> int:
     ap = argparse.ArgumentParser(description="Generate the live-fill 20-cell tracking skeleton (§8)")
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "tools"))
+    ap.add_argument("--force", action="store_true",
+                    help="replace a sheet that is not empty: every observation recorded in it is lost")
     args = ap.parse_args(argv)
     out = Path(args.out_dir)
 
     sheet = build_sheet()
-    (out / "live_fill_sheet.json").write_text(
-        json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-        encoding="utf-8", newline="\n")
-    with (out / "live_fill_sheet.csv").open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
-        w.writeheader()
-        w.writerows(csv_rows(sheet))
+    rendered = io.StringIO(newline="")
+    w = csv.DictWriter(rendered, fieldnames=CSV_FIELDS)
+    w.writeheader()
+    w.writerows(csv_rows(sheet))
+    files = {out / "live_fill_sheet.json": json.dumps(sheet, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+             out / "live_fill_sheet.csv": rendered.getvalue()}
+    # Both files are looked at before either is written.
+    try:
+        kept = [] if args.force else [path for path, text in files.items()
+                                      if os.path.lexists(path) and path.read_bytes() != text.encode("utf-8")]
+    except OSError as e:
+        print(f"live_fill_sheet: REFUSED - a file already there cannot be read ({e}); nothing written",
+              file=sys.stderr)
+        return 1
+    if kept:
+        print(f"live_fill_sheet: REFUSED - {' and '.join(ascii(str(p)) for p in kept)} already there and not the "
+              "empty skeleton, so it may hold recorded observations; nothing written. Move it away, or pass --force "
+              "to replace it", file=sys.stderr)
+        return 1
+    for path, text in files.items():
+        path.write_text(text, encoding="utf-8", newline="")
 
     n_slots = sum(len(c["observations"]) for c in sheet["cells"].values())
     print(f"live_fill_sheet: {len(sheet['cells'])} cells / {n_slots} slots written to "

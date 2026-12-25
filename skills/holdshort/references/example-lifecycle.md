@@ -103,6 +103,7 @@ python tools/check_provenance.py --repo . --task-id 9d4e2f1a \
   --branch sr/9d4e2f1a/caching-layer --permitted src/catalog/cache/ \
   --permitted src/catalog/config.py --permitted tests/catalog/test_cache.py
 # PROVED sr/9d4e2f1a/caching-layer touches only […]: src/catalog/cache/redis.py, …
+# the branch is 4be01c7d92aa..e07f5a3b6c18
 ```
 
 ## 6. Merge, Outcome, ledger, cleanup

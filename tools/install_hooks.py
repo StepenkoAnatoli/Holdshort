@@ -11,6 +11,9 @@ What it does:
   2. Verifies a conflicting GLOBAL core.hooksPath does not silently win —
      repo-local config always overrides global, but we still warn explicitly
      so the operator knows another toolchain's hooks exist.
+     A linked worktree (of a clone, or of a bare repository) wires the config it
+     shares with the others: git reads the relative `.githooks` in the checkout
+     each commit is made in, so every worktree of the repository is then gated.
   3. Syntax-checks the hook script and confirms `bash` exists to run it.
 
 Fail-closed: any verification failure exits non-zero and leaves config
@@ -59,8 +62,14 @@ def _say(text: str = "", **kw) -> None:
 
 
 def main() -> int:
-    if not (REPO_ROOT / ".git").is_dir():
-        print("install_hooks: not a git repository — nothing to wire", file=sys.stderr)
+    # git says whether this is a checkout: a linked worktree's .git is a file. It must be the checkout's top, as an
+    # export of these files inside another repository would otherwise wire that repository.
+    top = git(["rev-parse", "--show-toplevel"], raw=True)
+    found = (top.stdout[:-1] if top.stdout.endswith(b"\n") else top.stdout).decode(**PATH_TEXT)
+    if top.returncode != 0 or not found or not os.path.samefile(found, REPO_ROOT):
+        _say("install_hooks: not a git repository — nothing to wire"
+             + (f" ({top.stderr.decode(**PATH_TEXT).strip()})" if top.returncode != 0 else
+                " (this directory is not the top of a git checkout)"), file=sys.stderr)
         return 2
     if not HOOK.is_file():
         print("install_hooks: .githooks/pre-commit missing — aborting (it is the tracked, "

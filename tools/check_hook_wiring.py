@@ -11,11 +11,13 @@ silently bypassable locally:
   * tracked mode in git is not 100755 (a future commit could ship an
     un-runnable hook that looks fine on Windows checkouts).
 
-CI awareness: on GitHub Actions (GITHUB_ACTIONS set, overridable per-call)
-there is no local checkout wiring to verify — CI IS layer 2 — so only the
-tracked-mode assertion runs. No env-var escape hatch on a dev checkout:
-the operator cannot sneak past the check by setting a variable, only by
-actually wiring (`python tools/install_hooks.py`).
+CI awareness: in the checkout a GitHub Actions job made there is no local
+wiring to verify — CI IS layer 2 — so only the tracked-mode assertion runs,
+and the OK line says so. That checkout is the one GITHUB_WORKSPACE names while
+GITHUB_ACTIONS=true: GITHUB_ACTIONS=true alone, left over in a shell, skips
+nothing. Environment variables cannot prove a CI run: whoever sets both on
+purpose skips the local check, as `git commit --no-verify` skips the hook, and
+CI's own run of the gate is what still holds then.
 
 Designed to sit FIRST in run_regression.py CHECKS: a gate that cannot be
 triggered by commits must not itself pretend to be green.
@@ -38,8 +40,16 @@ EXPECTED_MODE = "100755"
 PATH_TEXT = {"encoding": sys.getfilesystemencoding(), "errors": "surrogateescape"}
 
 
-def _on_ci(env: dict | None = None) -> bool:
-    return (env if env is not None else os.environ).get("GITHUB_ACTIONS") == "true"
+def _on_ci(root: Path, env: dict | None = None) -> bool:
+    """Whether `root` is the checkout of a GitHub Actions job (see the top of this file)."""
+    env = env if env is not None else os.environ
+    workspace = env.get("GITHUB_WORKSPACE")
+    if env.get("GITHUB_ACTIONS") != "true" or not workspace:
+        return False
+    try:
+        return os.path.samefile(workspace, root)
+    except (OSError, ValueError):
+        return False
 
 
 def tracked_mode(root: Path) -> str | None:
@@ -104,7 +114,7 @@ def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
 def wiring_problems(root: Path | None = None) -> list[str]:
     """Convenience wrapper used by run_regression.py and the CLI."""
     r = root or REPO_ROOT
-    return wiring_problems_for(r, ci=_on_ci())
+    return wiring_problems_for(r, ci=_on_ci(r))
 
 
 def _say(text: str = "", **kw) -> None:
@@ -138,12 +148,12 @@ def main(root: Path | None = None) -> int:
             _say(f"  - {p}")
         _say("  fix: python tools/install_hooks.py   (repo-local core.hooksPath=.githooks)")
         return 1
-    cfg = ON_CI_SCOPE if _on_ci() else LOCAL_SCOPE
+    cfg = ON_CI_SCOPE if _on_ci(root or REPO_ROOT) else LOCAL_SCOPE
     _say(f"hook_wiring: OK ({cfg} verified)")
     return 0
 
 
-ON_CI_SCOPE = "tracked mode"
+ON_CI_SCOPE = "GitHub Actions checkout, local wiring not checked: tracked mode"
 LOCAL_SCOPE = "hooksPath + hook file + exec bit + tracked mode"
 
 if __name__ == "__main__":

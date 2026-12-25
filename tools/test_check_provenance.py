@@ -6,7 +6,7 @@
   P3. a wrongly named branch is a VIOLATION even when the diff is in scope
   P4. an invalid task id is a VIOLATION, not a crash
   P5. a missing branch fails CLOSED (exit 2) — absence is never "clean"
-  P6. a rebased base (base not an ancestor) is a VIOLATION — diff re-homing caught
+  P6. a base that moved on (another worker merged) neither fails a good branch nor hides a bad one
   P7. --worktree verifies the live checkout binding; a stale path is a VIOLATION
   P8. a repository path and a changed file whose names are not UTF-8 are proved, matched exactly
       against --permitted, and printed on a strict UTF-8 console (any locale)
@@ -27,6 +27,15 @@
        nothing fail CLOSED as --base and as --merge-commit
   P22. an annotated release tag at the base proves (the tag is peeled to its commit)
   P23. P8 holds with git's trace (GIT_TRACE=1) on stderr
+  P24. a merged branch gives the verdict it gave before: a merge commit changes nothing, and a fast-forwarded base
+       fails CLOSED, never "no files changed"; the commit the branch was cut from, given as --base, still judges it
+  P25. a base that merged part of the branch does not hide that part: out of scope, it fails CLOSED; a branch that
+       merged main is not charged with main's work
+  P26. a branch with no commit of its own, and one that shares no history with the base, fail CLOSED
+  P28. main fast-forwarded to another worker neither hides a branch's undoing of main's work nor convicts a good one
+  P29. a merge of a side branch is the branch's own; so is main's work dropped by a merge of main
+  P30. a branch fast-forwarded over its own merged commits is still judged whole from the commit it was cut from
+  P27. --worktree through a symlink is the worktree it names
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -187,7 +196,9 @@ class Provenance(unittest.TestCase):
         self.assertIn("FAIL-CLOSED", r.stderr)
 
     # P6 ----------------------------------------------------------------------
-    def test_p6_rehomed_base_is_violation(self):
+    # The base had to be an ancestor of the branch, so a good branch became a violation once another worker merged.
+    # The diff starts where the branch left the base's own line, whatever the base holds since.
+    def test_p6_a_base_that_moved_on_changes_no_verdict(self):
         self._commit("src/keep.py", "base\nchange\n")
         _git(self.repo, "checkout", "-qb", "other-base", env=self.env)
         (self.repo / "unrelated.txt").write_text("x\n")
@@ -195,8 +206,145 @@ class Provenance(unittest.TestCase):
         _git(self.repo, "-c", "user.email=t@t", "-c", "user.name=t",
              "commit", "-qm", "other", env=self.env)
         r = self._run("--permitted", "src/", "--base", "other-base")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("src/keep.py", r.stdout)
+        self.assertNotIn("unrelated.txt", r.stdout)
+        r = self._run("--permitted", "docs/", "--base", "other-base")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("ancestor", r.stderr)
+        self.assertIn("['src/keep.py']", r.stderr)
+
+    # P24 ---------------------------------------------------------------------
+    # Once main was fast-forwarded to the branch the two were one commit, the diff empty, and a branch that was a
+    # VIOLATION before the merge was PROVED "(no files changed)" after it.
+    def _merge_into_main(self, how: str, what: str = BRANCH) -> None:
+        _git(self.repo, "merge", "-q", how, *(["-m", "merge"] if how == "--no-ff" else []), what, env=self.env)
+
+    def test_p24_a_merge_does_not_change_the_verdict(self):
+        cut = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        self._commit("secret.txt")
+        self.assertEqual(self._run("--permitted", "src/").returncode, 1)
+        self._merge_into_main("--no-ff")
+        merge = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        for extra in ((), ("--merge-commit", merge)):
+            bad = self._run("--permitted", "src/", *extra)
+            self.assertEqual(bad.returncode, 1, bad.stdout)
+            self.assertIn("['secret.txt']", bad.stderr)
+            self.assertEqual(self._run("--permitted", "secret.txt", *extra).returncode, 0)
+        _git(self.repo, "reset", "-q", "--hard", cut, env=self.env)
+        self._merge_into_main("--ff-only")
+        for permitted in ("src/", "secret.txt"):
+            r = self._run("--permitted", permitted)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("fast-forwarded", r.stderr)
+        self.assertEqual(self._run("--permitted", "src/", "--base", cut).returncode, 1)
+        self.assertEqual(self._run("--permitted", "secret.txt", "--base", cut).returncode, 0)
+
+    # P25 ---------------------------------------------------------------------
+    def test_p25_a_partly_merged_branch_and_one_that_merged_main(self):
+        self._commit("secret.txt")
+        self._merge_into_main("--no-ff")
+        self._commit("src/more.py")
+        r = self._run("--permitted", "src/")
+        self.assertEqual(r.returncode, 2, "whose the merged part is, the history does not say")
+        self.assertIn("['secret.txt']", r.stderr)
+        self.assertEqual(self._run("--permitted", "src/", "--permitted", "secret.txt").returncode, 0)
+        (self.repo / "others.txt").write_text("x\n")
+        _git(self.repo, "add", ".", env=self.env)
+        _git(self.repo, "commit", "-qm", "another worker's", env=self.env)
+        _git(self.wt, "merge", "-q", "-m", "sync", "main", env=self.env)
+        self._commit("src/last.py")
+        self.assertEqual(self._run("--permitted", "src/").returncode, 2)
+        r = self._run("--permitted", "src/", "--permitted", "secret.txt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("others.txt", r.stdout)
+
+    def _main_commits(self, name: str, body: str = "x\n") -> str:
+        (self.repo / name).write_text(body)
+        _git(self.repo, "add", ".", env=self.env)
+        _git(self.repo, "commit", "-qm", name, env=self.env)
+        return _git(self.repo, "rev-parse", "HEAD", env=self.env).stdout.strip()
+
+    # P28 ---------------------------------------------------------------------
+    # The break test of this change: main fast-forwarded to another worker that had merged it, which puts main's own
+    # commits off its first-parent line.
+    def test_p28_another_workers_fast_forward_neither_hides_nor_convicts(self):
+        for undo in (True, False):
+            with self.subTest(undo=undo):
+                name = f"x{undo}"
+                self._main_commits(name, "old\n")
+                _git(self.repo, "checkout", "-q", "-b", f"w1{undo}", env=self.env)
+                self._main_commits(f"w{undo}")
+                _git(self.repo, "checkout", "-q", "main", env=self.env)
+                cut = self._main_commits(name, "new\n")
+                _git(self.wt, "reset", "-q", "--hard", cut, env=self.env)
+                if undo:
+                    self._commit(name, "old\n")
+                self._commit("src/f.py")
+                before = self._run("--permitted", "src/").returncode
+                self.assertEqual(before, 1 if undo else 0)
+                _git(self.repo, "checkout", "-q", f"w1{undo}", env=self.env)
+                _git(self.repo, "merge", "-q", "-m", "sync", "main", env=self.env)
+                _git(self.repo, "checkout", "-q", "main", env=self.env)
+                self._merge_into_main("--ff-only", f"w1{undo}")
+                self.assertEqual(self._run("--permitted", "src/").returncode, 1 if undo else 2)
+                self.assertEqual(self._run("--permitted", "src/", "--base", cut).returncode, before)
+
+    # P29 ---------------------------------------------------------------------
+    def test_p29_a_merge_hides_neither_a_side_branch_nor_the_bases_dropped_work(self):
+        _git(self.wt, "checkout", "-q", "-b", "side", env=self.env)
+        self._commit("secret.txt")
+        _git(self.wt, "checkout", "-q", BRANCH, env=self.env)
+        self._commit("src/a.py")
+        _git(self.wt, "merge", "-q", "-m", "side", "side", env=self.env)
+        self.assertIn("['secret.txt']", self._run("--permitted", "src/").stderr)
+        self._merge_into_main("--no-ff")
+        self.assertEqual(self._run("--permitted", "src/").returncode, 1)
+        _git(self.repo, "reset", "-q", "--hard", "HEAD~1", env=self.env)
+        self._main_commits("theirs.txt")
+        _git(self.wt, "merge", "-q", "-s", "ours", "-m", "sync", "main", env=self.env)
+        r = self._run("--permitted", "src/", "--permitted", "secret.txt")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("['theirs.txt']", r.stderr)
+
+    # P26 ---------------------------------------------------------------------
+    def test_p26_no_commit_of_its_own_and_no_shared_history_fail_closed(self):
+        r = self._run("--permitted", "src/")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("no commit past base", r.stderr)
+        self._commit("src/keep.py")
+        _git(self.repo, "checkout", "-q", "--orphan", "apart", env=self.env)
+        _git(self.repo, "commit", "-qm", "another root", env=self.env)
+        r = self._run("--permitted", "src/", "--base", "apart")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("nothing says where it began", r.stderr)
+
+    # P30 ---------------------------------------------------------------------
+    # A branch fast-forwarded to main after main merged it is, to git, a branch cut from that merge: only the commit
+    # it was really cut from shows what came before.
+    def test_p30_the_recorded_cut_shows_what_a_fast_forward_passed_over(self):
+        cut = _git(self.repo, "rev-parse", "main", env=self.env).stdout.strip()
+        self._commit("secret.txt")
+        self._merge_into_main("--no-ff")
+        _git(self.wt, "merge", "-q", "--ff-only", "main", env=self.env)
+        self._commit("src/f.py")
+        self._main_commits("others.txt")
+        r = self._run("--permitted", "src/", "--base", cut)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("['secret.txt']", r.stderr)
+
+    # P27 ---------------------------------------------------------------------
+    def test_p27_a_worktree_named_through_a_symlink(self):
+        self._commit("src/keep.py")
+        link = self.tmp / "link"
+        try:
+            link.symlink_to(self.tmp, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"this platform makes no symlink here ({e!r})")
+        r = self._run("--permitted", "src/", "--worktree", str(link / "wt"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._run("--permitted", "src/", "--worktree", str(link / "repo"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not on", r.stderr)
 
     # P7 ----------------------------------------------------------------------
     def test_p7_worktree_binding_checked(self):
@@ -257,8 +405,10 @@ class Provenance(unittest.TestCase):
                             "--permitted", "src/", "--worktree", str(wt)],
                            capture_output=True, timeout=120, env=dict(self.env, PYTHONIOENCODING="utf-8"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
-                                   b"src/caf\\udce9.py\n")
+        first, second = r.stdout.splitlines()
+        self.assertEqual(first, b"check_provenance: PROVED sr/a3f9c1d2/auth-refactor touches only ['src/']: "
+                                b"src/caf\\udce9.py")
+        self.assertRegex(second, rb"^check_provenance: the branch is [0-9a-f]{12}\.\.[0-9a-f]{12}$")
 
     # P9 ----------------------------------------------------------------------
     # An ASCII locale (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0): an ordinary UTF-8 repository path,
