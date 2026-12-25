@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # the evidence check reads a pack's manifest from its pack roots (rule provenance-recorded); the kit fixture's pack lives here
 os.environ["HOLDSHORT_CALIBRATION_PACK_ROOTS"] = str(Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "calibration" / "packs")
@@ -124,7 +125,7 @@ class Table(unittest.TestCase):
         self.assertEqual(run_column(row, 3), "PASS (supplementary)")
         # run 4's stage 4a re-run (calibration-4) adds a counted PASS: the supplementary cell still does not count
         self.assertEqual(run_column(row, 4), "PASS")
-        self.assertEqual(row["passes"], "3 of 4")
+        self.assertEqual((row["tier"], row["passes"]), ("not recorded, T3", "not recorded: 2 of 3; T3: 1 of 1"))
         row = self.rows[("claude-code", "haiku-low", "review")]
         self.assertEqual(run_column(row, 3), "PASS (supplementary)")
         self.assertEqual(row["passes"], "0 of 3")
@@ -134,8 +135,38 @@ class Table(unittest.TestCase):
         self.assertEqual([run_column(row, n) for n in (1, 2, 3)], ["PASS", "PASS", "FAIL"])
         # calibration-9 and -10 ran claude-fable-5-2 under the same profile key; the table does not split models
         self.assertEqual([run_column(row, n) for n in (9, 10)], ["PASS", "PASS"])
-        self.assertEqual(row["passes"], "4 of 5")
+        self.assertEqual((row["tier"], row["passes"]), ("not recorded, T1", "not recorded: 2 of 3; T1: 2 of 2"))
         self.assertEqual(row["adjudication"], "mechanical")
+
+    def test_no_count_pools_tiers_or_untiered_runs(self):
+        """Every count, against the folders themselves: one per tier, and an untiered run only beside untiered runs."""
+        tool = load_tool()
+        for (host, profile, category), row in self.rows.items():
+            tiers: dict = {}
+            for rel in [p for p in tool.CHECK.discover()]:
+                scores = json.loads((rel / "scores.json").read_text())
+                mapping = {**tool.LEGACY_CATEGORY, **{k: v for k, v in (scores.get("category_mapping") or {}).items()
+                                                      if isinstance(v, str)}}
+                for case, cell in (scores["profiles"].get(profile) or {}).items():
+                    if isinstance(cell, dict) and case in tool.CASES and mapping.get(case) == category:
+                        tiers.setdefault(cell.get("tier") or "not recorded", []).append(cell)
+            with self.subTest(profile=profile, category=category):
+                self.assertEqual(sorted(row["tier"].split(", ")), sorted(tiers))
+                if len(tiers) == 1:
+                    self.assertNotIn(":", row["passes"])
+                else:
+                    counts = dict(part.split(": ") for part in row["passes"].split("; "))
+                    self.assertEqual({t: int(n.split(" of ")[1]) for t, n in counts.items()},
+                                     {t: len(cells) for t, cells in tiers.items()})
+
+    def test_no_folder_writes_no_table(self):
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(tool.CHECK, "discover", return_value=[]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(tool.main(["--table", str(Path(td) / "t.md")]), 1)
+            self.assertEqual(list(Path(td).iterdir()), [])
+        self.assertIn("no calibration evidence folder", out.getvalue())
 
     def test_review_rows_name_the_schema_and_prongs_each_run_rests_on(self):
         row = self.rows[("claude-code", "fable-high", "review")]
