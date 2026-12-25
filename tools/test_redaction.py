@@ -239,7 +239,34 @@ class NothingIsLeft(unittest.TestCase):
                 with self.subTest(fields=len(fields), wrap=wrap[:6]):
                     out, _ = redaction.redact_text("\n".join(map(wrap.format, [lines[0], *fields, *lines[1:]])))
                     self.assertFalse(MIXED in out, "a line of the key is left")
-                    self.assertEqual([x for x in lines[4:] if x not in out], [])
+                    # the first line after it can lose its last word: it stands where the key's last line would
+                    self.assertEqual([x for x in ("after", *lines[5:]) if x not in out], [])
+
+    def test_the_short_last_line_of_a_cut_off_key_goes_with_the_others(self):
+        """Its place is behind the end of the line before it, whatever that line ends in, or in that line itself."""
+        head, last = private_key("RSA ").split("\n")[0], "Yy7" * 8
+        lines = [head, MIXED * 6 + "Zz9/", MIXED * 6 + "Xx8+", last]
+        for label, wrap, newline in (
+                ("shell", "{}\\", "\n"), ("colours", "\x1b[32m{}\x1b[0m", "\n"), ("CSV", '"{}";1', "\n"),
+                ("log", "2026-12-25 INFO {} (stdout)", "\n"), ("spaces", "{}", " "), ("CR", "{}", "\r"),
+                ("URL", "{}", "%0A"), ("table", "| {} |", "\n\n"), ("strings", '"{}"', ", ")):
+            for end in (last, last[:9]):
+                with self.subTest(label, end=len(end)):
+                    out, _ = redaction.redact_text(newline.join(map(wrap.format, [*lines[:3], end])))
+                    self.assertFalse(end in out or MIXED in out, "a line of the key is left")
+        for label, text in (("URL", "%0A".join(lines).replace("/", "%2F").replace("+", "%2B")),
+                            ("JSON", json.dumps("\n".join(lines)).replace("/", "\\/")),
+                            ("fields in a table", "\n\n".join(f"| {x} |" for x in [head, "Version: 1", "", *lines[1:]]))):
+            with self.subTest(label):
+                out, _ = redaction.redact_text(text)
+                self.assertFalse(last in out or MIXED in out, "a line of the key is left")
+
+    def test_a_path_in_a_record_after_a_quoted_header_takes_no_other_line_of_it(self):
+        log = [f"request {n} served" for n in range(30)]
+        for first in ("home/User1/project/src/components/Buttons/index", MIXED * 6 + "Zz9/"):
+            record = json.dumps({"path": first, "out": "\n".join(log)})
+            out, _ = redaction.redact_text("saw " + private_key().split("\n")[0] + "\n" + record + "\nlast")
+            self.assertEqual([x for x in (*log[2:], "last") if x not in out], [])
 
     def test_a_whole_key_goes_however_its_lines_are_wrapped(self):
         body = "\n".join([MIXED * 6 + "Zz9/"] * 12 + ["Qq8+" * 5 + "=="])

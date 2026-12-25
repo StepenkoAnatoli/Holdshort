@@ -117,6 +117,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -360,6 +361,42 @@ class AppDbSecrets(unittest.TestCase):
         # and a cut-off key is the same key whatever stands after it
         cut = one[:one.rindex("Qq8+")].rsplit("\n", 1)[0]
         self.assertEqual(*({w for _, _, w in cads.cs.credential_matches(cut + after, cads.PATTERNS)} for after in ("\nnext", "\nother")))
+        # an id, a digest or a name in the text behind them is no key text
+        def what(text):
+            return [w for _, _, w in cads.cs.credential_matches(text, cads.PATTERNS) if w.startswith("-----")]
+        digest = "0123456789abcdef" * 4
+        for after in (" message toolu_01A9bC8dE7fG6hI5jK4lM3nO: tests ran", "\nmessage toolu_01A9bC8dE7fG6hI5jK4lM3nO",
+                      "\nreq-01A9bC8dE7fG6hI5jK4lM3nO ok", f"\ncommit {digest}", "\nid 123e4567-e89b-12d3-a456-426614174000",
+                      "\nloadPrivateKeyFromFile(path)", "\nparsePEMPrivateKey(path)", " in loadProviderAPIKey(x)",
+                      "\nisPrivateKeyInLog(x)", " loadPrivateKeyFromPEM(x)", "\n20261225T100000Z INFO", "\n/usr/lib/python3/json/decoder.py",
+                      *(sep + "toolu_01A9bC8dE7fG6hI5jK4lM3nO" for sep in ("\\t", "%20", "\\u0022", "\x1b[32m"))):
+            with self.subTest(after=after[:20]):
+                self.assertEqual(what(f"the pattern looks for {header}. done" + after), [header])
+                self.assertEqual(what(cut + after), what(cut))
+        # but 16 characters of a key are, however its lines are wrapped
+        for wrap, newline in (("{}", "\n"), ("INFO {}", "\n"), ("k.pem-13-{}", "\n"), ("-{}", "\n"), ("{}\\", "\n"), ('"{}";1', "\n"),
+                              ('{{"log":"{}\\n","stream":"stdout"}}', "\n"), ("{}<br>", ""), ("{}", "%0A"), ("{}", "\\\\n"),
+                              ("k.pem-{}", "\n"), ("app_{}", "\n"), ("-{}", "%0A"), ("-{}", "\\n"), ('"{}\\n"', "\n\n\n")):
+            for fields in ([], ["Version: 1", ""]):
+                with self.subTest(wrap=wrap, fields=len(fields)):
+                    got = [what(newline.join(map(wrap.format, [header, *fields, x])))[0]
+                           for x in ("A1b2C3d4E5F6G7h8", "A1b2C3d4E5F6G7h9", "aBcDeFgHiJkLmNoP")]
+                    self.assertEqual(len({header, *got}), 4)
+        for before, after in (('.env:KEY="', "\n.env-"), ("my.conf:key = ", "\nmy.conf-"), ('{"out":"k.pem:', "\\nk.pem-"),
+                              ("10:00:01 web-", "\n10:00:02 web-"), ("a/" * 150 + "k.pem:", "\n" + "a/" * 150 + "k.pem-")):
+            with self.subTest(before=before[:12]):
+                self.assertEqual(len({what(before + header + after + x * 4)[0] for x in ("A1b2C3d4", "A1b2C3d5", "")}), 3)
+        # in linear time: a store is one text, and its records can hold megabytes in a line
+        start = time.monotonic()
+        what('"text":"' + header + ' ok","data":"' + "aB1caB1caB1caB1c_" * 250000)
+        self.assertLess(time.monotonic() - start, 10)
+        # and what stands near them does not hide them: 40 characters that are no key's, or a field that holds 16
+        near = "\nopen home/user/project1/src/components/Buttons/x.py"
+        for wrap, first, after in (("INFO {}", [], near), ("INFO {}", ["Comment: madeByKeyTool4Windows10", ""], ""),
+                                   ("INFO {}", [near[1:]], ""), ("[a] {}", [], '\n"integrity": "sha512-' + "A1b2C3d4E5" * 8 + '=="')):
+            with self.subTest(wrap=wrap, first=first, after=after):
+                lines = [[header, *first, *[wrap.format(x * 3)] * 9] for x in ("A1b2C3d4", "A1b2C3d5")]
+                self.assertEqual(len({what("\n".join(x) + after)[0] for x in lines}), 2)
 
     def test_a38_an_expired_row_is_named_where_there_is_no_store_to_read(self):
         """GPT review of 3436ef8e, 4: every early return was silent."""
