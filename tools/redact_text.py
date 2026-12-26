@@ -57,19 +57,18 @@ PLACEHOLDER_FMT = "[REDACTED-{cls}]"
 def redact(text: str) -> tuple[str, list[tuple[str, int]]]:
     """Return (redacted_text, [(class, count), ...]) for one string.
 
-    One pass per audited pattern, in pattern order; each match is replaced by
-    its class placeholder. Placeholders contain no credential-shaped text, so
-    the result is stable (redact(redact(x)) == redact(x)).
+    Each credential is replaced by its class placeholder, whole to its end
+    (check_secrets.credential_spans()). Placeholders contain no credential-shaped
+    text, so the result is stable (redact(redact(x)) == redact(x)).
     """
     counts: dict[str, int] = {}
-    out = text
-    for name, pat in cads.PATTERNS:
-        def _repl(_m, _name=name):
-            counts[_name] = counts.get(_name, 0) + 1
-            return PLACEHOLDER_FMT.format(cls=_name)
-        out = pat.sub(_repl, out)
+    out, pos = [], 0
+    for start, end, name, _ in cads.cs.credential_spans(text, cads.PATTERNS):
+        counts[name] = counts.get(name, 0) + 1
+        out += [text[pos:start], PLACEHOLDER_FMT.format(cls=name)]
+        pos = end
     hits = [(n, counts[n]) for n, _ in cads.PATTERNS if n in counts]
-    return out, hits
+    return "".join(out) + text[pos:], hits
 
 
 def total_hits(hits: list[tuple[str, int]]) -> int:
