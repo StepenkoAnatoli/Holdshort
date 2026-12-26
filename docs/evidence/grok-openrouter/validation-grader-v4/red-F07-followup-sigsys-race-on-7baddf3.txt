@@ -1,0 +1,58 @@
+test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) ... 
+  test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=1) ... FAIL
+  test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=3) ... FAIL
+  test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=5) ... FAIL
+  test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=6) ... FAIL
+
+======================================================================
+FAIL: test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 845, in test_the_forbidden_call_reason_survives_the_runner_finishing_first
+    self._killed(self.KILLS["subprocess"])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 838, in _killed
+    self.assertIn("forbidden system call", r["detail"])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'forbidden system call' not found in '1/1 tests not passed: test_f=error:ExecutorGone'
+
+======================================================================
+FAIL: test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=3)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 845, in test_the_forbidden_call_reason_survives_the_runner_finishing_first
+    self._killed(self.KILLS["subprocess"])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 838, in _killed
+    self.assertIn("forbidden system call", r["detail"])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'forbidden system call' not found in '1/1 tests not passed: test_f=error:ExecutorGone'
+
+======================================================================
+FAIL: test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=5)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 845, in test_the_forbidden_call_reason_survives_the_runner_finishing_first
+    self._killed(self.KILLS["subprocess"])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 838, in _killed
+    self.assertIn("forbidden system call", r["detail"])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'forbidden system call' not found in '1/1 tests not passed: test_f=error:ExecutorGone'
+
+======================================================================
+FAIL: test_the_forbidden_call_reason_survives_the_runner_finishing_first (__main__.S26_SandboxBehaviourLive.test_the_forbidden_call_reason_survives_the_runner_finishing_first) (run=6)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 845, in test_the_forbidden_call_reason_survives_the_runner_finishing_first
+    self._killed(self.KILLS["subprocess"])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-ZBhH/tools/test_grading_sandbox.py", line 838, in _killed
+    self.assertIn("forbidden system call", r["detail"])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'forbidden system call' not found in '1/1 tests not passed: test_f=error:ExecutorGone'
+
+----------------------------------------------------------------------
+Ran 1 test in 1.985s
+
+FAILED (failures=4)

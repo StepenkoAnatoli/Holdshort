@@ -19,7 +19,7 @@ blocker in one of two categories:
 | --- | --- | --- |
 | Branch not named `sr/<task-id>/<slug>` for the brief's task, or task id invalid | Required check | Provenance unprovable — no host naming rule binds this diff to the brief |
 | Diff touches files outside `permitted-effects` | Safety / permission | Possible unauthorized effect (Gate 1); scope refused at review, not excused by intent |
-| `--base` not an ancestor of the branch (re-homed diff) | Required check | Diff window hides provenance — the merge-base must be the claimed base |
+| The merge has no result to judge: it conflicts, changes nothing, or the base got the branch by a fast-forward or inside another branch | Required check (`unresolved`, exit 2) | Nothing shows what the branch brings |
 | Live worktree path not on the claimed branch | Required check | Work happened outside the claimed isolation, or the claim is stale |
 
 ## Procedure
@@ -28,9 +28,19 @@ blocker in one of two categories:
    `permitted-effects` prefixes. Missing triple = unresolved, not approval.
 2. Run `tools/check_provenance.py --repo … --task-id … --branch … --permitted …`
    (add `--worktree …` while the worktree is live, `--merge-commit …` after the merge).
+   It judges what merging the branch into the base changes: the result of merging it now
+   (Git 2.38 or later, and no shallow clone, once the base has moved on: run
+   `git fetch --unshallow` first), or, after the merge, the merge commit
+   against its first parent. After a fast-forward or a squash merge, pass as `--base` the
+   commit the branch was cut from. Work the base took in earlier (a merge of part of the
+   branch, a squash merge it went on from, a fast-forward to a branch stacked on it) is
+   not judged again unless `--base` is that commit. `--merge-commit` is only checked to
+   hold the branch; for a merge into another line than `main`, name that line in `--base`.
+   A repository with grafts (`.git/info/grafts`) fails closed until they are moved away.
+   The merge is made without config, merge drivers or attributes other than the base's tracked ones.
 3. Exit 0 (`PROVED`) is source-inspection-level evidence for the record: quote the file
    list. Exit 1 (`VIOLATION`) is a blocking record naming the offenders. Exit 2
-   (`FAIL-CLOSED`: branch absent, git unreadable) is `unresolved` — absence is never clean.
+   (`FAIL-CLOSED`: branch absent, no merge to judge, git unreadable) is `unresolved` — absence is never clean.
 4. Record per [blocked-review.md](blocked-review.md): ID, category (table above),
    severity, revision, evidence (tool command + output), correction (re-scope the diff or
    re-do the work in the claimed isolation), disposition.

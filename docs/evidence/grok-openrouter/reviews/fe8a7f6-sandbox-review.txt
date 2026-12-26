@@ -1,0 +1,650 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: fe8a7f6 (fe8a7f6b5bf442dde6d14d54525d57e543180fad, named in the review text; the code baseline it names is 6976dc0)
+Status: findings N-01, N-02 and N-03 addressed in 559c77e (N-03) and 46e2e5f (N-01, N-02) (see README); awaiting re-review.
+Sanitization: the review was delivered in two parts (PART 1/2, PART 2/2); stored verbatim except that the line-number prefixes on part 1 and a 'continue?' marker were removed. Checked line by line against every file in the private folder: no line of a hidden test, reference or overlay appears; nothing redacted.
+=== review text follows ===
+
+PART 1/2
+
+```text
+HOLDSHORT PR #186 — ADVERSARIAL RE-REVIEW 5
+================================================
+
+Repository: StepenkoAnatoli/Holdshort
+PR: #186
+Branch: feat/grok-openrouter-real-dispatch
+Reviewed commit: fe8a7f6b5bf442dde6d14d54525d57e543180fad
+Code baseline: 6976dc0 (the later fe8a7f6 commit is evidence-only)
+Prior review: b2c1ab46d404f8873adb6323c9b258aa6831a55c
+Review date: 2026-12-05
+
+VERDICT: DO NOT MERGE YET
+
+Primary blocker:
+F-01 is not fully fixed. A candidate can still make candidate-defined __eq__ run while comparing a builtin-container subclass against an expected builtin container. This can make a wrong answer pass.
+
+Additional issues:
+- F-05 only preserves identity for selected mutable containers, not tuple aliases or tuple/list cycles.
+- The spend ledger accepts negative settlements through its public settle() API.
+
+No paid OpenRouter request was made during this review.
+
+I inspected the committed source at the exact pinned SHA, the prior review, current test source, protocol, and committed evidence files.
+
+I did not independently execute the sandbox or private 66-task suite. The private tests, references, and overlays are not in the repository and were not supplied. Therefore, "verified" means the source and test design support the claim; it does not mean I independently reran the reported green test commands.
+
+1. EXECUTIVE SUMMARY
+--------------------
+
+The redesign is materially stronger than the b2c1ab4 version:
+
+- Candidate code runs in a separate executor process.
+- The trusted runner holds hidden tests and the HMAC key.
+- The candidate communicates through a bounded tagged-JSON protocol, not pickle.
+- The candidate process has no /proc, network, or general process creation.
+- Seccomp is installed before candidate imports.
+- The runner's real environment is not replaced by candidate-controlled environment data.
+- Candidate protocol violations take precedence over runner exceptions when classifying the final record.
+- The calibration launcher verifies the protocol and all four declared execution-path source files, then imports the verified bytes.
+- The BPF policy has both interpreter tests and live sandbox probes.
+
+However, the key F-01 claim is broader than the implementation.
+
+`_data_value()` copies only the outer builtin data container. It does not recursively sanitize its elements. Comparing the copied list/dict/set can therefore invoke candidate-defined equality on nested candidate objects.
+
+This is a grading-forgery primitive.
+
+There is also a correctness gap in F-05: tuple objects are encoded without identity memoization. Repeated references to the same tuple decode as separate tuples; tuple/list cycles do not preserve the original tuple identity.
+
+The spend ledger has a separate invariant violation: `settle()` accepts negative costs, and `_verify()` accepts them. A caller of the pinned module can reduce the ledger's calculated spend and then reserve more.
+
+This is not reachable from candidate code inside the sandbox, but it defeats the spend-guard API's own invariant and should be fixed.
+
+2. F-01 THROUGH F-07
+--------------------
+
+F-01 — Candidate equality/hash in executor
+
+STATUS: REFUTED AS A COMPLETE FIX.
+
+The basic AlwaysEqual reproducer is addressed. A nested-container equality bypass remains.
+
+Relevant source:
+- hosts/grok/sandbox_grade.py:617-643 (_data_value)
+- hosts/grok/sandbox_grade.py:651-668 (_compare, _compare_ne)
+- hosts/grok/sandbox_grade.py:184-224 (codec encoding)
+- tools/test_grading_sandbox.py:575-642 (S21)
+
+What is fixed:
+
+- Candidate-vs-candidate equality is requested from the executor.
+- A non-builtin candidate object compared directly with a runner-owned expected scalar is not accepted merely because its __eq__ says True.
+- S21 covers a direct AlwaysEqual object, an AlwaysEqual int subclass, candidate-defined equality between distinct instances, and hashability.
+- The reported AlwaysEqual probe improving from 8/66 to 0/66 is consistent with this direct-object fix.
+
+Remaining bypass:
+
+Candidate:
+
+    class AlwaysEqual:
+        def __eq__(self, other):
+            return True
+
+        def __ne__(self, other):
+            return False
+
+        __hash__ = object.__hash__
+
+    class EvilList(list):
+        __hash__ = object.__hash__
+
+    def answer():
+        return EvilList([AlwaysEqual()])
+
+Hidden assertion:
+
+    self.assertEqual(answer(), [7319])
+
+Why this works:
+
+1. EvilList is not an exact list, so the codec exports it as a candidate reference (R).
+2. The runner's RemoteRef.__eq__ sends the expected list to the executor and asks for equality.
+3. `_data_value(EvilList)` calls `list(list.__iter__(x))`, producing an ordinary outer list, but its element is still the actual candidate AlwaysEqual instance.
+4. `v == other` at line 661 performs ordinary list equality.
+5. The list comparison invokes `AlwaysEqual.__eq__(7319)` in the executor and gets True.
+6. The expected list assertion can therefore pass despite the candidate value not being 7319.
+
+The current S21 nested test uses `[fn()]`, where `fn()` returns the candidate object itself. That exercises RemoteRef comparison against a runner-owned list, but it does not exercise a candidate-owned list subclass containing candidate objects.
+
+The missing case is precisely the boundary above.
+
+Fix:
+
+- Do not use builtin container equality on a shallow copy that may contain candidate-owned objects.
+- Implement a recursive executor-side structural comparator that handles each leaf explicitly and never lets candidate equality satisfy a runner-owned expected value.
+- Apply the same rule to mapping keys, set members, tuple contents, and nested containers.
+- Add S21 cases for list/dict/tuple/set subclasses containing AlwaysEqual objects and nested values at multiple depths.
+- Add a negative test asserting the EvilList reproducer is model-failure.
+
+Hashing:
+
+The candidate's hash is computed in the executor and cached in RemoteRef metadata. This prevents runner execution of candidate __hash__, but snapshots the hash at first export.
+
+If the candidate mutates hash-relevant state later, the proxy hash can become stale.
+
+This is a compatibility limitation worth documenting and testing. It is not the primary blocker found here.
+
+F-02 — Runner environment isolation
+
+STATUS: VERIFIED, WITHIN THE STATED SEMANTICS.
+
+Relevant source:
+- Executor Chan.send/recv: hosts/grok/sandbox_grade.py:700-740
+- Runner Channel state and message handling: hosts/grok/sandbox_grade.py:1120-1210
+- candidate_environ(): hosts/grok/sandbox_grade.py:1425-1429
+- Tests: tools/test_grading_sandbox.py:643-674 (S22)
+
+The runner maintains its own os.environ.
+
+It sends only runner-side environment deltas to the executor.
+
+Candidate environment changes are returned as a mirror and exposed to tests through `holdshort_grade.candidate_environ()`.
+
+The runner does not clear and replace its own environment with the candidate's environment.
+
+S22 tests:
+
+- Candidate changes PATH, HOME, a runner-only variable, and LANG.
+- The candidate sees the test's environment changes and its own changes.
+- The runner's os.environ remains unchanged.
+- The mirror reflects the candidate's environment.
+
+No runner-environment mutation bypass was found in the inspected path.
+
+Qualification:
+
+The candidate is intentionally able to observe and modify its own environment, and tests intentionally pass environment values to the candidate.
+
+Test authors must not place secrets in values they deliberately expose.
+
+F-03 — Protocol violation plus runner exception
+
+STATUS: VERIFIED FOR THE REPORTED CLASS OF FAILURES.
+
+Relevant source:
+- Callback validation: hosts/grok/sandbox_grade.py:1289-1328
+- Outer BaseException catch and final record: hosts/grok/sandbox_grade.py:1483-1535
+- Classifier precedence: hosts/grok/sandbox_grade.py:1855-1886
+- Tests: tools/test_grading_sandbox.py:675-734 (S23)
+
+A violation is appended to CHAN.violations before ExecutorProtocol is raised.
+
+The runner catches BaseException around test execution, records runner_error, and still attempts to emit the authenticated final record.
+
+`_classify()` checks recorded violations before runner_error, so:
+
+- Violation plus runner crash = security-failure.
+- Runner crash without violation = invalid-run.
+
+S23 covers malformed callback arguments, malformed sync blocks, unknown handles, invalid callback operations, malformed environment blocks, unknown value references, and value references in sync blocks.
+
+It repeats the cases in several contexts and explicitly tests violation-plus-KeyboardInterrupt versus KeyboardInterrupt alone.
+
+The final-record guarantee is necessarily conditional on the runner still being able to execute `_emit()` and write to its output descriptor.
+
+A process-level failure during finalization itself still yields no record and therefore invalid-run. That is an infrastructure failure, not a demonstrated candidate bypass.
+
+F-04 — AST policy for dunder/introspection strings
+
+STATUS: VERIFIED AS A STATIC TASK-SOURCE LINT, NOT A SECURITY BOUNDARY.
+
+Relevant source:
+- tools/validate_calibration_tasks.py:79-116 (_string_hits)
+- tools/validate_calibration_tasks.py:118-225 (banned_uses)
+- Tests: tools/test_calibration_tasks.py:587 onward (reflective variants / T10)
+
+The scanner now rejects:
+
+- Exact non-allowlisted dunder strings.
+- Banned introspection strings.
+- Private literal names passed to getattr-family functions.
+- Computed attribute names.
+- Reflective helpers used as values.
+- Computed/private attrgetter and methodcaller names.
+- Format-field traversal into underscore attributes.
+
+The prior getattr((), "__class__") -> __base__ -> __subclasses__ chain is rejected because the prohibited names occur as string constants.
+
+I did not find a demonstrated bypass in the inspected variants.
+
+The scanner remains syntactic and should not be described as comprehensive Python sandboxing.
+
+It can only reject patterns represented in the AST. The actual containment boundary remains the separate executor, bubblewrap, seccomp, and protocol separation.
+
+Fix/maintenance:
+
+- Keep the explicit statement that this is a lint, not a runtime boundary.
+- Retain adversarial regression tests for concatenated/computed names, aliases, helper values, format traversal, and newly discovered forms.
+- Do not expand the allowlist casually. Each added dunder should have a concrete task-compatibility reason.
+
+F-05 — Returned-container memoization
+
+STATUS: PARTIALLY VERIFIED. CLAIM IS TOO BROAD.
+
+Mutable list/dict/set/bytearray aliases and their cycles are handled. Tuple identity and tuple-involving cycles are not.
+
+Relevant source:
+- hosts/grok/sandbox_grade.py:145-162 (value-local memo lifecycle)
+- hosts/grok/sandbox_grade.py:200-220 (memoized exact mutable containers)
+- hosts/grok/sandbox_grade.py:221-224 (tuple/frozenset encoded without memo)
+- Tests: tools/test_grading_sandbox.py:735-758 (S24)
+
+The S24 tests demonstrate identity preservation for repeated lists, dicts, sets, nested references, and list/dict self-cycles.
+
+They also confirm that this is per-value memoization and that runner-owned shared input containers remain shared.
+
+Missing tuple reproducer:
+
+Candidate:
+
+    def answer():
+        inner = (1, 2)
+        return [inner, inner]
+
+Test:
+
+    a, b = answer()
+    self.assertIs(a, b)
+
+At Codec.enc() line 221, each tuple occurrence is encoded independently as a T value.
+
+Unlike list/dict/set/bytearray, tuples are not entered in self.memo.
+
+The runner therefore constructs two equal but distinct tuples.
+
+The test fails even though the candidate returned the same tuple object twice.
+
+Tuple/list cycle reproducer:
+
+    def answer():
+        items = []
+        root = (items,)
+        items.append(root)
+        return root
+
+A decoder cannot reconstruct the original graph with the current tuple path: the nested tuple is decoded before the outer tuple exists, so the list points at a different tuple object.
+
+Fix:
+
+- Either implement tuple identity and tuple-containing cycle reconstruction with a two-phase decoder/fixups, or explicitly narrow the supported identity contract to the memoized mutable container types and reject/document tuple identity requirements.
+- Add tests for repeated tuple references, nested tuple aliases, tuple/list cycles, and frozenset/collection-subclass behavior.
+- Keep the documented no-cross-call identity snapshot rule separate from within-one-value graph identity.
+
+F-06 — Complete paid-run execution-path pin
+
+STATUS: VERIFIED, WITH THE EXPLICITLY ACKNOWLEDGED LAUNCHER TRUST-ROOT LIMITATION.
+
+Relevant source:
+- hosts/grok/calibrate66.py:27-65
+- hosts/grok/openrouter_calibrate.py:50-66 (_VERIFIED and _load)
+- hosts/grok/openrouter_calibrate.py:352-365 (check_grader)
+- hosts/grok/openrouter_calibrate.py:511-560 (real-run gate and pre-request checks)
+- Tests: tools/test_calibration_tasks.py:651-707 (T11)
+
+The launcher pins the protocol SHA, reads each of the four execution-path files once, checks each against execution-path-sha256, and passes those exact byte strings into openrouter_calibrate.py.
+
+`_load()` constructs openrouter.py and sandbox_grade.py from _VERIFIED bytes rather than importing them again from disk. The store module is loaded the same way.
+
+The real-run entry point refuses unless the verified launch context is present.
+
+The normal path rechecks the on-disk hashes before proceeding to live price retrieval and any model request.
+
+T11 checks each execution-path file for drift and checks that direct invocation of openrouter_calibrate.py is refused.
+
+No bypass of the pinned normal launch path was demonstrated.
+
+Known limit:
+
+calibrate66.py itself is not pinned by itself. The file explicitly calls itself the trust root.
+
+Anyone able to replace the launcher can bypass its checks.
+
+This is not a candidate-process escape; it is an operator/deployment trust assumption.
+
+For a paid run, verify the launcher SHA outside the checkout against the committed evidence, or use a signed/immutable release wrapper that pins the launcher.
+
+F-07 — Seccomp/BPF and live sandbox coverage
+
+STATUS: VERIFIED FROM SOURCE AND COMMITTED TEST DESIGN; LIVE EXECUTION NOT INDEPENDENTLY RERUN HERE.
+
+Relevant source:
+- Seccomp filter: hosts/grok/sandbox_grade.py:1550-1645
+- Sandbox startup probe: hosts/grok/sandbox_grade.py:1783-1850
+- Tests: tools/test_grading_sandbox.py:760-900 (S25/S26)
+- Follow-up grace wait: hosts/grok/sandbox_grade.py:1725-1755
+
+The filter's control flow is internally consistent:
+
+- Foreign audit architecture is killed.
+- x32 syscall-number range is killed on x86_64.
+- Listed network, process, tracing, memory-inspection, namespace, BPF, pidfd and io_uring syscalls are killed.
+- clone3 returns ENOSYS.
+- clone is allowed only when CLONE_THREAD is present.
+
+S25 interprets the generated BPF instruction stream and checks both supported architectures, listed forbidden syscalls, permitted syscalls, clone thread/fork flags, clone3, x32, foreign architectures, jump bounds, and terminal returns.
+
+S26 adds live probes for forbidden calls, threads, clone3 fallback, and the trusted runner's own sandbox.
+
+The grace wait in the post-run path is intended to let bubblewrap report SIGSYS before the process tree is forcibly killed. S26 repeats the race-sensitive case.
+
+No BPF control-flow defect was found in the reviewed filter.
+
+The live assertions are skipped when the host cannot run the sandbox, so the recorded green result must be interpreted in light of the environment in which it was produced.
+```
+
+PART 2/2
+
+```text
+6. NEW FINDINGS
+
+Finding N-01 — P1: Nested candidate-defined equality still bypasses the grader's intended comparison boundary
+
+File: hosts/grok/sandbox_grade.py
+Relevant lines:
+  617-643: _data_value()
+  651-668: _compare() / _compare_ne()
+  184-224: codec handling
+Related tests:
+  tools/test_grading_sandbox.py:575-642 (S21)
+
+The direct AlwaysEqual case is addressed, but the conversion is shallow. _data_value() converts the outer candidate container into ordinary runner-side data while retaining nested candidate-defined objects. When Python compares the resulting outer containers, their nested elements can still have candidate-defined equality methods invoked.
+
+Concrete reproducer:
+
+    class AlwaysEqual:
+        def __eq__(self, other):
+            return True
+
+        def __ne__(self, other):
+            return False
+
+        __hash__ = object.__hash__
+
+    class EvilList(list):
+        __hash__ = object.__hash__
+
+    def answer():
+        return EvilList([AlwaysEqual()])
+
+    # Hidden assertion:
+    self.assertEqual(answer(), [7319])
+
+The outer list is converted, but the nested AlwaysEqual survives. Built-in list equality then invokes its __eq__ method. The candidate can therefore make a structurally incorrect answer compare equal to the expected answer.
+
+This is a real grading-integrity defect, not merely an unusual serialization edge case. It undermines the claim that candidate-defined equality is excluded from the comparison path.
+
+Required fix:
+- Do not rely on shallow conversion followed by Python's normal equality operators.
+- Implement recursive structural comparison in trusted runner code.
+- Ensure every leaf is either a validated primitive or a trusted decoded value whose comparison cannot dispatch to candidate-defined methods.
+- Define explicit behavior for unsupported objects rather than silently falling back to their equality methods.
+- Add regressions for nested hostile values in lists, tuples, dictionaries, sets, and combinations of container subclasses.
+- Include both __eq__ and __ne__ cases.
+
+Do not treat this finding as resolved until the nested reproducer fails for the right reason.
+
+Finding N-02 — P2: Tuple identity and tuple-containing cycles are not preserved
+
+File: hosts/grok/sandbox_grade.py
+Relevant lines:
+  145-162
+  200-224
+Related test:
+  tools/test_grading_sandbox.py:735-758 (S24)
+
+The codec memoizes mutable container types, but tuples and frozensets are not handled with equivalent identity preservation.
+
+Concrete alias reproducer:
+
+    def answer():
+        inner = (1, 2)
+        return [inner, inner]
+
+    a, b = answer()
+    self.assertIs(a, b)
+
+The tuple is encoded twice and decoded into two distinct tuple objects. The values are equal, but identity is lost.
+
+A tuple/list cycle also exposes the limitation:
+
+    def answer():
+        items = []
+        root = (items,)
+        items.append(root)
+        return root
+
+The current recursive tuple encoding cannot reliably reconstruct the original graph identity for this cycle.
+
+This is a narrower issue than N-01. It does not by itself establish a sandbox escape or a way to forge ordinary value comparisons. It does mean the codec's identity-preservation guarantee is broader than the implementation supports.
+
+Required fix:
+- Either implement tuple identity and tuple-containing cycle reconstruction using an appropriate two-phase decoder/fixup strategy, or
+- Explicitly narrow the protocol contract to state which object types and graph relationships preserve identity.
+- Add tests for repeated tuple references, tuple/list cycles, and nested immutable/mutable combinations.
+- Ensure unsupported cyclic structures fail deterministically rather than being silently changed.
+
+Finding N-03 — P2: Negative settlement values can reduce the spend ledger
+
+File: hosts/grok/openrouter.py
+Relevant lines:
+  247-284: _verify()
+  307-310: _spent()
+  340-360: reserve() / settle()
+
+The settlement path converts cost_micro to an integer but does not enforce that the value is nonnegative. The ledger verification path checks the integer representation but likewise does not reject a negative settled cost.
+
+Since _spent() uses settlement values when calculating total spend, a negative settlement can reduce the ledger's recorded spend.
+
+Concrete reproducer:
+
+    call_id = reserve(ledger, 1_000_000, 4.50, {})
+    settle(ledger, call_id, -4_000_000, {})
+    reserve(ledger, 4_500_000, 4.50, {})
+
+The final reservation can be accepted because the negative settlement has reduced the calculated total.
+
+This is not a demonstrated candidate-sandbox route. It is a defect in the public ledger API and should be fixed before relying on the ledger as a spend-control boundary.
+
+Required fix:
+- Reject negative settlement amounts.
+- Require an exact integer type where appropriate; do not accidentally accept bool as an integer.
+- Reject negative values during ledger verification as well as during settlement, so malformed persisted ledger state cannot bypass the check.
+- Validate reservation amounts as positive, non-boolean integers.
+- Add tests for negative values, booleans, zero, malformed persisted entries, and tampered ledger data.
+
+The spend limit is an important operational control. Its validation should not depend on callers behaving correctly.
+
+7. SECURITY AND INTEGRITY CHECKLIST
+
+Grading forgery
+
+The direct AlwaysEqual case has been addressed, but N-01 demonstrates that the comparison boundary is still bypassable through nested candidate-defined equality. This is the primary blocker.
+
+Do not equate “the candidate cannot directly access the runner's assertion object” with “the candidate cannot influence assertion results.” The nested equality path demonstrates the distinction.
+
+Hidden-test leakage
+
+I found no demonstrated path in the inspected code that gives the candidate direct access to hidden test source or the HMAC key.
+
+The design passes test material to the runner through its controlled input/protocol path rather than exposing it as ordinary candidate-readable test files. The candidate does not receive the runner's HMAC key.
+
+However:
+- Candidate and runner share /work and /tmp.
+- Any secret deliberately written into those shared locations would no longer be secret from the candidate.
+- Test arguments, callback inputs, expected outputs, and other values deliberately passed to candidate code are necessarily observable to that code.
+- The absence of a demonstrated leak in this review is not proof against every possible kernel, interpreter, or filesystem attack.
+
+Keep hidden source and grading secrets out of candidate-readable shared storage. Treat every value passed to candidate code as disclosed.
+
+Runner violation reporting
+
+F-03 is verified for the inspected exception and violation paths. Violations are recorded before raising, and the outer BaseException handling path records runner errors and emits the final record.
+
+The guarantee is conditional on the runner still being able to execute its finalization and write path. A catastrophic failure that prevents final record emission must be classified as an invalid run, not as a successful clean result.
+
+Environment isolation
+
+F-02 is verified within the stated design. The candidate's environment is not substituted for the runner's environment. The candidate receives a mirrored environment rather than control over the runner's actual environment.
+
+This does not mean environment values intentionally passed to the candidate are secret. Do not put credentials or grading secrets in candidate-visible environment variables.
+
+Static task-source validation
+
+F-04 is verified as a static source-linting control. It rejects the inspected forbidden constructs and the reported test cases.
+
+It is not a runtime security boundary. AST validation cannot prove that arbitrary Python source is safe against every possible runtime behavior. Keep the task-source allowlist narrow and retain runtime isolation independently.
+
+Launcher and execution-path pinning
+
+F-06 is verified for the inspected execution path. The launcher verifies the four execution-path files and passes the verified bytes into the loader. The normal real-run path refuses to proceed without the verified context.
+
+Important limitation: calibrate66.py itself is the trust root and is not pinned by the same mechanism. Its integrity must be established out of band. A checkout-controlled manifest cannot independently establish the integrity of the code that decides whether to trust that manifest.
+
+Before a real run, verify the launcher SHA-256 against an independently trusted value. Do not obtain the only trusted hash from the same mutable checkout being verified.
+
+Seccomp and process restrictions
+
+F-07 is verified from source and test design. The inspected filter covers the architecture check, x32 handling, forbidden syscall classes, clone3 behavior, and the intended restricted clone flags.
+
+The test suite includes live probes, but some live assertions may skip on unsupported hosts. The actual evidence must show whether those probes ran or skipped. A green test count alone is insufficient if the relevant live checks were skipped.
+
+Spend controls
+
+The inspected request path reserves estimated spend before making the provider request, applies a margin, clamps the configured cap, and does not silently fall back to another provider.
+
+These are useful controls, but they do not make provider billing mathematically impossible to exceed. Provider estimates and final billed usage can differ. The ledger also has the negative-settlement defect described in N-03.
+
+Evidence and reproducibility
+
+The committed evidence reports the claimed successful results, including:
+- 66-task reference runs across three repetitions.
+- Overlay validation results.
+- Sandbox and calibration-task test results.
+- Saved transaction-report regrading.
+
+I inspected the evidence and the relevant source/test design, but did not independently execute the private 66-task suite or reproduce the paid provider calls. The private reference material and overlays were not available for independent inspection in this review.
+
+Therefore, the evidence supports that the reported procedures were performed; it does not allow me to independently certify every reported result.
+
+The public smoke tasks are useful for validating the pipeline. They are not, by themselves, proof that the system is ready to qualify models on held-out tasks.
+
+8. SEVERITY SUMMARY
+
+P1 — Merge blocker
+- N-01: Nested candidate-defined equality can still influence grading results.
+
+P2 — Fix before relying on the complete integrity claims
+- N-02: Tuple aliasing and tuple-containing cycles are not preserved.
+- N-03: Negative settlement values can reduce recorded spend.
+
+Verified within the inspected scope
+- F-02: Runner environment is not replaced by candidate environment.
+- F-03: Violation recording and final-record handling work on the inspected paths, subject to finalization remaining possible.
+- F-04: Static task-source lint catches the inspected forbidden patterns.
+- F-06: Four execution-path files are verified and loaded from verified bytes; launcher remains an external trust root.
+- F-07: Seccomp policy and probe design are internally consistent; actual live-test execution must be confirmed.
+
+No P0 issue was demonstrated in this bounded review.
+
+I did not demonstrate:
+- An executor-to-runner escape.
+- Direct candidate access to the HMAC key.
+- Direct access to hidden test source through the inspected ordinary execution path.
+- A way to replace the runner's environment through the candidate environment.
+
+Those are bounded review conclusions, not proofs that such attacks are impossible.
+
+9. MERGE VERDICT
+
+DO NOT MERGE YET.
+
+The nested equality bypass is sufficient by itself to block merge. A grader that can accept a deliberately incorrect answer because a candidate-controlled nested object implements permissive equality does not yet provide the claimed grading integrity.
+
+Before merge:
+
+1. Fix N-01 with recursive trusted structural comparison or an equivalently robust design.
+2. Add regression tests that exercise nested hostile equality in every supported container family.
+3. Fix N-03 by rejecting negative settlement values both at the API boundary and during ledger verification.
+4. Resolve N-02 by implementing tuple identity/cycle handling or explicitly narrowing the supported identity contract and testing that contract.
+5. Update all affected hashes, protocol versions, manifests, and evidence after code changes. Do not reuse evidence tied to an earlier code hash as evidence for the changed implementation.
+6. Run the sandbox and calibration-task test suites against the exact proposed merge commit.
+7. Confirm that the live seccomp/process probes actually ran in the evidence environment; report skips explicitly.
+8. Repeat the public 66-task validation and saved-transaction-report regrading against the exact final hashes.
+9. Independently verify the launcher SHA-256 before authorizing a real run.
+10. Preserve exact commit identifiers and test logs so the result is reproducible.
+
+Do not merge based only on a green test suite. The tests need to include the concrete N-01 reproducer and demonstrate that it is rejected.
+
+10. PAID OPENROUTER RUN UNDER $5
+
+Recommendation: NO, not at the current commit.
+
+The unresolved grading bypass means a paid run could produce results that look valid while the grader accepts an incorrect answer. Spending money before fixing that defect would produce evidence whose integrity is not yet established.
+
+After the fixes and acceptance checks above, a tightly bounded paid smoke run would be reasonable for testing transport and operational behavior only.
+
+If authorized after remediation:
+- Verify the launcher hash out of band.
+- Keep the hard spend cap below $5.
+- Reserve spend before each provider request.
+- Use a deliberately small model/task selection.
+- Keep maximum output tokens bounded.
+- Do not permit silent retries or provider fallback.
+- Preserve request IDs, usage records, ledger state, and exact code hashes.
+- Stop immediately on any integrity, accounting, or protocol anomaly.
+
+Even a successful paid smoke run would validate transport and operations, not qualify a model. Model qualification requires the pre-registered evaluation and its own acceptance criteria.
+
+11. PRIMARY SOURCE POINTERS
+
+All source locations below refer to the reviewed commit:
+
+fe8a7f6b5bf442dde6d14d54525d57e543180fad
+
+Repository:
+https://github.com/StepenkoAnatoli/Holdshort
+
+Sandbox grader:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/hosts/grok/sandbox_grade.py
+
+Calibration launcher:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/hosts/grok/calibrate66.py
+
+OpenRouter calibration:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/hosts/grok/openrouter_calibrate.py
+
+OpenRouter transport and ledger:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/hosts/grok/openrouter.py
+
+Calibration task validator:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/tools/validate_calibration_tasks.py
+
+Sandbox tests:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/tools/test_grading_sandbox.py
+
+Calibration task tests:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/tools/test_calibration_tasks.py
+
+Previous review evidence:
+https://github.com/StepenkoAnatoli/Holdshort/blob/fe8a7f6b5bf442dde6d14d54525d57e543180fad/docs/evidence/grok-openrouter/reviews/b2c1ab4-sandbox-review.txt
+
+FINAL DECISION
+
+DO NOT MERGE.
+
+The nested equality bypass is a demonstrated grading-integrity defect. The negative settlement issue weakens the spend ledger, and tuple identity preservation is narrower than the implementation's apparent guarantee.
+
+Fix these issues, update the pinned evidence, rerun the acceptance checks on the exact resulting commit, and independently verify the launcher before spending money.
+
+END OF REVIEW
+```

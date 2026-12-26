@@ -48,13 +48,23 @@ which the scripted fake could not reveal because it hands back parsed payloads.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.server
 import importlib.util
 import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("strict_canary", TOOLS / "strict_canary.py")
@@ -4584,6 +4594,371 @@ class ConflictWithMain(unittest.TestCase):
         self.assertEqual(code, 1, canary.failure)
         self.assertIn("conflicts with main", canary.failure)
         self.assertIn("Main moved from aaaaaaa to 1212121", canary.failure)
+
+
+class StoppedRun(unittest.TestCase):
+    """A stop signal ends the probe and cleans up. Cleanup ran in a `finally` that SIGTERM never reached: a cancelled
+    canary left its pull request open and its branch, with a green check on it, behind (PR #311)."""
+
+    @staticmethod
+    def stopped_during(method: str, needle: str, after: bool, signum=signal.SIGTERM, **knobs):
+        """A probe that gets `signum` as it makes the call `method needle`: before the request is applied, or once
+        it is applied and before its answer is seen."""
+        class Stopping(FakeApi):
+            hit = 0
+
+            def call(self, m, path, body=None):
+                ours = m == method and needle in path
+                if ours and not after:
+                    self.hit += 1
+                    canary.stop(signum)
+                answer = super().call(m, path, body)
+                if ours and after:
+                    self.hit += 1
+                    canary.stop(signum)
+                return answer
+        api = Stopping(**knobs)
+        clock = SleepClock()
+        canary = sc.StrictCanary(api, REPO, run_id="42", poll_timeout=240.0, poll_interval=5.0,
+                                 sleep=clock.sleep, monotonic=clock.monotonic)
+        return api, canary, canary.run(), clock
+
+    def test_a_stop_at_any_step_leaves_nothing_behind(self):
+        for method, needle in (("GET", "/commits/main"), ("POST", "/git/trees"), ("POST", "/git/commits"),
+                               ("POST", "/git/refs"), ("GET", "/compare/"), ("POST", "/check-runs"),
+                               ("POST", "/pulls"), ("GET", "/pulls/99"), ("PUT", "/merge"),
+                               ("PUT", "/update-branch")):
+            for after in (False, True):
+                with self.subTest(call=f"{method} {needle}", applied=after):
+                    api, canary, code, clock = self.stopped_during(method, needle, after)
+                    self.assertTrue(api.hit)
+                    self.assertEqual(code, 1)
+                    self.assertIn("stopped by SIGTERM before a verdict", canary.failure)
+                    self.assertFalse(canary.cleanup_failed, canary.failure)
+                    self.assertEqual(api.pr_closed, api.pr_opened)
+                    self.assertEqual(bool(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-42")),
+                                     api.ref_exists)
+                    self.assertLessEqual(sum(clock.sleeps), 5, "a cancelled job has about 10 s left")
+                    self.assertEqual(canary.merge_unknown, needle == "/merge")
+
+    def test_a_stop_while_the_refreshed_head_is_waited_for(self):
+        for parents, deleted in (([HEAD1, TIP], 1), (["e" * 40, TIP], 0)):
+            with self.subTest(parents=parents):
+                api = FakeApi(refresh_delay=1)
+                api.refresh_parents = parents
+                real = api.call
+
+                def call(m, path, body=None):
+                    answer = real(m, path, body)
+                    if m == "GET" and path.endswith("/pulls/99") and api.refreshed:
+                        canary.stop(signal.SIGTERM)
+                    return answer
+                api.call = call
+                canary = sc.StrictCanary(api, REPO, run_id="42", poll_timeout=3.0, sleep=lambda _s: None,
+                                         monotonic=Clock())
+                self.assertEqual(canary.run(), 1)
+                self.assertTrue(api.pr_closed)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/")), deleted, canary.failure)
+
+    def test_a_signal_during_cleanup_does_not_cut_it_short(self):
+        for method, needle in (("PATCH", "/pulls/99"), ("GET", "/git/ref/heads/"), ("DELETE", "/git/refs/heads/")):
+            with self.subTest(call=f"{method} {needle}"):
+                api, canary = FakeApi(states=("unknown",)), None
+                real = api.call
+
+                def call(m, path, body=None):
+                    if not canary.probing and m == method and needle in path:
+                        canary.stop(signal.SIGTERM)
+                        canary.stop(signal.SIGINT)
+                    return real(m, path, body)
+                api.call = call
+                canary = sc.StrictCanary(api, REPO, run_id="42", poll_timeout=3.0, sleep=lambda _s: None,
+                                         monotonic=Clock())
+                canary.run()
+                self.assertEqual(canary.stopped_by, "SIGTERM")
+                self.assertTrue(api.pr_closed)
+                self.assertEqual(len(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-42")), 1)
+
+    # A signal that came once the probe was over was recorded, and the run still said PASS.
+    def test_a_run_told_to_stop_during_cleanup_does_not_pass(self):
+        api = FakeApi()
+        real = api.call
+
+        def call(m, path, body=None):
+            if m == "DELETE":
+                canary.stop(signal.SIGTERM)
+            return real(m, path, body)
+        api.call = call
+        canary = sc.StrictCanary(api, REPO, run_id="42", poll_timeout=3.0, sleep=lambda _s: None, monotonic=Clock())
+        self.assertEqual(canary.run(), 1)
+        self.assertIn("stopped by SIGTERM after the probe", canary.failure)
+        self.assertNotIn("PASS", sc.render(canary))
+        self.assertFalse(canary.cleanup_failed)
+
+    def test_a_stop_while_the_report_is_printed_does_not_pass(self):
+        real, out = sc.render, io.StringIO()
+
+        def render(canary):
+            canary.stop(signal.SIGTERM)
+            return real(canary)
+        with mock.patch.object(sc.StrictCanary, "run", lambda c: setattr(c, "probing", False) or 0), \
+                mock.patch.object(sc, "render", render), mock.patch.dict(os.environ, {"GH_TOKEN": "x"}), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(sc.main(["--repo", REPO, "--run-id", "42"]), 1)
+        self.assertIn("FAIL", out.getvalue().splitlines()[-1])
+
+    def test_an_ignored_signal_stays_ignored_and_every_handler_is_put_back(self):
+        before = {s: signal.getsignal(s) for s in sc.STOP_SIGNALS}
+        seen = {}
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            with mock.patch.object(sc.StrictCanary, "run",
+                                   lambda c: seen.update({s: signal.getsignal(s) for s in sc.STOP_SIGNALS}) or 0), \
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "x"}), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sc.main(["--repo", REPO, "--run-id", "42"]), 0)
+            self.assertEqual(seen[signal.SIGTERM], signal.SIG_IGN)
+            self.assertEqual(seen[signal.SIGINT].__name__, "stop")
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGTERM, before[signal.SIGTERM])
+        self.assertEqual({s: signal.getsignal(s) for s in sc.STOP_SIGNALS}, before)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows ends a process it is asked to terminate: no handler runs")
+    def test_a_real_sigterm_closes_the_pull_request_and_deletes_the_branch(self):
+        api = FakeApi(states=("unknown",))  # never `behind`: the probe waits for it, as #311's did
+        waiting = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size)) if size else None
+                status, payload = api.call(self.command, self.path, body)
+                raw = b"" if status == 204 else json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                if self.command == "GET" and self.path.endswith("/pulls/99"):
+                    waiting.set()
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = answer
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.update(GH_TOKEN="not-a-token", NO_PROXY="*")
+        child = subprocess.Popen(
+            [sys.executable, str(TOOLS / "strict_canary.py"), "--repo", REPO, "--run-id", "42", "--api-root",
+             f"http://127.0.0.1:{server.server_port}", "--poll-interval", "0.2", "--timeout", "120"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            self.assertTrue(waiting.wait(60), "the probe never waited on its pull request")
+            began = time.monotonic()
+            child.send_signal(signal.SIGTERM)
+            out = child.communicate(timeout=60)[0].decode("utf-8", "replace")
+            self.assertLess(time.monotonic() - began, 10)
+        finally:
+            child.kill()
+            child.wait()
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(child.returncode, 1, out)
+        self.assertTrue(api.pr_closed, out)
+        self.assertTrue(api.calls_matching("DELETE", "/git/refs/heads/canary/strict-probe-42"), out)
+        self.assertIn("stopped by SIGTERM", out)
+
+
+class Sweep(unittest.TestCase):
+    """--sweep closes what the one run it names left behind, and nothing it cannot show to be that run's."""
+
+    MARKED, FOLDER, BASE_TREE = "8" * 40, "9" * 40, hashlib.sha1(BASE.encode()).hexdigest()
+
+    def leftover(self, refreshed: bool = False, message: str | None = None, parents=(BASE,), text: str | None = None,
+                 beside=(), in_folder=(), listings=None, unrelated=(), **knobs) -> FakeApi:
+        """What run 7-1 left: a marker commit on BASE. `beside` and `in_folder` are more entries of its tree and of
+        the marker's folder, `listings` more trees, `unrelated` commits main does not contain."""
+        test = self
+        data = (sc.marker_text("7-1", "0123456789abcdef") if text is None else text).encode()
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        readme = ("README.md", "blob", "ff" * 20)
+
+        class Left(FakeApi):
+            tree_listing = {test.MARKED: [readme, ("canary", "tree", test.FOLDER), *beside],
+                            test.FOLDER: [("strict-probe.md", "blob", blob), *in_folder], **(listings or {})}
+
+            def call(self, method, path, body=None):
+                if method == "GET" and path.endswith((f"/git/commits/{HEAD1}", f"/git/commits/{HEAD2}")):
+                    self.calls.append((method, path, body))
+                    if path.endswith(HEAD2):
+                        return 200, {"message": "Merge main", "tree": {"sha": "7" * 40},
+                                     "parents": [{"sha": s} for s in self.refresh_parents]}
+                    return 200, {"message": sc.marker_message("7-1", "0123456789abcdef") if message is None
+                                 else message, "tree": {"sha": test.MARKED}, "parents": [{"sha": p} for p in parents]}
+                if method == "GET" and "/pulls?" in path and "strict-probe-7-1&" not in path:
+                    self.calls.append((method, path, body))
+                    return 200, []
+                if method == "GET" and any(f"/compare/{sha}..." in path for sha in unrelated):
+                    self.calls.append((method, path, body))
+                    return 200, {"status": "diverged"}
+                if method == "GET" and "/git/ref/heads/" in path and not path.endswith("strict-probe-7-1"):
+                    self.calls.append((method, path, body))
+                    return 404, {}
+                if method == "GET" and "/git/matching-refs/" in path:
+                    self.calls.append((method, path, body))
+                    return 200, [{"ref": "refs/heads/canary/strict-probe-7-1"}]
+                if method == "GET" and "/git/ref/heads/" in path:
+                    self.calls.append((method, path, body))
+                    return (200, {"object": {"sha": HEAD2 if refreshed else HEAD1}}) if self.ref_exists else (404, {})
+                return super().call(method, path, body)
+        api = Left(**knobs)
+        api.ref_exists = api.pr_opened = True
+        api.refreshed, api.pr_title = refreshed, sc.pr_title("7-1")
+        self.addCleanup(lambda: test.assertFalse(api.calls_matching("PUT", "/")))
+        return api
+
+    @staticmethod
+    def sweep(api, run_id="7-1"):
+        return sc.sweep(api, REPO, run_id, poll_timeout=3.0, poll_interval=1.0)
+
+    def assert_untouched(self, api):
+        self.assertEqual([c for c in api.calls if c[0] != "GET"], [])
+
+    def test_the_named_runs_leftover_is_removed(self):
+        for refreshed in (False, True):
+            with self.subTest(refreshed=refreshed):
+                api = self.leftover(refreshed)
+                code, lines = self.sweep(api)
+                self.assertEqual(code, 0, lines)
+                self.assertEqual([(m, p.rsplit("/", 1)[1]) for m, p, _ in api.calls if m != "GET"],
+                                 [("PATCH", "99"), ("DELETE", "strict-probe-7-1")])
+
+    def test_what_is_not_shown_to_be_that_runs_is_left(self):
+        def other_pr(api):
+            api.foreign_prs = [{"number": 5, "state": "open", "title": "work", "base": {"ref": "main"},
+                                "head": {"ref": "canary/strict-probe-7-1"}}]
+
+        def not_ours(api):
+            api.pr_title = "someone's own work"
+
+        def not_an_update(api):
+            api.refresh_parents = [HEAD1, "e" * 40]
+        nonce = "0123456789abcdef"
+        for name, api, change in (
+                ("a commit of someone's", self.leftover(message="fix: work"), None),
+                ("another run's marker", self.leftover(message=sc.marker_message("8-1", "0" * 16)), None),
+                ("another pull request beside it", self.leftover(), other_pr),
+                ("another title", self.leftover(), not_ours),
+                ("a merge of something else", self.leftover(refreshed=True, unrelated=("e" * 40,)), not_an_update),
+                # The message alone was taken for the marker: work committed under such a message was deleted.
+                ("work beside the marker", self.leftover(beside=[("work.py", "blob", "1" * 40)]), None),
+                ("work in the marker's folder", self.leftover(in_folder=[("work.py", "blob", "1" * 40)]), None),
+                ("work in the marker file", self.leftover(text=sc.marker_text("7-1", nonce) + "notes\n"), None),
+                ("another nonce in the file", self.leftover(text=sc.marker_text("7-1", "f" * 16)), None),
+                ("a parent that is not main's", self.leftover(unrelated=(BASE,)), None),
+                ("a merge under the marker's message", self.leftover(parents=(BASE, TIP)), None),
+                ("an update of such a commit", self.leftover(refreshed=True, unrelated=(BASE,)), None)):
+            with self.subTest(name):
+                if change:
+                    change(api)
+                code, lines = self.sweep(api)
+                self.assertEqual(code, 1, lines)
+                self.assertIn("nothing was changed", lines[0])
+                self.assert_untouched(api)
+
+    def test_the_workflow_files_a_marker_carries_must_be_ones_main_had(self):
+        github, theirs = "a1" * 20, "a2" * 20
+        tip_tree = hashlib.sha1(TIP.encode()).hexdigest()
+        api = self.leftover(listings={github: [("workflows", "tree", theirs)],
+                                      self.BASE_TREE: [("README.md", "blob", "ff" * 20), (".github", "tree", github)]})
+        code, lines = self.sweep(api)
+        self.assertEqual(code, 0, f"main has none any more: {lines}")
+        for name, main_has, want in (("main's", theirs, 0), ("someone's", "a3" * 20, 1)):
+            with self.subTest(name):
+                api = self.leftover(beside=[(".github", "tree", github)], listings={
+                    github: [("workflows", "tree", theirs)], "b1" * 20: [("workflows", "tree", main_has)],
+                    tip_tree: [(".github", "tree", "b1" * 20)]})
+                code, lines = self.sweep(api)
+                self.assertEqual(code, want, lines)
+                if want:
+                    self.assert_untouched(api)
+
+    # The branch was looked for first, and "nothing is left" said, with the pull request still open.
+    def test_a_pull_request_whose_branch_is_gone_is_closed_by_the_same_rule(self):
+        for name, api, want in (("its own", self.leftover(), 0), ("its own, refreshed", self.leftover(True), 0),
+                                ("work", self.leftover(beside=[("work.py", "blob", "1" * 40)]), 1)):
+            with self.subTest(name):
+                api.ref_exists = False
+                code, lines = sc.sweep(api, REPO, "7-1", poll_timeout=0.02, poll_interval=0.01)
+                self.assertEqual(code, want, lines)
+                self.assertEqual([(m, p.rsplit("/", 1)[1]) for m, p, _ in api.calls if m != "GET"],
+                                 [] if want else [("PATCH", "99")])
+
+    def test_one_404_for_the_branch_is_not_its_absence(self):
+        api, answers = self.leftover(), [(404, {})]
+        real = api.call
+        api.call = lambda m, p, body=None: answers.pop() if answers and "/git/ref/" in p else real(m, p, body)
+        code, lines = sc.sweep(api, REPO, "7-1", poll_timeout=5.0, poll_interval=0.01)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(len(api.calls_matching("DELETE", "strict-probe-7-1")), 1)
+
+    def test_a_commit_that_cannot_be_read_changes_nothing(self):
+        for refreshed, needle in ((False, f"/git/trees/{self.FOLDER}"), (True, "/commits/main"),
+                                  (True, "/compare/" + "e" * 40)):
+            with self.subTest(needle):
+                api = self.leftover(refreshed)
+                api.refresh_parents = [HEAD1, "e" * 40]
+                real = api.call
+                api.call = lambda m, p, body=None: (500, {}) if needle in p else real(m, p, body)
+                with mock.patch.object(sc, "READ_RETRY_DELAYS", (0, 0, 0)):
+                    code, lines = self.sweep(api)
+                self.assertEqual(code, 3, lines)
+                self.assertIn("could not be read", lines[0])
+                self.assert_untouched(api)
+
+    def test_the_commit_a_probe_builds_is_accepted(self):
+        api = FakeApi()
+        probe = sc.StrictCanary(api, REPO, run_id="7-1", poll_timeout=6.0, sleep=lambda _s: None, monotonic=Clock())
+        self.assertEqual(probe.run(), 0)
+        left = self.leftover(message=api.marker_commits[0]["message"], text=api.trees[0]["tree"][0]["content"])
+        code, lines = self.sweep(left)
+        self.assertEqual(code, 0, lines)
+
+    def test_a_run_that_left_nothing_is_done(self):
+        api = self.leftover()
+        code, lines = self.sweep(api, "50000000000-1")
+        self.assertEqual(code, 0, lines)
+        self.assert_untouched(api)
+        code, lines = self.sweep(api, "7")  # the id GitHub shows, without the attempt
+        self.assertEqual(code, 1, lines)
+        self.assertIn("--sweep 7-1", lines[0])
+        self.assert_untouched(api)
+
+    # PR #311 is kept on purpose: nothing but its own run id on the command line may reach it.
+    def test_no_ordinary_run_and_no_listing_touches_a_leftover(self):
+        kept = "canary/strict-probe-50863856858-1"
+        api = FakeApi(existing_refs=(f"refs/heads/{kept}",))
+        _, code = run_probe(api)
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c in api.calls if kept in str(c)], [])
+
+        class Listing:
+            calls = []
+
+            def call(self, method, path, body=None):
+                self.calls.append(method)
+                return 200, [{"ref": f"refs/heads/{kept}"}, {"ref": "refs/heads/canary/strict-probe-\u202e"}]
+        code, lines = sc.list_leftovers(Listing(), REPO)
+        self.assertEqual((code, Listing.calls), (0, ["GET"]))
+        self.assertIn("--sweep 50863856858-1", "\n".join(lines))
+        self.assertTrue("\n".join(lines).isascii())
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in (["--sweep"], ["--sweep", "all", "--list-leftovers"]):
+                with self.assertRaises(SystemExit):
+                    sc.main(argv)
+            for value in ("*", "", "50863856858-1/../x"):
+                self.assertEqual(sc.main(["--sweep", value]), 2)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,9 @@ Pins the contract that "fresh clone enforces by default" stays checkable:
   * a wrong hooksPath value is a FAIL,
   * a global-only hooksPath (repo-local unset) is NOT accepted as wiring,
   * a worktree-present hook covers config + exec-bit checks jointly,
-  * CI view (GITHUB_ACTIONS=true) checks only tracked mode — not config,
+  * GITHUB_ACTIONS=true alone skips nothing: the CI view is for the checkout
+    GITHUB_WORKSPACE names, and the OK line says what was not checked,
+  * CI view checks only tracked mode — not config,
     because bare CI checkouts have no wiring by design,
   * CI view still fails on a tracked-mode regression (e.g. 100644),
   * a hooksPath whose bytes are not UTF-8 is named as wrong, not crashed on,
@@ -111,6 +113,35 @@ class HookWiring(unittest.TestCase):
         probs = chw.wiring_problems_for(self.root, ci=False)
         self.assertTrue(any("expected '.githooks'" in p for p in probs), probs)
 
+    def test_a_worktrees_own_hooks_path_fails(self):
+        _wire(self.root)
+        subprocess.run(["git", "config", "extensions.worktreeConfig", "true"], cwd=self.root, check=True)
+        self.assertEqual(chw.wiring_problems_for(self.root), [])
+        subprocess.run(["git", "config", "--worktree", "core.hooksPath", "/my/hooks"], cwd=self.root, check=True)
+        self.assertTrue(any("'/my/hooks'" in p for p in chw.wiring_problems_for(self.root)))
+
+    def test_a_worktrees_own_path_to_the_same_hooks_is_fine(self):
+        _wire(self.root)
+        subprocess.run(["git", "config", "extensions.worktreeConfig", "true"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "--worktree", "core.hooksPath", str(self.root / ".githooks")], cwd=self.root,
+                       check=True)
+        self.assertEqual(chw.wiring_problems_for(self.root), [])
+
+    def test_the_same_directory_written_with_a_dot_is_fine(self):
+        import install_hooks
+        for value, ours in (("./.githooks", True), (".//.githooks/.", True), ("/.githooks", False),
+                            ("../.githooks", False), ("x/../.githooks", False), ("", False), (".", False)):
+            with self.subTest(value=value):
+                _wire(self.root)
+                subprocess.run(["git", "config", "core.hooksPath", value], cwd=self.root, check=True)
+                self.assertEqual(chw.wiring_problems_for(self.root) == [], ours)
+                self.assertEqual(install_hooks._is_ours(value, self.root), ours)
+
+    @unittest.skipIf(os.name == "nt", "a backslash separates directories there")
+    def test_a_trailing_backslash_is_another_name(self):
+        subprocess.run(["git", "config", "core.hooksPath", ".githooks\\"], cwd=self.root, check=True)
+        self.assertTrue(any("hooksPath" in p for p in chw.wiring_problems_for(self.root)))
+
     def test_global_only_hooks_path_is_not_accepted(self):
         # repo-local stays unset; a *global* value must not count as wiring.
         # GIT_CONFIG_GLOBAL isolation: that config exists and has hooksPath,
@@ -185,6 +216,28 @@ class HookWiring(unittest.TestCase):
         probs = chw.wiring_problems_for(self.root, ci=True)
         self.assertEqual([p for p in probs if "hooksPath" in p], [], probs)
         self.assertEqual(probs, [], "clean-mode CI view on a wired-by-index repo must be clean")
+
+    # GITHUB_ACTIONS=true alone chose the CI view, so an unwired checkout passed wherever the variable was left set,
+    # while the module said no variable could do that.
+    def test_the_ci_view_needs_the_jobs_own_checkout(self):
+        other = Path(self.tmp.name) / "other"
+        other.mkdir()
+
+        def run(**extra):
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "GITHUB_WORKSPACE")}
+            return subprocess.run([sys.executable, str(TOOLS / "check_hook_wiring.py"), "--root", str(self.root)],
+                                  env={**env, **extra}, capture_output=True, text=True, encoding="utf-8")
+        for extra in ({"GITHUB_ACTIONS": "true"}, {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": ""},
+                      {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(other)},
+                      {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(other / "absent")},
+                      {"GITHUB_WORKSPACE": str(self.root)}):
+            with self.subTest(env=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("hooksPath is unset", r.stdout)
+        r = run(GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("local wiring not checked", r.stdout)
 
     def test_ci_view_fails_on_tracked_mode_loss(self):
         _stage_hook(self.root, mode="100644")

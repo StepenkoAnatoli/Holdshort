@@ -1,0 +1,91 @@
+test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) ... 
+  test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) (settle=-4000000) ... FAIL
+  test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) (settle=-1) ... FAIL
+test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) ... ERROR
+test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) ... 
+  test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='negative settlement') ... FAIL
+  test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='bool settlement') ... FAIL
+  test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='negative reservation') ... FAIL
+  test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='zero reservation') ... FAIL
+  test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='bool reservation') ... FAIL
+
+======================================================================
+ERROR: test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 208, in test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers
+    self.assertEqual([e["entry"] for e in OR.read_ledger(self.ledger)], ["reserve"])
+                                          ~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "/tmp/hs-red-aYhn/hosts/grok/openrouter.py", line 315, in read_ledger
+    return _verify(ledger)
+  File "/tmp/hs-red-aYhn/hosts/grok/openrouter.py", line 280, in _verify
+    raise LedgerError("settlement without a reservation, settled twice, or malformed")
+grok_openrouter_t.LedgerError: settlement without a reservation, settled twice, or malformed
+
+======================================================================
+FAIL: test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) (settle=-4000000)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 206, in test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers
+    with self.assertRaises(OR.LedgerError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (__main__.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) (settle=-1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 206, in test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers
+    with self.assertRaises(OR.LedgerError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='negative settlement')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 237, in test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification
+    with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='bool settlement')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 237, in test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification
+    with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='negative reservation')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 237, in test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification
+    with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='zero reservation')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 237, in test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification
+    with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+======================================================================
+FAIL: test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (__main__.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) (case='bool reservation')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-aYhn/tools/test_grok_openrouter.py", line 237, in test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification
+    with self.assertRaises(OR.LedgerError):   # correct hash chain and head: only the amount is bad
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: LedgerError not raised
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.068s
+
+FAILED (failures=7, errors=1)

@@ -1,0 +1,9 @@
+== 1. old-style child args (fabricated brief/policy/decision paths)
+REFUSED in child: the child accepts exactly --send-child <auth.json> from a dispatching parent
+rc=3
+== 2. fabricated, never-issued authorization (correct fields, fresh nonce, copied payload/price)
+REFUSED in child: authorization was not issued by a dispatching parent; nothing sent
+rc=3
+== 3. replay of the real, already-consumed authorization
+REFUSED in child: authorization already used (single use); nothing sent
+rc=3

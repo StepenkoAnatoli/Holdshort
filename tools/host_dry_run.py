@@ -19,7 +19,9 @@ Proofs asserted (any failure exits nonzero with the reason, never a silent pass)
 
   P1. the two ids, branches, and worktree paths are pairwise distinct
   P2. each worktree holds its own payload and NOT the other's (checkout isolation)
-  P3. `git worktree list` shows both worktrees simultaneously (git agrees)
+  P3. `git worktree list` shows both worktrees simultaneously (git agrees), and the
+      registry holds both workers. Each spawn is a process of its own, as two hosts' are,
+      with no lock here: only spawn_worker's own locks keep them apart
   P4. both branches merge into main; post-merge main holds both payloads
   P5. cleanup removes both worktrees; ledger holds two `accepted` outcomes
 
@@ -58,14 +60,6 @@ sw = _load("spw_dryrun", TOOLS / "spawn_worker.py")
 class DryRunFailed(RuntimeError):
     """A lifecycle step or proof failed — the harness must not report success."""
 
-
-_REG_LOCK = None  # created per-run: the shared registry file needs one writer at a time
-def _reg_lock():
-    global _REG_LOCK
-    if _REG_LOCK is None:
-        import threading
-        _REG_LOCK = threading.Lock()
-    return _REG_LOCK
 
 WORKERS = (
     {"slug": "caching-layer", "file": "feature-a.txt", "body": "worker-A payload\n"},
@@ -110,16 +104,21 @@ def brief_for(task_id: str, slug: str) -> dict:
 
 def spawn_worker(main: Path, wt_root: Path, task_id: str, spec: dict, env: dict,
                  registry: Path) -> dict:
-    """Steps 2-4 for one worker, via the tested host primitive (never half-spawns)."""
+    """Steps 2-4 for one worker, via the tested host primitive (never half-spawns), as a process of its own: a lock
+    inside this process kept the two spawns apart, so the dry run proved nothing about two hosts."""
+    brief = registry.with_name(f"brief-{spec['slug']}.json")
     try:
-        # One writer at a time AND one worktree-add at a time: concurrent adds race
-        # on the shared .git/worktrees/ admin dir (PR #42 CI: sibling
-        # `fatal: failed to read .git/worktrees/<other>/commondir`).
-        with _reg_lock():  # two parallel spawns share one registry file
-            rec = sw.spawn(main, wt_root, spec["slug"], brief_for(task_id, spec["slug"]),
-                           "dry-run-worker", registry, task_id=task_id, env=env)
-    except (sw.Refused, sw.FailClosed, ti.ScopeUnreachable) as e:
-        raise DryRunFailed(f"spawn refused for {task_id} ({e})") from e
+        brief.write_text(json.dumps(brief_for(task_id, spec["slug"])), encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, str(TOOLS / "spawn_worker.py"), "spawn", "--repo", str(main), "--wt-root", str(wt_root),
+             "--slug", spec["slug"], "--brief", str(brief), "--profile", "dry-run-worker", "--registry",
+             str(registry), "--task-id", task_id], env=env, capture_output=True, timeout=sw.LOCK_WAIT_S + 300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise DryRunFailed(f"spawn of {task_id} did not run ({e})") from e
+    if done.returncode != 0:
+        raise DryRunFailed(f"spawn refused for {task_id} (exit {done.returncode}: "
+                           f"{done.stderr.decode(**ti.GIT_PATH_TEXT).strip()})")
+    rec = json.loads(done.stdout)
     path = Path(rec["path"])
     try:
         # Only the work payload is staged: the injected Brief stays untracked, so
@@ -187,12 +186,18 @@ def run(root: Path, env: dict) -> dict:
         if not (s["path"] / "HOLDSHORT_BRIEF.json").is_file():
             raise DryRunFailed(f"P2 failed: {s['task_id']} missing its injected Brief")
 
-    # P3 — git agrees both worktrees are live at once.
+    # P3 — git agrees both worktrees are live at once, and neither spawn lost the other's record.
+    # git lists real paths, and the root can be reached through a link (macOS: /tmp), so links are resolved.
     listed = _must(main, "worktree", "list", "--porcelain", env=env, what="worktree list")
-    listed_paths = {os.path.normcase(os.path.normpath(line[9:]))
-                    for line in ti.git_lines(listed) if line.startswith("worktree ")}
+    listed_paths = [line[9:] for line in ti.git_lines(listed) if line.startswith("worktree ")]
+    try:
+        registered = set(sw.load_registry(registry)["workers"])
+    except sw.FailClosed as e:
+        raise DryRunFailed(f"P3 failed: {e}") from e
+    if registered != set(ids):
+        raise DryRunFailed(f"P3 failed: the registry holds {sorted(registered)}, not both of {sorted(ids)}")
     for s in spawned:
-        if os.path.normcase(os.path.normpath(s["path"])) not in listed_paths:
+        if not any(sw._same_path(s["path"], p) for p in listed_paths):
             raise DryRunFailed(f"P3 failed: {s['path']} absent from git worktree list")
 
     # Steps 5-6: host merges sequentially, records §10.3 Outcomes in the canonical
@@ -229,10 +234,9 @@ def run(root: Path, env: dict) -> dict:
 
     # P5 — cleanup complete, ledger complete.
     listed_after = _must(main, "worktree", "list", "--porcelain", env=env, what="worktree list")
-    remaining_paths = {os.path.normcase(os.path.normpath(line[9:]))
-                       for line in ti.git_lines(listed_after) if line.startswith("worktree ")}
+    remaining_paths = [line[9:] for line in ti.git_lines(listed_after) if line.startswith("worktree ")]
     for s in spawned:
-        if os.path.normcase(os.path.normpath(s["path"])) in remaining_paths:
+        if any(sw._same_path(s["path"], p) for p in remaining_paths):
             raise DryRunFailed(f"P5 failed: {s['path']} survives cleanup")
     if [e["outcome"] for e in ledger] != ["accepted", "accepted"]:
         raise DryRunFailed(f"P5 failed: ledger outcomes {ledger}")
@@ -240,7 +244,7 @@ def run(root: Path, env: dict) -> dict:
     ol.read_all(ledger_path)  # fail closed here, not at the reviewer's desk
     return {"task_ids": ids, "branches": branches,
             "proofs": ["P1 distinct ids/branches/paths", "P2 checkout isolation",
-                       "P3 simultaneous worktrees listed", "P4 both payloads merged exact",
+                       "P3 simultaneous worktrees listed and registered", "P4 both payloads merged exact",
                        "P5 cleanup done, 2 accepted outcomes"]}
 
 

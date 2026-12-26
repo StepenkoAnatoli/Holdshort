@@ -418,7 +418,7 @@ class Inventory(unittest.TestCase):
     """OUTSIDE_THE_TREE (GPT review of b8a9f7b): every file a check of the gate runs that reads
     the environment, the home directory or the working directory is listed, with what the gate
     does about it, and nothing else is. Files are found from each check's script (test suites
-    excepted: they set up their own environment) through the files of this repository it
+    excepted, also those that check_test_collection.py names: they set up their own environment) through the files of this repository it
     imports or loads by name, transitively."""
 
     READS = re.compile(r"os\.environ|getenv\(|Path\.home\(|expanduser\(|Path\.cwd\(|getcwd\(")
@@ -455,7 +455,7 @@ class Inventory(unittest.TestCase):
             f = todo.pop()
             if f not in seen:
                 seen.add(f)
-                todo += self.loaded(f) - seen
+                todo += {g for g in self.loaded(f) if not g.name.startswith("test_")} - seen
         return seen
 
     def test_every_file_a_check_runs_that_reads_outside_the_tree_is_listed(self):

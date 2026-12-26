@@ -34,12 +34,23 @@ instead of in-memory so restarts keep it (spec-v2 §11 duty 8 is the full Outcom
 this registry is the spawn bookkeeping that feeds it). Duplicate task ids are refused,
 never overwritten. All writes atomic (tmp + rename).
 
+One at a time: a whole spawn or cleanup holds two locks, on the repository (a file in its common
+git directory) and on the registry (`.<registry>.lock` beside it), so parallel processes queue.
+Each reads the registry, checks ids, paths and ports, and writes, with no other one in between.
+The operating system releases both when the holder exits, however it exits; the lock files stay (a repository that holds its registry, ignored,
+needs the lock file ignored too).
+A wait longer than LOCK_WAIT_S fails closed with nothing done.
+
+The record names the commit the branch was cut from (`base_commit`), whatever main does later.
+
 Exit codes: 0 done (spawn prints the record JSON); 1 usage/collision/refusal with reason;
 2 fail-closed (git unreadable, registry corrupt, half-spawn rollback failed).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -48,12 +59,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 BRIEF_FILENAME = "HOLDSHORT_BRIEF.json"
 SPAWN_BASE = "refs/heads/main"  # each worker starts from the branch main, named in full
 GIT_TIMEOUT_S = 120
+LOCK_WAIT_S = 300  # how long a spawn or cleanup waits for the ones before it
 
 
 def _load(name: str, path: Path):
@@ -116,6 +129,88 @@ def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
         raise FailClosed(f"branch lookup {branch} failed (exit {found.returncode}): "
                          f"{found.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
     return tip
+
+
+def _open_lock(path: Path):
+    """The lock file, open. Whoever may write its directory (a repository shared with `git init --shared`, say) must be
+    able to lock it, whatever the umask of the one who made it, and so must a repository's owner after one spawn by
+    root: a new one is given the directory's write permissions and is readable by all, and one that cannot be written is
+    opened to read, which is enough to lock it. Only a regular file is taken, and opening it never waits (a FIFO's
+    would)."""
+    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    for wait in (0.05, 0.2, 1.0, None):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o666)
+        except FileExistsError:
+            pass
+        else:
+            if os.name == "posix":
+                who = stat.S_IMODE(os.stat(path.parent).st_mode) & 0o022
+                os.fchmod(fd, 0o644 | who)
+            return open(fd, "r+b")
+        try:
+            fd = os.open(path, os.O_RDWR | flags)
+        except PermissionError:
+            try:
+                fd = os.open(path, os.O_RDONLY | flags)
+            except PermissionError:  # made this instant, and not given its permissions yet
+                if wait is None:
+                    raise
+                time.sleep(wait)
+                continue
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return open(fd, "rb")
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path, what: str):
+    """Holds an exclusive lock on the file `path` (created if absent, and never removed: a waiter could hold the
+    removed one). flock on POSIX, msvcrt.locking on Windows: both exclude other processes and other threads of this
+    one, and the operating system releases them when the holder exits, killed or not."""
+    try:
+        f = _open_lock(path)
+    except OSError as e:
+        raise FailClosed(f"the lock on {what} ({path}) cannot be opened ({e}) — nothing done") from e
+    with f:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                    raise FailClosed(f"{what} cannot be locked ({path}: {e}) — nothing done") from e
+                if time.monotonic() >= deadline:
+                    raise FailClosed(f"{what} is still locked by another spawn or cleanup after {LOCK_WAIT_S} s "
+                                     f"({path}) — nothing done") from e
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)  # at once, not when Windows gets to it
+
+
+@contextlib.contextmanager
+def _one_at_a_time(repo: Path, registry_path: Path, env: dict | None):
+    """One spawn or cleanup at a time, for the repository and for the registry: two hosts can share one repository
+    with a registry each, or one registry for two repositories. Always in this order, so no two wait for each
+    other."""
+    common = Path(repo, ti.git_path(_must(repo, "rev-parse", "--git-common-dir", env=env,
+                                          what="git common directory")))
+    with _exclusive(Path(os.path.realpath(common)) / "holdshort-workers.lock", f"repository {repo}"), \
+            _exclusive(registry_path.with_name(f".{registry_path.name}.lock"), f"registry {registry_path}"):
+        yield
 
 
 def load_registry(path: Path) -> dict:
@@ -222,17 +317,38 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
           registry_path: Path, *, task_id: str | None = None,
           env: dict | None = None, shared: dict | None = None,
           require_shared_plan: bool = False) -> dict:
-    """Full spawn. Returns the worker record. Raises Refused/FailClosed, never half-spawns."""
+    """Full spawn. Returns the worker record. Raises Refused/FailClosed, never half-spawns.
+
+    Spawns and cleanups running at the same time, in other processes too, are taken one after the other."""
     if not isinstance(brief, dict) or not brief:
         raise Refused("brief must be a non-empty object (verbatim injection, no invention)")
     if not isinstance(profile, str) or not profile.strip():
         raise Refused("profile must name the exact identity tuple for the worker (a non-empty string)")
     # Both paths made absolute once, against the caller's directory: git runs in the repository, so a relative
     # worktree root was one place for Python's checks and the Brief's write and another for `git worktree add`.
-    wt_root = Path(os.path.abspath(wt_root))
-    registry_path = Path(os.path.abspath(registry_path))
+    # `link/..` is the parent of what the link names; abspath() would take the link's own.
+    wt_root = Path(os.path.realpath(wt_root) if ".." in Path(wt_root).parts else os.path.abspath(wt_root))
+    registry_path = _registry_file(registry_path)
     if not registry_path.name or _path_kind(registry_path) in ("dir", "unknown"):
         raise Refused(f"registry path {registry_path} names no file that can be written — nothing created")
+    try:
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise FailClosed(f"registry directory {registry_path.parent} cannot be made ({e}) — nothing spawned") from e
+    with _one_at_a_time(repo, registry_path, env):
+        return _spawn(repo, wt_root, slug, brief, profile, registry_path, task_id=task_id, env=env, shared=shared,
+                      require_shared_plan=require_shared_plan)
+
+
+def _registry_file(path: Path) -> Path:
+    """The registry's one file, absolute, its links followed as the system follows them: a lock beside a link, a
+    replace of the link itself, or `link/..` folded before the link is read would each split one registry in two."""
+    return Path(os.path.realpath(path))
+
+
+def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, registry_path: Path, *,
+           task_id: str | None, env: dict | None, shared: dict | None, require_shared_plan: bool) -> dict:
+    """spawn()'s work, its paths absolute and both locks held (_one_at_a_time)."""
     reg = load_registry(registry_path)
     if require_shared_plan and not (isinstance(shared, dict) and shared):
         raise Refused("shared-surface plan required (--require-shared-plan): pass "
@@ -257,7 +373,7 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
         fp = brief_fingerprint(raw)
         record = {"path": str(path), "branch": branch, "profile": profile, "brief_fingerprint": fp, "shared": plan,
-                  "gitdir": ""}  # the git directory, found after the add, is a string
+                  "gitdir": "", "base_commit": ""}  # both found after the add, both strings
         json.dumps({**reg, "workers": {**reg["workers"], chosen: record}}, indent=2, sort_keys=True)
     except (TypeError, ValueError, RecursionError) as e:
         raise Refused(f"the Brief or the registry record cannot be written as JSON ({e}) — nothing created") from e
@@ -265,7 +381,8 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
 
     def rolled_back(why: str, left_before: list[str] | None = None) -> FailClosed:
         """Removes what this spawn created and says whether it could. The path did not exist and the branch was not
-        there before `git worktree add`, so a worktree git lists at the path and the branch are this spawn's own;
+        there before `git worktree add`, and no other spawn ran since (the locks: without them this removed the
+        worktree of a parallel spawn), so a worktree git lists at the path and the branch are this spawn's own;
         each is removed only if it is there, and what is still there afterwards is reported."""
         left = list(left_before or [])
         try:
@@ -326,14 +443,21 @@ def spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str,
         raise rolled_back(f"worktree git directory unreadable ({e})") from e
     if found.returncode != 0:
         raise rolled_back(f"worktree git directory unreadable (exit {found.returncode})")
-    reg["workers"][chosen] = {**record, "gitdir": ti.git_path(found.stdout)}
+    # Where the branch starts, read from the branch: main can move after the add.
+    try:
+        base_commit = _branch_tip(repo, branch, env)
+    except FailClosed as e:
+        raise rolled_back(f"the new branch could not be read ({e})") from e
+    if not base_commit:
+        raise rolled_back(f"the new branch {branch} is not there")
+    reg["workers"][chosen] = {**record, "gitdir": ti.git_path(found.stdout), "base_commit": base_commit}
     try:
         save_registry(registry_path, reg)
     except (OSError, TypeError, ValueError) as e:
         temporary = [f"the temporary registry file {e.left} is still there"] if isinstance(e, TemporaryLeft) else []
         raise rolled_back(f"registry write failed ({e})", temporary) from e
     return {"task_id": chosen, "path": str(path), "branch": branch,
-            "profile": profile, "brief_fingerprint": fp, "shared": plan}
+            "profile": profile, "brief_fingerprint": fp, "shared": plan, "base_commit": base_commit}
 
 
 def _worktrees(repo: Path, env: dict | None) -> list[dict]:
@@ -438,10 +562,21 @@ def cleanup(repo: Path, registry_path: Path, task_id: str, *,
     `confirm_removed`, the operator's word that the worktree is gone, cleanup finishes such a worker as resumed, but
     never while its path or recorded git directory exists or git lists it.
 
-    Spawn and cleanup of one registry run one at a time, and nothing else checks out, moves or removes a worker's
-    branch or worktree while its cleanup runs, or between a cleanup that stopped part-way and the next: the host's
-    lifecycle is serial. The second read of the worktree list narrows, but cannot close, the window in which another
+    Spawns and cleanups run one at a time (_one_at_a_time). Nothing else may check out, move or remove a worker's
+    branch or worktree while its cleanup runs, or between a cleanup that stopped part-way and the next: that is for
+    the host to keep. The second read of the worktree list narrows, but cannot close, the window in which another
     checkout of the branch could start before it is deleted."""
+    registry_path = _registry_file(registry_path)
+    if _path_kind(registry_path) == "absent":  # refused before a lock file is made beside a registry that is not there
+        raise Refused(f"no registry entry for {task_id!r} — refusing blind cleanup")
+    with _one_at_a_time(repo, registry_path, env):
+        return _cleanup(repo, registry_path, task_id, base=base, allow_unmerged=allow_unmerged,
+                        confirm_removed=confirm_removed, env=env)
+
+
+def _cleanup(repo: Path, registry_path: Path, task_id: str, *, base: str, allow_unmerged: bool,
+             confirm_removed: bool, env: dict | None) -> dict:
+    """cleanup()'s work, both locks held (_one_at_a_time)."""
     reg = load_registry(registry_path)
     rec = reg["workers"].get(task_id)
     if rec is None:

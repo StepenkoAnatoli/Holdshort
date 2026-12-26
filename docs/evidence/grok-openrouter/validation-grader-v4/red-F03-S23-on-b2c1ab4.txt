@@ -1,0 +1,27 @@
+test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) ... ok
+test_violation_at_import_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_violation_at_import_is_a_security_failure) ... ok
+test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record (__main__.S23_ProtocolViolationsAreSecurityFailures.test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record) ... FAIL
+
+======================================================================
+FAIL: test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record (__main__.S23_ProtocolViolationsAreSecurityFailures.test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 678, in test_violation_followed_by_a_runner_crash_still_gives_a_final_security_record
+    self.assertEqual(r["outcome"], "security-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'invalid-run' != 'security-failure'
+- invalid-run
++ security-failure
+ : the trusted runner failed (rc 130): nittest/case.py", line 651, in run
+    self._callTestMethod(testMethod)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/lib/python3.13/unittest/case.py", line 606, in _callTestMethod
+    if method() is not None:
+       ~~~~~~^^
+  File "<hidden test_hidden.py>", line 10, in test_x
+KeyboardInterrupt
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.920s
+
+FAILED (failures=1)

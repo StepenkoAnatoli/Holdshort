@@ -18,7 +18,9 @@ Run in order; each must satisfy before continuing:
 python tools/check_clone_freshness.py                           # exit 0 = this clone IS origin/main
                                                                 #  exactly: HEAD at the LIVE tip (never
                                                                 #  the local tracking ref), no local-only
-                                                                #  commits, clean worktree; exit 1 names
+                                                                #  commits or stashes, clean worktree
+                                                                #  (untracked files too, whatever
+                                                                #  the config hides); exit 1 names
                                                                 #  what is off, exit 2 = remote unreachable
 python tools/run_regression.py                                  # full gate, exit 0
 python tools/check_secrets.py                                   # clean, 0 hits

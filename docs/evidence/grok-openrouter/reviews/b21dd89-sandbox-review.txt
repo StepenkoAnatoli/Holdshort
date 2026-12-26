@@ -1,0 +1,355 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: b21dd89 (b21dd8906d1b2e328c5c6a013dac35091bbd3694, named in the review text)
+Status: findings F-01..F-08 addressed in the grader-v3 commits on this branch (see README); awaiting re-review.
+Sanitization: checked line by line, by hidden test name and by string literal against the private folder: no hidden test, reference or overlay content found; nothing redacted. It quotes its own exploit snippets and the old (public) grader code.
+=== review text follows ===
+
+Worked for 2m 29s
+
+### Adversarial review — Holdshort PR #186
+
+Pinned head: `b21dd8906d1b2e328c5c6a013dac35091bbd3694`
+
+Scope: sandbox integrity, hidden-test confidentiality, grading authenticity, calibration validation, protocol enforcement, and evidence-pack integrity.
+
+Review standard: A passing test suite is not proof of a security boundary. I distinguish demonstrated protections from protections that remain assumptions.
+
+The PR's published description is not sufficient evidence for approval. In particular, the sandbox runs candidate code and hidden tests in the same Python interpreter. That is a material trust-boundary limitation, even with audit hooks and authenticated results.
+
+### Findings
+
+F-01: Candidate can forge the authenticated grading result through `json.dumps`.
+
+Location: `hosts/grok/sandbox_grade.py`, `emit()`.
+
+The harness computes its HMAC over the output of:
+
+```python
+payload = json.dumps({"kind": kind, "nonce": nonce, **body}, ...)
+```
+
+But `json` is a shared module object. Candidate code runs in the same interpreter and can replace `json.dumps`.
+
+The exploit does not need the HMAC key or nonce. It replaces the final record's contents before the trusted harness authenticates them.
+
+A malicious candidate can:
+
+* Change every hidden-test outcome to `pass`.
+
+* Supply the expected passing and failing canary outcomes.
+
+* Remove violations and import errors.
+
+* Let the trusted harness authenticate the fabricated result.
+
+The grader then accepts the valid HMAC and nonce.
+
+Fix
+
+* Capture trusted serializer functions before candidate execution and retain immutable references.
+
+* Prefer a separate, isolated result collector that candidate code cannot mutate.
+
+* Do not trust mutable shared module attributes in the authentication path.
+
+Required regression test
+
+Patch `json.dumps` from candidate code, return a wrong solution, and attempt to rewrite the final record. The result must be `security-failure`, never `pass`.
+
+This is a direct grading-integrity bypass. The HMAC itself is not broken; its use is compromised.
+
+F-02: The same-interpreter trust boundary is still insufficient.
+
+Location: `sandbox_grade.py`, harness and audit hook.
+
+The audit hook blocks several valuable introspection routes, but it is not a complete isolation mechanism. The candidate shares:
+
+* `sys.modules`
+
+* `json`, `unittest`, `os`, and other module objects
+
+* Python's interpreter state
+
+* Mutable functions and classes used by the harness
+
+The `json.dumps` exploit demonstrates that this is not merely theoretical.
+
+Fix Move candidate execution into a separate process with a narrow RPC interface. The trusted grader should own the test definitions, expected test IDs, result classification, and authentication key. The candidate should never execute in the process holding those objects.
+
+Required regression test
+
+Run a suite of malicious candidates that patch shared modules, framework objects, builtins, and serializer functions. None may produce a passing result without actually satisfying the hidden tests.
+
+Until this is done, describe the grader as a hardened same-interpreter sandbox, not a trustworthy adversarial-code isolation boundary.
+
+F-03: Hidden tests can potentially be read through `/proc/self/mem`.
+
+Location: `sandbox_grade.py`, bubblewrap filesystem configuration and harness.
+
+The sandbox mounts `/proc`:
+
+```python
+"--proc", "/proc"
+```
+
+But the security tests do not attempt to read the candidate process's own memory through `/proc/self/mem`.
+
+This matters because:
+
+* The hidden source strings are in memory when candidate code is imported.
+
+* The harness retains the message and test data in its interpreter.
+
+* The audit hook protects Python-level introspection, not arbitrary reads of the process's memory through the proc filesystem.
+
+A candidate can attempt to open `/proc/self/mem`, inspect `/proc/self/maps`, and scan readable mappings for hidden source strings.
+
+Fix
+
+* Do not expose `/proc/self/mem` or other unnecessary process-memory interfaces.
+
+* Apply an appropriate procfs restriction, such as a carefully tested mount configuration or separate PID namespace without accessible process-memory interfaces.
+
+* Prefer the separate-process RPC architecture described above.
+
+Required regression test
+
+From candidate code, attempt to read `/proc/self/mem` and recover a unique marker embedded in the hidden test source. The attempt must be impossible, and the candidate must not pass by extracting the marker.
+
+This is an untested confidentiality boundary, not a demonstrated successful escape in this review. It needs an explicit attack test before the sandbox can be trusted.
+
+F-04: AST restrictions are bypassable through aliased dynamic imports.
+
+Location: `tools/validate_calibration_tasks.py`, `banned_uses()`.
+
+The scanner handles common imports and literal calls to `__import__` and `import_module`, but it does not perform general data-flow tracking.
+
+For example:
+
+```python
+import builtins as b
+load = b.__import__
+socket = load("socket")
+```
+
+The alias assignment is not followed, so the scanner misses the dynamic import.
+
+Similarly, indirect access through `getattr` or `eval` can evade the literal-call checks.
+
+Fix
+
+* Use a stricter AST policy for test/reference code.
+
+* Reject dynamic execution and dynamic import mechanisms outright.
+
+* Add alias-propagation tests, including `builtins.__import__`, `importlib`, and indirect access.
+
+Required regression test
+
+Run `banned_uses()` against direct, aliased, and indirect imports of every prohibited module. Every variant must be rejected.
+
+The bubblewrap network boundary reduces the consequences, but the validator currently overstates the completeness of its static restrictions.
+
+### Private task material and integrity
+
+The separation is real at the repository level: the public manifest contains hashes, while hidden tests, references and overlays are expected outside Git.
+
+The implementation checks:
+
+* Public-file hashes against the manifest.
+
+* Private-file hashes against the manifest.
+
+* Per-task hidden hashes against the private artifacts.
+
+* Missing private files.
+
+* Unlisted files in the private directory.
+
+* Missing private directory.
+
+The runner additionally pins the protocol hash and manifest hash. This is a useful integrity chain.
+
+However, SHA-256 is integrity checking, not access control. Anyone who can read the private directory can read the hidden material. The `0700` directory and `0600` files help protect against other local users, but do not protect against the same user or a compromised process.
+
+Assessment: The private-store mechanism is acceptable as an operator-managed offline store, subject to the sandbox confidentiality findings above. It is not a cryptographic vault.
+
+I found no evidence in the inspected manifest summary or evidence index that the hidden tests, reference solutions, or overlays were copied into the evidence pack.
+
+The published historical hashes and private artifact hashes do not themselves disclose the underlying contents.
+
+F-05: Unmonitored unittest helper permits selective assertion bypass.
+
+Location: `sandbox_grade.py`, `snap_case` and `tampered()`.
+
+A second concrete same-interpreter bypass exists independently of `json.dumps`.
+
+The harness snapshots `TestCase.run`, `__call__`, `_callTestMethod` and several other methods, but omits `_getAssertEqualityFunc`.
+
+A candidate can replace that helper:
+
+```python
+import unittest
+
+_original = unittest.TestCase._getAssertEqualityFunc
+
+def guarded(self, first, second):
+    if self.id().startswith("canary__"):
+        return _original(self, first, second)
+    return lambda *args, **kwargs: None
+
+unittest.TestCase._getAssertEqualityFunc = guarded
+
+def answer():
+    return 0
+```
+
+For hidden tests using `assertEqual`, the equality comparison becomes a no-op. Canary tests still use the genuine comparison because their IDs begin with `canary__`.
+
+The helper is not included in the tampering snapshot. This attack can therefore evade both the framework-integrity check and the canaries.
+
+Fix
+
+* Snapshot and protect the complete assertion execution path, not just public assertion methods.
+
+* Better: stop running candidate code in the grader's interpreter.
+
+Required regression test
+
+Use the existing two-assertion sandbox fixture. Install this helper replacement and return an incorrect answer. The result must not be `pass`.
+
+This is another direct grading-integrity vulnerability.
+
+F-06: Headroom-probe provider errors are not classified explicitly.
+
+Location: `openrouter_calibrate.py`, `_rec()`, `main()` and `classify66()`.
+
+Task attempts explicitly classify HTTP/provider errors as `invalid-run`.
+
+The headroom probe does not use that same classification path. It records:
+
+* HTTP status
+
+* Provider error
+
+* Identity
+
+* Whether the returned text matches the expected answer
+
+`classify66()` checks the probe's identity and `passed` field, but does not explicitly reject its HTTP status or error field.
+
+Consequently, the probe's infrastructure-error handling is inconsistent with the protocol's stated outcome rules.
+
+Fix: Validate HTTP 200, empty-error status and identity for the headroom probe before accepting its result.
+
+Test: Synthetic headroom responses with HTTP 500, provider errors, missing responses and wrong identity must produce `invalid-run`, never a successful qualification.
+
+F-07: The protocol does not pin the grader implementation.
+
+Location: `PROTOCOL-66.json` and `openrouter_calibrate.py`.
+
+The runner pins:
+
+* Protocol SHA-256.
+
+* Task-manifest SHA-256.
+
+* Task order and categories.
+
+* Hidden artifact hashes through the manifest.
+
+But the protocol's `grader` field is descriptive text, not a SHA-256 of `sandbox_grade.py`.
+
+The recorded run document also does not bind the grading implementation to a hash.
+
+A changed grader can therefore be used with the same protocol and task manifest without triggering the existing protocol-integrity refusal.
+
+Fix: Pin the grader implementation hash in the protocol and verify it before any paid request. Record the actual grader hash in the run evidence.
+
+Test: Modify `sandbox_grade.py` without changing the protocol or manifest. Real-run preflight must refuse before making any provider request.
+
+F-08: Evidence-pack review provenance is ambiguous.
+
+Location: `docs/evidence/grok-openrouter/README.md` and `reviews/pr186-security-review.txt`.
+
+The embedded security review explicitly says it did not inspect the implementation line by line. It is therefore not an independent security clearance of the new pinned head.
+
+Label it as a historical review, identify the exact commit it reviewed, and explicitly mark it superseded by the current review.
+
+Also, the implementation emits one authenticated final record containing a dictionary of per-test outcomes. It does not emit a separate authenticated record for every individual test. The evidence wording should reflect that distinction.
+
+Evidence sanitization assessment
+
+In the inspected evidence artifacts:
+
+* No literal API key or Authorization bearer token found.
+
+* Key-usage files contain monetary figures, not credentials.
+
+* The private-manifest summary contains hashes and artifact counts, not hidden contents.
+
+* The inspected calibration logs contain public task results, not hidden tests.
+
+* The evidence README explicitly identifies excluded private material.
+
+I did not independently scan every byte of every evidence artifact, so I cannot certify the entire pack as leak-free.
+
+### Confirmation of the stated limitations
+
+| Area                                      | Assessment                                                    |
+| ----------------------------------------- | ------------------------------------------------------------- |
+| Same-interpreter introspection            | Confirmed; now demonstrated by additional attack surfaces     |
+| Legitimate inspect/traceback/thread usage | Restricted; can produce security failures                     |
+| CI without bubblewrap                     | Fail-closed invalid-run                                       |
+| Old paid results                          | Cannot be regraded without saved replies                      |
+| Held-out pool                             | Not present                                                   |
+| gpt20 adversarial overlays                | None                                                          |
+| v2 adversarial overlays                   | 38 private overlays                                           |
+| Unified legacy/v2 validation              | Implemented                                                   |
+| Three reference repetitions               | Implemented                                                   |
+| Protocol and manifest pinning             | Implemented                                                   |
+| Silent retries                            | No automatic retry path in the calibration loop               |
+| Process-tree timeout                      | Implemented and exercised in the recorded tests               |
+| Network isolation                         | Bubblewrap network namespace isolation implemented and tested |
+
+The recorded 21 sandbox tests and 33 calibration-store/validator tests passed. That is useful regression evidence, but those tests do not cover the serializer and helper-method attacks above.
+
+The validator's assertion-count rule is also only a structural minimum, as its documentation correctly acknowledges. Six syntactic assertion calls do not establish meaningful test coverage.
+
+### Final decision
+
+DO NOT MERGE YET
+
+Is the grader trustworthy enough for a paid PROTOCOL-66 smoke run?
+
+No.
+
+Three independent concerns prevent that decision:
+
+* The authenticated result can be manipulated through shared `json.dumps`.
+
+* Hidden assertions can be selectively disabled through an unmonitored unittest helper while preserving canary behavior.
+
+* The procfs configuration exposes a process-memory attack surface that has not been tested against hidden-test extraction.
+
+### Minimum conditions before reconsidering
+
+* Move candidate execution out of the trusted grading interpreter.
+
+* Keep hidden tests, expected outcomes and authentication material outside candidate-accessible memory.
+
+* Add the serializer-forgery and selective-unittest-bypass regression tests.
+
+* Add the `/proc/self/mem` confidentiality test.
+
+* Pin the grader implementation in the protocol.
+
+* Correct the headroom-probe error classification.
+
+* Rerun the complete offline regression and adversarial suite on a newly pinned commit.
+
+Do not authorize another paid PROTOCOL-66 run yet.
+
+The private-store and validator improvements are meaningful, but they cannot compensate for a grader whose pass/fail decision can be forged from candidate code.
+
+Reviewed source: [PR #186 at pinned head](https://github.com/StepenkoAnatoli/Holdshort/tree/b21dd8906d1b2e328c5c6a013dac35091bbd3694?utm_source=chatgpt.com).

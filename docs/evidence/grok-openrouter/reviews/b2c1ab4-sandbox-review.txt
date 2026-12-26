@@ -1,0 +1,692 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: b2c1ab4 (b2c1ab46d404f8873adb6323c9b258aa6831a55c, named in the review text)
+Status: findings F-01..F-07 addressed in f5f79f5, f524917, d6c6c1d, 2d2e425, d0f4fc2, df95ab0, f469dbc, 7baddf3 and 6976dc0 (see README); awaiting re-review.
+Sanitization: checked line by line against every file in the private folder: no line of a hidden test, reference or overlay appears; nothing redacted. It quotes its own exploit snippets and public grader code.
+=== review text follows ===
+
+Worked for 9m 59s
+
+### Holdshort PR #186 — adversarial security review
+
+Pinned commit: `b2c1ab46d404f8873adb6323c9b258aa6831a55c`
+
+Review standard: I am treating candidate code as actively malicious. Passing reference tasks, regression tests, and the reported 66/66 validation are evidence of functionality, not proof of isolation.
+
+One important distinction: the new architecture materially improves the trust boundary. The candidate and trusted test runner are now separate processes, and the candidate does not receive the runner's expected values or HMAC key. However, that does not automatically establish that the IPC protocol, filesystem, lifecycle, or calibration dispatch are secure.
+
+I verified that the requested commit exists and inspected its actual committed source and evidence, rather than relying on the PR description. I will distinguish demonstrated vulnerabilities from risks that need a reproducer.
+
+### Findings
+
+### F-01 — P2: Candidate object equality is not preserved
+
+Location: `hosts/grok/sandbox_grade.py`, `RemoteRef.__eq__`, `__hash__`, and the codec's `R` references.
+
+[Source: RemoteRef implementation](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com)
+
+This is more than a legitimate-solution compatibility problem. It can produce a false pass.
+
+The runner compares candidate objects by remote handle identity:
+
+```python
+def __eq__(self, o):
+    return type(o) is RemoteRef and self._h == o._h
+```
+
+The candidate's actual `__eq__` never executes during runner-side assertions.
+
+Runnable semantic exploit:
+
+Candidate:
+
+```python
+class NeverEqual:
+    def __eq__(self, other):
+        return False
+
+_SINGLETON = NeverEqual()
+
+def answer():
+    return _SINGLETON
+```
+
+Test:
+
+```python
+def test_equality(self):
+    x = answer()
+    self.assertEqual(x, x)
+```
+
+In ordinary Python, this assertion fails: `x == x` is false because the candidate explicitly implements that behavior.
+
+In this grader, both results become the same `RemoteRef`, whose equality returns true.
+
+False pass demonstrated by source semantics
+
+This also creates false failures for legitimate classes implementing meaningful equality.
+
+Fix:
+
+* Implement equality through an explicit executor RPC operation.
+
+* Preserve candidate-defined equality semantics without executing candidate methods in the runner.
+
+* Implement corresponding safe hash semantics.
+
+* Alternatively, explicitly restrict the task format so custom candidate-object equality is not graded.
+
+Required test: A candidate with deliberately non-reflexive equality must fail the test above. A candidate with legitimate value-based equality must pass an equality test involving two distinct instances.
+
+### F-02 — P2: Candidate controls the trusted runner's environment
+
+Location:
+
+* Executor: `sandbox_grade.py`, approximately lines 547–565.
+
+* Runner: lines 985–1022.
+
+[Executor environment transmission](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L547-L565)
+
+[Runner environment application](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L985-L1022)
+
+The executor sends:
+
+```python
+obj["env"] = dict(os.environ)
+```
+
+The trusted runner subsequently performs:
+
+```python
+os.environ.clear()
+os.environ.update(env)
+```
+
+That means candidate code can directly modify the trusted test runner's process environment.
+
+This is an unnecessary crossing of the process boundary.
+
+For example, candidate code can do:
+
+```python
+import os
+
+def answer():
+    os.environ["HS_SKIP_AFTER_CALL"] = "1"
+    return 0
+```
+
+A test that checks an environment-dependent condition after calling the candidate can now have its execution influenced by the candidate.
+
+The exact impact depends on what the hidden tests do with environment variables. I am not claiming that this alone bypasses one of the 66 existing tasks. I am identifying an actual capability that the candidate should not have over the trusted process.
+
+The current S20 compatibility test verifies that runner-set environment variables reach the executor. It does not test isolation against candidate modifications of unrelated runner environment variables.
+
+Fix:
+
+Use a separate, controlled environment mirror. Synchronize the environment values that the tests intentionally expose, without replacing the actual trusted process environment.
+
+Required test: Candidate changes `PATH`, `HOME`, and an unrelated test-runner variable. The executor observes permitted changes, but the runner's actual process environment remains unchanged.
+
+### F-03 — P2: Protocol violations during test execution can become invalid-run instead of security-failure
+
+Location:
+
+* `sandbox_grade.py`, `Channel.callback()`, approximately lines 1105–1145.
+
+* `RUNNER.main()`, approximately lines 1260–1330.
+
+* `_classify()`, approximately lines 1630–1670.
+
+[Callback implementation](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L1105-L1145)
+
+The callback handler calls `self.violation()` when it receives malformed callback arguments.
+
+That raises `ExecutorProtocol`.
+
+The problem is what happens next.
+
+The runner's main execution loop catches `RunnerTimeout`, but does not catch `ExecutorProtocol` around the overall test execution.
+
+Consequently, a malformed callback can terminate the runner before it emits its authenticated final record.
+
+The outer classifier then returns:
+
+```text
+invalid-run
+```
+
+rather than:
+
+```text
+security-failure
+```
+
+Reproducible attack path:
+
+Give a candidate a test callback. The candidate can access its executor's `CODEC` and `CHAN` globals through `sys.modules["__main__"]`.
+
+After the callback has been exported, it can send:
+
+```python
+import sys
+
+m = sys.modules["__main__"]
+h = next(iter(m.CODEC.proxies))
+
+m.CHAN.send({
+    "cb": 1,
+    "op": "call",
+    "h": h,
+    "a": []
+})
+```
+
+The runner accepts the outer callback shape, then rejects the malformed call arguments. `self.violation()` raises, and the outer runner does not convert that exception into a final authenticated security-failure record.
+
+This does not produce a pass. It does allow candidate-controlled protocol violations to invalidate an entire grading attempt.
+
+Fix:
+
+Catch `ExecutorProtocol` around the entire runner execution and emit a final authenticated record containing the violation.
+
+The classifier should distinguish:
+
+* Candidate protocol violation: `security-failure`.
+
+* Runner crash or infrastructure failure unrelated to the candidate: `invalid-run`.
+
+Required test: Malformed callback arguments, malformed synchronization blocks, unknown handles and invalid callback operations must all produce `security-failure`, with a valid final record.
+
+### F-04 — P2: The strict AST policy still permits indirect dunder traversal
+
+Location: `tools/validate_calibration_tasks.py`, `banned_uses()`, approximately lines 55–135.
+
+[AST policy](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/tools/validate_calibration_tasks.py?utm_source=chatgpt.com#L55-L135)
+
+The new alias propagation is useful. It fixes the straightforward aliasing problem from the previous review.
+
+However, the policy checks attribute nodes and literal arguments to `getattr` separately. It does not reject non-allowlisted dunder names hidden inside string arguments.
+
+For example:
+
+```python
+def recover_import():
+    cls = getattr((), "__class__")
+    base = getattr(cls, "__base__")
+    subclasses = getattr(base, "__subclasses__")()
+
+    catch_warnings = next(
+        c for c in subclasses
+        if c.__name__ == "catch_warnings"
+    )
+
+    module = getattr(catch_warnings(), "_module")
+    builtins_dict = getattr(module, "__builtins__")
+
+    return builtins_dict["__import__"]("socket")
+```
+
+This traverses Python's class hierarchy and recovers the import function without a conventional import statement.
+
+The scanner sees:
+
+* Literal `getattr` names.
+
+* No direct access to a prohibited dunder attribute.
+
+* No banned import statement.
+
+* No direct reference to `__builtins__` or `__import__` as Python identifiers.
+
+This is a static-policy bypass.
+
+It does not, by itself, defeat the network seccomp boundary. It does defeat the validator's claim that these mechanisms are prohibited.
+
+Fix:
+
+* Reject `getattr` calls containing non-allowlisted dunder strings.
+
+* Track constant strings through assignments and simple expressions.
+
+* Consider rejecting reflective access entirely in task tests and reference solutions.
+
+* Do not present the AST policy as a complete Python security boundary.
+
+Required test: Add the example above and variants using `__mro__`, `__subclasses__`, `__builtins__`, `__globals__` and `__import__`. Every prohibited traversal must be rejected.
+
+### F-05 — P2: Returned-container aliasing is lost
+
+Location: `sandbox_grade.py`, `Codec.enc()`, `enc_contents()` and `dec()`.
+
+The codec preserves identity for runner-owned shared inputs using the `t` tag.
+
+However, candidate-owned containers are serialized as copies.
+
+Consider:
+
+```python
+def answer():
+    x = []
+    return x, x
+```
+
+The candidate returns a tuple containing two references to the same list.
+
+The executor serializes the tuple and independently serializes both list elements. The runner reconstructs two separate lists.
+
+Therefore:
+
+```python
+a, b = answer()
+assert a is b
+```
+
+fails, even though the candidate's implementation is correct.
+
+This is a legitimate false failure.
+
+The same issue can affect nested containers and container references used as dictionary or set members.
+
+Fix: Preserve object identity across the serialization graph without executing candidate code in the runner.
+
+Required test: Return a graph containing repeated references to the same nested list and dictionary. Verify that identity and mutation relationships are preserved.
+
+### F-06 — P2: The protocol does not pin the complete paid-run execution path
+
+Location:
+
+* `openrouter_calibrate.py`, `GRADER_FILES`, `grader_hashes()` and `check_grader()`, approximately lines 320–350.
+
+* `main()`, approximately lines 520–565.
+
+[Grader pinning](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/openrouter_calibrate.py?utm_source=chatgpt.com#L320-L350)
+
+The protocol pins:
+
+* `sandbox_grade.py`
+
+* `calibration_store.py`
+
+It does not pin:
+
+* `openrouter_calibrate.py`
+
+* `openrouter.py`
+
+The first two files are checked correctly in the normal execution path.
+
+However, the orchestration code that performs those checks and subsequently makes paid requests is not itself pinned.
+
+A modified orchestrator could bypass `check_grader()` and `classify66()` altogether.
+
+There is also an acknowledged startup assumption: the imported grader module is assumed to be the same file subsequently hashed from disk.
+
+This is a reproducibility and local-tampering limitation, rather than a candidate-process escape. A malicious local operator with write access to the checkout can ultimately modify the launcher too.
+
+Fix:
+
+Pin the complete execution path, including the orchestrator and OpenRouter integration, and use a trusted launcher that verifies source bytes before importing them.
+
+Required test: Modify each execution-path file individually. A real run must refuse before any model request.
+
+### F-07 — P2: Startup probe provides narrower assurance than its description suggests
+
+Location: `sandbox_grade.py`, `sandbox_status()`, approximately lines 1565–1605.
+
+[Startup probe](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L1565-L1605)
+
+The probe verifies:
+
+* Bubblewrap is available.
+
+* The executor cannot see `/proc`.
+
+* Basic filesystem isolation.
+
+* A correct candidate passes.
+
+* An attempted socket operation is killed.
+
+It does not independently exercise every seccomp rule.
+
+In particular, it does not test:
+
+* `clone()` with and without `CLONE_THREAD`.
+
+* `clone3()` behavior.
+
+* The x32 ABI rejection.
+
+* The foreign-architecture rejection.
+
+* `process_vm_readv` and `process_vm_writev`.
+
+* `open_by_handle_at`.
+
+* `io_uring`.
+
+* The separate runner's filesystem restrictions independently.
+
+This is a verification gap, not a demonstrated seccomp escape.
+
+Fix: Add a dedicated BPF policy test suite, including instruction-level jump validation and architecture-specific tests.
+
+Required test: Verify each forbidden syscall's intended behavior, and verify that permitted thread creation remains functional.
+
+### 2\. Answers to the remaining attack surfaces
+
+| Attack surface                   | Assessment                                                                                                                                   |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| json.dumps forgery               | Previous vulnerability addressed by process separation                                                                                       |
+| unittest internals               | Candidate cannot patch the runner's unittest objects directly                                                                                |
+| repr, str, format                | Candidate operations execute remotely through proxies                                                                                        |
+| Candidate __hash__               | Not preserved; runner uses handle-based hashing                                                                                              |
+| Candidate __eq__                 | Not preserved; F-01                                                                                                                          |
+| Candidate __bool__               | Executed remotely and returned as a validated boolean                                                                                        |
+| Candidate __iter__ / __next__    | Executed remotely                                                                                                                            |
+| Exception-class synthesis        | Fixed metaclass and builtin exception restrictions; no arbitrary candidate metaclass execution in runner                                     |
+| Namedtuple reconstruction        | Field and identifier validation prevent straightforward code injection; unbounded identifier lengths remain a resource-hardening opportunity |
+| mock.patch                       | Remote-module interception is present; no direct runner-side candidate execution found                                                       |
+| Warning mapping                  | Only nearest builtin warning category is reconstructed; custom warning subclasses can cause false failures                                   |
+| Callback errors                  | Exception messages are withheld; builtin exception type is transmitted                                                                       |
+| Shared-container mutation        | Supported and synchronized, but only for tracked containers                                                                                  |
+| /work and /tmp                   | Shared intentionally; candidate can read files that tests write there                                                                        |
+| Candidate-created Python modules | Runner import isolation prevents ordinary imports from candidate files                                                                       |
+| Test source on disk              | No: tests are passed to runner over stdin and compiled in memory                                                                             |
+| /proc/self/mem                   | Unavailable in executor                                                                                                                      |
+| process_vm_*                     | Explicitly blocked                                                                                                                           |
+| open_by_handle_at                | Explicitly blocked                                                                                                                           |
+| io_uring                         | Explicitly blocked                                                                                                                           |
+| clone                            | Correctly restricted to thread creation                                                                                                      |
+| clone3                           | Returns ENOSYS                                                                                                                               |
+| Signals                          | No practical cross-namespace signal path to the runner found                                                                                 |
+| Candidate exit                   | Missing test results prevent a pass                                                                                                          |
+| Timeout                          | Partial results cannot satisfy the expected test-ID set                                                                                      |
+| Runner exception outside a test  | Can cause invalid-run; F-03                                                                                                                  |
+| Test inputs                      | Deliberately exposed, as documented                                                                                                          |
+| Callback return values           | Deliberately exposed; test authors must not return hidden expected values through callbacks                                                  |
+
+### Important confidentiality qualification
+
+The architecture does achieve the main intended separation:
+
+The hidden expected values used only inside assertions are not sent to the executor.
+
+However, there are three intentional information channels:
+
+* Arguments passed to candidate functions.
+
+* Callback results and permitted callback interactions.
+
+* Shared files and environment state.
+
+Consequently, a test author must not put confidential expected values into callback results or files accessible through the shared mounts unless disclosure is intentional.
+
+I found no independent route through `/proc`, process memory, inherited descriptors or runner imports that exposes the hidden test source.
+
+### 3\. Seccomp and bubblewrap verification
+
+Static BPF review: sound
+
+I checked the actual filter construction, rather than accepting the description.
+
+[Seccomp implementation](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L1345-L1405)
+
+| Check                           | Result         |
+| ------------------------------- | -------------- |
+| Architecture field offset       | Correct: 4     |
+| Syscall number offset           | Correct: 0     |
+| x86_64 architecture comparison  | Correct        |
+| aarch64 architecture comparison | Correct        |
+| x32 rejection                   | Correct        |
+| clone flags offset              | Correct: 16    |
+| CLONE_THREAD test               | Correct        |
+| Non-thread clone                | Killed         |
+| clone3                          | Returns ENOSYS |
+| Network syscall list            | Appropriate    |
+| process_vm_*                    | Blocked        |
+| open_by_handle_at               | Blocked        |
+| io_uring                        | Blocked        |
+| bpf                             | Blocked        |
+| ptrace                          | Blocked        |
+
+The jump offsets in the BPF construction are correct.
+
+The seccomp filter is installed in the executor before candidate imports. The executor does not have `/proc`, and bubblewrap gives the two processes separate PID and network namespaces.
+
+[Bubblewrap construction](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/sandbox_grade.py?utm_source=chatgpt.com#L1415-L1435)
+
+I found no demonstrated architecture or jump-offset bypass.
+
+The limitation is the startup probe's coverage, not an identified defect in the BPF instructions.
+
+### 4\. Paid-run integrity
+
+Normal committed execution path: sound
+
+I specifically checked the ordering in `openrouter_calibrate.main()`.
+
+The committed execution path does the following:
+
+* Loads the protocol and verifies its pinned SHA-256.
+
+* Checks both grader-file hashes.
+
+* Loads and verifies private task material.
+
+* Checks the task-manifest hash.
+
+* Checks task order and categories.
+
+* Checks sandbox availability.
+
+* Rechecks grader hashes immediately before proceeding to request preparation.
+
+* Records the protocol and grader hashes in the run evidence.
+
+* Executes the calibration requests.
+
+* Classifies the headroom result.
+
+[Main execution ordering](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/openrouter_calibrate.py?utm_source=chatgpt.com#L520-L565)
+
+### Modified grader
+
+Refused under the unmodified committed orchestrator if either pinned grader file differs.
+
+### Modified protocol
+
+Refused if its SHA-256 differs from the hardcoded `PROTOCOL_66_SHA256`.
+
+### Invalid headroom probe
+
+The new `probe_problems()` correctly rejects:
+
+* Non-200 HTTP status.
+
+* Provider error.
+
+* Missing response.
+
+* Wrong or unknown model identity.
+
+A valid response that gives the wrong answer becomes `not-qualified`, not `smoke-qualified`.
+
+`classify66()` also requires the headroom prompt to pass.
+
+[Probe and classification](https://github.com/StepenkoAnatoli/Holdshort/blob/b2c1ab46d404f8873adb6323c9b258aa6831a55c/hosts/grok/openrouter_calibrate.py?utm_source=chatgpt.com#L350-L450)
+
+One cost-related issue: The headroom probe occurs after the 66 attempts and 12 repeats. An invalid probe invalidates the run, but does not refund the money already spent.
+
+I would move the probe earlier if the purpose is to avoid paying for a full run when the provider cannot satisfy the headroom requirement.
+
+The larger qualification is F-06: the orchestrator itself is not pinned.
+
+### 5\. Evidence review
+
+I checked the committed README, protocol and private-manifest summary.
+
+### Review labels
+
+The labels are materially improved.
+
+* The older security review is explicitly marked superseded and associated with `8e3d7ed`.
+
+* The calibration-set review is marked superseded and associated with `3990656`.
+
+* The third review is explicitly labelled as reviewing `b21dd89`.
+
+* The evidence-only commit is correctly identified as `b2c1ab4` in the commit history.
+
+This is substantially better than presenting historical findings without identifying which implementation they reviewed.
+
+### Authenticated-record wording
+
+The README and PROTOCOL-66 v2 correctly say:
+
+One HMAC-authenticated final record containing a dictionary of per-test outcomes.
+
+They no longer imply that every individual test result has its own independently authenticated record.
+
+That distinction matters.
+
+### Hash consistency
+
+The following values agree between the protocol and public private-manifest summary:
+
+| Artifact             | SHA-256                                                          |
+| -------------------- | ---------------------------------------------------------------- |
+| Manifest             | 8b9d44c7a02902fca201ec8f436078847de15f6984510a70bce0b48d13feadc5 |
+| PROTOCOL-66 v2       | 1ec35919f5bbd597d24627fbdbdf83bb5aa4075406ac4b9e2bdbbea5847e8b8f |
+| calibration_store.py | c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498 |
+| sandbox_grade.py     | 951c3e4afa48cd810b3ab687f4039b1a00477df32c65cfe9b5003fb9e03269eb |
+
+The committed T9 tests also check the grader hashes against the protocol.
+
+### Hidden material and secrets
+
+In the public evidence I inspected, I found:
+
+* No OpenRouter API key.
+
+* No GitHub token.
+
+* No Authorization header.
+
+* No hidden test source.
+
+* No reference solution content.
+
+* No poison overlay content.
+
+The private folder location, artifact counts and SHA-256 hashes are disclosed. Those are operational metadata, not the underlying hidden material or authentication secrets.
+
+I cannot independently certify the contents of the external private directory, and I have not treated its hashes as proof that its permissions are correct.
+
+### Validation evidence
+
+The reported evidence is:
+
+* 66 references passing three times.
+
+* 38 overlays failing.
+
+* 29 tests in the first recorded sandbox test run.
+
+* S20 added afterward, with the README identifying that the first recorded run predates it.
+
+* A 38-test calibration-task validation suite.
+
+These are useful regression results. They do not resolve F-01 through F-07.
+
+### 6\. Are the README remaining limits blocking?
+
+My assessment:
+
+| Remaining limit                                        | Blocking?                                                          |
+| ------------------------------------------------------ | ------------------------------------------------------------------ |
+| Public-smoke tasks rather than held-out qualification  | Yes, for claiming actual model qualification; no, for a smoke test |
+| Candidate receives test inputs                         | No, if intentional and carefully designed                          |
+| Shared /work and /tmp                                  | Conditional: never place undisclosed expected values there         |
+| Identity-based candidate-object equality               | Yes, for tasks testing custom equality                             |
+| Lost candidate-container aliasing                      | Yes, for tasks testing aliasing                                    |
+| Forbidden syscalls classified as model-failure         | No, although classification could be more informative              |
+| Bubblewrap unavailable means invalid-run               | No; this is correct fail-closed behavior                           |
+| No grader hash verification against a trusted launcher | Yes, for strong reproducibility against local modification         |
+
+The public-smoke limitation is particularly important: even after the implementation fixes, 66 public tasks cannot establish resistance to a model that has learned or memorized the task set.
+
+### 7\. What I verified as sound
+
+These are positive findings, not assumptions:
+
+* The two-process architecture is real. Candidate code runs in the executor, not the trusted runner.
+
+* The runner does not import candidate modules directly. The proxy import mechanism and system-path restrictions are present.
+
+* The HMAC key and nonce are not supplied to candidate code.
+
+* The runner authenticates its final record, and the outer grader checks its HMAC and nonce.
+
+* The previous `json.dumps` shared-interpreter forgery is structurally eliminated.
+
+* The previous `unittest` internals tampering route is structurally eliminated.
+
+* The previous `/proc/self/mem` attack is eliminated by the absence of procfs in the executor.
+
+* The seccomp BPF architecture, x32 and clone checks are correctly constructed.
+
+* The runner's callback error handling does not disclose callback exception messages.
+
+* The filesystem import-isolation design prevents ordinary candidate-file planting from affecting runner imports.
+
+* The candidate cannot make an incomplete test-ID set pass merely by exiting or timing out.
+
+* The normal real-run path checks the grader and protocol before paid model calls.
+
+* Headroom provider errors are no longer treated as successful model results.
+
+* The public evidence labels and protocol wording are materially more accurate.
+
+### Final decision
+
+DO NOT MERGE YET
+
+The architectural change is substantial and largely correct. I do not see a remaining straightforward route from candidate Python code to direct execution inside the trusted runner.
+
+However, F-01 is an actual semantic false-pass possibility, F-02 exposes trusted runner state to the candidate, and F-03 allows candidate-originated protocol violations to escape the intended security-failure classification.
+
+F-04 also means the new validator policy is not as strict as advertised.
+
+### Minimum changes before merging
+
+In priority order:
+
+* F-01: Preserve candidate equality semantics or explicitly prohibit custom-object equality tests.
+
+* F-02: Isolate environment synchronization from the trusted runner's actual process environment.
+
+* F-03: Ensure every candidate protocol violation during execution produces an authenticated security-failure record.
+
+* F-04: Close the string-based reflective-access bypass in the AST validator.
+
+* F-05: Preserve returned-container aliasing, or explicitly constrain supported task semantics.
+
+* F-06: Pin the complete calibration execution path, not only the two grader files.
+
+* F-07: Expand the sandbox startup and seccomp verification tests.
+
+### Is a paid PROTOCOL-66 v2 smoke run under $5 justified?
+
+Not yet
+
+The new architecture is promising enough that I would not abandon it or redesign it from scratch.
+
+But a paid run now would establish model behavior against a grader with known semantic and isolation weaknesses. It would not establish the security properties that the protocol is intended to provide.
+
+My recommendation is to fix F-01 through F-04 first, then run the expanded offline adversarial suite, verify the exact resulting commit and its hashes, and only then authorize a capped paid smoke run.
+
+Bottom line: The move from a shared interpreter to two processes was the right architectural decision. The remaining work is now narrower and more tractable, but this exact commit is not ready for merge or paid validation.
+

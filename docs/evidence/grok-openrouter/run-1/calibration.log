@@ -1,0 +1,18 @@
+protocol.json sha256 721fadc28da6739122f3112ab66c9ae709a3b5e712bd7bf113b82b01d5c3ce78 (written before any call); stop-at $1.50
+x-ai/grok-4.7 parse_duration: PASS model=x-ai/grok-4.7 provider=xAI tokens=1338+654 cost=$0.004872
+x-ai/grok-4.7 roman_to_int: PASS model=x-ai/grok-4.7 provider=xAI tokens=1292+182 cost=$0.001948
+x-ai/grok-4.7 merge_intervals: PASS model=x-ai/grok-4.7 provider=xAI tokens=1325+448 cost=$0.00361
+x-ai/grok-4.7 category_totals: PASS model=x-ai/grok-4.7 provider=xAI tokens=1339+216 cost=$0.002246
+x-ai/grok-4.7 is_balanced: PASS model=x-ai/grok-4.7 provider=xAI tokens=1286+152 cost=$0.001756
+x-ai/grok-4.7 top_k_words: PASS model=x-ai/grok-4.7 provider=xAI tokens=1327+406 cost=$0.003362
+x-ai/grok-4.7 headroom: PASS tokens=23666+307 cost=$0.047446
+== x-ai/grok-4.7: coding 6/6, headroom PASS, identity ok => QUALIFIED
+x-ai/grok-4.20 parse_duration: PASS model=x-ai/grok-4.20 provider=xAI tokens=305+3008 cost=$0.00776685
+x-ai/grok-4.20 roman_to_int: PASS model=x-ai/grok-4.20 provider=xAI tokens=259+1773 cost=$0.00462185
+x-ai/grok-4.20 merge_intervals: PASS model=x-ai/grok-4.20 provider=xAI tokens=291+1612 cost=$0.00425935
+x-ai/grok-4.20 category_totals: PASS model=x-ai/grok-4.20 provider=xAI tokens=306+2372 cost=$0.0061781
+x-ai/grok-4.20 is_balanced: PASS model=x-ai/grok-4.20 provider=xAI tokens=255+672 cost=$0.00186435
+x-ai/grok-4.20 top_k_words: PASS model=x-ai/grok-4.20 provider=xAI tokens=291+1444 cost=$0.00383935
+x-ai/grok-4.20 headroom: PASS tokens=22635+563 cost=$0.02956685
+== x-ai/grok-4.20: coding 6/6, headroom PASS, identity ok => QUALIFIED
+results.json sha256 748fc90066d13c761edf70dfe06723a0a0d9ab31c38752775180f75415a91a7e; ledger total $0.123337

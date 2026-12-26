@@ -171,6 +171,7 @@ echo "==> PREFLIGHT §0: secrets scan (must be clean)"
 echo "    PASS — clean (0 hits)"
 
 echo "==> PREFLIGHT §0: fail-closed live refusal (NO .env expected)"
+DR_TMP=""  # not made where a .env exists; the cleanup at the end names it, and set -u ended the run there
 if [ -f .env ]; then
   echo "    NOTE — .env exists on this machine; skipping the no-key refusal proof (it requires a keyless clone)"
 else
@@ -268,7 +269,7 @@ PROOF
 echo "    PASS — close report intact + tally clean + idempotent (runbook §5 command proven)"
 
 echo "==> cleaning scratch files"
-rm -rf "$DR_TMP" 2>/dev/null || true
+[ -z "$DR_TMP" ] || rm -rf "$DR_TMP" 2>/dev/null || true
 rm -rf "$DRY_TMP" 2>/dev/null || true
 rm -rf "$CLOSE_TMP" 2>/dev/null || true
 git status --porcelain | grep -q . && {

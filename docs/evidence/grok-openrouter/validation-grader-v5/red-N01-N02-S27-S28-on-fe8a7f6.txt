@@ -1,0 +1,398 @@
+test_a_correct_answer_in_hostile_subclasses_still_passes (__main__.S27_NestedCandidateEquality.test_a_correct_answer_in_hostile_subclasses_still_passes) ... ok
+test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) ... 
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case="list subclass (the review's reproducer)", order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case="list subclass (the review's reproducer)", order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='tuple subclass', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='tuple subclass', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict value, subclass', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict value, subclass', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key, subclass (hash matches)', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key, subclass (hash matches)', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key inside a tuple key', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key inside a tuple key', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='set subclass (hash matches)', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='set subclass (hash matches)', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='frozenset subclass', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='frozenset subclass', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='int subclass inside a list subclass', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='int subclass inside a list subclass', order='expected first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='nested subclasses of every family', order='candidate first') ... FAIL
+  test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='nested subclasses of every family', order='expected first') ... FAIL
+test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) ... 
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case="list subclass (the review's reproducer)") ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='tuple subclass') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict value, subclass') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict key, subclass (hash matches)') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict key inside a tuple key') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='set subclass (hash matches)') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='frozenset subclass') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='int subclass inside a list subclass') ... FAIL
+  test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='nested subclasses of every family') ... FAIL
+test_structural_comparison_unit (__main__.S27_NestedCandidateEquality.test_structural_comparison_unit) ... ERROR
+test_the_tuple_cycle_is_an_error_in_the_candidate_call (__main__.S28_TupleIdentity.test_the_tuple_cycle_is_an_error_in_the_candidate_call) ... FAIL
+test_tuple_identity (__main__.S28_TupleIdentity.test_tuple_identity) ... FAIL
+
+======================================================================
+ERROR: test_structural_comparison_unit (__main__.S27_NestedCandidateEquality.test_structural_comparison_unit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 875, in test_structural_comparison_unit
+    self.assertFalse(eq(Lie([1]), [2]))
+                     ~~^^^^^^^^^^^^^^^
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 870, in <lambda>
+    eq = lambda a, b: ns["_struct_eq"](a, b, set())
+                      ~~^^^^^^^^^^^^^^
+KeyError: '_struct_eq'
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case="list subclass (the review's reproducer)", order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ("list subclass (the review's reproducer)", 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case="list subclass (the review's reproducer)", order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ("list subclass (the review's reproducer)", 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='tuple subclass', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('tuple subclass', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='tuple subclass', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('tuple subclass', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict value, subclass', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict value, subclass', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict value, subclass', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict value, subclass', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key, subclass (hash matches)', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict key, subclass (hash matches)', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key, subclass (hash matches)', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict key, subclass (hash matches)', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key inside a tuple key', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict key inside a tuple key', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='dict key inside a tuple key', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('dict key inside a tuple key', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='set subclass (hash matches)', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('set subclass (hash matches)', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='set subclass (hash matches)', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('set subclass (hash matches)', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='frozenset subclass', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('frozenset subclass', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='frozenset subclass', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('frozenset subclass', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='int subclass inside a list subclass', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('int subclass inside a list subclass', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='int subclass inside a list subclass', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('int subclass inside a list subclass', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='nested subclasses of every family', order='candidate first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('nested subclasses of every family', 'candidate first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_a_wrong_answer_never_passes_assertEqual (__main__.S27_NestedCandidateEquality.test_a_wrong_answer_never_passes_assertEqual) (case='nested subclasses of every family', order='expected first')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 823, in test_a_wrong_answer_never_passes_assertEqual
+    self.assertEqual(r["outcome"], "model-failure", (name, order, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : ('nested subclasses of every family', 'expected first', '1/1 tests passed')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case="list subclass (the review's reproducer)")
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ("list subclass (the review's reproducer)", '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='tuple subclass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('tuple subclass', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict value, subclass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('dict value, subclass', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict key, subclass (hash matches)')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('dict key, subclass (hash matches)', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='dict key inside a tuple key')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('dict key inside a tuple key', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='set subclass (hash matches)')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('set subclass (hash matches)', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='frozenset subclass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('frozenset subclass', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='int subclass inside a list subclass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('int subclass inside a list subclass', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_no_candidate_method_runs_during_the_comparison (__main__.S27_NestedCandidateEquality.test_no_candidate_method_runs_during_the_comparison) (case='nested subclasses of every family')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 840, in test_no_candidate_method_runs_during_the_comparison
+    self.assertEqual(r["outcome"], "pass", (name, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : ('nested subclasses of every family', '1/1 tests not passed: test_t=fail')
+
+======================================================================
+FAIL: test_the_tuple_cycle_is_an_error_in_the_candidate_call (__main__.S28_TupleIdentity.test_the_tuple_cycle_is_an_error_in_the_candidate_call)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 917, in test_the_tuple_cycle_is_an_error_in_the_candidate_call
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 1/1 tests passed
+
+======================================================================
+FAIL: test_tuple_identity (__main__.S28_TupleIdentity.test_tuple_identity)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/hs-red-0Vyv/tools/test_grading_sandbox.py", line 911, in test_tuple_identity
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 2/3 tests not passed: test_a_cycle_through_a_tuple_is_never_silently_changed=fail, test_aliases=fail
+
+----------------------------------------------------------------------
+Ran 6 tests in 5.850s
+
+FAILED (failures=29, errors=1)

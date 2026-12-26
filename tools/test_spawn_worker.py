@@ -56,6 +56,13 @@
        that cannot be removed is reported as not rolled back; the registry keeps its permissions across writes
   S41. S11 holds, and is not skipped, with git's trace (GIT_TRACE=1) on stderr
   S42. S11 skips only where git says the name cannot be held; any other failure of `git branch` fails it
+  S43. spawns at once, each a process of its own: every one that exits 0 is in the registry with its worktree and
+       branch; one port goes to one worker, whichever registry entry comes first; of one task id, one spawn wins and
+       the others remove nothing of it, with one registry or one each
+  S44. a lock another holder keeps fails the spawn closed with nothing done; a killed holder's lock is free at once
+  S47. a lock can be taken by everyone who may write its directory, whatever the umask of the one who made it
+  S45. a registry given through a symlink is the file it names, and stays so, `link/..` included
+  S46. the record names the commit the branch was cut from
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -70,6 +77,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1224,6 +1232,178 @@ class SpawnWorker(unittest.TestCase):
                 s11()
             except unittest.SkipTest as e:
                 raise RuntimeError(f"S11 was skipped: {e}") from e
+
+    # S43 ---------------------------------------------------------------------
+    # spawn read the registry, ran git and wrote the registry back with nothing to keep another process out: four at
+    # once all exited 0 and one record survived, two workers got one port, and the rollback of a spawn that lost a
+    # race for one id removed the winner's worktree by force.
+    def _spawn_at_once(self, *extra: list) -> list:
+        """One spawn process for each list of extra arguments, all running at once: [(exit code, stdout, stderr)]."""
+        brief = self.tmp / "brief.json"
+        brief.write_text(json.dumps(BRIEF), encoding="utf-8")
+        running = [subprocess.Popen(
+            [sys.executable, str(TOOL), "spawn", "--repo", str(self.repo), "--wt-root", str(self.wts), "--slug", "w",
+             "--brief", str(brief), "--profile", "p", *args], env=self.env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE) for args in extra]
+        out = [p.communicate(timeout=300) for p in running]
+        return [(p.returncode, *streams) for p, streams in zip(running, out)]
+
+    def _assert_registered_as_reported(self, done: list, registries: list) -> dict:
+        """Every spawn that exited 0 is in its registry, with its worktree, Brief and branch, and nothing else is."""
+        won = [json.loads(out) for code, out, _ in done if code == 0]
+        workers = {}
+        for reg in {str(r): r for r in registries}.values():
+            workers.update(sw.load_registry(reg)["workers"])
+        self.assertEqual(sorted(workers), sorted(rec["task_id"] for rec in won), done)
+        for rec in won:
+            self.assertTrue((Path(rec["path"]) / "HOLDSHORT_BRIEF.json").is_file(), rec)
+            self.assertTrue(sw._branch_tip(self.repo, rec["branch"], self.env), rec)
+        made = sorted(p.name for p in self.wts.iterdir()) if self.wts.is_dir() else []
+        self.assertEqual(made, sorted(workers))
+        return workers
+
+    def test_s43_parallel_spawns_keep_every_record_one_port_and_the_winners_worktree(self):
+        with self.subTest("distinct ids, one registry"):
+            done = self._spawn_at_once(*[["--registry", str(self.reg)]] * 6)
+            self.assertEqual([code for code, _, _ in done], [0] * 6, done)
+            self.assertEqual(len(self._assert_registered_as_reported(done, [self.reg])), 6)
+        with self.subTest("one port"):
+            self.wts, reg = self.tmp / "wts-port", self.tmp / "port.json"
+            done = self._spawn_at_once(*[["--registry", str(reg), "--shared-plan", '{"ports": [8080]}']] * 4)
+            self.assertEqual(sorted(code for code, _, _ in done), [0, 1, 1, 1], done)
+            self._assert_registered_as_reported(done, [reg])
+        for n in range(3):
+            for name, regs in (("one registry", [self.tmp / f"id{n}.json"] * 4),
+                               ("a registry each", [self.tmp / f"id{n}-{k}.json" for k in range(4)])):
+                with self.subTest(f"one task id, {name}", round=n):
+                    self.wts = self.tmp / f"wts-{n}-{len(set(regs))}"
+                    task_id = f"a3f9{n}{len(set(regs))}"
+                    done = self._spawn_at_once(*[["--registry", str(r), "--task-id", task_id] for r in regs])
+                    self.assertEqual(sorted(code for code, _, _ in done), [0, 1, 1, 1], done)
+                    self._assert_registered_as_reported(done, regs)
+
+    def test_s43_a_cleanup_beside_spawns_loses_no_record(self):
+        self._spawn(task_id="a3f9c1d2")
+        clean = subprocess.Popen([sys.executable, str(TOOL), "cleanup", "--repo", str(self.repo), "--registry",
+                                  str(self.reg), "--task-id", "a3f9c1d2"], env=self.env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        done = self._spawn_at_once(*[["--registry", str(self.reg)]] * 3)
+        out = clean.communicate(timeout=300)
+        self.assertEqual(clean.returncode, 0, out)
+        self.assertEqual([code for code, _, _ in done], [0] * 3, done)
+        self._assert_registered_as_reported(done, [self.reg])
+
+    # S44 ---------------------------------------------------------------------
+    def test_s44_a_held_lock_fails_closed_and_a_killed_holders_lock_is_free(self):
+        self._spawn(task_id="a3f9c1d2")
+        before = self.reg.read_bytes()
+        lock = self.reg.with_name(f".{self.reg.name}.lock")
+        self.assertTrue(lock.is_file())
+        hold = ("import importlib.util, pathlib, sys, time\n"
+                "s = importlib.util.spec_from_file_location('sw', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "with m._exclusive(pathlib.Path(sys.argv[2]), 'it'):\n"
+                "    print('held', flush=True); time.sleep(300)\n")
+        for held in (lock, self.repo / ".git" / "holdshort-workers.lock"):
+            with self.subTest(lock=held.name):
+                holder = subprocess.Popen([sys.executable, "-c", hold, str(TOOL), str(held)], stdout=subprocess.PIPE)
+                try:
+                    self.assertEqual(holder.stdout.readline().strip(), b"held")
+                    with mock.patch.object(sw, "LOCK_WAIT_S", 0.3):
+                        with self.assertRaises(sw.FailClosed) as refused:
+                            self._spawn(task_id="b4e0d2e3")
+                        self.assertIn("still locked", str(refused.exception))
+                        with self.assertRaises(sw.FailClosed):
+                            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+                    self._nothing_spawned("b4e0d2e3")
+                    self.assertEqual(self.reg.read_bytes(), before)
+                finally:
+                    holder.kill()
+                    holder.wait()
+                    holder.stdout.close()
+        began = time.monotonic()
+        self._spawn(task_id="b4e0d2e3")
+        self.assertLess(time.monotonic() - began, 60)
+
+    # S47 ---------------------------------------------------------------------
+    # The lock was made with its maker's umask: in a repository shared with a group, no second user could spawn.
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_s47_a_lock_in_a_shared_directory_is_open_to_those_who_share_it(self):
+        umask = os.umask(0o022)
+        try:
+            for mode, want in ((0o2775, 0o664), (0o755, 0o644), (0o1777, 0o666)):
+                with self.subTest(directory=oct(mode)):
+                    folder = self.tmp / f"d{mode:o}"
+                    folder.mkdir()
+                    folder.chmod(mode)
+                    with sw._exclusive(folder / "lock", "it"):
+                        pass
+                    self.assertEqual(stat.S_IMODE(os.stat(folder / "lock").st_mode), want)
+        finally:
+            os.umask(umask)
+        real = os.open
+
+        def read_only(path, flags, *a, **kw):  # as root's lock is to the repository's owner
+            if flags & os.O_RDWR and not flags & os.O_CREAT:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, flags, *a, **kw)
+        lock = self.tmp / "d755" / "lock"
+        with mock.patch.object(sw.os, "open", read_only), mock.patch.object(sw, "LOCK_WAIT_S", 0.2), \
+                sw._exclusive(lock, "it"), self.assertRaises(sw.FailClosed):
+            with sw._exclusive(lock, "it"):
+                pass
+        # A FIFO opened to read waits for a writer, past any LOCK_WAIT_S: refused at once, in a process of its own.
+        fifo = self.tmp / "d755" / "fifo"
+        os.mkfifo(fifo)
+        code = ("import importlib.util, os, pathlib, sys\n"
+                "s = importlib.util.spec_from_file_location('sw', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "real = os.open\n"
+                "def ro(p, f, *a):\n"
+                "    if f & os.O_RDWR and not f & os.O_CREAT: raise PermissionError(13, 'no', str(p))\n"
+                "    return real(p, f, *a)\n"
+                "if sys.argv[3] == 'ro': os.open = ro\n"
+                "try:\n"
+                "    with m._exclusive(pathlib.Path(sys.argv[2]), 'it'): pass\n"
+                "except m.FailClosed as e: print(e)\n")
+        for way in ("ro", "rw"):
+            done = subprocess.run([sys.executable, "-c", code, str(TOOL), str(fifo), way], capture_output=True,
+                                  text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                  timeout=30)
+            self.assertIn("not a regular file", done.stdout, done.stderr)
+
+    # S45 ---------------------------------------------------------------------
+    def test_s45_a_registry_given_through_a_symlink_is_the_file_it_names(self):
+        self._spawn(task_id="a3f9c1d2")
+        link = self.tmp / "elsewhere" / "link.json"
+        link.parent.mkdir()
+        try:
+            link.symlink_to(self.reg)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"this platform makes no symlink here ({e!r})")
+        self._spawn(task_id="b4e0d2e3", registry_path=link)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(sorted(json.loads(self.reg.read_text())["workers"]), ["a3f9c1d2", "b4e0d2e3"])
+        sw.cleanup(self.repo, link, "a3f9c1d2", env=self.env)
+        self.assertEqual(sorted(json.loads(self.reg.read_text())["workers"]), ["b4e0d2e3"])
+        # link/.. is the parent of what the link names, not the link's own: another registry, and another root.
+        deep, near = self.tmp / "far" / "deep", self.tmp / "near"
+        deep.mkdir(parents=True)
+        near.mkdir()
+        (near / "link").symlink_to(deep, target_is_directory=True)
+        rec = self._spawn(task_id="c5f1e3f4", registry_path=near / "link" / ".." / "r.json",
+                          wt_root=near / "link" / ".." / "wts")
+        if os.name != "nt":  # Windows itself folds link\\.. first
+            self.assertTrue((self.tmp / "far" / "r.json").is_file())
+            self.assertTrue(os.path.samefile(Path(rec["path"]).parent, self.tmp / "far" / "wts"))
+
+    # S46 ---------------------------------------------------------------------
+    def test_s46_the_record_names_the_commit_the_branch_was_cut_from(self):
+        start = _git(self.repo, "rev-parse", "refs/heads/main", env=self.env).stdout.strip()
+        rec = self._spawn(task_id="a3f9c1d2")
+        _git(self.repo, "commit", "--allow-empty", "-qm", "main moves on", env=self.env)
+        self.assertEqual(rec["base_commit"], start)
+        self.assertEqual(json.loads(self.reg.read_text())["workers"]["a3f9c1d2"]["base_commit"], start)
 
 
 if __name__ == "__main__":

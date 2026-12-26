@@ -1,0 +1,178 @@
+test_non_reflexive_equality_fails (__main__.S21_CandidateEquality.test_non_reflexive_equality_fails) ... FAIL
+test_value_based_equality_of_distinct_instances_passes (__main__.S21_CandidateEquality.test_value_based_equality_of_distinct_instances_passes) ... FAIL
+test_candidate_cannot_change_the_runner_environment (__main__.S22_RunnerEnvironmentIsolated.test_candidate_cannot_change_the_runner_environment) ... FAIL
+test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) ... 
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='plain test') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='test swallowing every exception') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='setUpClass') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='callback only at the end') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='plain test') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='test swallowing every exception') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='setUpClass') ... FAIL
+  test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='callback only at the end') ... FAIL
+test_violation_at_import_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_violation_at_import_is_a_security_failure) ... ok
+test_returned_graph_keeps_identity (__main__.S24_ReturnedContainerAliasing.test_returned_graph_keeps_identity) ... FAIL
+test_every_rule_for_every_architecture (__main__.S25_SeccompProgram.test_every_rule_for_every_architecture) ... ok
+test_unknown_architecture_has_no_policy (__main__.S25_SeccompProgram.test_unknown_architecture_has_no_policy) ... ok
+test_forbidden_syscalls_kill_the_executor (__main__.S26_SandboxBehaviourLive.test_forbidden_syscalls_kill_the_executor) ... ok
+test_startup_probe_covers_threads_and_process_creation (__main__.S26_SandboxBehaviourLive.test_startup_probe_covers_threads_and_process_creation) ... FAIL
+test_threads_work_and_clone3_is_enosys (__main__.S26_SandboxBehaviourLive.test_threads_work_and_clone3_is_enosys) ... ok
+test_trusted_runner_sandbox_independently (__main__.S26_SandboxBehaviourLive.test_trusted_runner_sandbox_independently) ... ok
+
+======================================================================
+FAIL: test_non_reflexive_equality_fails (__main__.S21_CandidateEquality.test_non_reflexive_equality_fails)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 596, in test_non_reflexive_equality_fails
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 1/1 tests passed
+
+======================================================================
+FAIL: test_value_based_equality_of_distinct_instances_passes (__main__.S21_CandidateEquality.test_value_based_equality_of_distinct_instances_passes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 600, in test_value_based_equality_of_distinct_instances_passes
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 2/2 tests not passed: test_unhashable_stays_unhashable=fail, test_value_equal_distinct_instances=fail
+
+======================================================================
+FAIL: test_candidate_cannot_change_the_runner_environment (__main__.S22_RunnerEnvironmentIsolated.test_candidate_cannot_change_the_runner_environment)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 631, in test_candidate_cannot_change_the_runner_environment
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 1/2 tests not passed: test_b_runner_environment_unchanged=fail
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='plain test')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('malformed sync block', 'plain test', '1/1 tests not passed: test_x=error:TypeError')
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='test swallowing every exception')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'security-failure'
+- pass
++ security-failure
+ : ('malformed sync block', 'test swallowing every exception', '1/1 tests passed')
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='setUpClass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('malformed sync block', 'setUpClass', "test set mismatch: missing ['test_hidden.Tests.test_x'] extra ['setUpClass (test_hidden.Tests)']")
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='malformed sync block', context='callback only at the end')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('malformed sync block', 'callback only at the end', '1/2 tests not passed: test_x=error:TypeError')
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='plain test')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('bad environment block', 'plain test', '1/1 tests not passed: test_x=error:TypeError')
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='test swallowing every exception')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'security-failure'
+- pass
++ security-failure
+ : ('bad environment block', 'test swallowing every exception', '1/1 tests passed')
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='setUpClass')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('bad environment block', 'setUpClass', "test set mismatch: missing ['test_hidden.Tests.test_x'] extra ['setUpClass (test_hidden.Tests)']")
+
+======================================================================
+FAIL: test_each_violation_in_each_context_is_a_security_failure (__main__.S23_ProtocolViolationsAreSecurityFailures.test_each_violation_in_each_context_is_a_security_failure) (case='bad environment block', context='callback only at the end')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 667, in test_each_violation_in_each_context_is_a_security_failure
+    self.assertEqual(r["outcome"], "security-failure", (cname, xname, r["detail"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'security-failure'
+- model-failure
++ security-failure
+ : ('bad environment block', 'callback only at the end', '1/2 tests not passed: test_x=error:TypeError')
+
+======================================================================
+FAIL: test_returned_graph_keeps_identity (__main__.S24_ReturnedContainerAliasing.test_returned_graph_keeps_identity)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 700, in test_returned_graph_keeps_identity
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 2/3 tests not passed: test_cycles=error:ValueError, test_identity_and_mutation=fail
+
+======================================================================
+FAIL: test_startup_probe_covers_threads_and_process_creation (__main__.S26_SandboxBehaviourLive.test_startup_probe_covers_threads_and_process_creation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_grading_sandbox.py", line 839, in test_startup_probe_covers_threads_and_process_creation
+    self.assertIn(needle, body, needle)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'threading' not found in 'def sandbox_status(refresh: bool = False) -> tuple[bool, str]:\n    """(True, \'\') when both sandboxes work here: bwrap, no /proc, no network, seccomp kills a socket, and a\n    correct/incorrect probe grades as pass/model-failure. Else (False, reason). Cached."""\n    if _STATUS and not refresh:\n        return _STATUS["ok"], _STATUS["reason"]\n    ok, reason = False, ""\n    if os.environ.get("HOLDSHORT_SANDBOX_DISABLE") == "1":  # can only switch grading OFF (used to simulate CI)\n        _STATUS.update(ok=False, reason="disabled by HOLDSHORT_SANDBOX_DISABLE=1")\n        return False, _STATUS["reason"]\n    try:\n        if not shutil.which("bwrap"):\n            raise SandboxUnavailable("bwrap is not installed")\n        seccomp_program()\n        tests = [("test_probe.py", "import unittest, os\\nfrom probe import f, net\\nclass T(unittest.TestCase):\\n"\n                  "    def test_value(self): self.assertEqual(f(), 41 + 1)\\n"\n                  "    def test_isolated(self): self.assertEqual(net(), [False, False])\\n")]\n        good = {"probe.py": "import os\\ndef f(): return 42\\n"\n                            "def net(): return [os.path.exists(\'/proc\'), os.path.exists(\'/home\') or os.path.exists(\'/workspace\')]\\n"}\n        bad = {"probe.py": "import socket\\ndef f():\\n    socket.socket()\\n    return 42\\n"\n                           "def net(): return [False, False]\\n"}\n        key, nonce = secrets.token_bytes(32), secrets.token_hex(16)\n        g = _classify(_run_pair(good, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),\n                      key, nonce, expected_test_ids(tests))\n        b = _classify(_run_pair(bad, tests, legacy=False, timeout=15, hashseed="0", keep=None, key=key, nonce=nonce),\n                      key, nonce, expected_test_ids(tests))\n        if g["outcome"] != "pass":\n            reason = f"the sandbox probe did not pass: {g[\'outcome\']}: {g[\'detail\'][:300]}"\n        elif b["outcome"] != "model-failure" or "forbidden system call" not in b["detail"]:\n            reason = f"seccomp did not stop a socket in the probe: {b[\'outcome\']}: {b[\'detail\'][:300]}"\n        else:\n            ok = True\n    except (SandboxUnavailable, OSError) as exc:\n        reason = str(exc)\n    _STATUS.update(ok=ok, reason=reason)\n    return ok, reason\n\n' : threading
+
+----------------------------------------------------------------------
+Ran 12 tests in 3.792s
+
+FAILED (failures=13)

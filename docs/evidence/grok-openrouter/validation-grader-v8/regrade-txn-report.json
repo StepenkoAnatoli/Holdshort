@@ -1,0 +1,114 @@
+{
+ "calibration": {
+  "openrouter-run": {
+   "x-ai/grok-4.20": {
+    "original-status": "smoke-qualified (legacy 'qualified: true')",
+    "original-coding": "6/6",
+    "original-extra": null,
+    "calls": 6,
+    "raw-replies-saved": 0,
+    "reply-sha256-recorded": 6,
+    "regrade": "not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text"
+   },
+   "x-ai/grok-4.7": {
+    "original-status": "smoke-qualified (legacy 'qualified: true')",
+    "original-coding": "6/6",
+    "original-extra": null,
+    "calls": 6,
+    "raw-replies-saved": 0,
+    "reply-sha256-recorded": 6,
+    "regrade": "not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text"
+   }
+  },
+  "openrouter-run-2": {
+   "x-ai/grok-4.20": {
+    "original-status": "smoke-qualified",
+    "original-coding": "6/6",
+    "original-extra": "20/20",
+    "calls": 26,
+    "raw-replies-saved": 0,
+    "reply-sha256-recorded": 0,
+    "regrade": "not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text"
+   },
+   "x-ai/grok-4.7": {
+    "original-status": "smoke-qualified",
+    "original-coding": "6/6",
+    "original-extra": "20/20",
+    "calls": 26,
+    "raw-replies-saved": 0,
+    "reply-sha256-recorded": 0,
+    "regrade": "not possible: the runner saved only pass/fail, details and (run 1) reply sha256, never the reply text"
+   }
+  }
+ },
+ "txn-report": {
+  "openrouter-run": {
+   "model": "x-ai/grok-4.20",
+   "response-sha256": "9077288685c7b83b59c6aede04a7b74324481b75fda52d3243f1577c57b15059",
+   "files-applied": [
+    "txncli/__init__.py",
+    "txncli/core.py",
+    "txncli/__main__.py",
+    "tests/test_transactions.py",
+    "report.txt"
+   ],
+   "checks-in-sandbox": [
+    {
+     "argv": "-s -B -m unittest discover -s tests -v",
+     "rc": 0,
+     "timed_out": false,
+     "last-line": "OK"
+    },
+    {
+     "argv": "-s -B -m txncli fixtures/transactions.csv -o report.txt",
+     "rc": 0,
+     "timed_out": false,
+     "last-line": "Report written to report.txt"
+    }
+   ],
+   "report-totals-match": {
+    "food": true,
+    "transport": true,
+    "office": true,
+    "utilities": true
+   },
+   "report-mentions-10-unique": false,
+   "verdict": "pass",
+   "original-verdict": "pass (both acceptance checks rc 0, unsandboxed)"
+  },
+  "openrouter-run-2": {
+   "model": "x-ai/grok-4.20",
+   "response-sha256": "70ab8a5468863d73d162756d91d62d24cac97bcd68c5daafa00c0a1936749a42",
+   "files-applied": [
+    "txncli/__init__.py",
+    "txncli/core.py",
+    "txncli/__main__.py",
+    "tests/test_core.py",
+    "report.txt"
+   ],
+   "checks-in-sandbox": [
+    {
+     "argv": "-s -B -m unittest discover -s tests -v",
+     "rc": 0,
+     "timed_out": false,
+     "last-line": "OK"
+    },
+    {
+     "argv": "-s -B -m txncli fixtures/transactions.csv -o report.txt",
+     "rc": 0,
+     "timed_out": false,
+     "last-line": "Report written to report.txt"
+    }
+   ],
+   "report-totals-match": {
+    "food": true,
+    "transport": true,
+    "office": true,
+    "utilities": true
+   },
+   "report-mentions-10-unique": false,
+   "verdict": "pass",
+   "original-verdict": "pass (both acceptance checks rc 0, unsandboxed)"
+  }
+ }
+}

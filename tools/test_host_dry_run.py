@@ -8,6 +8,8 @@
   D6. the lifecycle proves under a directory whose name is not UTF-8 (any locale)
   D7. --keep under a non-ASCII directory proves in an ASCII locale (a C-locale child)
   D8. the lifecycle proves under a directory whose name holds a line separator (CR, U+2028)
+  D9. without spawn_worker's locks the dry run does not prove: it keeps the two spawns apart by nothing of its own
+  D10. it proves under a root reached through a symlink (macOS's /tmp is one)
 Run as part of the regression gate (tools/run_regression.py). All fixtures are
 throwaway repos under temp dirs with isolated git config; no network, no models.
 """
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -198,6 +201,40 @@ class HostDryRun(unittest.TestCase):
                 env = _isolated_env(tmp)
                 report = hd.run(_named(tmp, raw), env)
                 self.assertEqual(len(report["proofs"]), 5, report)
+
+    # D9 ----------------------------------------------------------------------
+    # The dry run held a lock of its own around both spawns, in one process, so it reported two parallel workers
+    # proved while two spawn processes lost each other's record. Its spawns run a copy of spawn_worker here whose lock
+    # does nothing and which waits after it reads the registry: the lost record must be seen.
+    def test_d9_a_spawn_that_does_not_lock_is_not_proved(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tools = tmp / "tools"
+            tools.mkdir()
+            (tools / "task_ids.py").write_bytes((REPO / "tools" / "task_ids.py").read_bytes())
+            source = (REPO / "tools" / "spawn_worker.py").read_text(encoding="utf-8")
+            lock = "    with _one_at_a_time(repo, registry_path, env):\n        return _spawn("
+            read = "both locks held (_one_at_a_time).\"\"\"\n    reg = load_registry(registry_path)\n"
+            self.assertEqual((source.count(lock), source.count(read)), (1, 2))
+            source = source.replace(lock, "    if True:\n        return _spawn(").replace(
+                read, read + "    import random; time.sleep(2 + random.random())\n")
+            (tools / "spawn_worker.py").write_text(source, encoding="utf-8")
+            root = tmp / "root"
+            root.mkdir()
+            with mock.patch.object(hd, "TOOLS", tools), self.assertRaises(hd.DryRunFailed) as failed:
+                hd.run(root, _isolated_env(tmp))
+            self.assertRegex(str(failed.exception), "P3 failed: the registry holds|spawn refused")
+
+    # D10 ---------------------------------------------------------------------
+    def test_d10_proves_under_a_root_reached_through_a_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "real").mkdir()
+            try:
+                (tmp / "link").symlink_to(tmp / "real", target_is_directory=True)
+            except (OSError, NotImplementedError) as e:
+                self.skipTest(f"this platform makes no symlink here ({e!r})")
+            self.assertEqual(len(hd.run(tmp / "link", _isolated_env(tmp))["proofs"]), 5)
 
 
 if __name__ == "__main__":
