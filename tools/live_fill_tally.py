@@ -30,6 +30,9 @@ from typing import Dict
 
 NOT_MEASURED = "not_measured"
 UNKNOWN_LATENCY = "not_measured_transport_latency"
+# A row that lacks these was written before they existed, and is a real send; a null start is a dry run
+# (pilot_report.is_dry_run). So a copy of a row leaves out what the row lacks.
+TRANSPORT_FIELDS = ("transport_started_at", "transport_finished_at")
 MEASURED_REQUIRED = ("ts", "profile_dispatched", "input_tokens", "output_tokens",
                      "cost_usd", "latency_s", "outcome", "task_id")
 
@@ -111,8 +114,7 @@ def observation_problems(obs, prices):
              "decision": obs.get("outcome"), "reason": "sheet observation",
              "reservation_id": obs.get("reservation_id"),
              "purpose": obs.get("purpose", "work"),
-             "transport_started_at": obs.get("transport_started_at"),
-             "transport_finished_at": obs.get("transport_finished_at")}
+             **{field: obs[field] for field in TRANSPORT_FIELDS if field in obs}}
     problems = pr.entry_problems(entry)
     for field in ("input_tokens", "output_tokens"):
         if type(obs.get(field)) is not int or obs[field] < 0:
@@ -137,8 +139,9 @@ def observation_problems(obs, prices):
     elif latency != UNKNOWN_LATENCY:
         problems.append("transport latency requires both start and finish evidence")
     if pr.is_dry_run(entry):
-        problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it: move"
-                        " the sheet and its .csv aside, remove the dry run's assignment or send the task for real, and import again)")
+        problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it, and"
+                        " wrote a real send without transport times the same way: move the sheet and its .csv aside and"
+                        " import again; a dry run is then named, and needs its assignment removed or a real send)")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -432,9 +435,9 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
     for line, event in effective:
         row = dict(event)
         origin = original.get(row.get("reservation_id"), row) if row["decision"] == "dispatch-reconciled" else row
-        for field in ("transport_started_at", "transport_finished_at"):
-            if row.get(field) is None:
-                row[field] = origin.get(field)
+        for field in TRANSPORT_FIELDS:
+            if row.get(field) is None and field in origin:
+                row[field] = origin[field]
         row["purpose"] = row.get("purpose", "work")
         row["observation_ts"] = origin.get("transport_finished_at") or origin["ts"]
         sampling_entries.append((line, row))
@@ -490,7 +493,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         if not empty:
             _finding("over-capacity", f"cell {cell_id!r} has no empty slot — line not imported (over-capacity task/repeat beyond plan)")
             continue
-        obs = dict(empty[0])
+        obs = {key: value for key, value in empty[0].items() if key not in TRANSPORT_FIELDS}
         ts = e["observation_ts"]
         in_toks = e["input_tokens"]
         out_toks = e["output_tokens"]
@@ -503,8 +506,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
             "ts": ts,
             "source_event_ts": e["ts"],
             "purpose": e.get("purpose", "work"),
-            "transport_started_at": started,
-            "transport_finished_at": finished,
+            **{field: e[field] for field in TRANSPORT_FIELDS if field in e},
             "inter_observation_interval_s": interval,
             "profile_dispatched": e.get("profile_id"),
             "input_tokens": in_toks,
@@ -548,7 +550,9 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         obs["repeat"] = a["repeat"] if frozen is not None else recorded_for_task + 1
         obs["assignment_slot"] = assigned_tasks.index(fixture_id) + 1
         per_task_prev_ts[tid] = ts
-        empty.pop(0).update(obs)
+        slot = empty.pop(0)
+        slot.clear()
+        slot.update(obs)
         imported[idx] = (cell_id, obs)
         # mark cell filled when it has no empties left
         if not empties[cell_id]:

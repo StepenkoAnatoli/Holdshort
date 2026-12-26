@@ -116,6 +116,38 @@ class LiveFill(unittest.TestCase):
                 # not assigned: a warm-up in an older pilot ledger must not fail every close
                 self.assertEqual(tally.import_from_ledger(self.sheet(), rows, {}, PRICES), [])
 
+    def assert_recorded_once(self, sheet, ledger, assignments, count):
+        self.assertEqual(tally.import_from_ledger(sheet, ledger, assignments), [])
+        sheet = json.loads(json.dumps(sheet))
+        self.assertEqual(tally.check_integrity(sheet), [])
+        self.assertEqual(tally.tally_summary(sheet)["observations_recorded"], count)
+        before = copy.deepcopy(sheet)
+        self.assertEqual(tally.import_from_ledger(sheet, ledger, assignments), [])
+        self.assertEqual(sheet, before)
+
+    def test_a_send_recorded_before_transport_times_existed_is_an_observation(self):
+        reserved = entry(decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None, reservation_id="r")
+        for name, sent in (("neither field", entry(reservation_id="r")),
+                           ("a null finish only", entry(reservation_id="r", transport_finished_at=None))):
+            for stray in (False, True):  # an empty slot that holds a null of its own must not pass it on
+                with self.subTest(name, stray=stray):
+                    self.assertNotIn("transport_started_at", sent)
+                    sheet = self.sheet()
+                    if stray:
+                        for cell in sheet["cells"].values():
+                            for obs in cell["observations"]:
+                                obs.update(transport_started_at=None, transport_finished_at=None)
+                    self.assert_recorded_once(sheet, [reserved, sent], self.assignments(), 1)
+
+    def test_the_frozen_schedule_takes_sends_recorded_before_transport_times_existed(self):
+        plan, rows = self.frozen_rows()
+        ledger = []
+        for n, row in enumerate(rows[:3]):
+            self.assertNotIn("transport_started_at", row)
+            ledger += [{**row, "decision": "dispatch-reserved", "input_tokens": None, "output_tokens": None,
+                        "cost_usd": None, "reservation_id": f"r{n}"}, {**row, "reservation_id": f"r{n}"}]
+        self.assert_recorded_once(self.sheet(), ledger, plan["assignments"], 3)
+
     def test_only_a_real_work_send_stands_in_for_a_dry_run(self):
         reserved = entry(decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None, reservation_id="r")
         dry = entry(reservation_id="r", transport_started_at=None)  # as main wrote it
