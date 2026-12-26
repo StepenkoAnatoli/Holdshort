@@ -1,0 +1,28 @@
+Grok / xAI host adapter skeleton.
+Implement model calls via the xAI API or Grok agent here.
+Policy check:
+OK: 3 skill(s) validated:
+ - holdshort: SKILL.md + 24 reference file(s)
+ - holdshort-eval-prep: SKILL.md + 1 reference file(s)
+ - holdshort-review: SKILL.md + 2 reference file(s)
+Task brief:
+  task: csv-summary (category general-coding), workspace /workspace/holdshort-grok-runs/openrouter-run-2/txn-workspace
+Difficulty:        trivial
+Route:             blocked
+Profile:           none — blocked
+Isolation:         none
+IsolationReason:   blocked: nothing is dispatched, nothing to isolate
+Owner:             none
+HumanGate:         none
+NestedAllowed:     no
+MaxNestingDepth:   0
+Reservations:      unknown/blocked
+Calls:             0 / 3
+Deadline:          open until 2026-12-05T18:00:00Z
+Uncertainty:       direct, speculative and nested routes are not modeled by this adapter; fingerprints, prices and allowances come from the host policy as given
+Advisory: recommendation only — no dispatch performed or claimed
+FirstFailingGate:  Gate 1 (permissions/privacy): task 'csv-summary' (category 'general-coding') is outside the authorization scope (default deny) [openrouter-x-ai-grok-4.20]
+Gate walk:
+  openrouter-x-ai-grok-4.20: gate 1: task 'csv-summary' (category 'general-coding') is outside the authorization scope (default deny)
+  openrouter-x-ai-grok-4.7: gate 1: task 'csv-summary' (category 'general-coding') is outside the authorization scope (default deny)
+No dispatch. openrouter-x-ai-grok-4.20 and openrouter-x-ai-grok-4.7 are not eligible.

@@ -1,0 +1,26 @@
+test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes (tools.test_grok_openrouter.Helpers.test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes) ... ok
+test_q2_apply_files_writes_only_inside_permitted_effects (tools.test_grok_openrouter.Helpers.test_q2_apply_files_writes_only_inside_permitted_effects) ... ok
+test_q3_checks_run_supervised_with_a_scrubbed_environment (tools.test_grok_openrouter.Helpers.test_q3_checks_run_supervised_with_a_scrubbed_environment) ... ok
+test_q4_calibration_extra_tasks_rule_and_prompt_only_loading (tools.test_grok_openrouter.Helpers.test_q4_calibration_extra_tasks_rule_and_prompt_only_loading) ... ok
+test_o1_reserve_then_settle_with_reported_cost_and_redacted_log (tools.test_grok_openrouter.OpenRouterTransport.test_o1_reserve_then_settle_with_reported_cost_and_redacted_log) ... ok
+test_o2_cost_falls_back_to_tokens_x_price_then_to_the_worst_case (tools.test_grok_openrouter.OpenRouterTransport.test_o2_cost_falls_back_to_tokens_x_price_then_to_the_worst_case) ... ok
+test_o3_an_unsettled_reservation_counts_at_its_worst_case (tools.test_grok_openrouter.OpenRouterTransport.test_o3_an_unsettled_reservation_counts_at_its_worst_case) ... ok
+test_o4_the_stop_at_refuses_before_sending (tools.test_grok_openrouter.OpenRouterTransport.test_o4_the_stop_at_refuses_before_sending) ... ok
+test_o5_no_key_or_no_max_tokens_refuses (tools.test_grok_openrouter.OpenRouterTransport.test_o5_no_key_or_no_max_tokens_refuses) ... ok
+test_o6_max_tokens_fits_the_budget (tools.test_grok_openrouter.OpenRouterTransport.test_o6_max_tokens_fits_the_budget) ... ok
+test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers (tools.test_grok_openrouter.OpenRouterTransport.test_o7_review5_n03_settlements_and_reservations_must_be_exact_non_negative_integers) ... ok
+test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification (tools.test_grok_openrouter.OpenRouterTransport.test_o8_review5_n03_a_persisted_ledger_with_a_bad_amount_fails_verification) ... ok
+test_p1_real_mode_is_off_by_default (tools.test_grok_openrouter.RealDispatch.test_p1_real_mode_is_off_by_default) ... ok
+test_p2_only_the_openrouter_base_url (tools.test_grok_openrouter.RealDispatch.test_p2_only_the_openrouter_base_url) ... ok
+test_p3_policy_must_be_real_and_name_both_destinations (tools.test_grok_openrouter.RealDispatch.test_p3_policy_must_be_real_and_name_both_destinations) ... ok
+test_p4_key_and_ledgers_are_required (tools.test_grok_openrouter.RealDispatch.test_p4_key_and_ledgers_are_required) ... ok
+test_p5_budget_and_reservation_refuse_before_sending (tools.test_grok_openrouter.RealDispatch.test_p5_budget_and_reservation_refuse_before_sending) ... ok
+test_p6_blocked_briefs_tampering_and_replay_refuse_in_real_mode (tools.test_grok_openrouter.RealDispatch.test_p6_blocked_briefs_tampering_and_replay_refuse_in_real_mode) ... ok
+test_p7_secret_in_a_source_file_is_not_sent (tools.test_grok_openrouter.RealDispatch.test_p7_secret_in_a_source_file_is_not_sent) ... ok
+test_p8_in_process_send_reserves_settles_and_writes_the_reply (tools.test_grok_openrouter.RealDispatch.test_p8_in_process_send_reserves_settles_and_writes_the_reply) ... REFUSED in child: authorization already used (single use); nothing sent
+ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 1.806s
+
+OK

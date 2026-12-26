@@ -1,0 +1,1428 @@
+=== HOLDSHORT EVIDENCE LABEL (added later; not part of the review) ===
+Reviewed commit: 321ed56 (321ed56f3aade60e5143e7fe6bc337ac1ee5ebc1, named in the review text; the code baseline it names is 945c00a)
+Status: P1 (membership operand) addressed in f61e691; P2 run-policy exact pins and finite budget addressed in a6cea41; snapshot untrusted-contract tests in f61e691 (see README); awaiting re-review.
+Sanitization: stored verbatim except that any line-number prefixes and 'continue?' markers were removed (none were present). Checked line by line against every file in the private folder: no shared line of 20+ characters; no hidden test, reference or overlay content; nothing redacted.
+=== review text follows ===
+
+HOLDSHORT PR #186 — ADVERSARIAL SECURITY RE-REVIEW 7
+
+Repository: StepenkoAnatoli/Holdshort
+Branch: feat/grok-openrouter-real-dispatch
+Pinned HEAD: 321ed56f3aade60e5143e7fe6bc337ac1ee5ebc1
+Last code change: 945c00a
+Review scope: committed source at 321ed56f3aade60e5143e7fe6bc337ac1ee5ebc1
+
+REVIEW METHOD
+=============
+
+STATUS: SOURCE-VERIFIED.
+
+I inspected the committed source at the pinned SHA, including:
+
+- hosts/grok/sandbox_grade.py
+- hosts/grok/openrouter_calibrate.py
+- hosts/grok/openrouter.py
+- hosts/grok/calibration_store.py
+- hosts/grok/openrouter_run_policy.py
+- hosts/grok/calibrate66.py
+- hosts/grok/calibration-tasks/PROTOCOL-66.json
+- tools/test_grading_sandbox.py
+- docs/evidence/grok-openrouter/README.md
+- docs/evidence/grok-openrouter/reviews/a20e68b-sandbox-review.txt
+
+I did not execute the test suite, launch bubblewrap, run the private
+66-task validation, or make an OpenRouter request.
+
+I distinguish:
+- VERIFIED: supported by the committed implementation.
+- REFUTED: contradicted by the committed implementation.
+- SOURCE-DEMONSTRATED: a concrete attack follows from the code.
+- RISK: a possible weakness not demonstrated as a successful bypass.
+
+The supplied validation results are treated as committed evidence,
+not independently reproduced results.
+
+
+============================================================
+1. EXECUTIVE VERDICT
+============================================================
+
+DO NOT MERGE YET.
+
+The review-6 architectural change is substantially correct.
+
+The most important improvement is real:
+
+The runner now performs candidate-versus-expected structural
+comparison. The expected assertion operand is not ordinarily
+transmitted to the executor.
+
+I found no source-demonstrated way to replace the runner's
+comparison function from candidate code.
+
+I also found no source-demonstrated way to make a malformed
+snapshot automatically compare equal to an arbitrary unknown
+runner-owned expected value.
+
+However, there is one remaining confidentiality exception that
+matters under the stated malicious-candidate threat model:
+
+A candidate-defined __contains__ method receives the membership
+operand through the executor protocol.
+
+This is explicitly documented, but it means the absolute claim
+that expected assertion operands never reach the executor is
+not true.
+
+There are also two smaller hardening issues:
+
+1. The executor's snapshot-producing function is itself mutable
+   from candidate code.
+2. The run-policy pin verification fails open if the recorded
+   execution-path dictionary is missing its policy entry.
+
+Additionally, the user-supplied per-run budget accepts NaN and
+infinity without validation.
+
+These findings do not establish that the current 66-task results
+are forged. They establish remaining gaps in the stated security
+contract.
+
+Summary:
+
+G-01: VERIFIED, with a snapshot-integrity qualification.
+G-02: VERIFIED for equality; REFUTED as an absolute confidentiality claim.
+G-03: VERIFIED.
+G-04: VERIFIED for the normal launcher path; additional fail-open
+      condition identified in the policy writer.
+
+New findings:
+P1 — Candidate-defined __contains__ receives expected operands.
+P2 — Snapshot producer is replaceable.
+P2 — Run-policy pin verification is conditional.
+P2 — Non-finite per-run budget is accepted.
+
+
+============================================================
+2. G-01 — COMPARISON MOVED INTO THE TRUSTED RUNNER
+============================================================
+
+STATUS: VERIFIED, WITH A QUALIFICATION.
+
+Files:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+
+654-658
+660-712
+857-863
+983-1097
+1100-1222
+
+The new architecture is materially different from the old one.
+
+The executor handles:
+
+    elif op == "snap":
+        res = _snapshot(obj)
+
+It does not receive the expected assertion operand.
+
+The runner handles:
+
+    def _candidate_equals(ref, other):
+        snap = ref._op("snap")
+        return _snap_eq(snap, other, _snap_nodes(snap), set())
+
+This is the correct direction.
+
+The comparison implementation is in RUNNER, which does not
+execute candidate code.
+
+The executor does not contain the runner's _snap_eq implementation.
+
+Consequently, this old attack:
+
+    import __main__
+    __main__._compare = lambda *a, **k: True
+
+does not replace the actual trusted comparison.
+
+Likewise, replacing these names in the executor:
+
+    _compare
+    _compare_ne
+    _struct_eq
+    _snap_eq
+    _candidate_equals
+
+does not replace the corresponding functions in the separate
+runner process.
+
+The S29 replacement tests correctly demonstrate that the
+previous direct comparator-replacement attack no longer works.
+
+IMPORTANT QUALIFICATION: SNAPSHOT PRODUCER MUTABILITY
+
+There is another function involved in this boundary:
+
+    _snapshot
+
+It executes in the candidate's interpreter.
+
+The executor is launched using Python -c, making its main module
+accessible through:
+
+    import __main__
+
+Candidate code can therefore replace the snapshot producer itself.
+
+For example:
+
+    import __main__
+
+    __main__._snapshot = lambda obj: [
+        "seq",
+        "list",
+        [["s", 7319]]
+    ]
+
+    class Wrong:
+        pass
+
+    def answer():
+        return Wrong()
+
+If the hidden assertion is:
+
+    self.assertEqual(answer(), [7319])
+
+the runner receives a syntactically valid snapshot describing
+[7319], despite the actual candidate result being a Wrong object.
+
+This is a source-demonstrated ability to forge the observation.
+
+However, there is an important distinction:
+
+The candidate still does not learn the expected operand.
+
+The forged snapshot can describe data the candidate already
+knows or guesses. This is not an demonstrated way to compare
+equal to an arbitrary unknown expected value.
+
+It is therefore not equivalent to the old universal comparator
+replacement vulnerability.
+
+The candidate could also simply return [7319] if it knows
+that value.
+
+Nevertheless, the current S29 tests do not test replacement
+of the actual executor-side _snapshot function.
+
+S29 PATCH currently targets:
+
+    ('_compare', '_struct_eq', '_snap_eq', '_candidate_equals')
+
+Those are not the executor's snapshot-producing function.
+
+RECOMMENDATION:
+
+Add an explicit test that replaces __main__._snapshot at
+candidate import and during a call.
+
+Prefer making the snapshot producer inaccessible to candidate
+mutation, for example by placing it in a separately protected
+execution context or using a dedicated immutable snapshot
+service.
+
+At minimum, document that snapshots are untrusted observations,
+not authenticated representations of the candidate's actual
+object graph.
+
+G-01 CONCLUSION:
+
+The original comparator-replacement finding is fixed.
+
+The runner independently compares the received snapshot.
+
+The snapshot producer remains candidate-controlled, but I
+did not establish a way to use this to learn or satisfy an
+arbitrary unknown expected operand.
+
+G-01: VERIFIED, WITH HARDENING REQUIRED.
+
+
+============================================================
+3. G-02 — EXPECTED VALUES MUST NOT REACH THE EXECUTOR
+============================================================
+
+STATUS: VERIFIED FOR EQUALITY.
+STATUS: REFUTED AS AN ABSOLUTE PROTOCOL GUARANTEE.
+
+Files:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+
+827-862
+1093-1105
+1157-1184
+1205-1216
+
+A. Equality
+
+The ordinary equality path is correct.
+
+For a candidate object compared against a runner-owned value:
+
+    def __eq__(self, o):
+        if CODEC.quiet:
+            return self._same(o)
+        if type(o) is RemoteRef:
+            return self._op("eq", CODEC.enc(o)) is True
+        return _candidate_equals(self, o)
+
+The expected value is never encoded and sent to the executor.
+
+For candidate-versus-candidate comparison, the executor receives
+the other candidate reference.
+
+That is the intended distinction.
+
+B. Inequality
+
+    def __ne__(self, o):
+        return not self.__eq__(o)
+
+This correctly reuses the protected equality path.
+
+There is no separate expected-value inequality request.
+
+C. Nested containers
+
+The snapshot comparison recursively handles:
+
+- Lists.
+- Tuples.
+- Dictionaries.
+- Sets.
+- Frozensets.
+- OrderedDict.
+- Deques.
+- Scalars.
+- Cycles and repeated references.
+
+The comparison uses runner-owned data.
+
+I found no new direct expected-value transmission through
+the ordinary equality implementation.
+
+D. Membership: THE KNOWN EXCEPTION
+
+Relevant lines: 1157-1184.
+
+For an object whose snapshot indicates a candidate-defined
+__contains__ method:
+
+    r = self._op("contains", CODEC.enc(v))
+
+The membership operand is sent to the executor.
+
+This is intentional because the candidate's own __contains__
+method must answer the membership question.
+
+Concrete attack:
+
+    class Container:
+        def __contains__(self, value):
+            # Candidate code now receives the membership operand.
+            ...
+
+    def answer():
+        return Container()
+
+Hidden test:
+
+    self.assertIn("SECRET-MARKER", answer())
+
+The executor receives SECRET-MARKER.
+
+The candidate can record it in its own state and subsequently
+return it through an ordinary candidate observation.
+
+This is not hypothetical. It follows directly from the
+committed protocol implementation.
+
+The current S29 channel test does not cover this case.
+
+It tests:
+
+- List subclasses.
+- Ordinary objects.
+- Nested lists.
+- Dictionaries.
+- Equality.
+- Inequality.
+- Membership where the candidate object is iterated.
+
+It does not test a candidate-defined class with its own
+__contains__ implementation.
+
+This limitation is already documented in the PR context.
+I am not presenting it as a newly discovered implementation
+regression.
+
+But it remains a security-contract exception.
+
+E. Other transmission paths
+
+The other paths need to be classified correctly.
+
+RemoteRef.__call__:
+Sends arguments and keyword arguments to candidate code.
+
+RemoteRef.__setattr__:
+Sends attribute values to candidate code.
+
+RemoteRef.__setitem__:
+Sends keys and values to candidate code.
+
+RemoteRef.__getitem__:
+Sends lookup keys to candidate code.
+
+These are test inputs, not automatically expected assertion
+operands.
+
+A test that deliberately patches a candidate object's
+attribute with a value necessarily exposes that value.
+
+Similarly, callbacks can return runner-owned objects to
+candidate code when the test deliberately passes a callback
+as an input.
+
+These are part of the supported interaction semantics.
+
+They should not be confused with the ordinary assertion
+comparison path.
+
+F. Exceptions
+
+The executor returns exception information through _err(),
+including exception arguments and a string representation.
+
+Those are candidate-generated outputs.
+
+I found no source-demonstrated path in the inspected exception
+handling that automatically transmits a runner-owned expected
+assertion operand.
+
+G. Shared-container synchronization
+
+The shared-container protocol synchronizes runner-owned
+mutable containers passed to candidate code.
+
+That is intentional input sharing.
+
+It is not evidence that every expected assertion value is
+transmitted.
+
+However, a test must not assume that an object is confidential
+merely because it is later used as an assertion operand if the
+same object was previously passed to candidate code.
+
+G-02 CONCLUSION:
+
+Equality and inequality are correctly separated.
+
+The expected operand does not enter the executor through
+ordinary equality assertions.
+
+The universal confidentiality claim remains false because
+candidate-defined __contains__ receives its member operand.
+
+SEVERITY: P1 for a strict hidden-value confidentiality contract.
+
+REQUIRED DECISION:
+
+Either:
+
+1. Do not invoke candidate-defined __contains__ with a
+   runner-owned assertion operand; use runner-side iteration
+   and structural comparison instead.
+
+Or:
+
+2. Explicitly classify membership against candidate-defined
+   classes as an operation that intentionally discloses its
+   operand, and prohibit its use with confidential expected
+   values.
+
+I recommend option 1 for this grader.
+
+If the intended semantics require candidate-defined
+__contains__, the confidentiality limitation must remain
+explicit and must not be described as complete expected-value
+isolation.
+
+
+============================================================
+4. FORGED SNAPSHOTS AND STRUCTURAL COMPARISON
+============================================================
+
+STATUS: NO UNIVERSAL UNKNOWN-EXPECTED BYPASS DEMONSTRATED.
+
+Files:
+hosts/grok/sandbox_grade.py
+
+Relevant lines:
+
+660-712
+983-1090
+
+I inspected the structural comparison implementation.
+
+A. Malformed snapshots
+
+The comparison rejects malformed nodes.
+
+Examples:
+
+- Unknown node tags.
+- Invalid scalar representations.
+- Invalid back-reference indexes.
+- Invalid container shapes.
+- Invalid mapping pairs.
+- Unsupported reference nodes.
+- Excessive recursion.
+
+A malformed node does not become a successful comparison.
+
+B. Sets and mappings
+
+_snap_match performs one-to-one matching.
+
+It maintains a used array.
+
+This prevents the simple duplicate-element attack where one
+snapshot element is matched repeatedly against the same
+runner-owned element.
+
+Dictionary and set matching therefore do not simply rely
+on candidate-controlled equality.
+
+C. OrderedDict
+
+The implementation explicitly checks order when the expected
+value is an OrderedDict.
+
+For ordinary dictionaries, order-independent matching is
+used.
+
+That matches the documented contract.
+
+D. Cycles
+
+The active-pair mechanism handles cyclic structures.
+
+I found no source-demonstrated path in which a malformed
+back-reference alone makes an arbitrary unknown expected
+value equal.
+
+E. Scalar handling
+
+The snapshot contains exact builtin scalar types.
+
+The runner compares those against its own scalar values.
+
+Python's ordinary scalar equality semantics are retained.
+
+F. Opaque references
+
+Unknown candidate objects become reference nodes.
+
+Those nodes do not compare equal to ordinary runner-owned
+data.
+
+This is an important fail-closed property.
+
+G. Snapshot tampering
+
+As described in section 2, candidate code can replace
+_snapshot and forge its observations.
+
+This means the snapshot is not cryptographically or
+architecturally authenticated.
+
+However, I found no mechanism by which that alone exposes
+the unknown expected value to the candidate.
+
+I therefore distinguish:
+
+- Forging an observation: SOURCE-DEMONSTRATED.
+- Automatically passing an arbitrary unknown assertion:
+  NOT DEMONSTRATED.
+- Extracting the expected operand through the normal
+  equality protocol: NOT DEMONSTRATED.
+
+The documented limitation that a forged snapshot can only
+describe candidate-known data is important.
+
+Do not silently upgrade that statement into a claim that
+the snapshot producer itself is trusted.
+
+
+============================================================
+5. G-03 — HEADROOM PROBE ORDER
+============================================================
+
+STATUS: VERIFIED FIXED.
+
+File:
+hosts/grok/openrouter_calibrate.py
+
+Relevant lines:
+
+513-563
+579-597
+
+The code performs:
+
+    for model in args.models:
+        attempts, repeats, probe, exhausted = [], [], None, False
+        try:
+            r = call(
+                model,
+                [{"role": "user", "content": probe_prompt}],
+                2000,
+                args,
+                f"{model}:headroom",
+                prices
+            )
+
+Only after this call does it execute:
+
+    for t in protocol["task-order"]:
+        ...
+
+And then the repeat panel.
+
+The mandatory headroom probe is therefore the first request
+for each model.
+
+This addresses review-6 G-03.
+
+The protocol also explicitly documents this order.
+
+I found no regression in the sequencing.
+
+One qualification:
+
+The probe being first does not mean every failed probe
+immediately prevents all subsequent calls.
+
+The implementation records the probe result and classification
+happens later.
+
+That is not the original ordering vulnerability.
+
+The mandatory classifier still prevents an unsuccessful or
+invalid probe from producing a smoke-qualified result.
+
+G-03: VERIFIED.
+
+
+============================================================
+6. G-04 — EXECUTION-PATH PINNING
+============================================================
+
+STATUS: VERIFIED FOR THE NORMAL PAID-RUN PATH.
+STATUS: POLICY-WRITER HARDENING STILL REQUIRED.
+
+A. Protocol
+
+File:
+hosts/grok/calibration-tasks/PROTOCOL-66.json
+
+Lines 64-72.
+
+The protocol pins:
+
+- calibration_store.py
+- openrouter.py
+- openrouter_calibrate.py
+- openrouter_run_policy.py
+- sandbox_grade.py
+
+The protocol SHA is:
+
+28ce5a90e99609f4bb5538043b239f8649c31a2399fc5147aad7218c1bfec040
+
+B. Launcher
+
+File:
+hosts/grok/calibrate66.py
+
+Lines 26-56.
+
+The launcher defines the exact execution-path set.
+
+It checks:
+
+    set(pins) != set(EXECUTION_PATH)
+
+It reads each file once.
+
+It verifies each SHA-256.
+
+It stores the verified bytes.
+
+It then executes the verified openrouter_calibrate.py bytes.
+
+This is the correct approach.
+
+The file cannot be substituted between the verification read
+and the subsequent execution read because the verified bytes
+are executed directly.
+
+C. Real-run restriction
+
+openrouter_calibrate.main checks the launcher-provided
+verification context before proceeding with a real run.
+
+The normal real-run route therefore cannot simply import
+the unverified calibration implementation and make a paid call.
+
+D. Run-policy writer
+
+File:
+hosts/grok/openrouter_run_policy.py
+
+Lines 34-45.
+
+Current code:
+
+    pinned = results.get("execution-path-sha256")
+
+    if isinstance(pinned, dict) and (
+        "openrouter_run_policy.py" in pinned
+        or "calibration_store.py" in pinned
+    ):
+        if pinned.get("openrouter_run_policy.py") != sha(...):
+            raise SystemExit(...)
+
+There is a fail-open condition here.
+
+If the execution-path dictionary is missing, or if it exists
+but omits both tested keys, this verification is skipped.
+
+The protocol itself requires the policy file.
+
+The launcher requires the exact five-file pin set.
+
+But the policy writer does not independently enforce that
+the results dictionary matches the protocol dictionary.
+
+Concrete example:
+
+A calibration directory contains:
+
+- A protocol.json whose SHA is correct.
+- A results.json whose protocol-sha256 matches that protocol.
+- A results.json whose execution-path-sha256 has been removed
+  or replaced with an empty dictionary.
+- Otherwise apparently smoke-qualified model records.
+
+The policy writer's conditional pin check is skipped.
+
+This is not a demonstrated bypass of the normal launcher.
+It is a source-demonstrated fail-open condition in the
+downstream policy validation.
+
+A malicious operator could already alter results.json to
+fabricate qualification records, so this is not a complete
+independent trust boundary.
+
+Nevertheless, the pin check should not be conditional.
+
+REQUIRED FIX:
+
+Require:
+
+    pinned = results.get("execution-path-sha256")
+    protocol_pins = protocol.get("execution-path-sha256")
+
+    if not isinstance(pinned, dict):
+        refuse()
+
+    if pinned != protocol_pins:
+        refuse()
+
+    if set(pinned) != EXPECTED_EXECUTION_PATH:
+        refuse()
+
+    if pinned["openrouter_run_policy.py"] != sha(
+        Path(__file__).resolve()
+    ):
+        refuse()
+
+Also verify the other execution-path hashes against the
+recorded protocol pins where the policy writer is intended
+to validate the complete calibration artifact.
+
+G-04 CONCLUSION:
+
+The normal launcher and protocol pinning are correct.
+
+The downstream writer's conditional check is weaker than
+the launcher.
+
+G-04: VERIFIED WITH A P2 HARDENING FINDING.
+
+
+============================================================
+7. LAUNCHER AND TRUST-ROOT BYPASS
+============================================================
+
+STATUS: NO NEW BYPASS DEMONSTRATED.
+
+File:
+hosts/grok/calibrate66.py
+
+The launcher is the trust root.
+
+This is explicitly acknowledged in its documentation.
+
+It does not pin itself.
+
+That is an unavoidable trust assumption for this architecture
+unless the launcher is independently authenticated or executed
+from a separately trusted installation.
+
+The following are true:
+
+- Changing sandbox_grade.py breaks the protocol pin.
+- Changing openrouter.py breaks the protocol pin.
+- Changing openrouter_calibrate.py breaks the protocol pin.
+- Changing calibration_store.py breaks the protocol pin.
+- Changing openrouter_run_policy.py breaks the protocol pin.
+- Changing PROTOCOL-66.json breaks the launcher protocol hash.
+- Adding or removing a pinned execution-path file breaks
+  the exact-set check.
+- The launcher executes verified bytes rather than importing
+  a second copy from disk.
+
+I found no normal-path launcher bypass.
+
+However, an attacker who can replace calibrate66.py itself
+can replace the entire trust mechanism.
+
+That is an acknowledged trust-root limitation, not a
+newly demonstrated vulnerability.
+
+Operational requirement:
+
+Before any paid run, independently verify the launcher SHA
+against an independently recorded trusted value.
+
+Do not obtain the trusted SHA from the same mutable checkout
+being verified.
+
+
+============================================================
+8. SPEND-GUARD REVIEW
+============================================================
+
+STATUS: MAIN ACCOUNTING FIX VERIFIED.
+STATUS: ONE NEW P2 INPUT-VALIDATION FINDING.
+
+File:
+hosts/grok/openrouter.py
+
+Relevant lines:
+
+41-47
+129-175
+253-316
+332-369
+
+A. Hard cap
+
+The implementation defines:
+
+    HARD_CAP_USD = 5.00
+    STOP_AT_USD = 4.50
+
+The stop is capped by both values.
+
+B. Reservation
+
+reserve() checks exact integer microdollars.
+
+It rejects:
+
+- Negative values.
+- Zero reservations.
+- Booleans.
+- Floats.
+- Strings.
+- Other non-integer values.
+
+The check occurs before the reservation is written.
+
+C. Settlement
+
+settle() requires an exact non-negative integer.
+
+This correctly fixes the review-5 negative-settlement issue.
+
+D. Ledger verification
+
+_verify() checks:
+
+- Hash-chain continuity.
+- Sequence positions.
+- Reservation uniqueness.
+- Settlement existence.
+- Duplicate settlements.
+- Exact integer reservation amounts.
+- Exact integer settlement amounts.
+
+_spent() counts the actual settlement when present and
+otherwise retains the reservation's worst-case amount.
+
+I found no new source-demonstrated negative-settlement
+spend-reduction attack.
+
+E. Actual billing limitation
+
+The accounting system uses a price snapshot and a 25%
+margin.
+
+It cannot mathematically guarantee that an external provider
+will never charge more than the estimated worst-case amount.
+
+A provider-side pricing discrepancy or unexpected billing
+behavior could produce an actual bill above the reservation.
+
+The system does, however, conservatively account for
+unknown usage and prevents further reservations when
+recorded spending exceeds the stop.
+
+This is a limitation of external billing estimation, not
+a demonstrated ledger bypass.
+
+F. NEW FINDING: NON-FINITE --budget-usd
+
+File:
+hosts/grok/openrouter_calibrate.py
+
+Relevant lines:
+
+519
+557-559
+
+The argument is declared as:
+
+    ap.add_argument("--budget-usd", type=float, default=1.50)
+
+There is no finite-value validation.
+
+Later:
+
+    args.stop_at = min(
+        OR.STOP_AT_USD,
+        start_spent + args.budget_usd
+    )
+
+Python accepts:
+
+    --budget-usd nan
+
+It also accepts:
+
+    --budget-usd inf
+
+For NaN, the min operation can select the first argument,
+4.50, because comparisons with NaN are false.
+
+Consequently:
+
+    --budget-usd nan
+
+can silently result in the full $4.50 stop allowance rather
+than rejecting the malformed budget.
+
+This does not bypass the global $4.50 stop or $5 hard cap.
+
+It does bypass the operator's intended per-run budget.
+
+Severity: P2.
+
+Concrete fix:
+
+    if not math.isfinite(args.budget_usd):
+        raise SystemExit("--budget-usd must be finite")
+
+    if args.budget_usd <= 0:
+        raise SystemExit("--budget-usd must be positive")
+
+Also validate that the resulting stop is finite and positive.
+
+Add tests for:
+
+- nan
+- inf
+- -inf
+- negative values
+- zero
+- ordinary positive values
+
+SPEND CONCLUSION:
+
+The negative-settlement vulnerability remains fixed.
+
+I found no demonstrated way for candidate code to reduce
+the ledger's recorded spending through a negative settlement.
+
+The non-finite per-run budget issue should be fixed before
+relying on the requested budget as an operational limit.
+
+
+============================================================
+9. NEW FINDINGS
+============================================================
+
+P1 — CANDIDATE-DEFINED __CONTAINS__ RECEIVES ASSERTION OPERANDS
+
+File:
+hosts/grok/sandbox_grade.py
+
+Lines:
+1157-1175
+
+Status:
+SOURCE-DEMONSTRATED.
+
+Impact:
+
+A candidate-defined __contains__ method receives the
+runner-owned membership operand.
+
+This can expose confidential assertion data to candidate code.
+
+Concrete reproducer:
+
+    class Container:
+        def __contains__(self, value):
+            self.last_seen = value
+            return True
+
+    def answer():
+        return Container()
+
+Test:
+
+    self.assertIn("HIDDEN-MARKER", answer())
+
+The executor receives HIDDEN-MARKER.
+
+Fix:
+
+Do not send runner-owned assertion operands to candidate
+__contains__.
+
+Perform membership through trusted runner-side iteration
+and structural comparison, or explicitly reject this
+operation when confidentiality is required.
+
+This is the principal remaining information-isolation issue.
+
+------------------------------------------------------------
+
+P2 — SNAPSHOT PRODUCER IS REPLACEABLE
+
+File:
+hosts/grok/sandbox_grade.py
+
+Lines:
+543-576
+654-712
+857-863
+
+Status:
+SOURCE-DEMONSTRATED.
+
+Impact:
+
+Candidate code can access the executor's __main__ module
+and replace _snapshot.
+
+The runner still performs its own comparison, but the
+observation being compared can be forged.
+
+I did not demonstrate a way to use this to satisfy an
+arbitrary unknown expected value.
+
+Fix:
+
+Add a regression that replaces _snapshot at import and
+during execution.
+
+Make the snapshot producer resistant to candidate mutation,
+or explicitly treat all snapshot data as untrusted and
+ensure the trust contract never implies otherwise.
+
+This is a defense-in-depth issue rather than a demonstrated
+universal expected-value bypass.
+
+------------------------------------------------------------
+
+P2 — RUN-POLICY PIN CHECK FAILS OPEN
+
+File:
+hosts/grok/openrouter_run_policy.py
+
+Lines:
+34-45
+
+Status:
+SOURCE-DEMONSTRATED.
+
+Impact:
+
+The current verification is conditional on the recorded
+execution-path dictionary containing one of two names.
+
+A missing or incomplete dictionary can bypass the
+current-file hash check.
+
+Fix:
+
+Require exact equality between the execution-path hashes
+in results.json and protocol.json.
+
+Require the exact expected file set.
+
+Refuse missing entries.
+
+------------------------------------------------------------
+
+P2 — NON-FINITE PER-RUN BUDGET
+
+File:
+hosts/grok/openrouter_calibrate.py
+
+Lines:
+519
+557-559
+
+Status:
+SOURCE-DEMONSTRATED.
+
+Impact:
+
+NaN or infinity can defeat the intended per-run budget
+and permit spending up to the global stop.
+
+Fix:
+
+Require math.isfinite(args.budget_usd) and a strictly
+positive value before any paid request.
+
+
+============================================================
+10. EARLIER FINDINGS REASSESSMENT
+============================================================
+
+Finding                         Result
+------------------------------------------------------------
+
+G-01 Comparator replacement     VERIFIED FIXED
+G-01 Snapshot producer trust    HARDENING REQUIRED
+G-02 Equality operand leakage   VERIFIED FIXED
+G-02 Membership confidentiality REFUTED AS ABSOLUTE CLAIM
+G-03 Headroom probe ordering    VERIFIED FIXED
+G-04 Execution-path pin         VERIFIED NORMAL PATH
+G-04 Policy writer validation   P2 HARDENING REQUIRED
+
+N-01 Recursive hostile equality VERIFIED FIXED IN SOURCE
+N-02 Tuple/frozenset identity   VERIFIED FIXED IN SOURCE
+N-03 Negative settlement        VERIFIED FIXED IN SOURCE
+
+F-02 Environment isolation      NO NEW REGRESSION FOUND
+F-03 Protocol finalization      NO NEW REGRESSION FOUND
+F-04 AST policy                 REMAINS LINT ONLY
+F-05 Container identity         DOCUMENTED LIMITS RETAINED
+F-06 Execution-path pin         VERIFIED WITH TRUST-ROOT LIMIT
+F-07 Seccomp/process controls   SOURCE-VERIFIED
+
+Important distinction:
+
+I have not independently reproduced the reported 57 + 47 + 20
+test results.
+
+The repository evidence README records those results and
+the 66-task validation.
+
+I consider them useful committed evidence.
+
+They are not equivalent to my independently executing
+the tests at 321ed56.
+
+
+============================================================
+11. REQUIRED REGRESSION TESTS
+============================================================
+
+Before another merge review, I recommend adding the following.
+
+A. Snapshot producer tampering
+
+Candidate patches:
+
+    __main__._snapshot
+
+At import.
+
+During a function call.
+
+Expected result: the patch must not silently produce a
+passing grade for an incorrect observation.
+
+B. Snapshot helper tampering
+
+Attempt to replace:
+
+    __main__._MRO
+    __main__._CDICT
+    __main__._SNAP_LEAVES
+    __main__._SNAP_MAX_NODES
+    __main__.CODEC.export
+
+Verify that none of these modifications can make the
+runner accept an incorrect observation.
+
+C. Candidate-defined membership
+
+Use:
+
+    class Evil:
+        def __contains__(self, value):
+            ...
+
+Assert that a unique expected marker never arrives in
+the executor when the grader claims confidential
+expected-value isolation.
+
+D. Callback isolation
+
+Pass callbacks returning nested mutable containers.
+
+Verify that callback inputs and outputs are distinguished
+from assertion operands.
+
+E. Exception isolation
+
+Exercise candidate exceptions containing unusual objects,
+nested arguments and custom string representations.
+
+Verify that no runner-owned expected operand is accidentally
+serialized through exception handling.
+
+F. Shared-container isolation
+
+Test:
+
+- Expected values that alias input containers.
+- Expected values that do not alias input containers.
+- Nested shared containers.
+- Mutation during candidate execution.
+- Multiple references to the same container.
+
+G. Run-policy pinning
+
+Test:
+
+- Missing execution-path-sha256.
+- Empty dictionary.
+- Missing openrouter_run_policy.py.
+- Incorrect openrouter_run_policy.py hash.
+- Extra files.
+- Protocol/results hash disagreement.
+- Correct complete dictionary.
+
+H. Spend budget
+
+Test:
+
+    --budget-usd nan
+    --budget-usd inf
+    --budget-usd -inf
+    --budget-usd -1
+    --budget-usd 0
+
+All malformed cases must be rejected before any request.
+
+Retain S27 and S28 unchanged.
+
+Retain the existing live S25/S26 tests.
+
+
+============================================================
+12. PAID OPENROUTER RUN UNDER $5
+============================================================
+
+<NOT JUSTIFIED YET>
+
+The original review-6 blockers are substantially improved.
+
+The ordinary equality protocol is now much more defensible.
+
+The launcher pinning is also substantially better.
+
+The spend ledger's negative-settlement correction is sound.
+
+However, I would not authorize the paid run yet under
+the stated threat model.
+
+The remaining issue that matters most is the documented
+membership exception.
+
+A malicious candidate can receive a runner-owned membership
+operand through its own __contains__ method.
+
+That contradicts complete expected-value confidentiality.
+
+The other required fixes are smaller but should be included
+before authorizing a paid run.
+
+EXACT REQUIRED CHANGES:
+
+1. Resolve the candidate-defined __contains__ confidentiality
+   exception, or explicitly restrict the confidential
+   assertion contract so that these operations cannot be
+   used with hidden expected operands.
+
+2. Add the actual _snapshot replacement regression.
+
+3. Harden snapshot generation against candidate mutation,
+   or formally retain the untrusted-snapshot limitation.
+
+4. Make openrouter_run_policy.py require a complete,
+   matching execution-path hash dictionary.
+
+5. Reject NaN, infinity, zero and negative per-run budgets.
+
+6. Update affected execution-path hashes and the protocol
+   version if any pinned file changes.
+
+7. Update the evidence manifest and preserve complete
+   regression logs.
+
+8. Run the complete test suite against the exact proposed
+   merge commit.
+
+9. Independently verify the launcher SHA before authorizing
+   real requests.
+
+10. Confirm that S25/S26 actually ran and were not skipped.
+
+After those changes, I would consider a tightly bounded
+paid smoke run justified.
+
+Keep:
+
+    HARD_CAP_USD = 5.00
+    STOP_AT_USD = 4.50
+
+Do not introduce retries or provider fallback.
+
+A successful paid run would validate operational behavior,
+not establish model qualification.
+
+The 66 tasks remain public-smoke tasks.
+
+
+============================================================
+13. FINAL FINDINGS TABLE
+============================================================
+
+ID       Severity   Status
+------------------------------------------------------------
+G-01     P0         Original comparator replacement fixed
+G-02     P1         Known membership confidentiality exception
+G-03     P2         VERIFIED FIXED
+G-04     P2         Normal pin fixed; writer hardening needed
+
+N-01     --         VERIFIED FIXED
+N-02     --         VERIFIED FIXED
+N-03     --         VERIFIED FIXED
+
+NEW-01  P2         Replaceable snapshot producer
+NEW-02  P2         Conditional run-policy pin validation
+NEW-03  P2         Non-finite per-run budget accepted
+
+No new demonstrated universal comparator bypass.
+No new demonstrated arbitrary unknown-expected-value bypass.
+No new demonstrated negative-settlement spend bypass.
+No new demonstrated normal-launcher execution-path bypass.
+
+
+============================================================
+14. FINAL MERGE DECISION
+============================================================
+
+<DO NOT MERGE YET>
+
+This is a materially improved implementation.
+
+I consider the original review-6 comparator architecture
+correctly redesigned.
+
+The runner now owns the expected-value comparison.
+
+The expected operand is not ordinarily sent through the
+equality or inequality protocol.
+
+The G-03 ordering fix is correct.
+
+The normal G-04 launcher pinning is correct.
+
+The negative-settlement fix remains correct.
+
+Nevertheless, the confidentiality exception for
+candidate-defined __contains__ remains relevant to the
+explicit malicious-candidate threat model.
+
+The snapshot producer also deserves a regression because
+the candidate can modify the executor's globals.
+
+The policy writer should fail closed on incomplete pin
+metadata.
+
+The non-finite budget input should be rejected.
+
+My recommendation is:
+
+MERGE AFTER FIXES.
+
+This is not a recommendation to redesign the entire
+two-process architecture again.
+
+The architecture is now substantially closer to the
+required trust model.
+
+The remaining changes are focused and should be
+addressable without discarding the work from 8831ca1
+and 945c00a.
+
+FINAL PAID-RUN DECISION:
+
+NOT AUTHORIZED YET.
+
+After the listed fixes and exact-commit validation,
+a paid run with the $4.50 stop and $5.00 hard cap
+would be reasonable.
+
+END OF REVIEW 7.
