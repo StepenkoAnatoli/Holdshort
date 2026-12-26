@@ -1,0 +1,53 @@
+test_data_strings_and_plain_attribute_access_are_still_accepted (__main__.T10_ReflectiveAccessInStrings.test_data_strings_and_plain_attribute_access_are_still_accepted) ... ok
+test_every_reflective_traversal_is_rejected (__main__.T10_ReflectiveAccessInStrings.test_every_reflective_traversal_is_rejected) ... ok
+test_each_modified_execution_path_file_is_refused_before_any_request (__main__.T11_ExecutionPathPinned.test_each_modified_execution_path_file_is_refused_before_any_request) ... ok
+test_protocol_pins_the_complete_execution_path (__main__.T11_ExecutionPathPinned.test_protocol_pins_the_complete_execution_path) ... ok
+test_real_run_without_the_launcher_is_refused (__main__.T11_ExecutionPathPinned.test_real_run_without_the_launcher_is_refused) ... ok
+test_unmodified_copy_passes_the_pins_and_stops_later (__main__.T11_ExecutionPathPinned.test_unmodified_copy_passes_the_pins_and_stops_later) ... ok
+test_headroom_probe_is_requested_before_any_task_attempt (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_headroom_probe_is_requested_before_any_task_attempt) ... ok
+test_run_policy_is_pinned (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_is_pinned) ... ok
+test_run_policy_refuses_a_calibration_that_pinned_another_copy (__main__.T12_HeadroomFirstAndRunPolicyPinned.test_run_policy_refuses_a_calibration_that_pinned_another_copy) ... ok
+test_cli_exit_code_and_default_repeat (__main__.T1_AllTasksValidate.test_cli_exit_code_and_default_repeat) ... ok
+test_cli_fails_closed_without_the_private_folder (__main__.T1_AllTasksValidate.test_cli_fails_closed_without_the_private_folder) ... ok
+test_every_task_in_every_set_validates (__main__.T1_AllTasksValidate.test_every_task_in_every_set_validates) ... ok
+test_manifest_counts_categories_and_history (__main__.T2_PublicRepo.test_manifest_counts_categories_and_history) ... ok
+test_no_hidden_material_in_the_repo (__main__.T2_PublicRepo.test_no_hidden_material_in_the_repo) ... ok
+test_private_folder_permissions_and_originals (__main__.T2_PublicRepo.test_private_folder_permissions_and_originals) ... ok
+test_protocol_is_pinned_and_matches_the_manifest (__main__.T2_PublicRepo.test_protocol_is_pinned_and_matches_the_manifest) ... ok
+test_adversarial_overlays_must_all_fail_and_be_at_least_three (__main__.T3_ValidatorRules.test_adversarial_overlays_must_all_fail_and_be_at_least_three) ... ok
+test_ast_scanner_details (__main__.T3_ValidatorRules.test_ast_scanner_details) ... ok
+test_duplicate_ids_are_reported (__main__.T3_ValidatorRules.test_duplicate_ids_are_reported) ... ok
+test_flaky_test_is_rejected (__main__.T3_ValidatorRules.test_flaky_test_is_rejected) ... ok
+test_forbidden_imports_are_rejected_in_every_form (__main__.T3_ValidatorRules.test_forbidden_imports_are_rejected_in_every_form) ... ok
+test_good_synthetic_tasks_have_no_problems (__main__.T3_ValidatorRules.test_good_synthetic_tasks_have_no_problems) ... ok
+test_legacy_task_with_two_assertions_is_rejected (__main__.T3_ValidatorRules.test_legacy_task_with_two_assertions_is_rejected) ... ok
+test_reference_that_fails_is_rejected_in_both_schemas (__main__.T3_ValidatorRules.test_reference_that_fails_is_rejected_in_both_schemas) ... ok
+test_regression_and_multi_file_rules (__main__.T3_ValidatorRules.test_regression_and_multi_file_rules) ... ok
+test_starting_files_that_already_pass_are_rejected (__main__.T3_ValidatorRules.test_starting_files_that_already_pass_are_rejected) ... ok
+test_unknown_category_schema_bad_id_and_unsafe_paths (__main__.T3_ValidatorRules.test_unknown_category_schema_bad_id_and_unsafe_paths) ... ok
+test_missing_folder (__main__.T4_StoreFailsClosed.test_missing_folder) ... ok
+test_public_file_with_hidden_material_or_drift (__main__.T4_StoreFailsClosed.test_public_file_with_hidden_material_or_drift) ... ok
+test_round_trip (__main__.T4_StoreFailsClosed.test_round_trip) ... ok
+test_runner_and_validator_fail_closed (__main__.T4_StoreFailsClosed.test_runner_and_validator_fail_closed) ... ok
+test_tampered_missing_and_unlisted_artifacts (__main__.T4_StoreFailsClosed.test_tampered_missing_and_unlisted_artifacts) ... ok
+test_all_pass_is_smoke_qualified (__main__.T5_Protocol66.test_all_pass_is_smoke_qualified) ... ok
+test_each_v2_adversarial_task_must_pass (__main__.T5_Protocol66.test_each_v2_adversarial_task_must_pass) ... ok
+test_every_category_threshold (__main__.T5_Protocol66.test_every_category_threshold) ... ok
+test_outcome_classes (__main__.T5_Protocol66.test_outcome_classes) ... ok
+test_pinned_protocol_with_a_drifted_manifest_is_refused (__main__.T5_Protocol66.test_pinned_protocol_with_a_drifted_manifest_is_refused) ... ok
+test_real_run_refused_without_the_pinned_protocol (__main__.T5_Protocol66.test_real_run_refused_without_the_pinned_protocol) ... ok
+test_repeat_panel (__main__.T5_Protocol66.test_repeat_panel) ... ok
+test_total_threshold (__main__.T5_Protocol66.test_total_threshold) ... ok
+test_grade_reply_accepts_references_and_rejects_starts_for_every_category (__main__.T6_Grading.test_grade_reply_accepts_references_and_rejects_starts_for_every_category) ... ok
+test_validate_only_makes_no_request_and_needs_no_key (__main__.T6_Grading.test_validate_only_makes_no_request_and_needs_no_key) ... ok
+test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) ... ok
+test_ordinary_test_and_solution_code_is_still_accepted (__main__.T7_StrictAstPolicy.test_ordinary_test_and_solution_code_is_still_accepted) ... ok
+test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) ... ok
+test_modified_grader_without_a_new_protocol_is_refused_before_any_request (__main__.T9_GraderPinnedByProtocol.test_modified_grader_without_a_new_protocol_is_refused_before_any_request) ... ok
+test_protocol_pins_the_grader_implementation (__main__.T9_GraderPinnedByProtocol.test_protocol_pins_the_grader_implementation) ... ok
+
+----------------------------------------------------------------------
+Ran 47 tests in 60.420s
+
+OK
+rc=0

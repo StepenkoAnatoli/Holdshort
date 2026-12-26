@@ -1,0 +1,27 @@
+Grok / xAI host adapter skeleton.
+Implement model calls via the xAI API or Grok agent here.
+Policy check:
+OK: 3 skill(s) validated:
+ - holdshort: SKILL.md + 24 reference file(s)
+ - holdshort-eval-prep: SKILL.md + 1 reference file(s)
+ - holdshort-review: SKILL.md + 2 reference file(s)
+Task brief:
+  task: txn-report (category general-coding), workspace /workspace/holdshort-grok-runs/openrouter-run/txn-workspace
+Difficulty:        trivial
+Route:             delegate
+Profile:           openrouter-x-ai-grok-4.20 (xai/x-ai/grok-4.20)
+Isolation:         directory
+IsolationReason:   Gate 1: concurrent workers never share a tree; Gate 5: the delegated unit owns its directory
+Owner:             worker
+HumanGate:         none
+NestedAllowed:     no
+MaxNestingDepth:   0
+Reservations:      $0.080000 conservative all-in bound (tokens x max rate + delegate overhead)
+Calls:             0 / 3
+Deadline:          open until 2026-12-05T18:00:00Z
+Uncertainty:       direct, speculative and nested routes are not modeled by this adapter; fingerprints, prices and allowances come from the host policy as given
+Decision:          c290bf35206a5923480c0b2b03dcfb449246876ebd1ac8dd93955d582236c741 (route.py sends nothing; hosts/grok/dispatch.py sends only on this decision: the loopback mock by default, OpenRouter only with --real-openrouter)
+Gate walk:
+  openrouter-x-ai-grok-4.20: eligible, all-in $0.080000
+  openrouter-x-ai-grok-4.7: eligible, all-in $0.192000
+Decision written: /workspace/holdshort-grok-runs/openrouter-run/decisions/txn-report.decision.json

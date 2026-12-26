@@ -1,0 +1,78 @@
+{
+  "all-in-bound-usd": 0.08,
+  "brief-sha256": "e84620aa7e1f547ee8761804d59169dc83ab38693dc2dd857c016ad294e38b74",
+  "calls": "0 / 3",
+  "candidates": {
+    "openrouter-x-ai-grok-4.20": {
+      "bound": 0.08,
+      "eligible": true
+    },
+    "openrouter-x-ai-grok-4.7": {
+      "bound": 0.192,
+      "eligible": true
+    }
+  },
+  "deadline": "2026-12-05T18:00:00Z",
+  "decided-at": "2026-12-05T06:25:52Z",
+  "decision-sha256": "92c2b4990997fa66aa4832b14fac4a98fd992133cedf1b8a49523c73e50033f6",
+  "difficulty": "trivial",
+  "first-failing-gate": null,
+  "human-gate": "none",
+  "isolation": "directory",
+  "max-nesting-depth": 0,
+  "nested-allowed": false,
+  "owner": "worker",
+  "policy-sha256": "da3cd3f7a2a0bf8b479b745d46e47a6793fe472e3ca0554ae15226805877a667",
+  "profile": "openrouter-x-ai-grok-4.20",
+  "profile-model": "x-ai/grok-4.20",
+  "profile-provider": "xai",
+  "route": "delegate",
+  "schema": "holdshort-grok-decision/1",
+  "task-id": "txn-report",
+  "walkthrough": {
+    "openrouter-x-ai-grok-4.20": [
+      {
+        "gate": 1,
+        "result": "pass"
+      },
+      {
+        "gate": 2,
+        "result": "pass"
+      },
+      {
+        "gate": 3,
+        "result": "pass"
+      },
+      {
+        "gate": 4,
+        "result": "pass"
+      },
+      {
+        "gate": 5,
+        "result": "pass"
+      }
+    ],
+    "openrouter-x-ai-grok-4.7": [
+      {
+        "gate": 1,
+        "result": "pass"
+      },
+      {
+        "gate": 2,
+        "result": "pass"
+      },
+      {
+        "gate": 3,
+        "result": "pass"
+      },
+      {
+        "gate": 4,
+        "result": "pass"
+      },
+      {
+        "gate": 5,
+        "result": "pass"
+      }
+    ]
+  }
+}

@@ -1,0 +1,47 @@
+test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) ... 
+  test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) (fn='answer') ... FAIL
+  test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) (fn='answer_int') ... FAIL
+test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) ... FAIL
+test_non_reflexive_equality_fails (__main__.S21_CandidateEquality.test_non_reflexive_equality_fails) ... ok
+test_value_based_equality_of_distinct_instances_passes (__main__.S21_CandidateEquality.test_value_based_equality_of_distinct_instances_passes) ... ok
+
+======================================================================
+FAIL: test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) (fn='answer')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v4-f5/tools/test_grading_sandbox.py", line 609, in test_candidate_object_against_an_expected_value_uses_its_builtin_value
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 3/3 tests passed
+
+======================================================================
+FAIL: test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value) (fn='answer_int')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v4-f5/tools/test_grading_sandbox.py", line 609, in test_candidate_object_against_an_expected_value_uses_its_builtin_value
+    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'pass' != 'model-failure'
+- pass
++ model-failure
+ : 3/3 tests passed
+
+======================================================================
+FAIL: test_candidate_object_against_an_expected_value_uses_its_builtin_value (__main__.S21_CandidateEquality.test_candidate_object_against_an_expected_value_uses_its_builtin_value)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v4-f5/tools/test_grading_sandbox.py", line 620, in test_candidate_object_against_an_expected_value_uses_its_builtin_value
+    self.assertEqual(r["outcome"], "pass", r["detail"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'model-failure' != 'pass'
+- model-failure
++ pass
+ : 1/1 tests not passed: test_values=fail
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.829s
+
+FAILED (failures=3)

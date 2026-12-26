@@ -200,10 +200,59 @@ python tools/host_watchdog.py --task-id readme-blocked-demo --state .local/readm
 ```
 
 The supervisor exits with code `2` and writes
-`.local/readme-blocked-demo/state.blocked.json` beside the state file. The package
-has `status: "blocked"`, `human_requested: false`, and `actions: []`. It records
-the stop without requesting human approval. Human involvement requires an
-explicit request through `--human-requested`.
+`.local/readme-blocked-demo/state.blocked.<16 hex>.json` beside the state file
+(the hex identifies the state file, so two states never share a report; before
+this change the name was `state.blocked.json`). Names ending
+`.blocked.<16 hex>.json` or `.needs-human.<16 hex>.json` are reserved for
+reports: a state named so (in any letter case) is refused with exit `3` before
+anything is created, because another task's report could replace it. A state
+directory whose file names are limited to fewer than 34 bytes cannot hold a
+default report (`.needs-human.<16 hex>.json`) and is refused the same way,
+before the command runs, unless `--escalation-out` names the report.
+
+`--escalation-out` must name a new file or a regular one, which is replaced. A
+link, a device or a pipe (`/dev/null`, `/dev/stdout`, a shell's `>(...)`), a
+directory, the state or lock of any task, this task's `--brief` or `--decision`
+file, or a folder that cannot be written or made is refused with exit `3` before
+the command runs. Names that end in `.lock` are reserved for the supervisors'
+locks (`<state>.lock`, which stays after a run): neither a report nor a state
+may have one, and a file with such a lock beside it counts as a task's state.
+Neither may lie in a folder that would first have to be made under such a name, or
+that has such a lock beside it: next to a `uv.lock`, a new folder `uv/` is refused.
+Make the folder first to avoid that: one that already exists is accepted, whatever
+its name. An existing report that this user cannot read is refused too, and so is
+one that cannot be checked (no memory left, an I/O error). Also refused is a `..`
+after a folder that does not exist yet, and, on every system, a name that differs
+from one of the task's own files or from `.lock` only in case or Unicode form, or
+from `.lock` by dots or spaces at its end. A named pipe (FIFO) at that path is
+replaced like a file. If the report still cannot be written once the task has
+stopped, the supervisor says so on stderr and exits with `2` all the same; the
+state file holds the reason. A message that cannot be written (a closed pipe, a
+full disk) never changes an exit code, and an error that the supervisor does not
+expect gives `3` when nothing was launched and `2` once the command may have
+run. `1` only ever means that one repair is granted, for
+`tools/host_watchdog.py` and the installed `holdshort-watchdog` alike. A stopped
+task that is called again with a refused `--escalation-out` gives `3`, not `2`:
+the option is checked first. `--brief` and `--decision` must name regular files
+too: one that cannot be read as JSON (a pipe such as `<(...)`) is named on
+stderr, and the package holds only its path. One that cannot even be looked up (in
+a folder this user may not enter) is refused with `3` when the `--escalation-out`
+file exists already or has the same file name: it may then be the same file. A
+supervisor killed while it saves can leave a `.hs-<hex>.tmp` file beside the state,
+which can be deleted once no supervisor runs there.
+
+The package has `status: "blocked"`, `human_requested: false`, and `actions: []`.
+It records the stop without requesting human approval. Human involvement requires
+an explicit request through `--human-requested`.
+
+A host whose command can tell a failure that justifies a repair from one
+that may have acted opts in with `--repair-exit-code N` (1 to 255, once per
+code): then only those exits make a failed attempt repairable, and every
+other failure (another exit code, a signal, a crash) is terminal, because the
+command may have acted. Without the option, any failed attempt may be
+repaired once, as before. The Grok dispatcher opts in with 6 and 7
+(`hosts/grok/README.md`, Job identity and resolution); its own ledger, not
+the exit code, decides whether a repair is admitted.
 
 Keep the state files as the record of each task. The supervisor refuses further
 execution from a terminal state. For new work, choose a new task ID and a new
@@ -236,6 +285,16 @@ The exit code stays the command's. See
 `tools/test_watchdog_containment.py` proves each row on Linux, macOS and
 Windows CI.
 
+`--hold-fd N` (POSIX) keeps an inherited descriptor open in the watchdog and
+in the command's keeper until the keeper exits, which is after the command's
+tree has ended; the command never inherits it. A caller that passes a
+descriptor holding a `flock` keeps its lock for as long as the command's tree
+lives, even if the caller dies first (the Grok host's `run_checks.py` locks
+its workspace this way). On Windows the descriptor stays with the watchdog.
+A closed descriptor, or one below 3 (stdin, stdout or stderr), fails closed
+(exit `3`) before any state is written. Each attempt in the state file records the cleanup the watchdog
+found: `exit_cleanup` after an exit, `cleanup` after a timeout.
+
 If the supervisor itself dies (killed, Ctrl-C, a lost session), the command
 tree dies with it: on POSIX a keeper process between the supervisor and the
 command kills it (on macOS, a descendant that left the process group survives),
@@ -255,6 +314,18 @@ Linux before 6.9 (the command alone is killed there). The reason says so; from
 process or group id is signalled only while a pidfd or an unreaped process
 holds it, never one that may now be another task's
 ([ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md)).
+
+Known limits on Windows (owner decision, 2026-12-08; a follow-up fixes both).
+The supervisor writes its state and its escalation report to a new file and
+renames it over the old one. On POSIX the new file is owner-only (`0600`) and
+never more open than the file it replaces. On Windows it takes the directory's
+inherited access-control list, so a report that had a narrower one can become as
+readable as the directory. The lock on `<state>.lock` refuses a symbolic link or
+reparse point. On POSIX the open itself never follows one (`O_NOFOLLOW`); on
+Windows the check is made before the open, so a link created between the two is
+still followed. The Grok mock host (`hosts/grok/dispatch.py`) is not exposed to
+either on Windows: its ledger lock needs `fcntl.flock` (`_flocked`), so it
+refuses before the supervisor runs.
 
 | Exit code | Meaning |
 | --- | --- |

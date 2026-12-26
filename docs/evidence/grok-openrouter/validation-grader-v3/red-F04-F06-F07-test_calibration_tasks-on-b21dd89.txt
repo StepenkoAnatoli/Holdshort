@@ -1,0 +1,397 @@
+test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) ... 
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='builtins alias __import__') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='from builtins import __import__') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='plain builtins import') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__import__ computed') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__import__ via alias') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='from importlib import alias') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='importlib.util') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='importlib attribute alias') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on __builtins__') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, computed name') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, variable name') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, literal') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module alias') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr with computed name') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='setattr on a module') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='eval') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='exec') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='compile') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='eval through an alias') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='globals()') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='vars() of a module') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='locals()') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os alias then system') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os.system reference') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os.popen through from-import') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='sys.modules') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='module __dict__') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__subclasses__ walk') ... FAIL
+  test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__builtins__ name') ... FAIL
+test_ordinary_test_and_solution_code_is_still_accepted (__main__.T7_StrictAstPolicy.test_ordinary_test_and_solution_code_is_still_accepted) ... ok
+test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) ... 
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='HTTP 500') ... FAIL
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case="HTTP 429 that still 'passed'") ... FAIL
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='provider error') ... FAIL
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='missing response') ... FAIL
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='no status at all') ... FAIL
+  test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='wrong identity') ... FAIL
+test_modified_grader_without_a_new_protocol_is_refused_before_any_request (__main__.T9_GraderPinnedByProtocol.test_modified_grader_without_a_new_protocol_is_refused_before_any_request) ... ERROR
+test_protocol_pins_the_grader_implementation (__main__.T9_GraderPinnedByProtocol.test_protocol_pins_the_grader_implementation) ... FAIL
+
+======================================================================
+ERROR: test_modified_grader_without_a_new_protocol_is_refused_before_any_request (__main__.T9_GraderPinnedByProtocol.test_modified_grader_without_a_new_protocol_is_refused_before_any_request)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 585, in test_modified_grader_without_a_new_protocol_is_refused_before_any_request
+    M.main(args)
+    ~~~~~~^^^^^^
+  File "/tmp/tmpspi6kb0k/grok/openrouter_calibrate.py", line 491, in main
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 578, in f
+    raise RuntimeError("a request was attempted: " + name)
+RuntimeError: a request was attempted: live_prices
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='builtins alias __import__')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: builtins alias __import__
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='from builtins import __import__')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: from builtins import __import__
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='plain builtins import')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: plain builtins import
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__import__ computed')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __import__ computed
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__import__ via alias')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __import__ via alias
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='from importlib import alias')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: from importlib import alias
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='importlib.util')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: importlib.util
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='importlib attribute alias')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: importlib attribute alias
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on __builtins__')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr on __builtins__
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, computed name')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr on a module, computed name
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, variable name')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr on a module, variable name
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module, literal')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr on a module, literal
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr on a module alias')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr on a module alias
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='getattr with computed name')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: getattr with computed name
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='setattr on a module')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: setattr on a module
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='eval')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: eval
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='exec')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: exec
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='compile')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: compile
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='eval through an alias')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: eval through an alias
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='globals()')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: globals()
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='vars() of a module')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: vars() of a module
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='locals()')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: locals()
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os alias then system')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: os alias then system
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os.system reference')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: os.system reference
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='os.popen through from-import')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: os.popen through from-import
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='sys.modules')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: sys.modules
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='module __dict__')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: module __dict__
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__subclasses__ walk')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __subclasses__ walk
+
+======================================================================
+FAIL: test_every_dynamic_import_exec_and_alias_variant_is_rejected (__main__.T7_StrictAstPolicy.test_every_dynamic_import_exec_and_alias_variant_is_rejected) (variant='__builtins__ name')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 514, in test_every_dynamic_import_exec_and_alias_variant_is_rejected
+    self.assertTrue(V.banned_uses(src), f"not rejected: {name}")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true : not rejected: __builtins__ name
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='HTTP 500')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 551, in test_probe_provider_errors_are_invalid_runs
+    self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'not-qualified' != 'invalid-run'
+- not-qualified
++ invalid-run
+ : ('HTTP 500', ['headroom probe failed'])
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case="HTTP 429 that still 'passed'")
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 551, in test_probe_provider_errors_are_invalid_runs
+    self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'smoke-qualified' != 'invalid-run'
+- smoke-qualified
++ invalid-run
+ : ("HTTP 429 that still 'passed'", [])
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='provider error')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 551, in test_probe_provider_errors_are_invalid_runs
+    self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'smoke-qualified' != 'invalid-run'
+- smoke-qualified
++ invalid-run
+ : ('provider error', [])
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='missing response')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 551, in test_probe_provider_errors_are_invalid_runs
+    self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'not-qualified' != 'invalid-run'
+- not-qualified
++ invalid-run
+ : ('missing response', ['headroom probe failed'])
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='no status at all')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 551, in test_probe_provider_errors_are_invalid_runs
+    self.assertEqual(c["label"], "invalid-run", (name, c["reasons"]))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'smoke-qualified' != 'invalid-run'
+- smoke-qualified
++ invalid-run
+ : ('no status at all', [])
+
+======================================================================
+FAIL: test_probe_provider_errors_are_invalid_runs (__main__.T8_HeadroomProbe.test_probe_provider_errors_are_invalid_runs) (case='wrong identity')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 552, in test_probe_provider_errors_are_invalid_runs
+    self.assertIn("headroom", " ".join(c["reasons"]))
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'headroom' not found in 'a response did not report the requested model / provider xAI'
+
+======================================================================
+FAIL: test_protocol_pins_the_grader_implementation (__main__.T9_GraderPinnedByProtocol.test_protocol_pins_the_grader_implementation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/holdshort-grok-runs/wt-grok-or/tools/test_calibration_tasks.py", line 561, in test_protocol_pins_the_grader_implementation
+    self.assertIn("sandbox_grade.py", pins)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'sandbox_grade.py' not found in {}
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.067s
+
+FAILED (failures=36, errors=1)
+rc=1

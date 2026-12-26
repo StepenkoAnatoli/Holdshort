@@ -1213,7 +1213,7 @@ function validateRequest(r, policy, depth) {
   // and only then its shape, as decide checks a request (checkInputDepth, then this): a request that is a list was "not an
   // object" here and its hole or its depth to decide (fourteenth break test of #193: H6)
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
-  if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]*');
+  if (!isStr(r.taskId) || !TASK_ID.test(r.taskId)) fail('taskId must match [A-Za-z0-9][A-Za-z0-9._-]{0,127} (1 to 128 characters)');
   // Gate 1 denies a credential-shaped value anywhere in the request, but these ids are printed and written as given (the
   // task id names the decision file and every ledger record; a candidate id heads its gate-walk line), so they are refused
   const shaped = (what, s, classes = secretClassesOf(s), when = '') => {
