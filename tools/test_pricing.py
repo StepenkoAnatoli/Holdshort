@@ -109,7 +109,7 @@ class FailClosed(unittest.TestCase):
                                   task_store=Path(td) / "ts")
             e = d.attempt("T", "cloud-C", "x", work_bound=0.1, review_bound=0.1,
                           expected_in=150_000, expected_out=1_000)
-        self.assertEqual(e.decision, "dispatched")
+        self.assertEqual(e.decision, "simulated")
         self.assertAlmostEqual(e.cost_usd, 0.0775, places=12)
 
 

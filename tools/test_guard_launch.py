@@ -6,6 +6,7 @@
   G3. the dedicated linked worktree is ALLOWED, with task/branch binding checked
   G4. right worktree area but wrong task branch is REFUSED
   G5. non-worktree isolation (`none`) launches in place by design (exit 0)
+  G5b. `directory` and `ephemeral-container` are allowed; any value outside the four is REFUSED
   G6. unreadable repo fails CLOSED (exit 2), never "allowed"
   G7. task-id without branch (or garbage id) is REFUSED, not half-checked
   G10. a repository under a directory whose name is not UTF-8 is judged, not crashed on (any locale)
@@ -148,6 +149,15 @@ class GuardLaunch(unittest.TestCase):
     def test_g5_none_isolation_launches_in_place(self):
         r = self._run(*self._base(self.repo, "none"))
         self.assertEqual(r.returncode, 0)
+
+    def test_g5b_only_the_specified_isolation_values_are_known(self):
+        for iso in ("directory", "ephemeral-container"):
+            self.assertEqual(self._run(*self._base(self.repo, iso)).returncode, 0, iso)
+        for iso in ("", " ", "worktree", "worktree+branch ", "Worktree+Branch", "worktree + branch", "None", "container"):
+            with self.subTest(isolation=iso):
+                r = self._run(*self._base(self.repo, iso))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("unknown isolation", r.stderr)
 
     # G6 ----------------------------------------------------------------------
     def test_g6_unreadable_repo_fails_closed(self):

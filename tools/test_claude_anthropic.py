@@ -193,7 +193,8 @@ def load_claude(name="claude_anthropic_t"):
 
 
 def synthetic_qualification(directory: Path, endpoint: str, max_output=16000, ceiling=200000) -> Path:
-    """A conspicuously SYNTHETIC qualified record for the loopback mock (tools/qualify_billing.py synthetic shape)."""
+    """An invented record for the loopback mock. It stands in for a host's reviewed one, so it cannot carry the text of
+    a synthetic record (tools/qualify_billing.py synthetic), which billing_qualification.py refuses for a real send."""
     import importlib
     sys.path.insert(0, str(ROOT / "tools"))
     try:
@@ -204,7 +205,7 @@ def synthetic_qualification(directory: Path, endpoint: str, max_output=16000, ce
     price_bytes = (ROOT / "tools" / "prices-2.json").read_bytes()
     refs = []
     for kind in sorted(bq.EVIDENCE_KINDS):
-        body = ("SYNTHETIC TEST ONLY: no provider qualification or real ceiling established. " + kind).encode()
+        body = ("Unit-test fixture: no provider qualification or real ceiling established. " + kind).encode()
         (directory / (kind + ".txt")).write_bytes(body)
         refs.append({"kind": kind, "path": kind + ".txt", "sha256": hashlib.sha256(body).hexdigest()})
     now = time.time()
@@ -212,7 +213,7 @@ def synthetic_qualification(directory: Path, endpoint: str, max_output=16000, ce
               "final_bill_guaranteed": False, "endpoint": endpoint, "request_mode": bq.REQUEST_MODE,
               "price_revision": json.loads(price_bytes)["revision"], "price_sha256": hashlib.sha256(price_bytes).hexdigest(),
               "verified_at": now - 60, "expires_at": now + 3600, "evidence_refs": refs,
-              "note": "SYNTHETIC TEST ONLY, never use for live dispatch", "profiles": {}}
+              "note": "unit-test fixture, never use for live dispatch", "profiles": {}}
     for pid, model in MODELS.items():
         record["profiles"][pid] = {"model_id": model, "price_model": PRICE_MODELS[pid], "input_token_ceiling": ceiling,
                                    "max_output_tokens": max_output, "bound_kind": "provider-enforced-token-ceiling",

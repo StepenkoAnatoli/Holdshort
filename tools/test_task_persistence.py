@@ -35,7 +35,10 @@ PRICES = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
 
 def fresh_dispatcher(tmp: Path, now_fn) -> ld.LiveDispatcher:
     prices = json.loads((TOOLS / "prices-2.json").read_text(encoding="utf-8"))
-    return ld.LiveDispatcher(prices, tmp / "ledger.jsonl", now_fn=now_fn,
+    def send(*args):  # a mocked real send: a dry run keeps its mirrors apart from the pilot's store
+        return 10_000, 1_000
+    send.max_tokens, send.count_tokens = 1_000, lambda *args: 0
+    return ld.LiveDispatcher(prices, tmp / "ledger.jsonl", now_fn=now_fn, dispatch_fn=send, confirm_egress=True,
                              task_store=tmp / "task_state")
 
 

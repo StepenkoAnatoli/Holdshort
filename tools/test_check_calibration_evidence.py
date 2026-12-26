@@ -12,6 +12,7 @@ usage: test_check_calibration_evidence.py            run the tests
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -1689,6 +1690,13 @@ class Discovery(unittest.TestCase):
                                  "docs/evidence/2026-11-30/claude-code-calibration-10",
                                  # the Fable review runs under G-3 (calibration-12; calibration-11 not yet run)
                                  "docs/evidence/2026-12-02/claude-code-calibration-12"])
+
+    def test_no_folder_is_not_a_pass(self):
+        check = load_check()
+        out = io.StringIO()
+        with mock.patch.object(check, "discover", return_value=[]), contextlib.redirect_stdout(out):
+            self.assertEqual(check.main([]), 1)
+        self.assertIn("no calibration evidence folder found", out.getvalue())
 
     def test_discovery_matches_both_patterns_once_each(self):
         check = load_check()

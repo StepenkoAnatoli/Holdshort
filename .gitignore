@@ -10,6 +10,7 @@ secrets*.json
 # --- pilot telemetry / generated artifacts ---
 tools/pilot_ledger.jsonl
 tools/*.ledger.jsonl
+tools/*.dry-run.jsonl
 *.budget.sqlite3
 *.budget.sqlite3-journal
 *.budget.sqlite3-wal

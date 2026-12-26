@@ -30,6 +30,9 @@ from typing import Dict
 
 NOT_MEASURED = "not_measured"
 UNKNOWN_LATENCY = "not_measured_transport_latency"
+# A row that lacks these was written before they existed, and is a real send; a null start is a dry run
+# (pilot_report.is_dry_run). So a copy of a row leaves out what the row lacks.
+TRANSPORT_FIELDS = ("transport_started_at", "transport_finished_at")
 MEASURED_REQUIRED = ("ts", "profile_dispatched", "input_tokens", "output_tokens",
                      "cost_usd", "latency_s", "outcome", "task_id")
 
@@ -111,8 +114,7 @@ def observation_problems(obs, prices):
              "decision": obs.get("outcome"), "reason": "sheet observation",
              "reservation_id": obs.get("reservation_id"),
              "purpose": obs.get("purpose", "work"),
-             "transport_started_at": obs.get("transport_started_at"),
-             "transport_finished_at": obs.get("transport_finished_at")}
+             **{field: obs[field] for field in TRANSPORT_FIELDS if field in obs}}
     problems = pr.entry_problems(entry)
     for field in ("input_tokens", "output_tokens"):
         if type(obs.get(field)) is not int or obs[field] < 0:
@@ -136,6 +138,10 @@ def observation_problems(obs, prices):
             problems.append("latency_s must match the observed transport interval")
     elif latency != UNKNOWN_LATENCY:
         problems.append("transport latency requires both start and finish evidence")
+    if pr.is_dry_run(entry):
+        problems.append("a dry run sent nothing, so it is not a measured observation (an older version imported it, and"
+                        " wrote a real send without transport times the same way: move the sheet and its .csv aside and"
+                        " import again; a dry run is then named, and needs its assignment removed or a real send)")
     if obs.get("purpose", "work") != "work":
         problems.append("a verification call is not an independent evaluation trial")
     if not problems:
@@ -388,18 +394,22 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         for obs in c["observations"]:
             if not empty_observation(obs) and type(obs.get("ledger_line_no")) is int:
                 imported[obs["ledger_line_no"]] = (cell_id, obs)
-    from pilot_report import effective_entries, ledger_problems
+    from pilot_report import effective_entries, is_dry_run, ledger_problems
     invalid_rows = ledger_problems(entries)
     for idx, errors in invalid_rows.items():
         e = entries[idx - 1]
         findings.append({"line": idx, "task_id": e.get("task_id") if isinstance(e, dict) else None,
                          "kind": "invalid-ledger-entry", "detail": "; ".join(errors)})
+    # An older version left the reservation of a dry run unmarked; only the settled row says that nothing was sent.
+    dry_reservations = {e["reservation_id"] for line, e in enumerate(entries, 1)
+                        if line not in invalid_rows and is_dry_run(e) and e.get("reservation_id")}
     if frozen is not None:
         started_trials = []
         excluded = {"verification-complete", "dispatch-cancelled", "task-abandoned",
                     "blocked-verified", "blocked-abandoned", "blocked-uncertain"}
         for line, event in enumerate(entries, 1):
-            if (line in invalid_rows or event.get("purpose", "work") != "work"
+            if (line in invalid_rows or is_dry_run(event) or event.get("reservation_id") in dry_reservations
+                    or event.get("purpose", "work") != "work"
                     or event.get("decision") in excluded):
                 continue
             trial = event["task_id"]
@@ -425,13 +435,16 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
     for line, event in effective:
         row = dict(event)
         origin = original.get(row.get("reservation_id"), row) if row["decision"] == "dispatch-reconciled" else row
-        for field in ("transport_started_at", "transport_finished_at"):
-            if row.get(field) is None:
-                row[field] = origin.get(field)
+        for field in TRANSPORT_FIELDS:
+            if row.get(field) is None and field in origin:
+                row[field] = origin[field]
         row["purpose"] = row.get("purpose", "work")
         row["observation_ts"] = origin.get("transport_finished_at") or origin["ts"]
         sampling_entries.append((line, row))
     current_lines = {idx for idx, _ in effective}
+    # Only a real work send can have measured a task: not its refusal, verification or closing.
+    sent = {row["task_id"] for _, row in sampling_entries if row["purpose"] == "work" and not is_dry_run(row)
+            and row["decision"] in ("dispatched", "dispatch-error", "dispatch-reconciled", "dispatch-reserved")}
     for idx, (_, obs) in imported.items():
         if idx not in current_lines:
             findings.append({"line": idx, "task_id": obs["task_id"], "kind": "missing-source-evidence",
@@ -442,6 +455,15 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
                 "verification-complete", "dispatch-cancelled", "task-abandoned",
                 "blocked-verified", "blocked-abandoned", "blocked-uncertain")):
             continue  # acceptance evidence is not an additional model trial
+        if is_dry_run(e):
+            # Never placed. A finding only where the sheet expects this task to have been measured: an older version's
+            # pilot ledger can hold its own warm-up, whose rows nobody may edit.
+            if tid in assignments and tid not in sent:
+                _finding("dry-run", "a dry run sent nothing, so it is not a measured observation; " + (
+                    "the frozen schedule keeps every assignment: only a real send of this trial clears this, and if its"
+                    " task can no longer send, this ledger cannot complete the schedule" if frozen else
+                    "remove its assignment, or send the task for real"))
+            continue
         if any(e.get(field) is None for field in ("input_tokens", "output_tokens", "cost_usd")):
             _finding("unknown-usage", "unsettled dispatch is not a completed measured observation")
             continue
@@ -471,7 +493,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         if not empty:
             _finding("over-capacity", f"cell {cell_id!r} has no empty slot — line not imported (over-capacity task/repeat beyond plan)")
             continue
-        obs = dict(empty[0])
+        obs = {key: value for key, value in empty[0].items() if key not in TRANSPORT_FIELDS}
         ts = e["observation_ts"]
         in_toks = e["input_tokens"]
         out_toks = e["output_tokens"]
@@ -484,8 +506,7 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
             "ts": ts,
             "source_event_ts": e["ts"],
             "purpose": e.get("purpose", "work"),
-            "transport_started_at": started,
-            "transport_finished_at": finished,
+            **{field: e[field] for field in TRANSPORT_FIELDS if field in e},
             "inter_observation_interval_s": interval,
             "profile_dispatched": e.get("profile_id"),
             "input_tokens": in_toks,
@@ -529,7 +550,9 @@ def import_from_ledger(sheet: dict, entries: list, assignments: dict, prices=Non
         obs["repeat"] = a["repeat"] if frozen is not None else recorded_for_task + 1
         obs["assignment_slot"] = assigned_tasks.index(fixture_id) + 1
         per_task_prev_ts[tid] = ts
-        empty.pop(0).update(obs)
+        slot = empty.pop(0)
+        slot.clear()
+        slot.update(obs)
         imported[idx] = (cell_id, obs)
         # mark cell filled when it has no empties left
         if not empties[cell_id]:

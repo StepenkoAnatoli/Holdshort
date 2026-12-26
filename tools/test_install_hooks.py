@@ -573,11 +573,20 @@ class SetupMachineProofCause(unittest.TestCase):
                 "        'pilot_totals': {'accounting_status': 'intact', 'tasks_closed': 2, 'blocked': 1},\n"
                 "        'closures': []}))\n"
                 "    sys.exit(0)\n"
-                "known = 'cloud-C' in a\n"
-                "line = json.dumps({'decision': 'dispatched' if known else 'unknown-profile'})\n"
-                "print(line)\n"
-                "with open(a[a.index('--ledger') + 1], 'a', encoding='utf-8') as f: f.write(line + '\\n')\n"
-                "sys.exit(0 if known else 1)\n", encoding="utf-8")
+                "PRICES_PATH = None\n"
+                "def load_prices(path): pass\n"
+                "class LiveDispatcher:\n"  # the session-close proof imports it for one mocked send and one refusal
+                "    def __init__(self, *args, **kwargs): pass\n"
+                "    def attempt(self, task, profile, *args, **kwargs):\n"
+                "        self.decision = 'dispatched' if profile == 'cloud-C' else 'unknown-profile'\n"
+                "        return self\n"
+                "if __name__ == '__main__':\n"
+                "    known = 'cloud-C' in a\n"
+                "    line = json.dumps({'decision': 'simulated' if known else 'unknown-profile'})\n"
+                "    print(line)\n"
+                "    ledger = a[a.index('--ledger') + 1] + '.dry-run.jsonl'\n"
+                "    with open(ledger, 'a', encoding='utf-8') as f: f.write(line + '\\n')\n"
+                "    sys.exit(0 if known else 1)\n", encoding="utf-8")
         (self.root / ".gitignore").write_text(".env\n", encoding="utf-8")
         (self.root / ".env").write_text("", encoding="utf-8")
         code, out = self.run_setup(clean=_GATE_PASS, with_key=_SECRET_REFUSAL)

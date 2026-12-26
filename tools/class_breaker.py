@@ -18,11 +18,20 @@ ever approved the gate change. This tool is the split, executable:
     samples, frozen threshold, raise-to gate, owner approval with name+date).
     Without it the run refuses fail-closed (exit 2) instead of adjusting anything.
 
-Ledger lines (JSONL): {"task-id","class","outcome","ts"} where outcome is
-`accepted` or `needs-human` (other terminal outcomes count as non-escalated).
+Ledger lines (JSONL): {"task-id","class","outcome","ts"} where outcome is one of
+OUTCOMES. `record` refuses any other word. An older ledger may hold one: `recompute`
+keeps the line, reports it as unknown, and treats it as a possibly stopped task.
+The rate counts the outcomes the authorization names in the optional `escalated`
+list, by default only `needs-human`, the historical metric. A host in the default
+autonomous mode stops a task as `blocked` instead, and that metric cannot see it
+(docs/HOLDSHORT_USAGE_REVIEW_2026-10-13.md, open item 8: a separately frozen
+definition, never a silent change). So a class whose stopped outcomes (STOPPED)
+the authorized metric leaves out is reported `undecided`, never within threshold,
+wherever counting them would cross it.
 Gate table (JSON): {"version": N, "classes": {class: HumanGate}, ...}.
 Auth doc (JSON): {"window": N, "min_samples": N, "threshold": 0..1,
-"raise_to": HumanGate, "approved_by": name, "approved_at": ISO date}.
+"raise_to": HumanGate, "approved_by": name, "approved_at": ISO date,
+"escalated": [outcome, ...] (optional)}.
 
 Exit codes: 0 decided/published (report printed whether or not the table changed);
 2 fail-closed (bad auth, unreadable ledger/table, malformed lines).
@@ -37,6 +46,11 @@ from pathlib import Path
 
 HUMANGATES = ("none", "review-before-merge", "review-before-dispatch", "approval-required")
 ESCALATED = "needs-human"
+# outcomes that stopped a task short: an authorized metric counts them or the class stays undecided
+STOPPED = (ESCALATED, "blocked", "escalated")
+# STOPPED, tools/outcome_ledger.py's OUTCOMES and the plan's section 7 terminals
+OUTCOMES = STOPPED + ("accepted", "verification-failed", "partial", "cost-overrun", "cancelled", "failed",
+                      "unverified", "recommendation only")
 
 
 class FailClosed(RuntimeError):
@@ -48,6 +62,8 @@ class FailClosed(RuntimeError):
 def record(ledger_path: Path, *, task_id: str, task_class: str, outcome: str) -> dict:
     if not task_id or not task_class or not outcome:
         raise FailClosed("record needs task-id, class, and outcome")
+    if outcome not in OUTCOMES:
+        raise FailClosed(f"unknown outcome {outcome!r}: expected one of {', '.join(OUTCOMES)}")
     entry = {"task-id": task_id, "class": task_class, "outcome": outcome, "ts": time.time()}
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as fh:
@@ -68,7 +84,7 @@ def read_ledger(ledger_path: Path) -> list[dict]:
             doc = json.loads(line)
         except json.JSONDecodeError as e:
             raise FailClosed(f"ledger line {i} malformed ({e})") from e
-        if not all(k in doc for k in ("task-id", "class", "outcome")):
+        if not isinstance(doc, dict) or not all(k in doc for k in ("task-id", "class", "outcome")):
             raise FailClosed(f"ledger line {i} lacks task-id/class/outcome")
         entries.append(doc)
     return entries
@@ -119,12 +135,16 @@ def load_auth(auth_path: Path) -> dict:
         raise FailClosed("auth 'threshold' must be a rate in (0, 1)")
     if doc["raise_to"] not in HUMANGATES:
         raise FailClosed(f"auth 'raise_to' {doc['raise_to']!r} is not a HumanGate")
+    if "escalated" in doc and (not isinstance(doc["escalated"], list) or not doc["escalated"]
+                               or any(o not in STOPPED for o in doc["escalated"])):
+        raise FailClosed(f"auth 'escalated' must be a non-empty list of {', '.join(STOPPED)}")
     return doc
 
 
 def recompute(entries: list[dict], auth: dict, table: dict) -> tuple[dict, dict]:
     """(new_table, report). Raises FailClosed only on programmer error (validated upstream)."""
     window = entries[-auth["window"]:]
+    metric = auth.get("escalated", [ESCALATED])
     by_class: dict[str, list[dict]] = {}
     for e in window:
         by_class.setdefault(str(e["class"]), []).append(e)
@@ -133,19 +153,29 @@ def recompute(entries: list[dict], auth: dict, table: dict) -> tuple[dict, dict]
     for cls in sorted(by_class):
         group = by_class[cls]
         n = len(group)
-        esc = sum(1 for e in group if e["outcome"] == ESCALATED)
+        esc = sum(1 for e in group if e["outcome"] in metric)
+        unmeasured = sum(1 for e in group if e["outcome"] in STOPPED and e["outcome"] not in metric)
+        unknown = sum(1 for e in group if e["outcome"] not in OUTCOMES)
         rate = esc / n
         if n < auth["min_samples"]:
             report[cls] = {"n": n, "escalated": esc, "rate": round(rate, 4),
                            "decision": "insufficient-evidence (table unchanged)"}
+            if unknown:
+                report[cls]["unknown_outcomes"] = unknown
             continue
         if rate > auth["threshold"]:
             new_classes[cls] = auth["raise_to"]
             report[cls] = {"n": n, "escalated": esc, "rate": round(rate, 4),
                            "decision": f"raised to {auth['raise_to']}"}
+        elif (esc + unmeasured + unknown) / n > auth["threshold"]:
+            report[cls] = {"n": n, "escalated": esc, "rate": round(rate, 4),
+                           "decision": f"undecided: {unmeasured} stopped outcome(s) outside the authorized metric, "
+                                       f"{unknown} unknown (table unchanged)"}
         else:
             report[cls] = {"n": n, "escalated": esc, "rate": round(rate, 4),
                            "decision": "within threshold (table unchanged)"}
+        if unknown:
+            report[cls]["unknown_outcomes"] = unknown
     new_table = dict(table)
     new_table["classes"] = new_classes
     return new_table, report
@@ -192,7 +222,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"class_breaker: {len(report)} classe(s), raised: {changed or 'none'}")
         for cls, rep in report.items():
             print(f"  {cls}: n={rep['n']} escalated={rep['escalated']} "
-                  f"rate={rep['rate']} → {rep['decision']}")
+                  f"rate={rep['rate']} → {rep['decision']}"
+                  + (f"; {rep['unknown_outcomes']} unknown outcome word(s)" if "unknown_outcomes" in rep else ""))
         return 0
     except FailClosed as e:
         print(f"class_breaker: FAIL-CLOSED — {e}", file=sys.stderr)

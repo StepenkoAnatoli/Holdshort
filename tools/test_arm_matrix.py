@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import dataclasses
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("am", TOOLS / "arm_matrix.py")
@@ -55,6 +58,26 @@ class ArmMatrix(unittest.TestCase):
             self.assertIsNotNone(m, f"unexpected arm-D observation format: {obs!r}")
             self.assertIn(m.group(2), ("local-L", "cloud-S", "cloud-C", "cloud-X"),
                           f"resolved profile not a fixture profile: {obs!r}")
+
+    def test_every_cell_can_fail_to_match(self):
+        """On main `match` was true for arms C and D whatever the model did, and for A and B by comparing a constant
+        with itself."""
+        self.assertTrue(all(c["match"] is True for c in self.rep["cells"].values()))
+        unqualified = {k: dataclasses.replace(p, qualified_for=frozenset()) for k, p in am.srd.PROFILES.items()}
+        with mock.patch.object(am.srd, "PROFILES", unqualified):
+            cells = am.build_matrix()["cells"]
+        self.assertEqual({c["arm"] for c in cells.values() if not c["match"]}, {"A", "B"})
+        chosen = am.srd.PROFILES["S"]
+        for outcome in (("blocked", [], None), ("direct", [], chosen), ("delegate", [], am.srd.PROFILES["C"])):
+            with self.subTest(outcome=outcome[0]), mock.patch.object(am.srd, "choose_route", return_value=outcome):
+                cells = am.build_matrix()["cells"]
+                self.assertEqual({c["arm"] for c in cells.values() if not c["match"]}, {"C", "D"})
+                with tempfile.TemporaryDirectory() as td:
+                    self.assertEqual(am.main(["--out", str(Path(td) / "m.json")]), 1)
+
+    def test_the_published_ledger_is_what_the_tool_writes(self):
+        published = json.loads((TOOLS.parent / "docs" / "ARM_MATRIX_LEDGER.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.rep, published)
 
     def test_accounting_note_present(self):
         self.assertIn("labels, not measurements", self.rep["accounting_note"])

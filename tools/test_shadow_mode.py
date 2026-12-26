@@ -87,21 +87,22 @@ class TestShadowMode(unittest.TestCase):
     def test_shadow_records_mode_for_an_allowed_dry_run(self):
         prices = live_dispatcher.load_prices(Path(__file__).resolve().parent / "prices-2.json")
         tmp = self.root
-        ledger = tmp / "shadow.jsonl"
+        ledger = tmp / "shadow.dry-run.jsonl"
         d = live_dispatcher.LiveDispatcher(prices, ledger, shadow=True)
         e = d.attempt("t1", "cloud-C", "probe", work_bound=0.01, review_bound=0.01,
                       expected_in=1000, expected_out=100)
-        self.assertEqual(e.decision, "dispatched")
+        self.assertEqual(e.decision, "simulated")
         # mode recorded
         lines = ledger.read_text().strip().splitlines()
         self.assertTrue(lines)
         rec = json.loads(lines[-1])
         self.assertEqual(rec.get("mode"), "shadow")
+        self.assertIs(rec.get("dry_run"), True)
 
     def test_enforce_mode_default(self):
         prices = live_dispatcher.load_prices(Path(__file__).resolve().parent / "prices-2.json")
         tmp = self.root
-        ledger = tmp / "enforce.jsonl"
+        ledger = tmp / "enforce.dry-run.jsonl"
         d = live_dispatcher.LiveDispatcher(prices, ledger)
         e = d.attempt("t1", "cloud-C", "probe", work_bound=0.01, review_bound=0.01,
                       expected_in=1000, expected_out=100)

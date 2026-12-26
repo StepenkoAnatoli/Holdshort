@@ -13,7 +13,8 @@ generated table, else 1.
 
 One row per (host, profile, case and its category): the profile's model, effort and config as the folder's protocol names them,
 the grade per run in run order, the adjudication schema and prongs each run's review grade rests on, the caveats, and
-a pass count that excludes every caveated PASS. Profiles are labelled as the folders label them; a host adapter's
+a pass count that excludes every caveated PASS and is given per tier, never pooled across tiers or with runs that
+recorded none. Profiles are labelled as the folders label them; a host adapter's
 profile ids are not assumed. A gate cell (calibration run 4) counts under the category scores.json category_mapping.gate
 names, which the check's rule e holds to the gate task objects; a gate has no fixed mapping, so a run with a gate cell
 and no gate category is refused (host-policy-7 G2).
@@ -58,6 +59,9 @@ def _load_check():
 CHECK = _load_check()
 CASES = ("pin", "fix", "review", "gate")
 LEGACY_CATEGORY = {"pin": "pin-tests", "fix": "fix", "review": "review"}  # the host's rule 4 for the pin case; no gate
+
+
+NO_TIER = "not recorded"
 
 
 class Refused(Exception):
@@ -129,6 +133,12 @@ class Run:
         return (f"run {self.n}: schema {self.scores.get('schema_version')}, {'+'.join(prongs)}"
                 + (f" (missing {', '.join(missing)})" if missing else ""))
 
+    def tier(self, profile: str, case: str) -> str:
+        """The tier the run records for the cell, or NO_TIER."""
+        sc = (self.scores.get("profiles") or {}).get(profile)
+        sc = sc.get(case) if isinstance(sc, dict) else None
+        return str((sc.get("tier") if isinstance(sc, dict) else None) or NO_TIER)
+
     def cell(self, profile: str, case: str):
         """(text, grade, caveats) or None when the run holds no cell for the profile and case."""
         sc = (self.scores.get("profiles") or {}).get(profile, {})
@@ -181,16 +191,19 @@ def host_section(host: str, runs: list[Run]) -> list[str]:
             # one row per case and category: a run whose case counts under another category holds no cell in this row,
             # so two categories' grades are never pooled (sr-policy-7 fix 2)
             cells = [(run, run.cell(p, case) if run.category.get(case) == category else None) for run in runs]
-            tiers = sorted({str(((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")) for run, c in cells
-                            if c and isinstance(((run.scores.get("profiles") or {}).get(p) or {}).get(case), dict)
-                            and ((run.scores.get("profiles") or {}).get(p) or {}).get(case, {}).get("tier")})
             graded = [(run, c) for run, c in cells if c and c[1] != "void"]
-            counted = sum(1 for _, c in graded if c[1] == "PASS" and not c[2])
+            by_tier: dict[str, list] = {}  # in run order
+            for run, c in graded:
+                by_tier.setdefault(run.tier(p, case), []).append(c)
+            counts = {t: f"{sum(1 for c in cs if c[1] == 'PASS' and not c[2])} of {len(cs)}" for t, cs in by_tier.items()}
+            tiers = list(dict.fromkeys(run.tier(p, case) for run, c in cells if c))
+            passes = (next(iter(counts.values()), "0 of 0") if len(counts) < 2
+                      else "; ".join(f"{t}: {n}" for t, n in counts.items()))
             caveats = "; ".join(f"run {run.n}: {', '.join(c[2])}" for run, c in cells if c and c[2]) or "-"
             adjudication = "mechanical" if case != "review" else "; ".join(run.adjudication() for run, c in cells if c)
-            row = [p, names("model"), names("effort"), names("config"), category, ", ".join(tiers) or "not recorded"]
+            row = [p, names("model"), names("effort"), names("config"), category, ", ".join(tiers) or NO_TIER]
             row += [c[0] if c else "-" for _, c in cells]
-            row += [f"{counted} of {len(graded)}", adjudication, caveats]
+            row += [passes, adjudication, caveats]
             out.append("| " + " | ".join(esc(v) for v in row) + " |")
     return out
 
@@ -222,7 +235,8 @@ def generate(folders: list[Path] | None = None, reports=None) -> str:
         "classification (it fails under the full definition); `unadjudicated` - a review PASS from a run with no adjudication "
         "record; `supplementary` - a cell graded in a supplementary run that replaced a void main-run cell; `void` - a void cell "
         "with no replacement; `judge not qualified` - a review PASS judged under the bootstrap limitation.",
-        "- `passes` counts the uncaveated PASSes of the row's graded cells: a PASS with any caveat is shown and not counted.",
+        "- `passes` counts the uncaveated PASSes of the row's graded cells: a PASS with any caveat is shown and not counted. "
+        "Where the row's runs recorded different tiers, or some recorded none, each has its own count.",
         "- `adjudication` names, per run, the schema version (`scores.json` `schema_version`) and the prongs the review grade "
         "rests on; `none` means no adjudication record; pin and fix are graded mechanically.",
         "",
@@ -242,7 +256,11 @@ def main(argv=None) -> int:
     ap.add_argument("--table", type=Path, default=TABLE)
     ap.add_argument("folders", nargs="*", type=Path)
     a = ap.parse_args(argv)
-    reports = CHECK.check_folders(a.folders or CHECK.discover())
+    folders = a.folders or CHECK.discover()
+    if not folders:
+        print("qualification_table: refused: no calibration evidence folder found; nothing written")
+        return 1
+    reports = CHECK.check_folders(folders)
     failed = [(r, rule, text) for r in reports for rule, text in r.failures]
     if failed:
         for r, rule, text in failed:

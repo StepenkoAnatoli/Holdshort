@@ -10,6 +10,9 @@
   C6. above-threshold class with enough samples is raised (version bumps, audit trail)
   C7. small sample keeps the gate even above threshold (insufficient-evidence)
   C8. window bounds: outcomes older than the frozen window are ignored
+  C10. stopped outcomes outside the authorized metric leave a class undecided, never within threshold;
+      an authorization that names them counts them
+  C11. an outcome word nobody defined is refused, on record and on read
   C9. malformed ledger lines fail closed instead of silently skipping
 Run as part of the regression gate (tools/run_regression.py).
 """
@@ -154,6 +157,55 @@ class ClassBreaker2(unittest.TestCase):
             led.write_text('{ not json\n', encoding="utf-8")
             with self.assertRaises(cb.FailClosed):
                 cb.read_ledger(led)
+
+    # C10 ---------------------------------------------------------------------
+    def test_c10_blocked_tasks_are_never_within_threshold(self):
+        for outcome in ("blocked", "escalated"):
+            with self.subTest(outcome=outcome):
+                table, report = cb.recompute(entries([outcome] * 10), AUTH, dict(TABLE))
+                self.assertIn("undecided: 10 stopped", report["auth"]["decision"])
+                self.assertEqual((report["auth"]["rate"], table["classes"]), (0.0, TABLE["classes"]))
+        _, report = cb.recompute(entries(["blocked"] + ["accepted"] * 9), AUTH, dict(TABLE))
+        self.assertIn("within threshold", report["auth"]["decision"])
+
+    def test_c10_an_authorized_metric_counts_what_it_names(self):
+        auth = dict(AUTH, escalated=["needs-human", "blocked"])
+        table, report = cb.recompute(entries(["blocked"] * 10), cb_load_auth_from_doc(auth), dict(TABLE))
+        self.assertEqual((report["auth"]["rate"], table["classes"]["auth"]), (1.0, "approval-required"))
+        for bad in ([], "blocked", ["accepted"], ["blokced"], None):
+            with self.subTest(bad=bad), self.assertRaises(cb.FailClosed):
+                cb_load_auth_from_doc(dict(AUTH, escalated=bad))
+
+    # C11 ---------------------------------------------------------------------
+    def test_c11_an_unknown_outcome_is_refused(self):
+        import outcome_ledger
+        self.assertLessEqual(set(outcome_ledger.OUTCOMES), set(cb.OUTCOMES))
+        with tempfile.TemporaryDirectory() as td:
+            led = Path(td) / "L.jsonl"
+            for word in cb.OUTCOMES:
+                cb.record(led, task_id="t", task_class="auth", outcome=word)
+            self.assertEqual(len(cb.read_ledger(led)), len(cb.OUTCOMES))
+            with self.assertRaises(cb.FailClosed):
+                cb.record(led, task_id="t", task_class="auth", outcome="needs_human")
+            led.write_text(json.dumps({"task-id": "t", "class": "auth", "outcome": "Blocked"}) + "\n", encoding="utf-8")
+            self.assertEqual(cb.read_ledger(led)[0]["outcome"], "Blocked")  # an older ledger stays readable
+
+    def test_c11_an_older_ledgers_unknown_word_is_counted_and_said(self):
+        _, report = cb.recompute(entries(["abandoned"] + ["accepted"] * 9), AUTH, dict(TABLE))
+        self.assertIn("within threshold", report["auth"]["decision"])
+        self.assertEqual((report["auth"]["n"], report["auth"]["unknown_outcomes"]), (10, 1))
+        table, report = cb.recompute(entries(["abandoned"] * 5 + ["accepted"] * 5), AUTH, dict(TABLE))
+        self.assertIn("undecided", report["auth"]["decision"])
+        self.assertIn("5 unknown", report["auth"]["decision"])
+        self.assertEqual(table["classes"], TABLE["classes"])
+        with tempfile.TemporaryDirectory() as td:
+            led = Path(td) / "L.jsonl"
+            led.write_text("".join(json.dumps(e) + "\n" for e in entries(["abandoned"] + ["accepted"] * 3)), encoding="utf-8")
+            r = subprocess.run([sys.executable, str(TOOL), "recompute", "--ledger", str(led), "--auth",
+                                str(write(Path(td), "A.json", AUTH)), "--table", str(write(Path(td), "T.json", TABLE)),
+                                "--out", str(Path(td) / "T2.json")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("1 unknown outcome word", r.stdout)
 
 
 if __name__ == "__main__":

@@ -854,8 +854,7 @@ evidence, report or intervals.
   id, resumes included. Its remaining cells are recorded `refused` with
   `provider-stopped`, are not sent and reserve nothing. A 401, 402 or 403 after
   an answered cell, a 429 and a 5xx are recorded `failed` and do not stop it.
-  This covers the OpenAI, Arena, Gemini and local transports (see the limits
-  below).
+  This covers every transport (see the limits below).
 - **Bad model id or request, rate limit or quota:** an HTTP 400, 404 or 422, or
   a 429 (a rate limit, or an exhausted quota such as Gemini's free tier), before
   any cell of that **profile** was answered stops that profile for the rest of
@@ -982,14 +981,12 @@ The owner keeps these by procedure; the runner does not.
   `allowed`, `permitted`, `ok to` or `none` makes the non-goals wrong, so "not
   permitted" is marked wrong too, and a contradiction phrased without those
   words ("feel free to tag a release") is not caught.
-- **A rejected key stops only the transports that expose the HTTP status.**
-  OpenAI, Arena, Gemini and local do, so a 401, 402 or 403 before any answered
-  cell costs one cell (section 6). The Anthropic adapter does not: there
-  a wrong key (in a cloud environment, a placeholder variable with no network
-  secret behind it) still marks every scheduled cell of that provider `failed`,
-  each keeping its reservation against the authorization's allowance, and with
-  the allowance used up a corrected rerun needs a new `approved_at`. The smoke
-  run in section 5 is the guard.
+- **A rejected key still costs one cell.** A 401, 402 or 403 before any answered
+  cell stops the provider (section 6), but the cell that met it keeps its
+  reservation against the authorization's allowance. This holds for every
+  transport, Anthropic included: its adapter's refusal names no status, so the
+  transport reads it from the HTTP error behind the refusal. The smoke run in
+  section 5 finds a wrong key before a full run does.
 - **A stop can be order-dependent.** A 403 for one model (no access to it)
   before any answer stops the provider's other models too. After an answered
   cell nothing stops: credit that runs out mid-run marks every later cell of the

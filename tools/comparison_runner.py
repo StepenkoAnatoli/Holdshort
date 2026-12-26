@@ -36,8 +36,8 @@ Rules this runner enforces:
   * **a rejected key stops its provider**: an HTTP 401, 402 or 403 before any
     cell of that provider was answered (completed or truncated) records the
     provider's remaining cells `refused` (`provider-stopped`), unsent and with no
-    reservation, for the rest of the run id, resumes included. Only transports
-    that expose the HTTP status (OpenAI, Arena, Gemini, local) can trigger it;
+    reservation, for the rest of the run id, resumes included. Every
+    transport exposes the HTTP status (Anthropic's from the adapter's refusal);
   * **a model-specific refusal stops its profile**: an HTTP 400, 404 or 422 (a bad
     or unsupported model id, a malformed request) or a 429 (a rate limit or an
     exhausted quota) before any cell of that profile

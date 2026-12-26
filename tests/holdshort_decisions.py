@@ -11,7 +11,9 @@ Pure Python, no network, no model calls. Exits 0 on all pass, 1 otherwise.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -118,15 +120,23 @@ class GateResult:
     reason: str
 
 
+def _amount(value) -> bool:
+    """A usable bound, counter or clock reading: a finite number, never a bool. A NaN compares false with everything,
+    so a gate written as `total > free` let it pass."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
 def run_gates(cand: Profile, ctx: RouteContext) -> tuple[bool, Optional[GateResult]]:
     """Ordered gates 1..5 per references/gates.md. Returns (eligible, first_failure)."""
     # Gate 1: permissions/privacy/workflow
     ALLOWED_PROFILE_IDS = {"local-L", "cloud-S", "cloud-C", "cloud-X"}
     if ctx.unknown_actor or cand.profile_id not in ALLOWED_PROFILE_IDS:
         return False, GateResult(1, "unknown actor defaults deny")
+    if not cand.authorized:
+        return False, GateResult(1, f"{cand.profile_id} is not authorized")
     if ctx.local_only and cand.provider != "local":
         return False, GateResult(1, "local-only data; cloud destination not authorized")
-    if ctx.restricted_path and ctx.restricted_path_grant and ctx.restricted_path != ctx.restricted_path_grant:
+    if ctx.restricted_path is not None and ctx.restricted_path != ctx.restricted_path_grant:  # no grant covers nothing
         return False, GateResult(1, f"path {ctx.restricted_path!r} not covered by grant {ctx.restricted_path_grant!r}")
     if ctx.red_suite:
         return False, GateResult(1, "project stop: red suite requires diagnosis first, no new work")
@@ -149,8 +159,13 @@ def run_gates(cand: Profile, ctx: RouteContext) -> tuple[bool, Optional[GateResu
     # (modeled at task level; individual fixtures handle specifics directly)
 
     # Gate 4: affordability
+    if not all(_amount(v) for v in (ctx.work_bound, ctx.review_bound, ctx.settled, ctx.reserved_uncertain,
+                                    ctx.used_calls, ctx.call_limit, ctx.now_s, ctx.deadline_s)):
+        return False, GateResult(4, "a bound, counter or clock is not a finite non-negative number")
     if ctx.strict_cap is not None:
-        if not (ctx.price_known and ctx.host_accounting):
+        if not _amount(ctx.strict_cap) or not (ctx.quote_valid_until is None or _amount(ctx.quote_valid_until)):
+            return False, GateResult(4, "the cap or the quote expiry is not a finite non-negative number")
+        if not (ctx.price_known and ctx.host_accounting and cand.price_known and cand.host_accounting):
             return False, GateResult(4, "unknown price or accounting blocks strict-cap dispatch")
         if ctx.quote_valid_until is not None and ctx.now_s >= ctx.quote_valid_until:
             return False, GateResult(4, "price quote expired at boundary equality")
@@ -158,8 +173,8 @@ def run_gates(cand: Profile, ctx: RouteContext) -> tuple[bool, Optional[GateResu
         free = ctx.strict_cap - ctx.settled - ctx.reserved_uncertain
         if total > free:
             return False, GateResult(4, f"mandatory bound {total:.2f} exceeds free allowance {free:.2f}")
-        if ctx.used_calls >= ctx.call_limit:
-            return False, GateResult(4, "call limit exhausted")
+    if ctx.used_calls >= ctx.call_limit:  # the call budget holds with or without a cash cap
+        return False, GateResult(4, "call limit exhausted")
     if ctx.now_s >= ctx.deadline_s:
         return False, GateResult(4, "deadline expiry at boundary equality")
     return True, None
@@ -604,6 +619,33 @@ def run() -> int:
     expect("I1", isolation_ok("none", "directory"), True,
            "host may strengthen a weak recommendation")
 
+    # -----------------------------------------------------------------------
+    # M-family: inputs the mirror used to route `direct` (review of 2026-12-24)
+    # -----------------------------------------------------------------------
+    def first_gate(candidate="C", **changes):
+        route, rejects, _ = choose_route(RouteContext(task_category="typo", **changes), [candidate])
+        return route, rejects[0].gate if rejects else None
+
+    # M1: the call budget binds without a cash cap; its last slot is usable.
+    expect("M1", first_gate(used_calls=4, call_limit=4), (BLOCKED, 4), "no call left, no cash cap")
+    expect("M1", first_gate(used_calls=3, call_limit=4), (DIRECT, None), "one call left")
+    # M2: a restricted path needs a grant that names it (Gate 1: default deny for unknown paths).
+    for path, grant in (("src/secret.txt", None), ("src/secret.txt", ""), ("", "src/public.txt")):
+        expect("M2", first_gate(restricted_path=path, restricted_path_grant=grant), (BLOCKED, 1),
+               f"path {path!r} under grant {grant!r}")
+    expect("M2", first_gate(restricted_path="src/public.txt"), (DIRECT, None), "the granted path")
+    # M3: an unbounded or non-numeric amount blocks; it is never compared.
+    for name in ("strict_cap", "work_bound", "review_bound", "settled", "reserved_uncertain", "used_calls",
+                 "call_limit", "now_s", "deadline_s", "quote_valid_until"):
+        for value in (math.nan, math.inf, -1, True, "1"):
+            expect("M3", first_gate(**{"strict_cap": 0.10, name: value}), (BLOCKED, 4), f"{name}={value!r}")
+    expect("M3", first_gate(work_bound=math.nan), (BLOCKED, 4), "an unusable bound blocks without a cash cap too")
+    # M4: the candidate's own authorization, price and accounting facts count, not only the context's.
+    for changes, gate in (({"authorized": False}, 1), ({"price_known": False}, 4), ({"host_accounting": False}, 4)):
+        ok, reject = run_gates(dataclasses.replace(PROFILES["C"], **changes),
+                               RouteContext(task_category="typo", strict_cap=0.10))
+        expect("M4", (ok, reject.gate if reject else None), (False, gate), f"candidate with {changes}")
+
     failures = [r for r in RESULTS if r[1] == "FAIL"]
     total = len(RESULTS)
     print(f"\n=== Holdshort decision-route test suite: {total - len(failures)}/{total} assertions passed ===")
@@ -619,7 +661,7 @@ def run() -> int:
                 'S20c','S21a','S21b','S22a','S22b','S23','S24','R01','R02','R03','R04',
                 'V01','V02','V03','V04','V05','V06','V07','V08','V09','D01','D02','E01',
                 'B01','B02a','B02b','B02c',
-                'X1','X2','N1','H1','I1'}
+                'X1','X2','N1','H1','I1','M1','M2','M3','M4'}
     print(f"Distinct fixture IDs exercised: {len(distinct)}/{len(required)}")
     missing = required - distinct
     if missing:

@@ -6,6 +6,7 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import sqlite3
 import unittest
@@ -251,6 +252,66 @@ class DispatchBudget(unittest.TestCase):
                     if child.is_alive():
                         child.terminate()
                     child.join(timeout=MP_REAP)
+
+    def test_an_empty_owner_file_refuses_and_never_crashes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "tasks"
+            store.mkdir()
+            owner = store / ".dispatch-budget-owner.json"
+            owner.touch()  # a peer of an older version between creating and writing it, or its crash
+            send, calls = transport()
+            d = dispatcher(folder, send)
+            self.assertIsNone(d.owner.read("one"))
+            self.assertEqual(d.attempt("one", "p", "x", work_bound=.1, review_bound=0).decision, "blocked:budget-state")
+            self.assertEqual((calls, owner.read_bytes()), ([], b""))
+
+    def test_the_owner_file_appears_whole_and_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "tasks"
+            binding = store / ".dispatch-budget-owner.json"
+            link, seen = os.link, []
+
+            def spy(source, target):
+                seen.append((binding.exists(), json.loads(Path(source).read_text(encoding="utf-8"))))
+                link(source, target)
+            send, _ = transport(1)
+            with patch.object(os, "link", side_effect=spy):
+                self.assertEqual(dispatcher(folder, send).attempt("one", "p", "x", work_bound=.1, review_bound=0).decision,
+                                 "dispatched")
+            expected = {"budget": str((Path(folder) / "ledger.jsonl").resolve()) + ".budget.sqlite3"}
+            self.assertEqual(seen, [(False, expected)])
+            self.assertEqual(json.loads(binding.read_text(encoding="utf-8")), expected)
+            self.assertEqual([p.name for p in store.iterdir() if ".tmp" in p.name], [])
+            other = ld.LiveDispatcher(prices(), Path(folder) / "other.jsonl", now_fn=lambda: 1000, dispatch_fn=send,
+                                      confirm_egress=True, task_store=store)
+            self.assertEqual(other.attempt("two", "p", "x", work_bound=.1, review_bound=0).decision, "blocked:budget-state")
+
+    def test_a_file_system_without_hard_links_refuses_the_task_store_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            send, calls = transport(1)
+            with patch.object(os, "link", side_effect=PermissionError(1, "Operation not permitted")):
+                e = dispatcher(folder, send).attempt("one", "p", "x", work_bound=.1, review_bound=0)
+                self.assertEqual((e.decision, calls), ("blocked:budget-state", []))
+                self.assertIn("(Operation not permitted); run without --task-store", e.reason)
+                self.assertEqual(list((Path(folder) / "tasks").iterdir()), [])
+                # what the message says works: the same ledger without a task store
+                e = dispatcher(folder, send, store=False).attempt("one", "p", "x", work_bound=.1, review_bound=0)
+                self.assertEqual(e.decision, "dispatched", e.reason)
+        with tempfile.TemporaryDirectory() as folder:  # and so it does for a ledger whose store was lost
+            send, _ = transport(1)
+            dispatcher(folder, send).attempt("one", "p", "x", work_bound=.1, review_bound=0)
+            shutil.rmtree(Path(folder) / "tasks")
+            with patch.object(os, "link", side_effect=OSError("no hard links here")):
+                e = dispatcher(folder, send).attempt("two", "p", "x", work_bound=.1, review_bound=0)
+                self.assertIn("run without --task-store", e.reason)
+                e = dispatcher(folder, send, store=False).attempt("two", "p", "x", work_bound=.1, review_bound=0)
+            self.assertEqual(e.decision, "dispatched", e.reason)
+        with tempfile.TemporaryDirectory() as folder:  # a store claimed before goes on
+            send, _ = transport(1)
+            dispatcher(folder, send).attempt("one", "p", "x", work_bound=.1, review_bound=0)
+            with patch.object(os, "link", side_effect=OSError("no hard links here")):
+                e = dispatcher(folder, send).attempt("two", "p", "x", work_bound=.1, review_bound=0)
+            self.assertEqual(e.decision, "dispatched", e.reason)
 
     def test_process_crash_retains_attempt_cash_and_review_until_receipt(self):
         context = mp.get_context("spawn")

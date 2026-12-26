@@ -8,8 +8,11 @@ review evidence before marking a record qualified.
 
 Subcommands:
   validate PATH [--prices PATH]   Validate an existing record; exit 0 on success.
-  synthetic OUTDIR                Write a conspicuously synthetic qualified record
-                                 (for CI/tests only) and validate it.
+  synthetic OUTDIR                Write a conspicuously synthetic record (for
+                                 CI/tests only) and validate it. It is bound to
+                                 bq.SYNTHETIC_ENDPOINT, a reserved name that never
+                                 resolves, so `validate` and the real adapter,
+                                 which both ask for the approved endpoint, refuse it.
 """
 from __future__ import annotations
 
@@ -59,21 +62,21 @@ def cmd_synthetic(args) -> int:
     refs = []
     for kind in sorted(bq.EVIDENCE_KINDS):
         artifact = outdir / (kind + ".txt")
-        body = ("SYNTHETIC TEST ONLY: no provider qualification or real ceiling established. " + kind).encode()
+        body = (bq.SYNTHETIC_TEXT + ": no provider qualification or real ceiling established. " + kind).encode()
         artifact.write_bytes(body)
         refs.append({"kind": kind, "path": artifact.name,
                      "sha256": hashlib.sha256(body).hexdigest()})
     import time
     now = time.time()
-    record = {"schema_version": 1, "qualified": True,
+    record = {"schema_version": 1, "qualified": True, "synthetic": True,
               "qualification_scope": bq.QUALIFICATION_SCOPE,
-              "final_bill_guaranteed": False, "endpoint": ENDPOINT,
+              "final_bill_guaranteed": False, "endpoint": bq.SYNTHETIC_ENDPOINT,
               "request_mode": bq.REQUEST_MODE,
               "price_revision": json.loads(price_bytes)["revision"],
               "price_sha256": hashlib.sha256(price_bytes).hexdigest(),
               "verified_at": now - 10, "expires_at": now + 3600,
               "evidence_refs": refs,
-              "note": "SYNTHETIC TEST ONLY, never use for live dispatch",
+              "note": bq.SYNTHETIC_TEXT + ", never use for live dispatch",
               "profiles": {}}
     for profile, model in MODELS.items():
         record["profiles"][profile] = {
@@ -86,13 +89,13 @@ def cmd_synthetic(args) -> int:
     record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     # validate
     try:
-        bq.load_qualification(record_path, price_path, endpoint=ENDPOINT,
+        bq.load_qualification(record_path, price_path, endpoint=bq.SYNTHETIC_ENDPOINT,
                               models=MODELS, price_models=PRICE_MODELS, now=now)
     except bq.BillingQualificationError as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         return 2
     print(f"Wrote synthetic record: {record_path}")
-    print("WARNING: synthetic record is NOT provider evidence.")
+    print("WARNING: synthetic record is NOT provider evidence; the real adapter and `validate` refuse it.")
     return 0
 
 

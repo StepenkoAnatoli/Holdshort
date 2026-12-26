@@ -1022,6 +1022,20 @@ def _from_the_parse(error: BaseException, reader) -> bool:
     return code is not None and any(a is code and b is json.loads.__code__ for a, b in zip(codes, codes[1:]))
 
 
+def _adapter_http_status(error: BaseException) -> Optional[int]:
+    """The provider's HTTP status behind a dispatch_adapter refusal, or None. The adapter's message names no status and
+    it raises `from None`, which hides the HTTPError from a traceback but leaves it as the refusal's __context__. Only
+    the integer is read: the error's reason and body may hold request material."""
+    seen = set()
+    cause = error.__context__
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, urllib.error.HTTPError):
+            return cause.code if type(cause.code) is int else None
+        seen.add(id(cause))
+        cause = cause.__context__
+    return None
+
+
 def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeout_s: float,
                         qualification_path: Path = da.QUALIFICATION_PATH, prices_path: Path = da.PRICES_PATH,
                         now_fn=None) -> Callable:
@@ -1040,8 +1054,10 @@ def anthropic_transport(adapter_profile: str, settings: dict, *, key: str, timeo
         try:
             doc = fn.complete(adapter_profile, prompt)
         except da.DispatchRefused as error:
-            raise TransportFailure(f"dispatch_adapter refused: {error}", reason="adapter-refused",
-                                   sent=True) from None
+            status = _adapter_http_status(error)
+            known = "" if status is None else f" (HTTP status {status})"
+            raise TransportFailure(f"dispatch_adapter refused: {error}{known}", reason="adapter-refused",
+                                   sent=True, http_status=status) from None
         except RecursionError as error:  # before RuntimeError, its base
             if not _from_the_parse(error, da._post):  # not the body's parse: recorded as the exception it is
                 raise

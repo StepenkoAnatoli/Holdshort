@@ -55,11 +55,12 @@ def run_demo(tmp: Path) -> int:
             ], stdout=f)
     if step("dispatch dry-run", dispatch) != 0:
         return 1
-    print("    ", json.loads(out.read_text())["decision"])
+    result = json.loads(out.read_text())
+    print("    ", result["decision"])
 
-    # 4. Produce the session-close accounting report from this same ledger.
+    # 4. Produce the session-close accounting report from the ledger that the dry run names.
     if step("session-close report", lambda: subprocess.call([
-            sys.executable, str(TOOLS / "pilot_close.py"), "--ledger", str(ledger)])) != 0:
+            sys.executable, str(TOOLS / "pilot_close.py"), "--ledger", result["dry_run_ledger"]])) != 0:
         return 1
 
     print("full_loop: DONE (dry-run)")
