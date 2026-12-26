@@ -171,6 +171,10 @@ Keep feedback specific, respectful, and focused on the work. Credit useful prior
 work and explain disagreements with evidence.
 
 Read [LICENSE](LICENSE) for the existing grant and its stated scope. It currently
-names planning documents; skill metadata separately declares a license. Do not
-assume that this settles licensing for every tool file, historical version, or
+names planning documents and grants nothing for the code or the skills: the
+repository is public to read, and the code stays the owner's. The `license: MIT`
+line in `skills/holdshort/SKILL.md` is out of date and grants nothing either; it
+stays until the next manifest version, because the frozen comparison manifests pin
+that file's digest. Do not
+assume that this settles licensing for every historical version or
 third-party dependency. Changes to license scope need a maintainer decision.

@@ -6,11 +6,14 @@ Scope: protects the ledger and state writers wired here, plus explicit
 filter callers. It cannot intercept application stores or guarantee that all
 possible secret formats match the audited patterns.
 
-Invariant: coverage is the union of both audited scanners —
-`check_secrets.PATTERNS` plus the GitHub families from
-`check_app_db_secrets` — so anything the gate would flag is stripped before it
-can be written. Overlapping matches resolve to the most specific class
-(anthropic beats generic-sk).
+Invariant: coverage is `check_secrets.PATTERNS`, which holds every class
+of both audited scanners, so anything the gate would flag is stripped before it
+can be written, and whole: past the pattern's match to the end of the token, of
+the quoted value or of the private-key block (check_secrets.credential_spans()).
+Where the end cannot be told, more is stripped rather than less. Overlapping
+matches resolve to the most specific class (anthropic beats generic-sk). A
+credential split over several strings of an object is not put together: a
+private key held as a list of lines loses its header only.
 
 Output discipline (same as the scanners): a match is replaced by
 `[REDACTED:<class>:sha256=<first-16-hex>]` — class plus a digest, never the
@@ -35,6 +38,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, List, Tuple
@@ -44,56 +49,33 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import check_secrets as cs  # noqa: E402  (audited pattern definitions)
-import check_app_db_secrets as appdb  # noqa: E402  (GitHub families + reuse)
 
-# The single source of truth for what "credential-shaped" means here:
-# appdb.PATTERNS (GitHub families + anthropic/openai/generic-sk, specific
-# first) plus the two audited classes appdb deliberately skips for blob-scan
-# precision. A redaction false positive costs a transcript a few characters;
-# a missed class costs a live credential.
-PATTERNS: List[Tuple[str, Any]] = list(appdb.PATTERNS) + [
-    p for p in cs.PATTERNS if p[0] not in {n for n, _ in appdb.PATTERNS}
-]
+# Every class the gate's scanners know. A redaction false positive costs a transcript a few characters; a missed class
+# costs a live credential.
+PATTERNS: List[Tuple[str, Any]] = cs.PATTERNS
 
 MARKER = "[REDACTED:{cls}:sha256={digest}]"
 
 
-def _find_matches(text: str) -> List[Tuple[int, int, str]]:
-    """Non-overlapping (start, end, class) spans, most specific class first."""
-    spans: List[Tuple[int, int, int, str]] = []
-    for idx, (name, pat) in enumerate(PATTERNS):
-        for m in pat.finditer(text):
-            spans.append((m.start(), m.end(), idx, name))
-    spans.sort(key=lambda s: (s[0], -(s[1] - s[0]), s[2]))
-    picked: List[Tuple[int, int, str]] = []
-    last_end = -1
-    for start, end, _idx, name in spans:
-        if start < last_end:  # overlap: the earlier/longer/more specific won
-            continue
-        picked.append((start, end, name))
-        last_end = end
-    return picked
-
-
 def _digest(value: str) -> str:
-    # Matches check_app_db_secrets' digest exactly (the matched strings are
-    # pure [A-Za-z0-9_-] ASCII, so utf-8 == latin-1 here).
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    # Of what tells the credential (check_secrets.credential_spans()): a key then has the digest that
+    # check_app_db_secrets.py gives it. A private key's text can hold any character, a lone surrogate too.
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def redact_text(text: str) -> Tuple[str, List[dict]]:
-    """Strip credential-shaped substrings; return (redacted, findings)."""
+    """Strip credential-shaped substrings, each whole to its end (check_secrets.credential_spans()); return
+    (redacted, findings)."""
     if not isinstance(text, str):
         raise TypeError(f"redact_text expects str, got {type(text).__name__}")
-    matches = _find_matches(text)
+    matches = cs.credential_spans(text)
     if not matches:
         return text, []
     out: List[str] = []
     findings: List[dict] = []
     pos = 0
-    for start, end, name in matches:
-        value = text[start:end]
-        digest = _digest(value)
+    for start, end, name, matched in matches:
+        digest = _digest(matched)
         out.append(text[pos:start])
         out.append(MARKER.format(cls=name, digest=digest[:16]))
         findings.append({"class": name, "digest": digest})
@@ -127,6 +109,21 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
     return prefix + redacted.encode(encoding), findings
 
 
+_PROBE = "A1b2C3d4E5F6g7H8i9J0"      # a value that every name of a credential makes one
+
+
+def _redact_named(key: str, value: str, held: bool) -> Tuple[str, List[dict]]:
+    """A value that is no credential by itself, but is one beside its key, as the scanner reads the two on one line of
+    JSON (`"password": "..."`). Where the value `held` a credential already, the name alone decides: what stands around
+    that one is the named value's too."""
+    for judged in (value, _PROBE) if held else (value,):
+        for start, end, name, matched in cs.credential_spans(f'"{key}": {json.dumps(judged)}'):
+            if start <= len(key) + 1 and end > len(key) + 4:
+                digest = _digest(matched if judged is value else value)
+                return MARKER.format(cls=name, digest=digest[:16]), [{"class": name, "digest": digest}]
+    return value, []
+
+
 def redact_obj(obj: Any) -> Tuple[Any, List[dict]]:
     """Recursively redact strings inside dict/list/tuple structures."""
     if isinstance(obj, str):
@@ -137,6 +134,12 @@ def redact_obj(obj: Any) -> Tuple[Any, List[dict]]:
         for k, v in obj.items():
             rk, fk = redact_text(k) if isinstance(k, str) else (k, [])
             rv, fv = redact_obj(v)
+            # judged as it was given: what was stripped from it may be the start of the value its key names. A value
+            # that is one credential and nothing else keeps that one's class
+            if isinstance(k, str) and isinstance(v, str) and not re.fullmatch(r"\[REDACTED:[^\]]*\]", rv):
+                named, fn = _redact_named(k, v, bool(fv))
+                if fn:
+                    rv, fv = named, fn + fv
             out[rk] = rv
             findings.extend(fk)
             findings.extend(fv)

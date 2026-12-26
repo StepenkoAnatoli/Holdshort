@@ -145,6 +145,12 @@ def check(root: Path | None = None) -> list[str]:
                 if "R01" not in window and "above" not in window and "below" not in window:
                     findings.append(f"{rel}:{i + 1}: repair-cap restatement without "
                                     f"fixture cite (want R01 or above/below pointer)")
+    # F11: LICENSE alone grants, and it names no skill. holdshort's own line stays until the next manifest version: the
+    # frozen manifests of tools/comparison/ pin that file
+    for path in sorted(SKILLS.glob("*/SKILL.md")):
+        front = path.read_text(encoding="utf-8").split("\n---", 1)[0]
+        if path.parent.name != "holdshort" and re.search(r"^license:", front, re.MULTILINE):
+            findings.append(f"{path.relative_to(ROOT).as_posix()}: declares a license; LICENSE decides")
     # F8a: the two canonical gate tables agree on the name set
     for canon in ("skills/holdshort/references/spec-v2.md",
                   "skills/holdshort/references/host-hil-policy.md"):
