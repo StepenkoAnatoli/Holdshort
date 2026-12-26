@@ -28,8 +28,9 @@ It gets new dates; without `--status` or `--note` it keeps the ones it has.
 
 A note says why the string is known. It never names a digest: a public note that calls one "the live token" tells a
 reader which to look for. The check refuses a note with 8 hex digits in a row, and a row without a status or an expiry.
-On 2026-12-25 the baseline held 13 `unproven` rows (10 GitHub fine-grained tokens, 1 Anthropic key, 2 other `sk-` keys),
-all in the stores since before the check was introduced (2026-10-11). They expire on 2027-03-25.
+The 13 rows that were `unproven` on 2026-12-25 (10 GitHub fine-grained tokens, 1 Anthropic key, 2 other `sk-` keys), all
+in the stores since before the check was introduced (2026-10-11), are `revoked`: the owner reported it on 2026-12-26. They
+expire on 2027-12-27.
 
 Remove a private key from a store rather than triage it: a row for one in a long record can stop passing when SQLite
 reorganises the database, because the bytes of a page then stand inside the key's text. The check refuses it again.
