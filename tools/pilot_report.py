@@ -11,6 +11,8 @@ Checks (fail non-zero on violation — fail-closed accounting):
      and token counts (accounting completeness — no unauditable spend)
   C. repair-cap credits only actually-dispatched same-profile repairs
   D. block reasons preserved verbatim; nothing silently dropped
+  E. a dry run sent nothing: its rows are checked like any other, but counted
+     only as simulated_* and never in dispatches or spend
 
 Output (to stdout, machine-readable JSON): per-task summary (attempts, spent,
 outcome), per-profile totals, pilot totals, plus a §7-relevant readiness block
@@ -43,8 +45,11 @@ PRICES_PATH = REPO_ROOT / "tools" / "prices-2.json"
 LEDGER_DEFAULT = REPO_ROOT / "tools" / "pilot_ledger.jsonl"
 
 DISPATCHED = "dispatched"
+SIMULATED = "simulated"
+# decisions that carry usage: a send, or the dry run of one
+USAGE_DECISIONS = (DISPATCHED, SIMULATED, "dispatch-error", "dispatch-reconciled", "dispatch-reserved")
 KNOWN_DECISIONS = {
-    "dispatched", "unknown-profile", "blocked-attempt-cap", "blocked-cost-cap",
+    "dispatched", "simulated", "unknown-profile", "blocked-attempt-cap", "blocked-cost-cap",
     "blocked-gate4", "blocked-deadline", "blocked-repair-cap", "blocked-pilot-cap",
     "dispatch-reserved", "dispatch-error", "dispatch-reconciled", "dispatch-cancelled", "verification-complete",
     "blocked-uncertain", "blocked-verified", "blocked:budget-state", "blocked:state-corrupt",
@@ -59,6 +64,15 @@ def finite_nonnegative(value):
         return math.isfinite(value) and value >= 0
     except OverflowError:
         return False
+
+
+def is_dry_run(entry) -> bool:
+    """Whether a ledger row belongs to a dry run, so that nothing was sent. Rows written before the dispatcher marked
+    dry runs say so only by a settled `dispatched` with a null transport_started_at, which a real send always fills;
+    a row that does not carry the field at all is taken as real."""
+    return (entry.get("dry_run") is True or entry.get("decision") == SIMULATED
+            or (entry.get("decision") == DISPATCHED and bool(entry.get("reservation_id"))
+                and entry.get("transport_started_at", "absent") is None))
 
 
 def entry_problems(entry):
@@ -78,7 +92,7 @@ def entry_problems(entry):
                         if entry.get("decision") == "dispatch-unsettled" else "unknown decision")
     if not finite_nonnegative(entry.get("ts")):
         problems.append("ts must be a finite nonnegative number")
-    physical = entry.get("decision") in (DISPATCHED, "dispatch-error", "dispatch-reconciled", "dispatch-reserved")
+    physical = entry.get("decision") in USAGE_DECISIONS
     for field in ("input_tokens", "output_tokens"):
         value = entry.get(field)
         if value is None and physical:
@@ -103,6 +117,14 @@ def entry_problems(entry):
             and finite_nonnegative(entry.get("transport_finished_at"))
             and entry["transport_finished_at"] < entry["transport_started_at"]):
         problems.append("transport finish precedes start")
+    if "dry_run" in entry and type(entry["dry_run"]) is not bool:
+        problems.append("dry_run must be a boolean")
+    if entry.get("decision") == SIMULATED and (
+            entry.get("dry_run") is not True
+            or any(entry.get(field) is not None for field in ("transport_started_at", "transport_finished_at"))):
+        problems.append("a simulated row must be marked dry_run and carry no transport interval")
+    if entry.get("dry_run") is True and entry.get("decision") in (DISPATCHED, "dispatch-reconciled"):
+        problems.append("a dry run cannot record a send")
     if not physical and any(entry.get(field) != 0 for field in ("input_tokens", "output_tokens", "cost_usd")):
         problems.append("non-dispatch events must have zero usage and cost")
     if entry.get("decision") == "dispatch-reserved" and any(entry.get(field) is not None for field in ("input_tokens", "output_tokens", "cost_usd")):
@@ -137,7 +159,7 @@ def ledger_problems(entries):
             invalid[idx] = ["settlement has no preceding reservation"]
         elif previous[0] != identity:
             invalid[idx] = ["reservation task, profile, or purpose changed"]
-        elif not (previous[1] == "dispatch-reserved" and decision in ("dispatched", "dispatch-error", "dispatch-cancelled", "dispatch-reconciled")
+        elif not (previous[1] == "dispatch-reserved" and decision in ("dispatched", SIMULATED, "dispatch-error", "dispatch-cancelled", "dispatch-reconciled")
                   or previous[1] == "dispatch-error" and decision == "dispatch-reconciled"):
             invalid[idx] = ["invalid or repeated reservation settlement"]
         elif decision == "dispatch-reconciled" and event["cost_usd"] < previous[2]:
@@ -158,7 +180,7 @@ def effective_entries(entries):
     valid = [(i, e) for i, e in enumerate(entries, 1) if i not in invalid]
     finals = {e["reservation_id"]: i for i, e in valid
               if e.get("reservation_id") and e.get("decision") in
-              ("dispatched", "dispatch-error", "dispatch-reconciled", "dispatch-cancelled")}
+              ("dispatched", SIMULATED, "dispatch-error", "dispatch-reconciled", "dispatch-cancelled")}
     for i, event in valid:
         identifier = event.get("reservation_id")
         if identifier in finals and i != finals[identifier]:
@@ -235,13 +257,16 @@ def build_accounting_report(prices: dict, inputs: dict) -> dict:
                                  "mirror_complete": not inputs["problems"],
                                  "authority_validated": authority is not None,
                                  "legacy_limit": "no reservation authority checked" if not inputs["authority_present"] else None}
+    pilot["dry_run"] = pilot["dry_run"] or bool(authority and authority.get("dry_run", False))
     pilot["reserved_complete"] = not inputs["authority_present"] or authority is not None
     if authority is not None:
         try:
             import dispatch_budget as db
         except ImportError:
             from tools import dispatch_budget as db
+        dry_run = authority.get("dry_run", False)
         rows = {row["task_id"]: row for row in report["per_task"]}
+        journal_charge = sum(row["spent"] + row.get("simulated_cost", 0.0) for row in report["per_task"])
         journal = [event for _, event in effective_entries(inputs["accounting_entries"])]
         for task_id, task in authority["tasks"].items():
             row = rows.get(task_id)
@@ -260,7 +285,7 @@ def build_accounting_report(prices: dict, inputs: dict) -> dict:
                        "same_profile_repairs_credited": 0, "outcome": "accounting-unverified",
                        "spend_complete": False}
                 report["per_task"].append(row)
-            elif abs(row["spent"] - charged) > 1e-9:
+            elif abs(row["spent"] + row.get("simulated_cost", 0.0) - charged) > 1e-9:
                 problems.append(f"task {task_id}: authority charge differs from committed journal")
             review = float(db.money(task["review_reserved"]))
             pending = task["pending"]
@@ -269,9 +294,12 @@ def build_accounting_report(prices: dict, inputs: dict) -> dict:
                     or round(row.get("uncertain_reserved", 0), 6) != round(uncertain, 6)):
                 problems.append(f"task {task_id}: held reservations differ from committed journal")
             # Cancellation consumes an attempt slot without a physical model send.
-            row["physical_dispatches"] = row["attempts"]
-            row.update(attempts=task["attempts"], spent=charged, review_reserved=review,
-                       uncertain_reserved=uncertain)
+            simulated = row.get("simulated_cost", 0.0)
+            row["physical_dispatches"] = row["attempts"] - row.get("simulated_attempts", 0)
+            row.update(attempts=task["attempts"], spent=0.0 if dry_run else charged - simulated,
+                       review_reserved=review, uncertain_reserved=uncertain)
+            if dry_run:
+                row["simulated_cost"] = charged
             if pending:
                 row.update(spend_complete=False, outcome="usage-unknown")
             if task.get("verified") != (row.get("outcome") == "verified"):
@@ -279,11 +307,13 @@ def build_accounting_report(prices: dict, inputs: dict) -> dict:
                 if not task.get("verified") and row.get("outcome") == "verified":
                     row["outcome"] = "awaiting-verification"
         spent, reserved = db.totals(authority)
-        if round(float(spent), 6) != pilot["total_spend_usd"]:
+        simulated = pilot["simulated_cost_usd"]
+        if round(float(spent), 6) != round(journal_charge, 6):
             problems.append("authority total charge differs from committed journal")
         if round(float(reserved), 6) != pilot["reserved_usd"]:
             problems.append("authority total reservations differ from committed journal")
-        pilot.update(tasks=len(report["per_task"]), total_spend_usd=round(float(spent), 6),
+        pilot.update(tasks=len(report["per_task"]), total_spend_usd=0.0 if dry_run else round(float(spent) - simulated, 6),
+                     simulated_cost_usd=round(float(spent), 6) if dry_run else simulated,
                      reserved_usd=round(float(reserved), 6),
                      authority_attempts=sum(task["attempts"] for task in authority["tasks"].values()),
                      halted=pilot["halted"] or authority.get("halted", False) or authority.get("overrun", False))
@@ -333,6 +363,7 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
 
     uncertain_count = 0
     overrun_count = 0
+    simulated_count, simulated_cost = 0, 0.0
     for idx, e in effective_entries(entries):
         tid = e.get("task_id", "<missing>")
         pid = e.get("profile_id", "<missing>")
@@ -340,7 +371,8 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
         if dec not in KNOWN_DECISIONS:
             problems.append(f"line {idx}: unknown decision {dec!r}")
 
-        physical = dec in (DISPATCHED, "dispatch-error", "dispatch-reconciled", "dispatch-reserved")
+        physical = dec in USAGE_DECISIONS
+        dry = is_dry_run(e)
         unknown = physical and any(e.get(field) is None for field in
                                     ("input_tokens", "output_tokens", "cost_usd"))
         if dec == "verification-complete":
@@ -376,7 +408,8 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
         if unknown:
             uncertain_count += 1
             problems.append(f"line {idx}: dispatch usage unknown; reservation retained")
-            per_profile_spent[pid] += cost
+            if not dry:
+                per_profile_spent[pid] += cost
 
         if exp is None:
             if physical and not unknown:
@@ -386,13 +419,17 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
                 problems.append(
                     f"line {idx}: cost mismatch — ledger says ${cost:.6f}, rates say ${exp:.6f}"
                 )
-            if physical:
+            if physical and not dry:
                 per_profile_spent[pid] += exp
-        if physical:
+        if physical and not dry:
             per_profile_dispatches[pid] += 1
 
         if physical:
-            pilot_spent_observed += cost
+            if dry:
+                simulated_count += 1
+                simulated_cost += cost
+            else:
+                pilot_spent_observed += cost
             st = per_task.setdefault(tid, {
                 "task_id": tid, "attempts": 0, "spent": 0.0,
                 "last_profile": "", "same_profile_repairs_credited": 0,
@@ -400,7 +437,11 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
                 "spend_complete": True,
             })
             st["attempts"] += 1
-            st["spent"] += cost
+            if dry:
+                st["simulated_attempts"] = st.get("simulated_attempts", 0) + 1
+                st["simulated_cost"] = st.get("simulated_cost", 0.0) + cost
+            else:
+                st["spent"] += cost
             st.setdefault("uncertain_reserved", 0.0)
             st["review_reserved"] = float(e.get("review_reserved_usd", 0))
             if unknown:
@@ -421,9 +462,10 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
                     f"line {idx}: task {tid} exceeded attempt cap"
                     f" ({st['attempts']} > {caps['max_attempts_per_task']})"
                 )
-            if st["spent"] > caps["max_cost_per_task_usd"] + 1e-9:
+            charged = st["spent"] + st.get("simulated_cost", 0.0)
+            if charged > caps["max_cost_per_task_usd"] + 1e-9:
                 problems.append(
-                    f"line {idx}: task {tid} spent ${st['spent']:.4f} above"
+                    f"line {idx}: task {tid} spent ${charged:.4f} above"
                     f" ${caps['max_cost_per_task_usd']:.2f}"
                 )
         else:
@@ -449,9 +491,10 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
         if st_last := per_task.get(tid, {}).get("last_profile"):
             last_profile_by_task[tid] = st_last
 
-    if pilot_spent_observed > caps["max_cost_per_pilot_usd"] + 1e-9:
+    charged = pilot_spent_observed + simulated_cost
+    if charged > caps["max_cost_per_pilot_usd"] + 1e-9:
         problems.append(
-            f"pilot spend ${pilot_spent_observed:.4f} above cap ${caps['max_cost_per_pilot_usd']:.2f}"
+            f"pilot spend ${charged:.4f} above cap ${caps['max_cost_per_pilot_usd']:.2f}"
         )
 
     for tid, st in per_task.items():
@@ -476,6 +519,9 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
             "tasks": len(per_task),
             "dispatches": sum(per_profile_dispatches.values()),
             "total_spend_usd": round(pilot_spent_observed, 6),
+            "dry_run": bool(simulated_count) and not per_profile_dispatches,
+            "simulated_dispatches": simulated_count,
+            "simulated_cost_usd": round(simulated_cost, 6),
             "total_spend_complete": uncertain_count == 0 and not invalid,
             "invalid_ledger_lines": sorted(invalid),
             "unknown_usage_dispatches": uncertain_count,

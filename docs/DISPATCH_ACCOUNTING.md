@@ -25,6 +25,36 @@ estimate-only transports retain their documented 5% margin and carry their own
 qualification responsibility. An unexpected overrun is recorded and stops
 dispatch. No unconditional final provider-bill guarantee is established.
 
+## Dry runs
+
+Without `confirm_egress` nothing is sent. The attempt passes the same checks and
+reservations, priced from the expected token counts, and settles with decision
+and `usage_status` `simulated`; `dispatched` and `observed` are for real sends
+only. Every row of a dry run carries `dry_run: true`.
+
+A dry run never opens the given ledger or `--task-store`. It is booked beside
+the ledger in `<ledger>.dry-run.jsonl`, which the command names as
+`dry_run_ledger`, so it cannot debit a pilot, claim its store, start a task's
+clock or bind anything: the same command with egress behaves as if the dry run
+had not happened. The dry-run ledger keeps its own attempts, clocks and caps
+from zero; it does not show what the pilot has left. When its caps or clocks
+stop a rehearsal, give another `--ledger`, or delete that file with its
+`.budget.sqlite3` and `.recovery` neighbours: it holds no real send. A real
+send refuses a ledger with a `.dry-run.jsonl` name.
+
+Reports, reconciliation and closing act on the ledger they are given, with or
+without egress. To verify or abandon a rehearsed task, open a dispatcher on
+`dry_run_ledger`: closing it on the pilot's ledger would mark the pilot's task.
+
+Versions before this rule booked dry runs in the given ledger as `dispatched`
+with a null `transport_started_at`. Such a ledger keeps working, and the
+simulated cost in it still counts against its caps.
+
+`pilot_report.py` and `pilot_close.py` count dry runs only as `simulated_*`,
+never as dispatches or spend. `live_fill_tally.py` never takes one as an
+observation: a dry run of an assigned task fails the close until that task has
+a real work send.
+
 ## What is reserved
 
 For work, the conservative call bound is the larger of the declared `work_bound`
@@ -89,6 +119,8 @@ With a ledger at `.local/pilot/ledger.jsonl`, the authority is stored at
 Use the same ledger path for the entire pilot. An optional task store holds JSON
 mirrors and binds that directory to one pilot authority; switching its ledger or
 changing the authority's caps refuses execution rather than resetting counters.
+Claiming a store needs a file system with hard links. On one without them, run
+without a store, or start the ledger with a store elsewhere.
 
 SQLite `BEGIN IMMEDIATE` transactions coordinate local processes. The lock is
 released before transport, so different tasks can run concurrently when their

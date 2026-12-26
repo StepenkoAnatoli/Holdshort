@@ -12,9 +12,12 @@ process is created and refuses those starts:
   * isolation `worktree+branch` + launch dir not inside ANY linked worktree of the
     repo → REFUSED (exit 1): bare directories, /tmp landings, sibling checkouts
   * git unreadable (missing repo, corrupt worktree metadata) → FAIL-CLOSED (exit 2)
-  * any other isolation value → allowed (exit 0): `none` launches in place by design,
-    and `directory`/`ephemeral-container` placement is the container runtime's job,
-    not this git check's
+  * isolation `none`, `directory` or `ephemeral-container` → allowed (exit 0): `none`
+    launches in place by design, and placing the other two is the container runtime's
+    job, not this git check's
+  * any other isolation value, an empty or misspelled one included → REFUSED (exit 1):
+    the values are spec-v2's, matched exactly, and a near miss of `worktree+branch`
+    must not pass for "launches in place"
   * optional `--task-id`/`--branch`: when given, the worktree must additionally sit
     on exactly `sr/<task-id>/<slug>` — a right worktree for the wrong task refuses
 
@@ -42,6 +45,10 @@ def _load(name: str, path: Path):
 
 
 ti = _load("tids_guard", TOOLS / "task_ids.py")
+
+
+# spec-v2 section 6's isolation levels that this git check does not place
+IN_PLACE = ("none", "directory", "ephemeral-container")
 
 
 class FailClosed(RuntimeError):
@@ -97,8 +104,10 @@ def check(repo: Path, launch_dir: Path, isolation: str, *,
           registry: Path | None = None,
           require_shared_plan: bool = False) -> dict:
     """Approve one launch. Returns the proof; raises Refused/FailClosed."""
-    if isolation != "worktree+branch":
+    if isolation in IN_PLACE:
         return {"launch": "allowed", "reason": f"isolation {isolation!r} launches in place by design"}
+    if isolation != "worktree+branch":
+        raise Refused(f"unknown isolation {isolation!r}: expected worktree+branch, {', '.join(IN_PLACE)}")
     try:
         launch_resolved = launch_dir.resolve()
         repo_top = Path(ti.git_path(_must(repo, "rev-parse", "--show-toplevel",

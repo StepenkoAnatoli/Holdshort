@@ -43,7 +43,10 @@ class PilotReport(unittest.TestCase):
     def _authority_fixture(self, directory):
         import live_dispatcher as ld
         ledger = Path(directory) / "ledger.jsonl"
-        dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
+        def send(*args):  # a mocked real send: a dry run would be reported apart from the pilot's spend
+            return 10000, 1000
+        send.max_tokens, send.count_tokens = 1000, lambda *args: 0
+        dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000, dispatch_fn=send, confirm_egress=True)
         result = dispatcher.attempt("authority-task", "cloud-C", "synthetic", work_bound=.01,
                                     review_bound=.02, expected_in=10000, expected_out=1000)
         self.assertEqual(result.decision, "dispatched")
@@ -152,6 +155,50 @@ class PilotReport(unittest.TestCase):
             self.assertFalse(report["pilot"]["total_spend_complete"])
             self.assertEqual(report["per_task"][0]["outcome"], "usage-unknown")
             self.assertFalse(ledger.exists(), "reporting must not recover or replay the mirror")
+
+    def _dry_run_fixture(self, directory):
+        import live_dispatcher as ld
+        ledger = Path(directory) / "l.dry-run.jsonl"
+        dispatcher = ld.LiveDispatcher(PRICES, ledger, now_fn=lambda: 1000)
+        dispatcher.attempt("dry-task", "cloud-C", "synthetic", work_bound=.01, review_bound=.02,
+                           expected_in=10000, expected_out=1000)
+        return ledger
+
+    def test_a_dry_run_is_never_reported_as_dispatches_or_spend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = self._dry_run_fixture(directory)
+            rows = pr.load_jsonl(ledger)
+            unmarked = [{k: v for k, v in row.items() if k != "dry_run"} for row in rows]
+            unmarked[-1].update(decision="dispatched", usage_status="observed")  # as older versions wrote it
+            status, report = self._report_cli(ledger)
+            self.assertEqual(status, 0, report["problems"])
+            for name, found in (("authority", report), ("rows", pr.build_report(PRICES, rows)),
+                                ("unmarked rows", pr.build_report(PRICES, unmarked))):
+                with self.subTest(name):
+                    pilot = found["pilot"]
+                    self.assertEqual(found["accounting_status"], "intact", found["problems"])
+                    self.assertEqual((pilot["dispatches"], pilot["total_spend_usd"], found["per_profile"]), (0, 0, {}))
+                    self.assertEqual((pilot["dry_run"], pilot["simulated_dispatches"], pilot["simulated_cost_usd"]),
+                                     (True, 1, .0015))
+                    self.assertEqual((found["per_task"][0]["spent"], found["per_task"][0]["simulated_cost"]), (0, .0015))
+
+    def test_a_dry_run_is_still_audited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = pr.load_jsonl(self._dry_run_fixture(directory))
+        for change, words in (({"cost_usd": .9}, "cost mismatch"), ({"dry_run": False}, "marked dry_run"),
+                              ({"dry_run": 1}, "boolean"), ({"transport_started_at": 5}, "transport interval"),
+                              ({"decision": "dispatched"}, "cannot record a send")):
+            with self.subTest(change=change):
+                report = pr.build_report(PRICES, [rows[0], {**rows[1], **change}])
+                self.assertEqual(report["accounting_status"], "GAPS_FOUND")
+                self.assertTrue(any(words in p for p in report["problems"]), report["problems"])
+
+    def test_real_rows_beside_dry_ones_keep_their_own_totals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = pr.load_jsonl(self._dry_run_fixture(directory))
+        report = pr.build_report(PRICES, rows + [entry("real", "cloud-C", "dispatched", 10_000, 1_000, .0015)])
+        self.assertEqual((report["pilot"]["dispatches"], report["pilot"]["total_spend_usd"]), (1, .0015))
+        self.assertEqual((report["pilot"]["dry_run"], report["pilot"]["simulated_cost_usd"]), (False, .0015))
 
     def test_cli_divergence_uses_authority_and_labels_legacy_mode(self):
         with tempfile.TemporaryDirectory() as directory:

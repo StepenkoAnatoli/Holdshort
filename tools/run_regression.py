@@ -3,7 +3,8 @@
 
 Checks (in order):
   0. tools/check_hook_wiring.py          — pre-commit gate is wired (Layer-1 self-check)
-  1. tools/validate_skills.py            — packaging/authority validator
+  1. tools/validate_skills.py            — packaging/authority validator, then its own
+                                           suite (tools/test_validate_skills.py)
   2. tools/test_live_dispatcher.py       — §5 caps + Gate-4 suite (26 checks)
   3. tools/test_clone_freshness.py       — clone-parity contract (temp-repo fixture)
   4. tools/test_pilot_report.py          — ledger aggregation suite (10 tests)
@@ -139,6 +140,7 @@ REPO_ROOT = TOOLS.parent
 CHECKS = [
     ("hook_wiring", [sys.executable, "tools/check_hook_wiring.py"]),
     ("validate_skills", [sys.executable, "tools/validate_skills.py"]),
+    ("test_validate_skills", [sys.executable, "tools/test_validate_skills.py"]),
     ("test_review_evidence", [sys.executable, "tools/test_review_evidence.py"]),
     ("decision_fixtures", [sys.executable, "tests/holdshort_decisions.py"]),
     ("test_reservation_fixtures", [sys.executable, "tools/test_reservation_fixtures.py"]),

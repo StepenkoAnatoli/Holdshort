@@ -99,6 +99,58 @@ class LiveFill(unittest.TestCase):
             self.assertEqual(cell["planned_observations"], 4)
         self.assertTrue(tally.tally_summary(sheet)["integrity_ok"])
 
+    def test_a_dry_run_is_never_an_observation(self):
+        dry = entry(decision="simulated", dry_run=True, reservation_id="r", transport_started_at=None)
+        reserved = entry(decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None,
+                         reservation_id="r")
+        unmarked = {**dry, "decision": "dispatched"}
+        del unmarked["dry_run"]  # as versions before the marker wrote it
+        for row in (dry, unmarked, entry(decision="blocked-gate4", dry_run=True, input_tokens=0, output_tokens=0,
+                                         cost_usd=0)):
+            with self.subTest(row=row["decision"]):
+                sheet = self.sheet()
+                rows = [row] if row["decision"] == "blocked-gate4" else [reserved, row]
+                findings = tally.import_from_ledger(sheet, rows, self.assignments(), PRICES)
+                self.assertEqual([f["kind"] for f in findings], ["dry-run"])
+                self.assertEqual(tally.tally_summary(sheet, PRICES)["observations_recorded"], 0)
+                # not assigned: a warm-up in an older pilot ledger must not fail every close
+                self.assertEqual(tally.import_from_ledger(self.sheet(), rows, {}, PRICES), [])
+
+    def test_only_a_real_work_send_stands_in_for_a_dry_run(self):
+        reserved = entry(decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None, reservation_id="r")
+        dry = entry(reservation_id="r", transport_started_at=None)  # as main wrote it
+        nothing = dict(input_tokens=0, output_tokens=0, cost_usd=0)
+        for other, kinds in ((entry(decision="verification-complete", **nothing), ["dry-run"]),
+                             (entry(decision="task-abandoned", **nothing), ["dry-run"]),
+                             (entry(decision="blocked-uncertain", **nothing), ["dry-run"]),
+                             (entry(purpose="verification", ts=101), ["dry-run"]),
+                             (entry(ts=101), [])):
+            with self.subTest(other=other["decision"], purpose=other.get("purpose")):
+                sheet = self.sheet()
+                findings = tally.import_from_ledger(sheet, [reserved, dry, other], self.assignments(), PRICES)
+                self.assertEqual([f["kind"] for f in findings], kinds)
+                self.assertEqual(tally.tally_summary(sheet, PRICES)["observations_recorded"], int(not kinds))
+
+    def test_a_dry_run_neither_starts_nor_disturbs_the_frozen_schedule(self):
+        plan, rows = self.frozen_rows()
+
+        def dry_run(task):
+            return [entry(task, ts=1, decision="dispatch-reserved", input_tokens=None, output_tokens=None, cost_usd=None,
+                          reservation_id="w"), entry(task, ts=1, reservation_id="w", transport_started_at=None)]
+        first = rows[0]["task_id"]
+        verified = entry(first, ts=2, decision="verification-complete", input_tokens=0, output_tokens=0, cost_usd=0)
+        for name, ledger, kinds, placed in (
+                ("a warm-up of its own, then trial 1", dry_run("dryrun-1") + [rows[0]], [], 1),
+                ("trial 1 dry, then real", dry_run(first) + [rows[0]], [], 1),
+                ("trial 1 only dry", dry_run(first) + [verified], ["dry-run"], 0),
+                ("trial 1 only dry, trial 2 sent", dry_run(first) + [verified, rows[1]], ["schedule-drift"], 0)):
+            with self.subTest(name):
+                sheet = self.sheet()
+                findings = tally.import_from_ledger(sheet, ledger, plan["assignments"])
+                self.assertEqual([f["kind"] for f in findings], kinds, findings)
+                self.assertEqual(tally.tally_summary(sheet)["observations_recorded"], placed)
+                self.assertFalse(any("remove its assignment" in f["detail"] for f in findings))
+
     def test_csv_headers_are_unique_and_preserve_planned_task(self):
         self.assertEqual(len(gen.CSV_FIELDS), len(set(gen.CSV_FIELDS)))
         stream = io.StringIO()

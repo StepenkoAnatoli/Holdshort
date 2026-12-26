@@ -24,6 +24,9 @@ except ImportError:
     from tools import redaction
 
 
+OWNER_FILE = ".dispatch-budget-owner.json"  # in a task store: the one budget authority that may use it
+
+
 class BudgetStateError(RuntimeError):
     """Authority unavailable, inconsistent or unreconciled; no send is allowed."""
 
@@ -105,9 +108,9 @@ def validate(doc):
                 expected = max(Decimal("0"), money(pending["bound"]) - known_cost) if pending["purpose"] == "work" else Decimal("0")
             if money(pending["reserved"]) != expected:
                 raise BudgetStateError("reservation ownership mismatch")
-    for name in ("halted", "overrun"):
+    for name in ("halted", "overrun", "dry_run"):
         if name in doc and type(doc[name]) is not bool:
-            raise BudgetStateError("invalid pilot stop flag")
+            raise BudgetStateError("invalid pilot flag")
     if not all(isinstance(event, dict) for event in doc["events"]):
         raise BudgetStateError("invalid event journal")
 
@@ -168,7 +171,8 @@ def _unlock(handle):
 
 
 class BudgetStore:
-    def __init__(self, ledger_path, caps, task_store=None):
+    def __init__(self, ledger_path, caps, task_store=None, *, dry_run=False):
+        self.dry_run = dry_run
         self.ledger = Path(ledger_path).resolve()
         self.path = self.ledger.with_name(self.ledger.name + ".budget.sqlite3")
         self.task_store = Path(task_store).resolve() if task_store else None
@@ -260,7 +264,15 @@ class BudgetStore:
             consumed.append(path)
         for task in doc["tasks"].values():
             pending = task["pending"]
-            if pending and pending["status"] == "pending" and not self._owned(pending["id"]):
+            if (pending and doc.get("dry_run", False) and pending["id"] != settling
+                    and self.apply_receipt is not None and not self._owned(pending["id"])):
+                # An interrupted dry run: nothing can have been sent, so nothing is uncertain and no host could ever
+                # reconcile it. It keeps its attempt and settles at zero instead of stopping the ledger for good.
+                self.apply_receipt(doc, {"schema_version": 1, "task_id": task["task_id"],
+                                         "reservation_id": pending["id"], "input_tokens": 0, "output_tokens": 0,
+                                         "transport_failed": False, "ts": task["last_observed"]})
+                changed = True
+            elif pending and pending["status"] == "pending" and not self._owned(pending["id"]):
                 pending["status"] = "uncertain"
                 changed = True
         halted = bool(doc.get("overrun", False) or any(
@@ -282,27 +294,46 @@ class BudgetStore:
         if self.task_store is None:
             return
         self.task_store.mkdir(parents=True, exist_ok=True)
-        binding = self.task_store / ".dispatch-budget-owner.json"
+        binding = self.task_store / OWNER_FILE
         expected = {"budget": str(self.path)}
-        try:
-            with binding.open("x", encoding="utf-8") as handle:
-                json.dump(expected, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            if json.loads(binding.read_text(encoding="utf-8")) != expected:
-                raise BudgetStateError("task store belongs to another pilot authority")
+        if not binding.exists():
+            # Written whole under another name, then linked into place: no reader meets it empty, a crash leaves none
+            # half-written, and of two authorities only one can link.
+            temporary = self.task_store / f"{OWNER_FILE}.tmp-{uuid.uuid4().hex}"
+            try:
+                with temporary.open("x", encoding="utf-8") as handle:
+                    json.dump(expected, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(temporary, binding)
+                except FileExistsError:
+                    pass  # another authority was first; compared below
+                except (OSError, AttributeError, NotImplementedError) as exc:
+                    # Creating it in place instead could be read half-written, and a crash would damage it for good.
+                    if not binding.exists():
+                        raise BudgetStateError(
+                            "the task store cannot be claimed safely, as no hard link could be made in it"
+                            f" ({getattr(exc, 'strerror', None) or type(exc).__name__}); run without --task-store, or,"
+                            " if this ledger never had one, use a store on another file system") from exc
+            finally:
+                temporary.unlink(missing_ok=True)
+        if json.loads(binding.read_text(encoding="utf-8")) != expected:
+            raise BudgetStateError("task store belongs to another pilot authority")
 
     def _initial(self):
         if self.ledger.exists() and self.ledger.stat().st_size:
             raise BudgetStateError("legacy ledger has no budget authority; reconcile before dispatch")
         if self.task_store is not None:
             for path in self.task_store.glob("*.json"):
+                if path.name == OWNER_FILE:
+                    continue  # no task; _bind_store() judges it
                 state = json.loads(path.read_text(encoding="utf-8"))
                 if (not isinstance(state, dict) or state.get("attempts", 0) != 0
                         or money(state.get("spent", 0)) != 0):
                     raise BudgetStateError("legacy task counters require reconciliation")
-        return {"schema_version": 1, "identity": self.identity, "tasks": {}, "events": []}
+        return {"schema_version": 1, "identity": self.identity, "tasks": {}, "events": [],
+                **({"dry_run": True} if self.dry_run else {})}
 
     def _mirror(self, doc):
         # Compare parsed records so a line-ending change cannot reset accounting.
@@ -335,6 +366,11 @@ class BudgetStore:
             row = connection.execute("SELECT payload FROM authority WHERE id=1").fetchone()
             doc = decode(row[0]) if row else self._initial()
             validate(doc)
+            if doc.get("dry_run", False) is not self.dry_run:
+                # Before anything is recovered or written: a dry run settles an interrupted attempt at zero, which would
+                # erase a real send whose cost is unknown.
+                raise BudgetStateError("this ledger holds real sends, but its name is reserved for dry runs; preserved"
+                                       if self.dry_run else "this ledger holds dry runs; give real sends another --ledger")
             if self.task_store is None and isinstance(doc.get("identity"), dict):
                 # An optional JSON mirror is not part of whether a pilot exists.
                 self.identity["task_store"] = doc["identity"].get("task_store")

@@ -39,7 +39,7 @@ Use a fresh `warmup_dir="$(mktemp -d)"` for each warm-up, and pass
 ledger resumes its persisted attempt limits and deadline; see runbook §2.
 
 ```
-□ cloud-C dryrun-1   → {"decision":"dispatched","cost_usd":0.0015}, exit 0
+□ cloud-C dryrun-1   → {"decision":"simulated","cost_usd":0.0015}, exit 0 (nothing sent)
 □ cloud-XYZ dryrun-2 → {"decision":"unknown-profile"} (Gate-4 fail-closed), exit 1
 ```
 

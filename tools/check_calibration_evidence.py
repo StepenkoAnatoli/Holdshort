@@ -1248,6 +1248,9 @@ def main(argv=None) -> int:
         USER_CHECKOUT = given
         del args[at:at + 2]
     folders = [Path(a) for a in args] if args else discover()
+    if not folders:  # nothing was checked, so nothing passed
+        print("check_calibration_evidence: no calibration evidence folder found under docs/evidence")
+        return 1
     reports = check_folders(folders)
     n_fail = n_limit = 0
     for r in reports:

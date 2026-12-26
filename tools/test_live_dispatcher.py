@@ -20,6 +20,8 @@ Covers the §5 cap surface and the Gate-4 fail-closed contract:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -29,6 +31,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dispatch_budget import read_authority
 import live_dispatcher as ld
 
 
@@ -37,7 +40,9 @@ def prices():
 
 
 def ledger(tmp: Path) -> Path:
-    return tmp / "pilot_ledger.jsonl"
+    pilot = tmp / "pilot_ledger.jsonl"
+    dry = tmp / "pilot_ledger.jsonl.dry-run.jsonl"
+    return dry if dry.exists() else pilot
 
 
 def entries(p: Path):
@@ -59,7 +64,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def new(tmp: Path, **kw) -> ld.LiveDispatcher:
-    return ld.LiveDispatcher(prices(), ledger(tmp), **kw)
+    # the dry-run ledger is opened directly, so that these tests can read and close it
+    name = "pilot_ledger.jsonl" if kw.get("confirm_egress") else "pilot_ledger.jsonl.dry-run.jsonl"
+    return ld.LiveDispatcher(prices(), tmp / name, **kw)
 
 
 
@@ -71,12 +78,13 @@ with tempfile.TemporaryDirectory() as td:
     d = new(tmp)
     e = d.attempt("T1", "cloud-C", "req", work_bound=0.05, review_bound=0.05,
                   expected_in=200_000, expected_out=20_000)
-    check("T1 dispatched", e.decision == "dispatched", e.reason)
+    check("T1 dry run settles as simulated", (e.decision, e.usage_status, e.dry_run) == ("simulated", "simulated", True),
+          f"{e.decision} {e.usage_status}")
     # 200k prompt tokens > 100k threshold: Haiku 5.5 long-context tier, $0.50 in / $2.50 out
     check("T1 cost model", abs(e.cost_usd - (0.50 * 0.2 + 2.50 * 0.02)) < 1e-9, f"{e.cost_usd}")
     es = entries(ledger(tmp))
     check("T1 reservation then settlement written", len(es) == 2 and es[0]["task_id"] == "T1"
-          and es[0]["decision"] == "dispatch-reserved" and es[1]["decision"] == "dispatched", str(len(es)))
+          and es[0]["decision"] == "dispatch-reserved" and es[1]["decision"] == "simulated", str(len(es)))
 
 # T2 attempt cap -----------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -138,8 +146,8 @@ with tempfile.TemporaryDirectory() as td:
     d.now_fn = lambda: t0 + 300.0
     e3 = d.attempt("T6", "local-L", "req", work_bound=0.0, review_bound=0.0,
                    expected_in=1_000, expected_out=1_000)
-    check("T6 dispatched under deadline", e1.decision == "dispatched", e1.reason)
-    check("T6 just-under passes", e2.decision == "dispatched", e2.reason)
+    check("T6 dispatched under deadline", e1.decision == "simulated", e1.reason)
+    check("T6 just-under passes", e2.decision == "simulated", e2.reason)
     check("T6 equality expires", e3.decision == "blocked-deadline", e3.reason)
 
 # T7 repair allowance (1 per task) ---------------------------------------------------
@@ -156,7 +164,7 @@ with tempfile.TemporaryDirectory() as td:
     # profile switch does NOT count as repair (plan: differently-qualified profile consumes escalation)
     e2 = d.attempt("T7-alt", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=10_000, expected_out=1_000)
-    check("T7 profile switch not a repair", e2.decision == "dispatched", e2.reason)
+    check("T7 profile switch not a repair", e2.decision == "simulated", e2.reason)
 
 # T8 pilot cap --------------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -174,7 +182,7 @@ with tempfile.TemporaryDirectory() as td:
     check("T8 pilot spend stays <= cap", d.pilot_spent <= 20.0, str(d.pilot_spent))
     e2 = d.attempt("T8b2", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=1_000, expected_out=1_000)   # $0.0006 still fits
-    check("T8 pilot cap is spend-based, not blanket", e2.decision == "dispatched", e2.reason)
+    check("T8 pilot cap is spend-based, not blanket", e2.decision == "simulated", e2.reason)
 
 # T9 ledger append-only -------------------------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -205,11 +213,138 @@ with tempfile.TemporaryDirectory() as td:
               expected_in=10_000, expected_out=1_000)
     check("T10 no egress without consent", calls == [], str(calls))
 
-    d2 = new(tmp, dispatch_fn=fake_dispatch, confirm_egress=True)
+    e = ld.LiveDispatcher(prices(), ledger(tmp), dispatch_fn=fake_dispatch, confirm_egress=True).attempt(
+        "T10x", "cloud-C", "req", work_bound=0.01, review_bound=0.01, expected_in=10_000)
+    check("T10 a real send refuses a dry-run ledger", e.decision == "blocked:budget-state" and calls == []
+          and not any(x["task_id"] == "T10x" for x in entries(ledger(tmp))), e.reason)
+
+    d2 = ld.LiveDispatcher(prices(), tmp / "pilot.jsonl", dispatch_fn=fake_dispatch, confirm_egress=True)
     e = d2.attempt("T10e", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                    expected_in=10_000)
-    check("T10 egress consent dispatches", e.decision == "dispatched", e.reason)
+    check("T10 egress consent dispatches", e.decision == "dispatched" and e.dry_run is False, e.reason)
     check("T10 dispatch_fn was called", calls == ["cloud-C"], str(calls))
+
+
+def tree(folder: Path) -> dict:
+    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+# T10 (cont.) a dry run never opens the given ledger or task store ---------------------------
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    bounds = dict(work_bound=0.01, review_bound=0.01, expected_in=1_000, expected_out=1_000)
+    clock = [1_760_000_000.0]
+    live = dict(dispatch_fn=fake_dispatch, confirm_egress=True, now_fn=lambda: clock[0])
+
+    def run(name, task="live-001", profile="cloud-C", store="store", **kw):
+        kw.setdefault("now_fn", lambda: clock[0])
+        d = ld.LiveDispatcher(prices(), tmp / name / "l.jsonl", task_store=store and tmp / name / store, **kw)
+        return d.attempt(task, profile, "req", **bounds)
+
+    for profile in ("cloud-C", "cloud-XYZ"):  # a dry run, and a refused one
+        name = f"before-{profile}"
+        e = run(name, profile=profile, store=None)
+        check(f"T10 a dry run ({profile}) is booked beside the ledger", e.dry_run is True
+              and {n.split(".recovery")[0] for n in tree(tmp / name)}
+              <= {"l.jsonl.dry-run.jsonl", "l.jsonl.dry-run.jsonl.budget.sqlite3"}
+              and entries(tmp / name / "l.jsonl.dry-run.jsonl")[-1]["decision"] == e.decision, str(tree(tmp / name).keys()))
+        clock[0] += 301  # no clock of the pilot's started, and no store was fixed for its ledger
+        e = run(name, **live)
+        check(f"T10 the same command with egress goes on ({profile})", e.decision == "dispatched", e.reason)
+        before = {n: v for n, v in tree(tmp / name).items() if "dry-run" not in n}
+        e = run(name, "live-002")
+        check(f"T10 a dry run beside a pilot sends and changes nothing ({profile})", e.decision == "simulated"
+              and before == {n: v for n, v in tree(tmp / name).items() if "dry-run" not in n}, e.reason)
+
+    # counters without an authority stop a real run, whatever dry runs came before
+    old = tmp / "legacy" / "store" / "old.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"task_id": "old", "attempts": 3, "spent": 19.99, "started": 1759999000.0, "repairs": 0,
+                               "last_profile": "cloud-C"}), encoding="utf-8")
+    for step, kw in (("first", live), ("dry", {}), ("refused dry", dict(profile="cloud-XYZ")), ("again", live)):
+        e = run("legacy", **kw)
+        check(f"T10 legacy counters still stop a real run ({step})",
+              e.dry_run or (e.decision == "blocked:budget-state" and "legacy task counters" in e.reason), f"{e.decision} {e.reason}")
+
+    closer = ld.LiveDispatcher(prices(), tmp / "before-cloud-C" / "l.jsonl", task_store=tmp / "before-cloud-C" / "store",
+                               now_fn=lambda: clock[0])  # sends nothing, closes the pilot's task
+    e = closer.complete_verification("live-001", evidence_ref="local")
+    check("T10 a closer without egress acts on the pilot's ledger", (e.decision, e.dry_run) == ("verification-complete", False)
+          and entries(tmp / "before-cloud-C" / "l.jsonl")[-1]["decision"] == "verification-complete", e.reason)
+
+    e = ld.LiveDispatcher(prices(), tmp / "caps" / "L.DRY-RUN.JSONL", **live).attempt("x", "cloud-C", "req", **bounds)
+    check("T10 a real send refuses a dry-run ledger's name in any case", e.decision == "blocked:budget-state"
+          and not (tmp / "caps").exists(), e.reason)
+
+    # a ledger of an older version that holds dry runs goes on as it did
+    run("older", store=None)
+    old_doc = read_authority(tmp / "older" / "l.jsonl.dry-run.jsonl")
+    for event in old_doc["events"]:
+        del event["dry_run"]
+        if event["decision"] == "simulated":
+            event.update(decision="dispatched", usage_status="observed")
+    d = ld.LiveDispatcher(prices(), tmp / "older" / "l.jsonl", **live)
+    with d.budget.transaction() as doc:
+        doc.update(tasks=old_doc["tasks"], events=old_doc["events"])
+    e = d.attempt("new", "cloud-C", "req", **bounds)
+    check("T10 a ledger with an older version's dry runs still takes real sends, and counts them against the caps",
+          e.decision == "dispatched" and d.pilot_spent > e.cost_usd, e.reason)
+
+    # neither kind of ledger is taken for the other, whatever its name: a dry run settles an interrupted attempt at zero
+    def lost(*args):
+        raise KeyboardInterrupt
+    lost.max_tokens, lost.count_tokens = 1_000, lambda *args: 0
+    for name, suffix, first, second, words in (("real.dry-run.jsonl", ".never", dict(live, dispatch_fn=lost), {}, "holds real sends"),
+                                               ("dry.jsonl", ".jsonl", {}, live, "holds dry runs")):
+        with patch.object(ld, "DRY_RUN_SUFFIX", suffix):  # as a version without the rule made it
+            try:
+                ld.LiveDispatcher(prices(), tmp / name, **first).attempt("a", "cloud-C", "req", **bounds)
+            except KeyboardInterrupt:
+                pass
+        before = read_authority(tmp / name)
+        e = ld.LiveDispatcher(prices(), tmp / name, **second).attempt("b", "cloud-C", "req", **bounds)
+        check(f"T10 {name} is refused and unchanged", e.decision == "blocked:budget-state" and words in e.reason
+              and read_authority(tmp / name) == before and before["events"], e.reason)
+
+    if os.name != "nt":  # a link needs a privilege there
+        for name, target in (("linked.jsonl", "victim.jsonl"), ("itself.jsonl", "itself.jsonl"),
+                             ("loop.jsonl", "loop.jsonl.dry-run.jsonl")):
+            (tmp / (name + ".dry-run.jsonl")).symlink_to(tmp / target)
+            d = ld.LiveDispatcher(prices(), tmp / name)
+            e = d.attempt("a", "cloud-C", "req", **bounds)
+            check(f"T10 a dry-run ledger linked to {target} refuses the dry run and nothing else",
+                  e.decision == "blocked:budget-state" and "link" in e.reason and not (tmp / "victim.jsonl").exists()
+                  and d.pilot_spent == 0, e.reason)
+
+# T10 (cont.) an interrupted dry run does not stop its ledger for good -----------------------
+with tempfile.TemporaryDirectory() as td:
+    tmp = Path(td)
+    bounds = dict(work_bound=0.01, review_bound=0.01, expected_in=1_000, expected_out=1_000)
+    with patch.object(ld.LiveDispatcher, "_settle_receipt", side_effect=KeyboardInterrupt):
+        try:
+            new(tmp).attempt("cut", "cloud-C", "req", **bounds)
+        except KeyboardInterrupt:
+            pass
+    check("T10 the interruption left a reservation", entries(ledger(tmp))[-1]["decision"] == "dispatch-reserved")
+    d = new(tmp)
+    e = d.attempt("next", "cloud-C", "req", **bounds)
+    cut = [x for x in entries(ledger(tmp)) if x["task_id"] == "cut"][-1]
+    check("T10 an interrupted dry run settles at zero and the ledger goes on", e.decision == "simulated"
+          and (cut["decision"], cut["cost_usd"], cut["attempt_no"]) == ("simulated", 0.0, 1), f"{e.decision} {cut}")
+    check("T10 its task can be closed", d.abandon_task("cut", evidence_ref="local").decision == "task-abandoned")
+
+# T10 (cont.) the command line names the ledger of a dry run ----------------------------------
+with tempfile.TemporaryDirectory() as td:
+    pilot = Path(td).resolve() / "pilot.jsonl"
+    argv = ["--profile", "cloud-C", "--task-id", "cli", "--request", "x", "--work-bound", "0.01",
+            "--review-bound", "0.01", "--expected-in-tokens", "1000", "--expected-out-tokens", "500", "--ledger", str(pilot)]
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        rc = ld.main(argv)
+    row = json.loads(out.getvalue())
+    check("T10 the CLI's dry run says so and exits 0", rc == 0 and row["decision"] == "simulated"
+          and row["usage_status"] == "simulated" and "no request was sent" in row["reason"], out.getvalue())
+    check("T10 the CLI names the dry run's ledger", row["dry_run_ledger"] == str(pilot) + ".dry-run.jsonl"
+          and Path(row["dry_run_ledger"]).is_file() and not pilot.exists(), out.getvalue())
 
 # T11 repair not burned by cost-cap rejection ------------------------------------------------
 with tempfile.TemporaryDirectory() as td:
@@ -222,7 +357,7 @@ with tempfile.TemporaryDirectory() as td:
     check("T11 big repair rejected", r.decision == "blocked-cost-cap", r.reason)
     s = d.attempt("T11", "cloud-C", "req", work_bound=0.01, review_bound=0.01,
                   expected_in=10_000, expected_out=1_000)
-    check("T11 repair still allowed afterwards", s.decision == "dispatched", s.reason)
+    check("T11 repair still allowed afterwards", s.decision == "simulated", s.reason)
 
 # Invalid numeric bounds must never invoke even a fake transport.
 with tempfile.TemporaryDirectory() as td:
@@ -582,7 +717,7 @@ with tempfile.TemporaryDirectory() as td:
     one, two = root / "one", root / "two"
     one.mkdir()
     two.mkdir()
-    absolute_ledger = root / "pilot" / "ledger.jsonl"
+    absolute_ledger = root / "pilot" / "ledger.dry-run.jsonl"
     relative_ledger = os.path.relpath(absolute_ledger, ld.REPO_ROOT)
     argv = [sys.executable, str(Path(ld.__file__).resolve()), "--profile", "cloud-C", "--task-id", "T17",
             "--request", "synthetic", "--work-bound", "0.01", "--review-bound", "0.01",

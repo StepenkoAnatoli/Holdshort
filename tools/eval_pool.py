@@ -4,6 +4,8 @@
 The pool is a new engineering proposal, not a change to historical ratification.
 Its acceptance scripts execute candidate code. The host must provide suitable
 isolation before checking a model-produced workspace; this tool is not a sandbox.
+The checks and the candidate share one process, so acceptance shows that the frozen
+checks ran to their end, not that code written to deceive them was caught.
 """
 from __future__ import annotations
 
