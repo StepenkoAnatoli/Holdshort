@@ -7917,6 +7917,23 @@ class S97_TheZoneOfADate(unittest.TestCase):
                 if name != "all summer":   # a later Python can read those
                     self.assertEqual(got, ["Good"])
 
+    def test_a_zone_file_with_a_summer_flag_that_is_none(self):
+        # break test of 4ac8b4fc: the parser written in Python adds the flags up as signed bytes, so 255 takes away a 1, and
+        # it took a file that ended 3.11 and 3.12 (a segmentation fault). ZoneInfo knows 0 and 1
+        paris = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        bad = {}
+        for flag in (2, 128, 255):
+            for kinds in ([0] * 3, [0, 1, 0], [i % 2 for i in range(101)]):
+                for summer in ([1, flag], [flag, 1], [flag, flag], [0, flag], [flag, 0]):
+                    for foot in (None, b"\nABC-1\n"):
+                        bad["Bad%d" % len(bad)] = self.zone_file(kinds, summer, foot)
+        self.assertEqual(self.start({**bad, "Good": paris, "First": self.first_block_only(255)})[0], ["First", "Good"])
+
+    def first_block_only(self, flag):
+        """A version 2 file whose first block, which nobody reads, has that flag."""
+        whole, one = self.zone_file([0, 1], [0, 1], b"\nABC-1\n"), self.zone_file([0, 1], [0, flag])
+        return whole[:44] + one[44:] + whole[len(one):]
+
     def test_each_cut_of_a_zone_file_is_refused(self):
         paris, ns = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes(), {}
         exec(SG.CODEC, ns)

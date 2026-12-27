@@ -147,6 +147,7 @@ import base64 as _b64, builtins as _bi, collections as _co, collections.abc as _
 import datetime as _datetime, decimal as _dec, fractions as _fr, numbers as _num, os as _os
 import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
 from io import BytesIO as _BytesIO
+from zoneinfo._common import load_data as _zone_data
 from zoneinfo._zoneinfo import ZoneInfo as _PyZoneInfo
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
 _dt = type(_sys.implementation)(**vars(_datetime))   # as it is now: a test can replace datetime.timezone
@@ -433,6 +434,8 @@ def _read_zones():
                                     # the one written in Python first: it raises where 3.11's and 3.12's own reads past
                                     # the end of its lists, which can end the process. Many names are one file
                                     if data not in whole:
+                                        if not {0, 1}.issuperset(_zone_data(_ZoneBytes(data))[3]):
+                                            continue   # the parser below adds these flags up, and 255 is -1 to it
                                         _PyZoneInfo.from_file(_ZoneBytes(data))
                                         whole.add(data)
                                     out[name] = _zi.ZoneInfo(name)
