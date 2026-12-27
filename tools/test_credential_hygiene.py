@@ -5308,33 +5308,6 @@ class CredentialHygiene(unittest.TestCase):
                 baseline.symlink_to(baseline.name)
                 self.assertEqual(self.judged(tmp, [], ["gh:h.example:me"], *update)[0], 2)
 
-    def test_c89_a_name_whose_letters_hold_a_backslash_or_an_at_sign_in_a_code_page_is_a_name(self):
-        """Code page 932: the second byte of the last letter of these is 0x5C, read as a domain's end; the entry was taken
-        to hold a password, so none was recorded and an older one was dropped. 0x40 reads as the end of a password."""
-        word = "Zq7rTx"
-        for page, names in (("cp932", ("\u4f0a\u80fd", "\u4f0a\u4e88", "\u8868@corp.com", "CORP\\\u80fd\u767b", "CORP\\\u4f0a\u80fd",
-                                       "\u80fd\u767b", "\u4f0a\u80fd \u592a\u90ce", "\u30bd", "\u9414", "\u84ee", "\u5eb7\u5b97")),
-                            ("cp936", ("\u8aa0", "CORP\\\u8aa0")),
-                            ("cp950", ("\u8a31\u529f", "CORP\\\u8a31\u5927\u660e", "\u738b\u4e00", "\u529f@corp.com"))):
-            for name in names:
-                with self.subTest(name, page=page), tempfile.TemporaryDirectory() as td:
-                    target = f"git:https://{name}@git.example.com"
-                    key = target.encode(page).decode("latin-1")
-                    self.assertEqual(self.judged(Path(td), [], [target], page=page)[0], 1)
-                    for more in (["--update-baseline", "--note", "known"], [], ["--update-baseline"], []):
-                        code, said = self.judged(Path(td), [], [target], *more, page=page)
-                        self.assertEqual((code, "dropped" in said), (0, False), said)
-                        held = json.loads((Path(td) / "baseline.json").read_text(encoding="utf-8"))["entries"]
-                        self.assertEqual(list(held), [key])
-                    for secret in (f"{name}:{word}", f"{name}:p@{word}"):
-                        code, said = self.judged(Path(td), [], [f"git:https://{secret}@h.example"], page=page)
-                        self.assertEqual((code, word in said), (1, False), said)
-        # an accented letter and what follows it can be read as one letter of such a page; the rest is not shown for that
-        for name in (f"CORP\\Jos\u00e9\\{word}", f"CORP\\\u00e9\\{word}", f"CORP\\Bj\u00f6\\!{word}", f"Jos\u00e9@!{word}",
-                     f"\u00e9@!{word}", f"\u00e9\\_{word}\\x"):
-            with self.subTest(name):
-                self.assertEqual(cch.shown_key(f"git:https://{name}@h.example"), "git:https://***@h.example")
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

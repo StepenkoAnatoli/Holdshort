@@ -221,32 +221,11 @@ HOST_AND_PATH = re.compile(rf"(?:(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?|{A_USER}@{A_
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.\u00a0-\U0010ffff-]+")
 
 
-# In these code pages of a console the second byte of a letter can be `\` or `@`. A listing in one is read as Latin-1
-# (decode()), where such a letter reads as a domain's end or a user's
-TWO_BYTE_PAGES = ("cp932", "cp936", "cp950")
-_AMID_LETTERS = r"[!-'*+,/-?A-\[\]-~]"      # ASCII but for the blank and `( ) - . @ \`
-TOUCHING = re.compile(rf"[^\x00-\x7f]{_AMID_LETTERS}|{_AMID_LETTERS}[^\x00-\x7f]")
-
-
-def _plain_in_a_page(name: str) -> bool:
-    """Whether `name`, read as Latin-1, is a plain account name in one of TWO_BYTE_PAGES. Not where a letter of the page
-    touches ASCII's letters, digits or signs: `CORP\\Jos\u00e9\\WORD` can be read so too, and WORD may be a password."""
-    for page in TWO_BYTE_PAGES:
-        try:
-            read = name.encode("latin-1").decode(page)
-        except UnicodeError:
-            continue
-        if PLAIN_ACCOUNT.fullmatch(read) and not TOUCHING.search(read):
-            return True
-    return False
-
-
 def _no_password(text: str, start: int) -> str:
     """`text` with what stands between `start` and its last `@` hidden, unless it is a plain account name."""
     end = text.rfind("@")
     name = text[start:max(start, end)]
-    if (name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name)
-            or _plain_in_a_page(name)):
+    if name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name):
         return text
     return text[:start] + HIDDEN + text[end:]
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sqlite3
 import stat
 import sys
@@ -41,6 +42,14 @@ MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
            "sk-ant-", "sk-proj-", "sk-")
 
 SQLITE_MAGIC = b"SQLite format 3\x00"   # the first 16 bytes of every SQLite database file
+
+
+def renewal(path: Path) -> str:
+    """A command that opens the store at `path` with open_store(), for sh, cmd.exe and PowerShell alike."""
+    store = os.path.abspath(path)
+    python, name = ("python", f'"{store}"') if os.name == "nt" else ("python3", shlex.quote(store))
+    return (f"{python} -c \"import sys, pathlib; sys.path.insert(0, 'tools'); import message_store; "
+            f"message_store.open_store(pathlib.Path(sys.argv[1])).close()\" {name}")
 
 
 def check_store(path: Path) -> list[str]:
@@ -142,7 +151,7 @@ def check_store(path: Path) -> list[str]:
                     f"{path}: trigger {want} neutered (RAISE/shape markers incomplete)")
             elif sql != ms._trigger_sql(want, when):    # as open_store() tells one to replace
                 findings.append(f"{path}: trigger {want} is not the one of today, so it may let newer key classes "
-                                "through; open the store once with tools/message_store.open_store(), which replaces it")
+                                f"through; replaced by opening the store once, in the checkout: {renewal(path)}")
     except sqlite3.Error as e:
         findings.append(f"{path}: inspection failed ({e})")
     finally:

@@ -100,6 +100,7 @@ TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import check_secrets as cs  # noqa: E402  (reuse the audited pattern definitions)
+import spawn_worker  # noqa: E402  (_open_lock())
 import user_checkout  # noqa: E402
 
 APP_DIR_ENV = "FREEBUFF_APP_DB_DIR"
@@ -430,10 +431,11 @@ def _baseline_lock(path: Path):
     target = Path(os.path.realpath(path))
     lock = target.parent / f".{target.name}.lock"
     try:
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        held = spawn_worker._open_lock(lock, getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
         raise FailClosed(f"the lock of the baseline {lock} cannot be opened ({e}); nothing was written") from e
-    try:
+    with held:      # its end lets the lock go
+        fd = held.fileno()
         deadline = time.monotonic() + LOCK_WAIT_S
         while True:
             try:
@@ -452,8 +454,6 @@ def _baseline_lock(path: Path):
                                      "nothing was written") from e
             time.sleep(0.05)
         yield
-    finally:
-        os.close(fd)        # lets the lock go
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:

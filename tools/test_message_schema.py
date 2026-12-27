@@ -523,9 +523,18 @@ class MessageSchema(unittest.TestCase):
             for name in (ms.TRIGGER_BI, ms.TRIGGER_BU):
                 self.assertIn(f"trigger {name} is not the one of today", r.stdout)
             self.assertEqual(p.read_bytes(), before)
-            ms.open_store(p).close()
-            r = self._guard(p)
-            self.assertEqual(r.returncode, 0, r.stdout)
+        # the command it prints works from the checkout as it is copied, in each shell
+        for shell in (["cmd"], ["powershell", "-NoProfile", "-Command"]) if os.name == "nt" else (["sh", "-c"],):
+            with self.subTest(shell=shell[0]), tempfile.TemporaryDirectory(prefix="a store's ") as td:
+                p = fresh_db(Path(td))
+                with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                    ms.open_store(p).close()
+                command = self._guard(p).stdout.split("in the checkout: ")[1].split("\n")[0]
+                done = subprocess.run(command, shell=True, cwd=REPO, capture_output=True) if shell == ["cmd"] else \
+                    subprocess.run([*shell, command], cwd=REPO, capture_output=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                r = self._guard(p)
+                self.assertEqual(r.returncode, 0, r.stdout)
 
 
 if __name__ == "__main__":

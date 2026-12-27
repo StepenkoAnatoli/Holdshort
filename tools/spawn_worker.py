@@ -132,13 +132,13 @@ def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
     return tip
 
 
-def _open_lock(path: Path):
+def _open_lock(path: Path, flags: int = 0):
     """The lock file, open. Whoever may write its directory (a repository shared with `git init --shared`, say) must be
     able to lock it, whatever the umask of the one who made it, and so must a repository's owner after one spawn by
     root: a new one is given the directory's write permissions and is readable by all, and one that cannot be written is
     opened to read, which is enough to lock it. Only a regular file is taken, and opening it never waits (a FIFO's
-    would)."""
-    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    would). tools/check_app_db_secrets.py opens its baseline's lock with it, and `flags` of its own."""
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     for wait in (0.05, 0.2, 1.0, None):
         try:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o666)
