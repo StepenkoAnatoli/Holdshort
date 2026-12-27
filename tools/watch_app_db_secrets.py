@@ -15,12 +15,12 @@ Design, in one place:
     seconds. A scan itself is NOT cheap: this store is 23 MB and a pass costs ~2.3 s of CPU,
     which is the check's own cost and is paid only on change or heartbeat.
   * The scan reuses the check's audited pattern set by importing it, never by copying it,
-    and adds a literal-prefix prefilter. Every pattern in that set begins with a literal, so
+    and adds a literal-prefix prefilter. Every match of that set holds a literal, so
     a store whose bytes contain none of those literals cannot contain a hit: on a 16 MB
     corpus with no token-shaped literal a pass drops from 1.3 s to 0.15 s. That is a
     short-circuit, not a general speedup — this machine's store DOES contain token-shaped
     text (the baselined hits), so a real pass still pays the full regex cost. If any pattern
-    ever loses its literal prefix, `prefilter_prefixes` returns None and the prefilter
+    ever loses its literal, `prefilter_prefixes` returns None and the prefilter
     disables itself rather than under-scan — the tests pin exactly that.
   * Same reporting discipline as the check: class + byte offset + sha256 digest of the
     match. A value is never printed, logged, or stored, so triaging cannot re-leak.
@@ -50,6 +50,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -60,7 +61,8 @@ TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 STATE_DEFAULT = REPO_ROOT / ".local" / "app_db_secrets_watch_state.json"
 ZERO_WIDTH_ESCAPES = ("\\b", "\\B", "\\A", "\\Z", "^", "$")
-LITERAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/")
+LITERAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/~:")
+LEADING_CLASS = re.compile(r"\[\^?(?:\\.|[^\]\\])+\](?:\{[0-9,]+\}|[+*])?")
 
 
 def _load_check():
@@ -83,7 +85,9 @@ def literal_prefix(pattern: str) -> str | None:
     Conservative by construction: zero-width anchors and inline flags are stepped over, a
     case-insensitive flag disables the derivation (a case-sensitive substring test would be
     unsound), and the walk gives up at the first character that can consume anything other
-    than itself — including escapes and alternation. None means "always scan this one".
+    than itself — including escapes and alternation. A character class before the first literal is
+    stepped over: what stands before the literal does not change that a match contains it.
+    None means "always scan this one".
     """
     i = 0
     while i < len(pattern):
@@ -99,6 +103,10 @@ def literal_prefix(pattern: str) -> str | None:
             if pattern[i:i + 2] not in ZERO_WIDTH_ESCAPES:
                 return None                     # an escape that consumed a class or a char
             i += 2
+            continue
+        leading = LEADING_CLASS.match(pattern, i)
+        if leading:
+            i = leading.end()
             continue
         if pattern[i] in LITERAL_CHARS:
             out = []

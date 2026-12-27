@@ -10,8 +10,10 @@ desktop-v2.db stores).
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -105,6 +107,23 @@ class Coverage(unittest.TestCase):
         out, findings = redaction.redact_bytes(raw)
         self.assertFalse(sample.encode() in out, "value leaked")
         self.assertEqual(len(findings), 1)
+
+    def test_bytes_have_the_digest_of_the_store_check(self):
+        """Review follow-up of #348: read as latin-1, a value was written as UTF-8 again for its digest, and the second byte
+        of a character such as U+00E0 was white space, so the character was cut and what stood behind it stayed."""
+        key = private_key("RSA ").replace(KEY_BODY, "Comment: caf\u00e9 \u00e0 la carte\n\n" + KEY_BODY)
+        for encoding in ("utf-8", "latin-1"):       # latin-1: bytes that are no UTF-8
+            data = f"\u00e0 {key} \u00e0".encode(encoding)
+            out, findings = redaction.redact_bytes(data)
+            stored = [hashlib.sha256(what.encode("latin-1")).hexdigest()
+                      for _, _, what in cs.credential_matches(data.decode("latin-1"), appdb.PATTERNS)]
+            self.assertEqual([f["digest"] for f in findings], stored)
+            self.assertTrue(out.startswith("\u00e0 [".encode(encoding)) and out.endswith("] \u00e0".encode(encoding)))
+        word = "Tr0ub4dorAnd3"
+        out, _ = redaction.redact_bytes(f"password={word}\u00e0!tail next \u2019".encode())
+        self.assertRegex(out.decode(), r"^\[REDACTED:key-assignment:sha256=[0-9a-f]{16}\] next \u2019\Z")
+        raw = bytes(range(1, 256))      # any byte passes as it was
+        self.assertEqual(redaction.redact_bytes(raw), (raw, []))
 
     def test_utf16_logs_redacted_with_and_without_bom(self):
         sample = SAMPLES["github-oauth"]
@@ -261,6 +280,60 @@ class NothingIsLeft(unittest.TestCase):
                 out, _ = redaction.redact_text(text)
                 self.assertFalse(last in out or MIXED in out, "a line of the key is left")
 
+    def test_a_cut_off_key_wrapped_short_goes_behind_a_prefix_and_however_often_it_is_escaped(self):
+        head, tail = private_key("RSA ").split("\n")[0], "Yy7" * 3
+        for width in (16, 20, 24, 32, 39):
+            # another line each time: no two lines of a key are the same
+            key = base64.b64encode(random.Random(width).randbytes(3 * width)).decode().replace("=", "A")
+            body = [key[n:n + width] for n in range(0, 4 * width, width)]
+            for how, wrap in (("log", "2026-12-27 10:00:00 app | {}"), ("grep", "k.pem:12:{}"), ("quoted", '  "{}",'), ("shell", "+ {} \\"),
+                              ("docker", '{{"log":"{}\\n","stream":"stdout","time":"2026-12-27T10:00:00Z"}}'), ("plain", "{}")):
+                for fields in ([], ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC," + "0A" * 16, ""]):
+                    for newline in ("\n", "\r\n", "\\n", "\\\\n", "\\\\\\\\n", "\\r\\n", "\\u000a", "%0A", "%250D%250A"):
+                        if how == "docker" and newline[0] in "\\%":
+                            continue
+                        with self.subTest(width=width, how=how, fields=len(fields), newline=newline):
+                            lines = ["before", *map(wrap.format, [head, *fields, *body, tail])]
+                            for text in (newline.join(lines), newline.join(lines[:-1])):
+                                out, _ = redaction.redact_text(text)
+                                self.assertFalse(any(x in out for x in (*body, tail)), "a line of the key is left")
+                                self.assertIn("before", out)
+
+    def test_a_header_that_stands_before_the_lines_of_its_key_does_not_hide_them(self):
+        key = base64.b64encode(random.Random(1).randbytes(96)).decode()
+        lines = [f"app[1]: key: {private_key().splitlines()[0]}", *(f"app[1]: {key[n:n + 32]}" for n in range(0, 128, 32)), "app[1]: done 1"]
+        out, _ = redaction.redact_text("\n".join(lines))
+        self.assertFalse(any(key[n:n + 32] in out for n in range(0, 128, 32)), "a line of the key is left")
+        self.assertIn("app[1]: done 1", out)
+
+    def test_a_key_wrapped_at_16_goes_though_its_first_lines_hold_no_digit(self):
+        body = ["AbCdEfGhIjKlMnOp", "QrStUvWxYzAbCdEf", "A1b2C3d4E5F6g7H8", "GhIjKlMnOpQrStUv"]
+        out, _ = redaction.redact_text("\n".join("log | " + x for x in [private_key().splitlines()[0], *body, "end 1"]))
+        self.assertFalse(any(x in out for x in body), "a line of the key is left")
+        self.assertIn("log | end 1", out)
+
+    def test_the_lines_after_a_quoted_header_stay_though_they_hold_a_name_or_an_id(self):
+        header = private_key("RSA ").split("\n")[0]
+        for log in (["INFO read msg01A9bC8dE7fG6hI5jK4 done", "INFO sent 200", "INFO closed"],
+                    ["at loadPrivateKeyFromPEM2(x)", "at createServerWithKey(y)", "at main(z)"],
+                    ["commit 9ecb6f74f1812a2bd8c18ac258558bed2a79de7e", "commit 3bd41d508a1540fa9495f41ca4697d7d0bd0e84e"]):
+            text = "\n".join([f'WARN the pattern looks for "{header}" here', *log])
+            with self.subTest(log=log[0][:12]):
+                self.assertEqual([x for x in log if x not in redaction.redact_text(text)[0]], [])
+
+    def test_an_escaped_key_ends_where_it_ends(self):
+        key = private_key("RSA ")
+        for deep in range(4):
+            text = json.dumps({"k": key + "\n", "n": "after"})
+            for _ in range(deep):
+                text = json.dumps(text)
+            out, findings = redaction.redact_text(text)
+            self.assertEqual(len(findings), 1)
+            self.assertFalse(MIXED in out or "END" in out, "a part of the key is left")
+            self.assertIn("after", out)
+            cut, _ = redaction.redact_text(text[:text.index("Qq8+")] + '" after')
+            self.assertFalse(MIXED in cut, "a line of the key is left")
+
     def test_a_path_in_a_record_after_a_quoted_header_takes_no_other_line_of_it(self):
         log = [f"request {n} served" for n in range(30)]
         for first in ("home/User1/project/src/components/Buttons/index", MIXED * 6 + "Zz9/"):
@@ -332,10 +405,13 @@ class NothingIsLeft(unittest.TestCase):
         for text in (head + "1" * 60_000, head + "1" * 60_000 + "!", head + "+" * 60_000 + "-----", (head + "A" * 50 + "\n") * 5_000,
                      # GPT review of 3436ef8e, 3: _KEY_LINES reads each of these in one way only
                      head + "A" * 16 * 4_000 + "-", head + ("A" * 15 + "/") * 4_000 + ".", head + ("A" * 16 + "+") * 4_000 + "_",
-                     head + ("A" * 16 + "\n") * 4_000 + "-", head + "x " * 30_000 + head.replace("BEGIN", "END")):
+                     head + ("A" * 16 + "\n") * 4_000 + "-", head + "x " * 30_000 + head.replace("BEGIN", "END"),
+                     # a long run of what begins an escape, and of lines wrapped short
+                     head + "\\" * 200_000, head + "%25" * 60_000, head + "\\\\n" * 50_000, "app | " + head + ("app | " + MIXED * 3 + "\n") * 4_000):
             redaction.redact_text(text)
         self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
-        for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30):
+        for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30, "token: str | ", "--api-key ",
+                     "--a-b-c-d-", "token_1", 'token=b"', "8Q~", "aB18Q~", "1:AA", "12345678:AA", "SG.", "-----BEGIN%20", "A%20", "%25", "\\"):
             text = unit * (400_000 // len(unit))
             began = time.monotonic()
             redaction.redact_text(text)

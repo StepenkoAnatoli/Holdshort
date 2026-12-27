@@ -13,7 +13,7 @@ Checked patterns (conservative; a hit names file:line):
   * key assignment:      (api_?key|secret|token|password)\\s*[=:]\\s*["']?[A-Za-z0-9_\\-]{12,}
   * raw authorization headers with bearer tokens
   * PROVIDER_PATTERNS: keys told by their own prefix (GitHub, xAI, AWS key ids, private-key blocks, Google, Slack,
-    GitLab, npm, PyPI, Hugging Face, Groq, Stripe)
+    GitLab, npm, PyPI, Hugging Face, Groq, Stripe, SendGrid, Azure, Telegram)
   * NAMED_PATTERNS: an AWS secret or another opaque value, told by the name it is assigned to
 A hit names the class and shows its line with the credential replaced, never the credential.
 
@@ -56,7 +56,8 @@ BASE_PATTERNS = [
         r"""(?i)\b(api_?key|secret|token|password)\b['"\s]*[=:]\s*["']?[A-Za-z0-9_\-]{12,}""")),
     ("bearer-token", re.compile(r"(?i)authorization['\"]?\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9_\-\.]{16,}")),
 ]
-# Keys told by their own prefix. Each pattern begins with it, in one case: the watcher's prefilter is derived from it. None asks for a
+# Keys told by their own prefix. Each pattern begins with it, in one case, or with classes of characters and then
+# a literal: the watcher's prefilter is derived from it. None asks for a
 # boundary before a prefix that is distinctive by itself: in JSON-escaped text a key after a line break follows the
 # "n" of its "\n", a word character.
 GITHUB_PATTERNS = [
@@ -73,8 +74,10 @@ PROVIDER_PATTERNS = GITHUB_PATTERNS + [
     ("xai-key", re.compile(r"xai-[A-Za-z0-9]{40,}")),
     ("aws-access-key-id", re.compile(r"(?<![A-Z0-9])AKIA[A-Z2-7]{16}(?![A-Za-z0-9])")),
     ("aws-session-key-id", re.compile(r"(?<![A-Z0-9])ASIA[A-Z2-7]{16}(?![A-Za-z0-9])")),
-    # the header line alone: scan() reads line by line, and the body is on the lines after it
-    ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    # the header line alone: scan() reads line by line, and the body is on the lines after it. A URL writes its spaces
+    # as "+" or %20, and one inside another URL as %2520
+    ("private-key", re.compile(r"-----BEGIN(?: |\+|%(?:25)*20)(?:[A-Z0-9]+(?: |\+|%(?:25)*20))*"
+                               r"PRIVATE(?: |\+|%(?:25)*20)KEY(?:(?: |\+|%(?:25)*20)BLOCK)?-----")),
     ("google-api-key", re.compile(r"AIza[A-Za-z0-9_\-]{35}")),
     ("google-auth-key", re.compile(r"AQ\.Ab[A-Za-z0-9_\-]{40,}")),
     ("google-client-key", re.compile(r"GOCSPX-[A-Za-z0-9_\-]{28}")),
@@ -91,23 +94,33 @@ PROVIDER_PATTERNS = GITHUB_PATTERNS + [
     ("groq-key", re.compile(r"gsk_[A-Za-z0-9]{40,}")),
     ("stripe-key", re.compile(r"sk_live_[A-Za-z0-9]{20,}")),
     ("stripe-restricted-key", re.compile(r"rk_live_[A-Za-z0-9]{20,}")),
+    ("sendgrid-key", re.compile(r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}")),
+    # these two are told by what stands inside them; literal_prefix() steps over the characters before it
+    ("azure-client-secret", re.compile(r"[A-Za-z0-9_~.\-]{3}[0-9]Q~[A-Za-z0-9_~.\-]{31,}")),
+    ("telegram-bot-key", re.compile(r"(?<![0-9])[0-9]{8,12}:AA[A-Za-z0-9_\-]{33}")),
 ]
 # A value told by the name it is assigned to. The older key-assignment asks for a \b before the word, so OPENAI_API_KEY=
-# and clientSecret: are not its. Not found: a name and a value on two lines or in two fields (`name:`, `value:`).
+# and clientSecret: are not its. The name can end in a number (API_KEY_1), and between the two can stand a type
+# (`api_key: str = "..."`), the prefix of a literal (b"...") or, behind an option (`--api-key ...`), white space alone.
+# Not found: a name and a value on two lines or in two fields (`name:`, `value:`).
 NAMED_PATTERNS = [
     # 40 characters of base64 are no shape by themselves: a git commit id has it. What separates the two is any run of
     # signs or white space (`["..."] =`, `=>`, `--secret-access-key ...`, `<SecretAccessKey>`)
     ("aws-secret-key", re.compile(
-        r"""(?i)secret[_\-. ]?(?:access[_\-. ]?)?key[\\'"\]\s=:,>|\-]+[A-Za-z0-9/+]{40,}""")),
+        r"""(?i)secret[_\-. ]?(?:access[_\-. ]?)?key(?:[_\-]?[0-9]{1,3})?(?:['"\s]*:\s*[a-z][a-z0-9_.\[\]| ]{0,40}=)?"""
+        r"""[\\'"\]\s=:,>|\-]+(?:[bru]{1,2}\\*['"]+)?[A-Za-z0-9/+]{40,}""")),
     # a digit is asked for, and a run of 16 letters and digits: get_installation_token(...), make_csrf_token_v2_for(...),
     # my-app-2024-prod-cert and a UUID are names
     ("named-secret", re.compile(
-        r"""(?i)(?:[a-z0-9_\-](?:secret|token|password)|api[_\-]?keys?|secret[_\-]?key)[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)"""
-        r"""\s*[\\'"]*(?=[a-z_\-+]*[0-9])(?=[a-z0-9_\-+]*[a-z0-9]{16})[a-z0-9_\-+]{20,}""")),
+        r"""(?i)(?:(?:[a-z0-9_\-]?(?:secret|token|password)|api[_\-]?keys?|secret[_\-]?key)(?:[_\-]?[0-9]{1,3})?[\\'"\]\s]*"""
+        r"""(?:=>|:=|:\s*[a-z][a-z0-9_.\[\]| ]{0,40}=|[=:>]|['"],)|--(?:[a-z0-9]{1,20}-){0,4}(?:secret|token|password|api-?key)\s)"""
+        r"""\s*(?:[bru]{1,2}(?=\\*['"]))?[\\'"]*(?=[a-z_\-+]*[0-9])(?=[a-z0-9_\-+]*[a-z0-9]{16})[a-z0-9_\-+]{20,}""")),
     # random base64url with a "_" or "-" in every run of 16: small and capital letters and two digits
     ("named-secret-mixed", re.compile(
-        r"""(?:[A-Za-z0-9_\-](?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\-]?(?:[Kk]eys?|KEYS?)"""
-        r"""|(?:[Ss]ecret|SECRET)[_\-]?(?:[Kk]ey|KEY))[\\'"\]\s]*(?:=>|:=|[=:>]|['"],)\s*[\\'"]*(?=[A-Z0-9_\-+]*[a-z])"""
+        r"""(?:(?:[A-Za-z0-9_\-]?(?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\-]?(?:[Kk]eys?|KEYS?)"""
+        r"""|(?:[Ss]ecret|SECRET)[_\-]?(?:[Kk]ey|KEY))(?:[_\-]?[0-9]{1,3})?[\\'"\]\s]*"""
+        r"""(?:=>|:=|:\s*[A-Za-z][A-Za-z0-9_.\[\]| ]{0,40}=|[=:>]|['"],)|--(?:[a-z0-9]{1,20}-){0,4}(?:secret|token|password|api-?key)\s)"""
+        r"""\s*(?:[BbRrUu]{1,2}(?=\\*['"]))?[\\'"]*(?=[A-Z0-9_\-+]*[a-z])"""
         r"""(?=[a-z0-9_\-+]*[A-Z])(?=(?:[A-Za-z_\-+]*[0-9]){2})[A-Za-z0-9_\-+]{20,}""")),
 ]
 # hosts/claude-code/route.mjs holds a copy of this list, names, sources and order; its suite compares the two
@@ -128,7 +141,7 @@ _ESCAPED_QUOTED_REST = re.compile(r"""[^\\\n]*(?=\\+["'])""")      # \"...\" ins
 # to white space or a quote; a backslash ends it only as the escape of one of these
 _BARE_REST = re.compile(r"""(?:[^\s"'`\\]|\\[^\snrt"'`])*""")
 _KEY_BEGIN = dict(PROVIDER_PATTERNS)["private-key"]
-_KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_KEY_END = re.compile(_KEY_BEGIN.pattern.replace("BEGIN", "END"))
 _KEY_MAX = 1 << 16
 # no "+" here or in _KEY_BARE: it is a character of base64, and a run of it would be read in every way there is
 _KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
@@ -140,6 +153,8 @@ _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
 _KEY_BREAK = re.compile(r"\n|\\n")
 _KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
+# a commit id or a digest, and a letter on either side of it: an SQLite record writes the length of a column right before it
+_HEX_ID = re.compile(r"[A-Za-z0-9+/]{0,2}(?:[0-9a-f]{40,}|[0-9A-F]{40,})[A-Za-z0-9+/]{0,2}")
 _KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
 _KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
 
@@ -177,6 +192,64 @@ def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
     return last.end() if last else cut
 
 
+# a line break or a character of base64 as JSON and URLs write it, escaped once or more often. Each begins at the first of
+# its backslashes, so a long run of them is read once. A line break escaped once is known to _KEY_BREAK as it is
+_ESCAPED = re.compile(r"(?<!\\)\\(?:\\+[nrt]|\\*/|\\*u00(?:0[adAD]|2[bfBF]|3[dD]))|%(?:25)*(?:0[adAD]|2[0bfBF]|3[dD])")
+
+
+def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
+    """`text` with each _ESCAPED as the character it stands for, a line break as one escaped once; and where each of them
+    ends in the result and in `text`."""
+    out, ends, raw_ends, pos, size = [], [], [], 0, 0
+    for m in _ESCAPED.finditer(text):
+        char = m[0][-1] if m[0][-1] in "nrt/" else chr(int(m[0][-2:], 16))
+        char = {"\n": "\\n", "\r": "\\r", "n": "\\n", "r": "\\r", "t": "\\t"}.get(char, char)
+        out += [text[pos:m.start()], char]
+        size += m.start() - pos + len(char)
+        pos = m.end()
+        ends.append(size)
+        raw_ends.append(pos)
+    return "".join(out) + text[pos:], ends, raw_ends
+
+
+def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
+    """Where the key text ends in `lines` (each with its place), the lines behind a header that stands at `column` of its
+    own, when it is wrapped shorter than _KEY_RUN and stands behind a log's prefix. One line of it is told by its place
+    under the header, two by theirs under each other and their one length: a name or an id in a log has neither."""
+    def runs(line):     # (place, size, what follows it, whether it looks random)
+        line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line)     # the last line has no line break after it
+        return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
+                for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
+    skip = 0
+    for n, (_, line) in enumerate(lines):       # past the fields, and the two lines after one that may be empty but for a wrapper
+        if re.search(_KEY_FIELD, line):
+            skip = 2
+        elif re.search(r"[A-Za-z0-9+/]{16}", line) or not skip and len(line.rstrip()) > min(column, 80):
+            break
+        else:
+            skip = max(0, skip - 1)
+    else:
+        return None
+    body = lines[n:]
+    # a line of 16 characters often lacks a digit: one of the first eight that looks random is enough
+    near = [[r for r in runs(line) if r[1] >= 16] for _, line in body[:8]]
+    for start, size, tail, mixed in near[0]:
+        same = [[r[3] for r in line if r[1] == size and abs(r[0] - start) <= 2] for line in near]
+        if not (mixed and abs(start - column) <= 2 or len(same) > 1 and same[1] and any(map(any, same))):
+            continue
+        end = body[0][0] + len(body[0][1])
+        for at, line in body[1:]:
+            here = [r for r in runs(line) if abs(r[0] - start) <= 2 and (r[1] == size or r[1] < size and r[2] == tail)]
+            if not here:
+                break
+            end = at + len(line)
+            if here[0][1] < size:       # the last one
+                break
+            start = here[0][0]
+        return end
+    return None
+
+
 def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
     """Where the private key whose header line ends at `end` ends. Its lines may stand behind a log's prefix, in quotes,
     in JSON or in markup, so what tells them is the base64 they hold. At its END line, where key text goes on from the
@@ -186,10 +259,26 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
     at = bisect.bisect_left(marks.begins, end)
     stop = marks.begins[at] if at < len(marks.begins) else len(text)
     at = bisect.bisect_left(marks.ends, (end, 0))
-    closed = at < len(marks.ends) and marks.ends[at][0] <= min(stop, end + _KEY_MAX)
-    if closed:
+    closing = marks.ends[at] if at < len(marks.ends) and marks.ends[at][0] <= min(stop, end + _KEY_MAX) else None
+    # where its line begins, as far back as a prefix is long
+    begun = max(text.rfind("\n", max(0, end - 400), end) + 1, text.rfind("\\n", max(0, end - 400), end) + 2)
+    column = text.find("-----BEGIN", begun, end) - begun
+    plain, ends, raw_ends = _unescaped(text[end:stop])
+    if not ends:
+        return _plain_key_end(text, end, stop, closing, column)
+    if closing:
+        closing = tuple(len(_unescaped(text[end:at])[0]) for at in closing)
+    cut = _plain_key_end(plain, 0, len(plain), closing, column)
+    at = bisect.bisect_right(ends, cut)
+    return end + (raw_ends[at - 1] + cut - ends[at - 1] if at else cut)
+
+
+def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | None, column: int) -> int:
+    """_key_end() in a text whose escapes are read: the key's END line is at `closing`, and its header line stands at
+    `column` of its own."""
+    if closing:
         others, found, bare = 0, False, True
-        for line in _KEY_BREAK.split(text[end:marks.ends[at][0]]):
+        for line in _KEY_BREAK.split(text[end:closing[0]]):
             bare = bare and bool(_KEY_BARE.fullmatch(line))
             if _holds_key_text(line) or _short_key_runs(line) or re.search(_KEY_FIELD, line):
                 others, found = 0, True
@@ -199,7 +288,7 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
                     break
         else:
             if found or bare:
-                return marks.ends[at][1]
+                return closing[1]
     lines = _KEY_LINES.match(text, end, stop)
     cut = lines.end() if lines else end
     # the same for lines that _KEY_LINES does not know: two others before each, five after a field. A key on one line
@@ -221,6 +310,15 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
                 others, most = 0, 5
         pos = brk.end() if brk else stop
     if cut == end:
+        rest = breaks.search(text, end, stop)       # what stands behind the header in its line is no line of the key
+        near, at = [], rest.end() if rest else stop
+        while at < min(stop, end + _KEY_MAX):
+            brk = breaks.search(text, at, stop)
+            near.append((at, text[at:brk.start() if brk else stop]))
+            at = brk.end() if brk else stop
+        short = _short_lines_end(near, column)
+        if short:
+            return short
         last = _KEY_ONLY_LINE.match(text, end, stop)
         return last.end() if last else end
     return max(_key_last_line(text, end, at, stop) for at in {cut, lines.end() if lines else cut})
@@ -256,6 +354,7 @@ def _cut_off_key_text(text: str, begin: int, stop: int) -> list[str]:
     # an escaped line break is read first, or its letter would begin the run
     runs = re.compile(r"\\[nrt]|[A-Za-z0-9+/]{16,}").finditer(text, begin, max(direct, min(window + 40, stop)))
     return [run[0] for run in runs if len(run[0]) >= 16
+            and not _HEX_ID.fullmatch(run[0])
             and (len(run[0]) >= 40 and run.start() < direct and not _HEX.fullmatch(run[0])
                  or (run.start() < direct or len(run[0]) >= 40 and run.start() < window)
                  and all(re.search(kind, run[0]) for kind in ("[a-z]", "[A-Z]", "[0-9+]")))]
@@ -265,10 +364,10 @@ def _is_body(between: str) -> bool:
     """Is what stands between a header and an END line a key's body: a field, or one run of base64, in each line? Else
     a log or a store quotes the two apart from each other, or a wrapper stands around each line. The characters of
     base64 and the line breaks can be escaped, as JSON and URLs do it, and that more than once."""
-    plain = re.sub(r"\\{1,16}/|(?:\\{1,16}u00|%(?:25){0,4})2[bfBF]", "/", between)
-    plain = re.sub(r"(?:\\{1,16}u00|%(?:25){0,4})3[dD]", "=", plain)
-    lines = re.split(r"[\r\n]|\\{1,16}(?:[rn]|u000[adAD])|%(?:25){0,4}0[adAD]", plain)
-    return all(_KEY_BARE.fullmatch(line.lstrip(" >|=")) or re.match(_KEY_FIELD, line) for line in lines)
+    plain = re.sub(r"(?<!\\)\\+/|(?:(?<!\\)\\+u00|%(?:25)*)2[bfBF]", "/", between)
+    plain = re.sub(r"(?:(?<!\\)\\+u00|%(?:25)*)3[dD]", "=", plain)
+    lines = re.split(r"[\r\n]|(?<!\\)\\+(?:[rn]|u000[adAD])|%(?:25)*0[adAD]", plain)
+    return all(not line or _KEY_BARE.fullmatch(line.lstrip(" >|=")) or re.match(_KEY_FIELD, line) for line in lines)
 
 
 def _identity(name: str, m: re.Match[str], marks: _KeyMarks, end: int | None = None) -> str:

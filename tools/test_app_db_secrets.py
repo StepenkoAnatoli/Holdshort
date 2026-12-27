@@ -93,7 +93,8 @@ Invariants under test (each one is a real failure mode, not decoration):
   A37. (GPT review of 3436ef8e) a row passes one private key or app token, not every one with the same header
   A38. (same) an expired row is named where there is no store to read too
   A35. (same) the tracked baseline is whole
-  A42. (follow-up of #348) two --update-baseline runs at the same time keep each other's rows
+  A41. (follow-up of #348) a commit id beside a quoted header does not change the digest of the header's row
+  A42. (same) two --update-baseline runs at the same time keep each other's rows
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -432,6 +433,16 @@ class AppDbSecrets(unittest.TestCase):
                 if not n:
                     self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
                 self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, ident)
+
+    def test_a41_a_commit_id_beside_a_quoted_header_does_not_change_its_row(self):
+        """SQLite writes the length of a column, which can be a letter, right before it."""
+        header = private_key("RSA ").split("\n")[0]
+        commit = "9ecb6f74f1812a2bd8c18ac258558bed2a79de7e"
+        for near in (commit, "M" + commit, commit + "Zq", "aM" + commit.upper(), "M" + commit * 2):
+            for between in ("\n", " done. ", " a\n b\n"):
+                self.assertEqual([w for _, _, w in cads.cs.credential_matches(header + between + near + "\x01", cads.PATTERNS)], [header])
+        # key text that begins as a commit id does is key text
+        self.assertNotEqual(cads.cs.credential_matches(header + "\n" + commit + "Zq9/" * 6, cads.PATTERNS)[0][2], header)
 
     def test_a42_two_baseline_updates_at_the_same_time_keep_each_other_s_rows(self):
         """Each reads the baseline, scans and writes it: the one that wrote last dropped the other's rows."""

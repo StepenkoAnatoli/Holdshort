@@ -57,15 +57,15 @@ PATTERNS: List[Tuple[str, Any]] = cs.PATTERNS
 MARKER = "[REDACTED:{cls}:sha256={digest}]"
 
 
-def _digest(value: str) -> str:
+def _digest(value: str, errors: str = "surrogatepass") -> str:
     # Of what tells the credential (check_secrets.credential_spans()): a key then has the digest that
     # check_app_db_secrets.py gives it. A private key's text can hold any character, a lone surrogate too.
-    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", errors)).hexdigest()
 
 
-def redact_text(text: str) -> Tuple[str, List[dict]]:
+def redact_text(text: str, errors: str = "surrogatepass") -> Tuple[str, List[dict]]:
     """Strip credential-shaped substrings, each whole to its end (check_secrets.credential_spans()); return
-    (redacted, findings)."""
+    (redacted, findings). `errors` is how a lone surrogate is written for a digest (redact_bytes())."""
     if not isinstance(text, str):
         raise TypeError(f"redact_text expects str, got {type(text).__name__}")
     matches = cs.credential_spans(text)
@@ -75,7 +75,7 @@ def redact_text(text: str) -> Tuple[str, List[dict]]:
     findings: List[dict] = []
     pos = 0
     for start, end, name, matched in matches:
-        digest = _digest(matched)
+        digest = _digest(matched, errors)
         out.append(text[pos:start])
         out.append(MARKER.format(cls=name, digest=digest[:16]))
         findings.append({"class": name, "digest": digest})
@@ -89,24 +89,28 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
 
     NUL-containing ambiguous data is refused rather than passed through. This
     is a text filter, not a sanitizer for compressed or encrypted content.
+    Other bytes are read as UTF-8, and one that is none passes as it was: read
+    as latin-1, a character could be cut in two (the second byte of an a with a
+    grave accent is white space there), and a digest was of other bytes than
+    the ones check_app_db_secrets.py reads.
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"redact_bytes expects bytes, got {type(data).__name__}")
     data = bytes(data)
-    prefix, body, encoding = b"", data, "latin-1"
+    prefix, body, encoding, errors = b"", data, "utf-8", "surrogateescape"
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         raise ValueError("UTF-32 text is unsupported")
     if data.startswith(b"\xff\xfe"):
-        prefix, body, encoding = data[:2], data[2:], "utf-16-le"
+        prefix, body, encoding, errors = data[:2], data[2:], "utf-16-le", "strict"
     elif data.startswith(b"\xfe\xff"):
-        prefix, body, encoding = data[:2], data[2:], "utf-16-be"
+        prefix, body, encoding, errors = data[:2], data[2:], "utf-16-be", "strict"
     elif b"\x00" in data:
         even, odd = data[::2].count(0), data[1::2].count(0)
         if len(data) % 2 or even == odd:
             raise ValueError("ambiguous NUL-containing text is unsupported")
-        encoding = "utf-16-le" if odd > even else "utf-16-be"
-    redacted, findings = redact_text(body.decode(encoding, errors="strict"))
-    return prefix + redacted.encode(encoding), findings
+        encoding, errors = "utf-16-le" if odd > even else "utf-16-be", "strict"
+    redacted, findings = redact_text(body.decode(encoding, errors), errors)
+    return prefix + redacted.encode(encoding, errors), findings
 
 
 _PROBE = "A1b2C3d4E5F6g7H8i9J0"      # a value that every name of a credential makes one

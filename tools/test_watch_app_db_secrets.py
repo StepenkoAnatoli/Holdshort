@@ -286,7 +286,7 @@ class Watcher(unittest.TestCase):
             self.assertTrue(prefix, f"{name} lost its literal prefix")
             match = pat.search("x " + SAMPLES[name] + " y")
             self.assertIsNotNone(match, name)
-            self.assertTrue(match[0].startswith(prefix), f"{name}: derived prefix {prefix!r} must begin a real match")
+            self.assertIn(prefix, match[0][:len(prefix) + 12], f"{name}: derived literal {prefix!r} must stand at the start of a real match")
 
         text = f"nothing to see {PARTIAL} plus {FAKE} and {FAKE_ANTHROPIC}"
         self.assertFalse(watch.prefilter_hit("no shapes here at all", prefixes))

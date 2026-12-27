@@ -31,6 +31,9 @@ Invariants:
       says (SQLite 3.53.1 opened it in WAL mode, making a -shm file, or deleting the -wal beside a store
       of 0 bytes), and nothing is made or removed beside it; so does a link to a store with a -wal
       beside the file it leads to. A -shm or a -journal file alone is read and left as it was.
+  T15. (follow-up of #348) the triggers refuse every class that is told by its own shape, not the nine of before, and
+      let ordinary text through, which they refused where 24 characters stood behind the "sk-" of "task-".
+  T16. (same) open_store() gives a store that has the triggers of before those of today.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -49,6 +52,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import message_store as ms
 import check_message_schema as guard
+import check_secrets as cs
+from credential_samples import ORDINARY, SAMPLES
 
 # Piece-built per class: each satisfies its regex minimum. No literal here is whole.
 RAW = {
@@ -109,6 +114,42 @@ class MessageSchema(unittest.TestCase):
                 conn.execute("UPDATE messages SET body=? WHERE id=?",
                              ("now " + RAW["github-pat-classic"], rid))
             conn.close()
+
+    def test_t15_raw_writes_of_every_key_class_are_refused_and_ordinary_text_is_not(self):
+        named = {n for n, _ in cs.NAMED_PATTERNS} | {"key-assignment", "bearer-token"}     # told by a name: the writer's alone
+        self.assertEqual({n for n, _ in ms.SHAPE_GLOBS}, {n for n, _ in cs.PATTERNS} - named)
+        with tempfile.TemporaryDirectory() as td, closing(ms.open_store(Path(td) / "m.db")) as conn:
+            add = "INSERT INTO messages (ts, body, digest) VALUES (0, ?, 'd')"
+            for name, value in SAMPLES.items():
+                if name in named:
+                    continue
+                quoted = [value.replace(" ", space) for space in ("+", "%20", "%2520")] if name == "private-key" else []
+                for text in (value, f"see {value} then", *quoted):
+                    with self.subTest(cls=name), self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(add, (text,))
+            for text in ORDINARY:
+                if not text.startswith("hf_"):      # small letters only: GLOB cannot ask for a capital among them
+                    conn.execute(add, (f"see {text} then, and what stands in the rest of the line after it",))
+            for text in ("the task-list is long, and so is what stands behind it", "xai-grok-4 is a model, and this is a line about it"):
+                conn.execute(add, (text,))
+            # what the writer puts in the place of a key is no key, whatever follows it
+            for name, value in SAMPLES.items():
+                ms.add_message(conn, f"see {value} then, and what stands in the rest of the line after it")
+
+    def test_t16_a_store_with_the_triggers_of_before_gets_those_of_today(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = fresh_db(Path(td))
+            old = "SELECT RAISE(ABORT, 'x') WHERE NEW.body GLOB '*gone*'"
+            with closing(sqlite3.connect(p)) as conn:
+                for name, when in ((ms.TRIGGER_BI, "INSERT"), (ms.TRIGGER_BU, "UPDATE")):
+                    conn.execute(f"DROP TRIGGER {name}")
+                    conn.execute(f"CREATE TRIGGER {name} BEFORE {when} ON messages BEGIN {old}; END")
+                conn.commit()
+            with closing(ms.open_store(p)) as conn, self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO messages (ts, body, digest) VALUES (0, ?, 'd')", (SAMPLES["xai-key"],))
+            before = p.read_bytes()
+            ms.open_store(p).close()
+            self.assertEqual(p.read_bytes(), before, "a store that has them is left as it was")
 
     def test_t3_add_message_redacts_before_insert(self):
         with tempfile.TemporaryDirectory() as td:
