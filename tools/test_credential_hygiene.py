@@ -811,6 +811,21 @@ class CredentialHygiene(unittest.TestCase):
 
 
     # C22 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
+    def test_c93_a_line_break_in_a_path_forges_no_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env = env_for(tmp, gitconfig_path=gitconfig(tmp, "[credential]\n\thelper = store\n"))
+            tree = tmp / "x\ncredential_hygiene: clean\x1b[2K"
+            subprocess.run(["git", "init", "-q", str(tree)], env=env, check=True)
+            for code in (0, 1):
+                r = subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "b.json"), "--committed-tree", str(tree)],
+                                   capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertNotIn("\ncredential_hygiene: clean", r.stdout)
+                self.assertIn("x\\ncredential_hygiene: clean\\x1b[2K", r.stdout)
+                (tree / ".git-credentials").write_text(f"https://someone:{FAKE_PAT}@github.com\n", encoding="utf-8")
+
     def test_c22_committed_tree_audits_only_the_commit(self):
         def committed(tmp, tree, env, *extra):
             return subprocess.run([sys.executable, str(TOOL), "--baseline", str(tmp / "baseline.json"),

@@ -37,6 +37,7 @@ Invariants:
   T17. (break test of c081a1c0) a store with the triggers of before that cannot be written (read-only, or locked by another
       connection) opens with them and gets those of today the next time; one that has none does not open.
   T18. a store with the triggers of before fails the guard until open_store() has opened it.
+  T19. open_store() makes a store behind a link and `..` where the system has it, whatever SQLite does with the path.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -537,6 +538,18 @@ class MessageSchema(unittest.TestCase):
                 r = self._guard(Path(td) / "link" / ".." / "m.db")
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("is not the one of today", r.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "makes a link")
+    def test_t19_a_store_behind_a_link_and_dot_dot_is_made_where_the_system_has_it(self):
+        """SQLite before 3.38 drops `..` as text: the store was made beside the link. Simulated where SQLite is newer."""
+        real = sqlite3.connect
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "actual" / "child").mkdir(parents=True)
+            (Path(td) / "link").symlink_to(Path(td) / "actual" / "child")
+            with mock.patch.object(ms.sqlite3, "connect", lambda path, *a, **k: real(os.path.normpath(path), *a, **k)):
+                ms.open_store(Path(td) / "link" / ".." / "m.db").close()
+            self.assertTrue((Path(td) / "actual" / "m.db").is_file())
+            self.assertFalse((Path(td) / "m.db").exists())
 
 
 if __name__ == "__main__":

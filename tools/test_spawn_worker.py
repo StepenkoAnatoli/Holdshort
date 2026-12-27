@@ -65,6 +65,7 @@
   S46. the record names the commit the branch was cut from
   S48. an interrupted spawn leaves a registered worker, which cleanup removes
   S49. a rollback that cannot take the registry entry out says so
+  S50. an interrupted entry's cleanup does not remove the worker another registry spawned there since
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -1443,6 +1444,74 @@ class SpawnWorker(unittest.TestCase):
             self._spawn(task_id="a3f9c1d2")
         self.assertIn("NOT fully rolled back (the registry still holds a3f9c1d2 (disk full))", str(refused.exception))
         self.assertFalse((self.wts / "a3f9c1d2").exists())
+
+    # S50 ---------------------------------------------------------------------
+    # Break test of #353: registry A's spawn was killed before git ran, registry B spawned the same id in the same place, and
+    # A's cleanup removed B's worktree and branch, the Brief being the same.
+    def test_s50_an_interrupted_entry_does_not_remove_another_registrys_worker(self):
+        real, other = sw._git, self.reg.with_name("other.json")
+
+        def interrupted(cwd, *args, env=None):
+            if args[:2] == ("worktree", "add"):
+                raise KeyboardInterrupt
+            return real(cwd, *args, env=env)
+        with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+            self._spawn(task_id="a3f9c1d2")
+        ours, self.reg = self.reg, other
+        self._spawn(task_id="a3f9c1d2")
+        with self.assertRaisesRegex(sw.FailClosed, "another registry has spawned a worker there"):
+            sw.cleanup(self.repo, ours, "a3f9c1d2", env=self.env)
+        self.assertTrue((self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME).is_file())
+        sw.cleanup(self.repo, other, "a3f9c1d2", env=self.env)      # as it says
+        sw.cleanup(self.repo, ours, "a3f9c1d2", confirm_removed=True, env=self.env)
+        self.assertEqual(json.loads(ours.read_text())["workers"], {})
+
+    def test_s50_an_older_entry_interrupted_after_its_brief_is_cleaned_up_as_before(self):
+        # Codex on 8f6fb3bd: 6f24b654 wrote the Brief first and the git directory at the end, so such an entry has none,
+        # and the Brief is its own; the refusal was for good, and named a registry that is not there.
+        for task_id, finished in (("a3f9c1d2", False), ("b4e0d2e3", True)):
+            with self.subTest(finished=finished):
+                self._spawn(task_id=task_id)
+                doc = json.loads(self.reg.read_text())
+                del doc["workers"][task_id]["worktree_gitdir"]
+                if not finished:
+                    doc["workers"][task_id].update(gitdir="", base_commit="")
+                self.reg.write_text(json.dumps(doc))
+                self.assertTrue((self.wts / task_id / sw.BRIEF_FILENAME).is_file())
+                sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self._nothing_spawned(task_id)
+
+    def test_s50_an_entry_is_unfinished_until_the_end_and_owns_its_worktree_before_its_brief(self):
+        """Codex on b63e73ab: `gitdir` was filled in before the Brief, and the launch guard of 6f24b654 takes that for a
+        finished spawn."""
+        real = sw.save_registry
+        for task_id, last in (("a3f9c1d2", 2), ("b4e0d2e3", 3)):    # killed before the Brief, and after it
+            saves = []
+
+            def killed(path, doc):
+                saves.append(path)
+                if len(saves) == 3:
+                    raise KeyboardInterrupt
+                real(path, doc)
+                if len(saves) == last:
+                    raise KeyboardInterrupt
+            with self.subTest(last=last):
+                with mock.patch.object(sw, "save_registry", killed), self.assertRaises(KeyboardInterrupt):
+                    self._spawn(task_id=task_id)
+                doc = json.loads(self.reg.read_text())
+                rec = doc["workers"][task_id]
+                self.assertEqual((rec["gitdir"], rec["base_commit"]), ("", ""))
+                self.assertEqual((self.wts / task_id / sw.BRIEF_FILENAME).is_file(), last == 3)
+                own = rec["worktree_gitdir"]
+                self.assertTrue(Path(own).is_dir())
+                rec["worktree_gitdir"] = own + "1"
+                real(self.reg, doc)
+                with self.assertRaisesRegex(sw.FailClosed, "is not the one spawned there"):
+                    sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                rec["worktree_gitdir"] = own
+                real(self.reg, doc)
+                sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self._nothing_spawned(task_id)
 
 
 if __name__ == "__main__":

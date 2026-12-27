@@ -665,7 +665,7 @@ def run_committed(args) -> int:
     app_dirs = committed_app_dirs(tree, checkout)
     stores = committed_stores(tree, checkout, app_dirs, machine_stores())
     if not stores:
-        print(f"app_db_secrets: SKIP — the commit in {tree} holds no {STORE_GLOB} store where this "
+        _say(f"app_db_secrets: SKIP — the commit in {tree} holds no {STORE_GLOB} store where this "
               f"check reads that the run on the user's checkout does not read "
               f"({', '.join(user_checkout.shown(c, checkout) for c, _ in app_dirs) or 'no app root'})")
         return 0
@@ -674,25 +674,25 @@ def run_committed(args) -> int:
     if not args.update_baseline:
         _warn(unproven_warnings(baseline, {h[5] for h in hits if not h[1]}))
     if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
-        print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
+        _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
         for store, mine, _root, name, offset, digest in new_hits[:20]:
             whose = "" if mine else " (not the commit's: the run on the user's checkout reads another app root)"
-            print(f"  {store}{whose}: {name} @0x{offset:x} sha256={digest[:16]}...")
+            _say(f"  {store}{whose}: {name} @0x{offset:x} sha256={digest[:16]}...")
         if len(new_hits) > 20:
-            print(f"  ... and {len(new_hits) - 20} more")
+            _say(f"  ... and {len(new_hits) - 20} more")
         if any(mine for _s, mine, *_ in new_hits):
-            print("  take the store out of the commit (a baseline entry does not cover a store the commit holds)")
+            _say("  take the store out of the commit (a baseline entry does not cover a store the commit holds)")
         for root in dict.fromkeys(root for _s, mine, root, *_ in new_hits if not mine):
-            print("  triage: remove the leak source; if the string is known/acceptable, run")
-            print(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "
+            _say("  triage: remove the leak source; if the string is known/acceptable, run")
+            _say(f"          python tools/check_app_db_secrets.py --db-dir {str(root)!r} --update-baseline "
                   "--status ... --note \"...\"")
         return 1
     if args.update_baseline:
         added = record(args, [(name, digest) for *_, name, _offset, digest in hits])
-        print(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
+        _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
         return 0
-    print(f"app_db_secrets: the commit in {tree} is clean ({len(stores)} store(s))")
+    _say(f"app_db_secrets: the commit in {tree} is clean ({len(stores)} store(s))")
     return 0
 
 
@@ -700,7 +700,9 @@ def _say(text: str = "", **kw) -> None:
     """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
     (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
     so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
-    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
+    unchanged; one it cannot is written with backslash escapes for what it cannot hold. A control character or a line
+    break, which a path may hold, is written so too: it would forge a line of the report."""
+    text = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], text)
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
@@ -770,7 +772,7 @@ def run(args) -> int:
              f"{len(stores)} store(s), app dir: {app_dir})")
         return 0
     except FailClosed as e:
-        print(f"app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
+        _say(f"app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
 
 

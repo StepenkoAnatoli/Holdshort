@@ -623,6 +623,28 @@ class Watcher(unittest.TestCase):
                         self.assertEqual(watch.main(["--db-dir", str(app), "--baseline", str(self.empty_baseline),
                                                      "--state", state, *bound]), code)
                     self.assertRegex(said.getvalue(), r"WARN [^\n]*p2 below the app root cannot be listed")
+        # one that is gone when the walk comes to it is not unreadable: the walk is made again
+        for times, want in ((1, None), (watch.LIST_TRIES, "p2 below the app root cannot be listed")):
+            with self.subTest(times=times), tempfile.TemporaryDirectory() as td:
+                app = make_app(Path(td), {"desktop-v2.db": b""})
+                gone, met = app / "projects" / "p2", []
+                gone.mkdir()
+
+                def deleted(path="."):
+                    if os.fspath(path) == str(gone) and len(met) < times:
+                        met.append(path)
+                        if times == 1:
+                            gone.rename(app / "a-moved")    # where the walk may have been: found by the next one
+                            (app / "a-moved" / "desktop-v2.db").write_bytes(b"")
+                        raise FileNotFoundError(2, "No such file or directory", str(path))
+                    return real(path)
+                with mock.patch.object(os, "scandir", deleted):
+                    stores, unlisted = watch.list_stores(app)
+                if want is None:
+                    self.assertIsNone(unlisted)
+                    self.assertIn(app / "a-moved" / "desktop-v2.db", stores)
+                else:
+                    self.assertIn(want, unlisted)
         # one that is refused while the watch runs is a change: a pass is due, with a heartbeat or without
         self.assertNotEqual(watch.store_signature([]), watch.store_signature([], "p2 cannot be listed"))
 

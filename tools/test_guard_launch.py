@@ -340,7 +340,7 @@ class GuardLaunch(unittest.TestCase):
         self.assertTrue((self.tmp / "wts" / task).is_dir(), "precondition: the worktree is there")
         r = guard()
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn(f"the spawn of {task} did not finish", r.stderr)
+        self.assertIn(f"the spawn of {task} did not finish, or is still running", r.stderr)
         self.assertIn("spawn_worker.py cleanup", r.stderr)
         sw.cleanup(self.repo, reg, task, env=self.env)      # as it says
         spawn()
