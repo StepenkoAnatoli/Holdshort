@@ -377,9 +377,13 @@ jobs:
     steps:
       - name: Install the distribution's git and python3
         run: |
-          apt-get update -q
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            git python3 ca-certificates
+          # as in grader-sandbox: the package mirror may fail for a moment
+          for wait in 15 30 none; do
+            if apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+              git python3 ca-certificates; then break; fi
+            [ "$wait" != none ] || exit 1
+            sleep "$wait"
+          done
           git --version
           python3 --version
           git --version | grep -q '^git version 2\.34\.' || { echo "expected Git 2.34"; exit 1; }
@@ -616,7 +620,8 @@ jobs:
   grader-sandbox:
     name: grader-sandbox
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 18 minutes at most in 80 runs up to 2026-12-27; it blocks every merge, and its suites grow
+    timeout-minutes: 60
     env:
       HOLDSHORT_REQUIRE_SANDBOX: "1"
     steps:
@@ -629,8 +634,9 @@ jobs:
       - name: Install bubblewrap and allow unprivileged user namespaces (this throwaway runner only)
         run: |
           # the package mirror may fail for a moment, and this job blocks every merge
-          for wait in 15 30 0; do
+          for wait in 15 30 none; do
             if sudo apt-get update && sudo apt-get install -y bubblewrap; then break; fi
+            [ "$wait" != none ] || exit 1
             sleep "$wait"
           done
           bwrap --version
