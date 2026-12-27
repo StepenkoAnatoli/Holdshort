@@ -148,16 +148,15 @@ _KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
 _KEY_LINE = r"[A-Za-z0-9+/]{16,}=*(?![A-Za-z0-9_.\-])"
 _KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\n\\]*))+")
 _KEY_LAST_LINE = re.compile(r"""(?:\s|\\[nrt]|["'`,>|#*\\])*[A-Za-z0-9+/]+=*""")
-_KEY_LAST_PREFIXED = re.compile(r"(?:(?:\r|\\r)?(?:\n|\\n)|\r|\\r)(?:\\+\")?[^\n\r\\]{0,80}[^A-Za-z0-9+/\n\r\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
+_KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)+(?:\\+\")?[^\n\\]{0,80}[^A-Za-z0-9+/\n\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
 # the same at the end of a string
-_KEY_LAST_QUOTED = re.compile(r"""(?:(?:\r|\\r)?(?:\n|\\n)|\r|\\r)\\*["']?[^\n\r\\"']{0,80}[^A-Za-z0-9+/\n\r\\"'][A-Za-z0-9+/]+=*(?=\\*["'])""")
+_KEY_LAST_QUOTED = re.compile(r"""(?:\n|\\n)+\\*["']?[^\n\\"']{0,80}[^A-Za-z0-9+/\n\\"'][A-Za-z0-9+/]+=*(?=\\*["'])""")
 _KEY_LAST_WORD = re.compile(r"[A-Za-z0-9+/]+=*(?![\w+/=.:(\-])")
 _KEY_NAMED = re.compile(r"(?:=|(?<!\w)[A-Za-z_]\w*:)\Z")        # not a line's number, as grep writes it
 _NAME = re.compile(r"[a-z]*(?:[A-Z][a-z]+)*[0-9]*")
 _SHORT_KEY_MAX = 1 << 14        # characters of base64 in the largest key in use (RSA of 16,384 bits) and some more
 _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
-_KEY_BREAK = re.compile(r"\n|\\n|\r(?!\n)|\\r(?!\\n)")
-_KEY_BREAKS = re.compile(r"(?:\r|\\r)?(?:\n|\\n)|\r|\\r")
+_KEY_BREAK = re.compile(r"\n|\\n")      # the two that _unescaped() leaves
 _KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
 # a commit id or a digest, and a letter on either side of it: an SQLite record writes the length of a column right before it
@@ -189,7 +188,7 @@ class _KeyMarks:
         self.ends = [m.span() for m in _KEY_END.finditer(text)]
 
 
-def _line_begin(text: str, begin: int, end: int, breaks=("\n", "\\n", "\r", "\\r")) -> int:
+def _line_begin(text: str, begin: int, end: int, breaks=("\n", "\\n")) -> int:
     """Where the line of `text` that holds `end` begins, not before `begin`."""
     found = [(text.rfind(brk, begin, end), len(brk)) for brk in breaks]
     return max([begin, *(at + size for at, size in found if at >= 0)])
@@ -199,14 +198,14 @@ def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
     """Where the short last line ends that stands behind the lines of key text from `begin` to `cut`, or `cut`."""
     if text[cut - 1] == "=":        # the padding ends the body
         return cut
-    brk = _KEY_BREAKS.match(text, cut, stop)
+    found, cut = cut, re.compile(r"(?:[^\n]{0,16}?(?=\n|\\n))?").match(text, cut, stop).end()      # to the end of its line
+    brk = re.compile(r"(?:\n|\\n)+").match(text, cut, stop)
     # an escaped break inside a line that a real one ends is a part of it (a record of a log)
-    kinds = ("\n", "\r") if brk and brk[0][-1] in "\r\n" else ("\n", "\\n", "\r", "\\r")
-    begun = _line_begin(text, begin, cut - (2 if text.endswith("\\r", begin, cut) else text[cut - 1] == "\r"), kinds)
+    begun = _line_begin(text, begin, cut, ("\n",) if brk and brk[0][0] == "\n" else ("\n", "\\n"))
     plain = _KEY_BARE.fullmatch(text, begun, cut) or re.compile(_KEY_FIELD).match(text, begun, cut)
     # the furthest of what can be it: where the line before it is bare, what stands behind its end; the last word of the
     # next line; the word that stands under the run of the line before it; the one with the same behind it as that run
-    ends = [m.end() for m in (plain and _KEY_LAST_LINE.match(text, cut, stop), _KEY_LAST_PREFIXED.match(text, cut, stop),
+    ends = [m.end() for m in (plain and _KEY_LAST_LINE.match(text, found, stop), _KEY_LAST_PREFIXED.match(text, cut, stop),
                                _KEY_LAST_QUOTED.match(text, cut, stop)) if m]
     under = max(re.finditer(r"[A-Za-z0-9+/]+=*", text[begun:cut]), key=lambda m: len(m[0]), default=None)
     if under and brk:
@@ -215,24 +214,31 @@ def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
                  if near == brk.end() or not (re.match(r"[A-Za-z0-9+/]", text[near - 1]) or _KEY_BREAK.search(text, brk.end(), near + 1))]
         ends += [m.end() for m in words if m]
         tail, line_end = text[begun + under.end():cut].strip(), _KEY_BREAK.search(text, brk.end(), stop)
-        line = text[brk.end():line_end.start() if line_end else stop].rstrip()
-        if tail and re.search(r"[A-Za-z0-9+/=]\s?\Z", line[-len(tail) - 2:-len(tail)]) and line.endswith(tail):
-            ends.append(brk.end() + len(line) - len(tail))
-    return max(ends, default=cut)
+        word = tail and re.compile(rf"""(?<=[A-Za-z0-9+/=])\s?{re.escape(tail)}(?=\\*["']|\s*\Z)""").search(
+            text, brk.end(), line_end.start() if line_end else stop)
+        ends += [word.start()] if word else []
+    return max(ends, default=found)
 
 
-# a line break or a character of base64 as JSON and URLs write it, escaped once or more often. Each begins at the first of
-# its backslashes, so a long run of them is read once. A line break escaped once is known to _KEY_BREAK as it is
-_ESCAPED = re.compile(r"(?<!\\)\\(?:\\+[nrt]|\\*/|\\*u00(?:0[adAD]|2[bfBF]|3[dD]))|%(?:25)*(?:0[adAD]|2[0bfBF]|3[dD])")
+# A line break is any number of CR with at most one LF (or another character that ends a line) before, among or behind them,
+# as they are or as JSON and URLs write them, escaped once or more often. An escape begins at the first of its backslashes, so a long run of them is read once
+_CR = r"(?:(?<!\\)\\+(?:r|u000[dD])|%(?:25)*0[dD])"
+_LF = r"(?:(?<!\\)\\+(?:[nvf]|u000[a-cA-C]|u0085|u202[89])|%(?:25)*0[a-cA-C])"
+_LF_PLAIN = "[\n\v\f\x85\u2028\u2029]"
+_BREAK = rf"{_CR}+(?:\r+(?:{_LF_PLAIN}\r*)?|{_LF_PLAIN}\r*|{_LF}{_CR}*)?|\r+(?:{_LF_PLAIN}\r*)?|{_LF_PLAIN}\r+|[\v\f\x85\u2028\u2029]|{_LF}{_CR}*"
+# that, or a tab or a character of base64 that is escaped
+_ESCAPED = re.compile(rf"(?P<brk>{_BREAK})|(?<!\\)\\(?:\\+t|\\*/|\\*u00(?:2[bfBF]|3[dD]))|%(?:25)*(?:2[0bfBF]|3[dD])")
 
 
 def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
-    """`text` with each _ESCAPED as the character it stands for, a line break as one escaped once; and where each of them
-    ends in the result and in `text`."""
+    """`text` with each _ESCAPED as the character it stands for, a line break as "\\n" or, where a part of it is not
+    escaped, as an LF; and where each of them ends in the result and in `text`."""
     out, ends, raw_ends, pos, size = [], [], [], 0, 0
     for m in _ESCAPED.finditer(text):
-        char = m[0][-1] if m[0][-1] in "nrt/" else chr(int(m[0][-2:], 16))
-        char = {"\n": "\\n", "\r": "\\r", "n": "\\n", "r": "\\r", "t": "\\t"}.get(char, char)
+        if m["brk"]:
+            char = "\\n" if m[0][-1].isalnum() else "\n"
+        else:
+            char = {"t": "\\t", "/": "/"}.get(m[0][-1]) or chr(int(m[0][-2:], 16))
         out += [text[pos:m.start()], char]
         size += m.start() - pos + len(char)
         pos = m.end()
@@ -242,8 +248,8 @@ def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
 
 
 def _without_break(line: str) -> str:
-    """`line` without the white space and the escaped line break it ends in, read from its end: in linear time."""
-    return line[:len(line) - re.match(r"[\s\\]*(?:r[\s\\]+)?", line[::-1]).end()]
+    """`line` without the white space and the backslashes it ends in, read from its end: in linear time."""
+    return line[:len(line) - re.match(r"[\s\\]*", line[::-1]).end()]
 
 
 def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
@@ -276,9 +282,9 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
     def under(n, start):        # those of a line that stand at `start`, or nearly
         return [(at, *runs[n][at]) for at in range(start - 2, start + 3) if at in runs[n]]
 
-    def shorter(n, start, size, tail):      # the last one; it can stand at the end of a string of JSON
-        return [r for r in under(n, start) if r[1] < size and (
-                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(body[n][1], r[0] + r[1]))]
+    def shorter(n, found, size, tail):      # the last one; it can stand at the end of a string of JSON
+        return [r for r in found if r[1] < size and (
+                r[2] == tail or not tail and re.compile(r"[\s\\]{0,16}[\"']").match(body[n][1], r[0] + r[1]))]
     for start, (size, tail, mixed) in runs[0].items():
         named = _KEY_NAMED.search(first, max(0, start - 40), start)
         if size < 16 or named and not before.endswith(named[0]):
@@ -292,14 +298,17 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
         count = same.index([]) if [] in same else len(same)
         words = [body[n][1][same[n][0][0]:same[n][0][0] + size] for n in range(count)]
         if count < len(body):       # the last line can tell that the others are no names
-            words += [body[count][1][at:at + length] for at, length, *_ in shorter(count, start, size, tail)]
+            words += [body[count][1][at:at + length] for at, length, *_ in shorter(count, under(count, start), size, tail)]
         if len(words) > 1 and (re.match(r"(?=.{4})[^/]*/", os.path.commonprefix(words)) or all(map(_NAME.fullmatch, words))):
             continue
         left = _SHORT_KEY_MAX
         end = body[0][0] + start + size
         for n in range(1, len(body)):
             left -= size
-            here = max([r for r in under(n, start) if r[1] == size] + shorter(n, start, size, tail), key=lambda r: r[1], default=None)
+            here = max([r for r in under(n, start) if r[1] == size] + shorter(n, under(n, start), size, tail), key=lambda r: r[1], default=None)
+            if not here and n > 1:      # behind another word
+                here = next((r for r in shorter(n, [(at, *run) for at, run in runs[n].items() if at > start], size, tail)
+                             if not _NAME.fullmatch(body[n][1], r[0], r[0] + r[1]) and not _KEY_NAMED.search(body[n][1], max(0, r[0] - 40), r[0])), None)
             if not here or left <= 0:
                 break
             end = body[n][0] + here[0] + here[1]
@@ -355,7 +364,7 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
     # the same for lines that _KEY_LINES does not know: two others before each, five after a field. A key on one line
     # (JSON) is broken by "\\n"; elsewhere that belongs to the line it stands in
     line_end = text.find("\n", end, stop)
-    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n|\r(?!\n)")
+    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n")
     pos, others, most = end, 0, 2
     while pos < stop and others <= most:
         brk = breaks.search(text, pos, stop)
@@ -363,26 +372,27 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
         if _holds_key_text(line):
             # what stands behind it in its line goes too: more of the key can be there. A record with more lines in it,
             # a string of JSON, goes only to the end of that one
-            inner = [m.start() for m in _KEY_BREAK.finditer(line.removesuffix("\r"), _last_key_run(line))]
+            inner = [m.start() for m in _KEY_BREAK.finditer(line, _last_key_run(line))]
             cut, others, most = max(cut, pos + (inner[0] if len(inner) > 1 else len(line))), 0, 2
         else:
             others += pos > end
             if re.search(_KEY_FIELD, line):
                 others, most = 0, 5
         pos = brk.end() if brk else stop
-    if cut == end:
+    short = None
+    if not _holds_key_text(text[end:cut]):
         rest = breaks.search(text, end, stop)       # what stands behind the header in its line is no line of the key
         near, at, most = [], rest.end() if rest else stop, min(stop, end + _KEY_MAX)
         while at < most:        # where a line begins; it is read to its own end
             brk = breaks.search(text, at, stop)
-            near.append((at, text[at:brk.start() if brk else stop]))
+            if not brk or brk.start() > at:     # an empty line is none
+                near.append((at, text[at:brk.start() if brk else stop]))
             at = brk.end() if brk else stop
         short = _short_lines_end(near, before)
-        if short:
-            return short
-        last = _KEY_ONLY_LINE.match(text, end, stop)
-        return last.end() if last else end
-    return max(_key_last_line(text, end, at, stop) for at in {cut, lines.end() if lines else cut})
+    if cut == end:
+        last = None if short else _KEY_ONLY_LINE.match(text, end, stop)
+        return short or (last.end() if last else end)
+    return max(short or 0, *(_key_last_line(text, end, at, stop) for at in {cut, lines.end() if lines else cut}))
 
 
 def _credential_end(name: str, m: re.Match[str], marks: _KeyMarks) -> int:

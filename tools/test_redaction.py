@@ -472,6 +472,39 @@ class NothingIsLeft(unittest.TestCase):
                         out, _ = redaction.redact_text(how)
                         self.assertFalse(any(x.removeprefix("key ") in out for x in lines), "a line of the key is left")
 
+    def test_the_last_line_of_a_cut_off_key_goes_whatever_ends_the_lines(self):
+        """Break test of 83bd842c: it stayed where lines end in CR CR LF (CRLF written again as text on Windows), CR CR or LF CR."""
+        head, rng = private_key("RSA ").split("\n")[0], random.Random(6)
+        def b64(size): return base64.b64encode(rng.randbytes(size)).decode()[:size]
+        breaks = ["\n", "\r\n", "\r", "\r\r\n", "\r\r", "\n\r", "\r\n\r", "\n\n", "\r\n\r\n", "\u2028", "\x85", "\x0b", "\x0c"]
+        mixed = [lambda n, a=a, b=b: a if n < 2 else b for a in breaks for b in breaks]     # and the header's line ends in another
+        for prefix, after in (("app-1  | ", ""), ("", ""), ("> ", '",'), ("", "<br>"), ('"', '"')):
+            for width in (24, 64):
+                for size in (8, 26 if width > 26 else 20):
+                    lines = [prefix + x + after for x in (head, b64(width), b64(width), b64(size - 2) + "A1")]
+                    last = lines[-1][len(prefix):len(prefix) + size]
+                    for number, brk in enumerate(mixed):
+                        text = "".join(x + brk(n) for n, x in enumerate(lines[:-1])) + lines[-1]
+                        for how, value in (("raw", text), ("JSON", json.dumps({"k": text})), ("twice", json.dumps(json.dumps({"k": text}))),
+                                           ("more", text + brk(3) + prefix + "after 1" + brk(4) + prefix + "after 2")):
+                            with self.subTest(prefix=prefix, after=after, width=width, size=size, breaks=number, how=how):
+                                out, _ = redaction.redact_text(value)
+                                self.assertFalse(last in out, "the last line is left")
+                                self.assertTrue(how != "more" or out.endswith("after 2"))
+                                if width == 64 and size == 26:
+                                    self.assertFalse(last.encode() in redaction.redact_bytes(b"caf\xe9 " + value.encode())[0], "the last line is left")
+
+    def test_a_key_wrapped_short_goes_behind_a_quote_and_fields(self):
+        head = private_key("RSA ").split("\n")[0]
+        lines = ["Qzru73gD" + "CzbZhaLU", "vfcxJlrX" + "xifVgYvp", "heb3CWWD" + "SgyiPAQU", "P1Av++fV" + "rI2EYCG0", "Yy7Zz9"]
+        for fields in ([], ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC," + "0A" * 16, ""]):
+            for after in ("", '"', "<br>", " |"):
+                for body in (lines, [*lines[:-1], "key " + lines[-1]]):
+                    text = "\n".join(x + after for x in [head, *fields, *body])
+                    for value in (text, json.dumps(text), json.dumps({"k": "see " + text, "n": 1})):
+                        with self.subTest(fields=len(fields), after=after, word=body is not lines, json=value != text):
+                            self.assertFalse(any(x in redaction.redact_text(value)[0] for x in lines), "a line of the key is left")
+
     def test_an_escaped_key_ends_where_it_ends(self):
         key = private_key("RSA ")
         for deep in range(4):
@@ -577,6 +610,8 @@ class NothingIsLeft(unittest.TestCase):
                      head[:-1] + "\\ r" * 40_000 + "!\nlog | " + MIXED * 3 + " \\" * 40_000 + "!", head + MIXED * 8 + "\n" + "a" * 60_000 + "\\" * 60_000 + "!",
                      head + ("log | " + "Ab1Cd2Ef" * 3 + "!") * 8_000 + "\nlog | " + "Ab1Cd2Ef!" * 25_000,
                      head + ("log | " + "a" * 60_000 + "Ab" * 8 + "+!\n") * 3, head + ("log | " + "aB" * 30_000 + "+!\n") * 3,
+                     *(head + MIXED * 8 + x * 60_000 + end + MIXED * 8 for x in ("\r", "\\r", "\\\\r", "%0D", "\n\r", "\r\r\n", "\\r\\n", "\u2028", "\r\\r", "\\u000d")
+                       for end in ("", "!", "\\")),
                      head + "x " * 40_000 + MIXED * 8 + "\n" + "x " * 80_000):
             began = time.monotonic()
             redaction.redact_text(text)

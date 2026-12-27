@@ -157,8 +157,11 @@ def _redact_utf8(data: bytes) -> Tuple[bytes, List[dict]]:
         at, pos = begin + len(text[start:end].encode("utf-8", errors)), end
         spans.append((begin, at, name, what.encode("utf-8", errors)))
     if not data.isascii():
-        spans += [(*_whole_characters(data, start, end), name, what.encode("latin-1"))
-                  for start, end, name, what in cs.credential_spans(data.decode("latin-1"))]
+        latin = data.decode("latin-1")      # the characters of UTF-8 that end a line do so here too
+        read = re.sub("\xe2\x80[\xa8\xa9]", "\r\r\n", latin.replace("\xc2\x85", "\r\n"))
+        for start, end, name, what in cs.credential_spans(read):
+            what = latin[start:start + len(what)] if read.startswith(what, start) else what
+            spans.append((*_whole_characters(data, start, end), name, what.encode("latin-1")))
     if not spans:
         return data, []
     stored = {} if data.isascii() else _stored_digests(text, {name for _, _, name, _ in spans}, errors)
