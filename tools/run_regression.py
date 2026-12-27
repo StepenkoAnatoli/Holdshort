@@ -259,6 +259,7 @@ CHECKS = [
     ("test_fault_mutants", [sys.executable, "tools/test_fault_mutants.py"]),
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
+    ("test_red_proof", [sys.executable, "tools/test_red_proof.py"]),
     ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
 

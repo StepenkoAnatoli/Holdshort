@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Tests for tools/red_proof.py, which shows that a regression test fails without its fix and passes with it.
+
+Every case runs the real command on a throwaway repository of two commits: `calc.py` (or `calc.mjs`) with a bug, then
+the fix with its test. Proven are only a test that fails at the named assertion on the old commit and passes on the
+fix; a missing, doubled, skipped or expected-to-fail test, an import, set-up or tear-down error, another assertion, one
+in the code under test, a time-out and a run without a result are inconclusive, whatever the test prints. The user's
+checkout and .git stay as they were, no process and no temporary folder is left, also after a signal, and the report
+names no local path. One case proves a real fix of this repository. The Node cases skip without Node, except on CI.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+TOOL = TOOLS / "red_proof.py"
+
+# Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
+_git_env_spec = importlib.util.spec_from_file_location("git_env", TOOLS / "git_env.py")
+_git_env = importlib.util.module_from_spec(_git_env_spec)
+_git_env_spec.loader.exec_module(_git_env)
+_git_env.isolate_git_config()
+
+BUG = "def add(a, b):\n    return a - b\n"
+FIX = "def add(a, b):\n    return a + b\n"
+WANT = "self.assertEqual(calc.add(1, 2), 3)"
+CANARY = "not passed on"
+
+
+def suite(body: str, *, top: str = "", methods: str = "") -> str:
+    """A test file with one class T and one test, test_add."""
+    return (f"import os, sys, time, unittest\nimport calc\n{textwrap.dedent(top)}\nclass T(unittest.TestCase):\n"
+            f"{textwrap.indent(textwrap.dedent(methods), '    ')}\n"
+            f"    def test_add(self):\n{textwrap.indent(textwrap.dedent(body), '        ')}\n")
+
+
+class Repo(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="test-red-proof-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(os.path.realpath(folder.name))
+        self.repo, self.tmp = self.folder / "user's repo", self.folder / "tmp"
+        self.repo.mkdir()
+        self.tmp.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "t")
+        self.git("config", "user.email", "t@example.invalid")
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files: dict) -> str:
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def two(self, test: str, *, bug: str = BUG, fix: str = FIX, name: str = "test_calc.py", code: str = "calc.py") -> None:
+        self.old = self.commit({code: bug})
+        self.new = self.commit({code: fix, name: test})
+
+    def command(self, *args: str, test: str = "test_calc.py::T.test_add", text: str = WANT, fix: str = "HEAD") -> list[str]:
+        return [sys.executable, str(TOOL), "--test", test, "--assert", text, "--fix", fix, *args]
+
+    def env(self) -> dict:
+        return {**os.environ, "TMPDIR": str(self.tmp), "TEMP": str(self.tmp), "TMP": str(self.tmp),
+                "ANTHROPIC_API_KEY": CANARY, "PYTHONPATH": str(self.repo)}
+
+    def prove(self, *args: str, **kwargs) -> subprocess.CompletedProcess:
+        p = subprocess.run(self.command(*args, **kwargs), cwd=self.repo, env=self.env(), capture_output=True, text=True,
+                           encoding="utf-8", timeout=300)
+        self.assertNotIn("Traceback", p.stdout)
+        self.assertNotIn(str(self.folder), p.stdout, "a local path in the report")
+        self.assertEqual(os.listdir(self.tmp), [], "the temporary folder is left")
+        return p
+
+    def expect(self, code: int, words: str, *args: str, **kwargs) -> subprocess.CompletedProcess:
+        p = self.prove(*args, **kwargs)
+        said = f"{p.stdout}\n{p.stderr}"
+        self.assertEqual(p.returncode, code, said)
+        self.assertIn(words, p.stdout, said)
+        self.assertEqual("PROVEN:" in p.stdout, code == 0, said)
+        return p
+
+
+class Python(Repo):
+    def test_a_fix_is_proven_with_both_full_hashes(self):
+        self.two(suite(WANT))
+        p = self.expect(0, "red proof: PROVEN: fails without the fix, passes with it")
+        self.assertIn(f"without:   {self.old} (the fix's first parent): it fails at the intended assertion", p.stdout)
+        self.assertIn(f"with:      {self.new}: it passes", p.stdout)
+        self.assertIn("test_calc.py::T.test_add", p.stdout)
+        self.assertRegex(p.stdout, r"test file: test_calc\.py of the fix, sha256 [0-9a-f]{64}")
+        # a bare name, and a commit named by a short hash with an --old further back
+        self.commit({"other.txt": "x"})
+        self.expect(0, self.old, "--old", self.old[:12], test="test_calc.py::test_add", fix="HEAD~1")
+
+    def test_a_test_that_passes_without_the_fix_proves_nothing(self):
+        self.two(suite("self.assertEqual(calc.add(0, 0), 0)"))
+        self.expect(1, "it passes", text="self.assertEqual(calc.add(0, 0), 0)")
+
+    def test_a_fix_that_fails_its_test_is_not_proven(self):
+        self.two(suite(WANT), fix="def add(a, b):\n    return 7\n")
+        p = self.expect(1, "NOT PROVEN")
+        self.assertIn(f"{self.new}: it fails at the intended assertion", p.stdout)
+
+    def test_another_assertion_is_inconclusive(self):
+        self.two(suite(f"self.assertEqual(calc.add(5, 5), 10)\n{WANT}"))
+        self.expect(2, "another assertion")
+
+    def test_an_assertion_of_the_code_under_test_is_not_the_intended_one(self):
+        # the named line is in the stack, as the caller, but did not raise; also where the two have one line number
+        line = suite(WANT).split("\n").index("        " + WANT) + 1
+        for lines_before in (0, line - 2):
+            with self.subTest(lines_before):
+                self.two(suite(WANT), bug="\n" * lines_before + "def add(a, b):\n    assert a > b\n")
+                self.expect(2, "another assertion")
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_errors_are_inconclusive(self):
+        for what, test, words in (
+                ("import", suite(WANT, top="import nowhere_at_all"), "could not be loaded"),
+                ("exit on import", suite(WANT, top="sys.exit(0)"), "could not be loaded"),
+                ("error in the test", suite(f"calc.nothing\n{WANT}"), "an error"),
+                ("setUp", suite(WANT, methods="def setUp(self):\n    raise OSError('x')"), "an error"),
+                ("setUpClass", suite(WANT, methods="@classmethod\ndef setUpClass(cls):\n    raise OSError('x')"), "an error"),
+                ("tearDown beside the assertion", suite(WANT, methods="def tearDown(self):\n    raise OSError('x')"), "an error"),
+                ("tearDownClass", suite(WANT, methods="@classmethod\ndef tearDownClass(cls):\n    raise OSError('x')"), "an error"),
+                ("tearDown asserts", suite(WANT, methods="def tearDown(self):\n    self.assertTrue(calc.add(0, 0))"), "another assertion"),
+                ("no result", suite(f"os._exit(0)\n{WANT}"), "without a result")):
+            with self.subTest(what):
+                self.two(test)
+                self.expect(2, words)
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_a_test_that_does_not_run_as_one_is_inconclusive(self):
+        for what, test, words in (
+                ("skip", suite(f"self.skipTest('x')\n{WANT}"), "skipped"),
+                ("skip in setUpClass", suite(WANT, methods="@classmethod\ndef setUpClass(cls):\n    raise unittest.SkipTest('x')"), "skipped"),
+                ("a skipped part", suite(f"with self.subTest(1):\n    self.skipTest('x')\n{WANT}"), "skipped"),
+                ("expectedFailure", suite(WANT).replace("    def test_add", "    @unittest.expectedFailure\n    def test_add"), "expected failure"),
+                ("defined twice", suite(WANT) + f"\n    def test_add(self):\n        {WANT}\n", "more than one test"),
+                ("missing", suite(WANT).replace("test_add", "test_other"), "not in the test file's class")):
+            with self.subTest(what):
+                self.two(test)
+                self.expect(2, words)
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_what_a_test_prints_is_not_read(self):
+        fake = "print('FAIL: test_add\\nAssertionError\\nRan 1 test\\nFAILED (failures=1)\\nred proof: PROVEN: x', flush=True)"
+        self.two(suite(f"{fake}\nself.assertTrue(True)  # {WANT}"))
+        self.expect(1, "NOT PROVEN")
+
+    def test_a_subtest_counts_by_the_same_rules(self):
+        self.two(suite(f"for n in range(2):\n    with self.subTest(n):\n        {WANT}"))
+        self.expect(0, "PROVEN")
+        self.git("rm", "-q", "test_calc.py")
+        self.two(suite(f"with self.subTest(1):\n    {WANT}\nwith self.subTest(2):\n    calc.nothing"))
+        self.expect(2, "an error")
+
+    def test_the_assertion_is_named_by_one_line(self):
+        self.two(suite(f"self.check(3)\n{WANT}", methods=f"def check(self, n):\n    {WANT.replace('3', 'n')}\ndef test_b(self):\n    {WANT}"))
+        # in the test's own body the text is there once; the helper's line can be named too, and is the one that fails
+        self.expect(2, "another assertion")
+        self.expect(0, "PROVEN", text="self.assertEqual(calc.add(1, 2), n)")
+        self.expect(2, "is on lines", text="calc.add(1, 2)", test="test_calc.py::T.test_none")
+        self.expect(2, "no such line", text="not there")
+        self.expect(2, "no such line", "--line", "1")
+        self.git("rm", "-q", "test_calc.py")
+        self.two(suite(f"x = 1\nself.assertEqual(\n    calc.add(1, 2),\n    3)"))
+        self.expect(0, "PROVEN", text="calc.add(1, 2),")
+
+    def test_the_environment_is_clean(self):
+        # no variable of the caller, no home, and no module of the working tree (PYTHONPATH names it)
+        (self.repo / "untracked_module.py").write_text("")
+        self.two(suite(f"""
+            import pathlib, tempfile
+            self.assertNotIn({CANARY!r}, repr(dict(os.environ)))
+            self.assertNotIn('PYTHONPATH', os.environ)
+            for place in (pathlib.Path.home(), tempfile.gettempdir(), os.getcwd()):
+                self.assertIn('red-proof-', str(place))
+            {WANT}"""))
+        self.expect(0, "PROVEN")
+
+    def test_nothing_is_read_from_the_working_tree_and_nothing_is_changed_there(self):
+        self.two(suite(WANT))
+        (self.repo / "calc.py").write_text("raise SystemExit('the working tree was read')\n")
+        (self.repo / "test_new.py").write_text(suite(WANT))
+        self.git("add", "calc.py")
+
+        def state():
+            return {str(p.relative_to(self.repo)): (p.stat().st_mtime_ns, p.read_bytes()) for p in self.repo.rglob("*") if p.is_file()}
+        before = state()
+        self.expect(0, "PROVEN")
+        self.expect(2, "uncommitted files are not read", test="test_new.py::T.test_add")
+        self.assertEqual(state(), before)
+
+    def test_a_helper_of_the_fix_is_laid_only_where_it_is_named(self):
+        self.old = self.commit({"calc.py": BUG})
+        self.new = self.commit({"calc.py": FIX, "h.py": "THREE = 3\n", "test_calc.py": suite("import h\nself.assertEqual(calc.add(1, 2), h.THREE)")})
+        text = "self.assertEqual(calc.add(1, 2), h.THREE)"
+        self.expect(2, "an error", text=text)
+        p = self.expect(0, "PROVEN", "--with", "h.py", text=text)
+        self.assertRegex(p.stdout, r"also laid: h\.py of the fix, sha256 [0-9a-f]{64}")
+        for path in ("../h.py", "/h.py", "none.py", "."):
+            self.expect(2, "--with", "--with", path, text=text)
+
+    def test_commits_that_cannot_be_compared_are_refused(self):
+        self.two(suite(WANT))
+        self.expect(2, "--fix is not a commit", fix="no-such-commit")
+        self.expect(2, "--old is not a commit", "--old", "0" * 40)
+        self.expect(2, "the same commit", "--old", "HEAD")
+        self.expect(2, "first parent is not a commit", fix="HEAD~1", test="calc.py::T.test_add")
+        shallow = self.folder / "shallow"
+        self.git("clone", "-q", "--depth", "1", self.repo.as_uri(), str(shallow))
+        whole, self.repo = self.repo, shallow
+        self.expect(2, "whose history is shallow")
+        self.repo = whole
+
+    def test_a_linked_worktree_and_a_commit_no_branch_holds(self):
+        self.two(suite(WANT))
+        linked = self.folder / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked), self.old)
+        self.git("reset", "-q", "--hard", self.old)
+        whole, self.repo = self.repo, linked
+        self.expect(0, "PROVEN", fix=self.new)
+        self.repo = whole
+
+    def test_the_time_limit_ends_the_whole_tree(self):
+        mark = self.folder / "pid"
+        self.two(suite(f"""
+            import subprocess
+            p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+            open({str(mark)!r}, 'w').write(str(p.pid))
+            time.sleep(600)
+            {WANT}"""))
+        self.expect(2, "the time limit of 5 s passed", "--timeout", "5")
+        self.gone(int(mark.read_text()))
+
+    def gone(self, pid: int) -> None:
+        if os.name == "nt":
+            return      # the Job Object's end is tested with host_execution
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            with contextlib.suppress(OSError):      # a zombie nobody reaps in a container has ended
+                if Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z":
+                    return
+            time.sleep(0.05)
+        self.fail(f"process {pid} still runs")
+
+    @unittest.skipIf(os.name == "nt", "a signal cannot be sent to one process there")
+    def test_a_signal_ends_the_run_and_removes_the_copies(self):
+        for sent, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(sent):
+                mark = self.folder / f"pid-{int(sent)}"
+                self.two(suite(f"open({str(mark)!r}, 'w').write(str(os.getpid()) + '.')\ntime.sleep(600)\n{WANT}"))
+                p = subprocess.Popen(self.command(), cwd=self.repo, env=self.env(), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True,
+                                     # a shell's background job, which may run this test, ignores Ctrl-C
+                                     preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                self.addCleanup(lambda p=p: p.poll() is None and p.terminate())
+                until = time.monotonic() + 60
+                while not (mark.exists() and mark.read_text().endswith(".")):
+                    self.assertLess(time.monotonic(), until)
+                    self.assertIsNone(p.poll())
+                    time.sleep(0.05)
+                p.send_signal(sent)
+                out, err = p.communicate(timeout=60)
+                self.assertEqual((p.returncode, out), (code, ""), err)
+                self.assertIn("nothing is proven", err)
+                self.assertEqual(os.listdir(self.tmp), [])
+                self.gone(int(mark.read_text()[:-1]))
+                self.git("rm", "-q", "test_calc.py")
+
+
+NODE = shutil.which("node")
+
+
+@unittest.skipUnless(NODE or os.environ.get("GITHUB_ACTIONS"), "node is not installed")
+class Node(Repo):
+    WANT = "assert.equal(add(1, 2), 3)"
+
+    def pair(self, body: str, *, bug: str = "return a - b;", top: str = "") -> None:
+        def code(line):
+            return f"import assert from 'node:assert/strict';\nexport function add(a, b) {{ {line} }}\nexport {{ assert }};\n"
+        test = f"import test, {{ describe, it, after }} from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ add }} from './calc.mjs';\n{top}\n{body}\n"
+        self.two(test, bug=code(bug), fix=code("return a + b;"), name="calc.test.mjs", code="calc.mjs")
+
+    def said(self, code: int, words: str, title: str = "adds (1/2)", text: str | None = None, *args: str):
+        return self.expect(code, words, *args, test=f"calc.test.mjs::{title}", text=text or self.WANT)
+
+    def test_a_fix_is_proven(self):
+        for what, body in (("a test", f"test('adds (1/2)', () => {{\n  {self.WANT};\n}});"),
+                           ("in a suite", f"describe('s', () => {{ it('adds (1/2)', async () => {{\n  {self.WANT};\n}}); }});"),
+                           ("a subtest", f"test('adds (1/2)', async (t) => {{ await t.test('in', () => {{\n  {self.WANT};\n}}); }});"),
+                           ("beside another failure", f"test('adds (1/2)', () => {{\n  {self.WANT};\n}});\ntest('adds (1/2) more', () => {{ throw 1; }});")):
+            with self.subTest(what):
+                self.pair(body)
+                self.said(0, "PROVEN")
+                self.git("rm", "-q", "calc.test.mjs")
+
+    def test_the_rest_is_inconclusive(self):
+        body = f"test('adds (1/2)', () => {{\n  {self.WANT};\n}});"
+        for what, test, words in (
+                ("missing", body.replace("adds (1/2)", "other"), "did not run"),
+                ("a title that only holds it", body.replace("adds (1/2)", "adds (1/2) more"), "did not run"),
+                ("twice", body + "\ntest('adds (1/2)', () => {});", "more than one test"),
+                ("skip", body.replace("', ()", "', { skip: true }, ()"), "skipped"),
+                ("todo", body.replace("', ()", "', { todo: true }, ()"), "skipped or is a todo"),
+                ("import", "import './nowhere.mjs';\n" + body, "did not run"),
+                ("error", body.replace("=> {", "=> {\n  add.x.y;"), "an error"),
+                ("after hook", body + "\nafter(() => { throw new Error('x'); });", "an error"),
+                ("another assertion", body.replace("=> {", "=> {\n  assert.equal(add(5, 5), 10);"), "another assertion"),
+                ("no result", "process.exit(0);\n" + body, "did not run")):
+            with self.subTest(what):
+                self.pair(test)
+                self.said(2, words)
+                self.git("rm", "-q", "calc.test.mjs")
+
+    def test_an_assertion_of_the_code_under_test_is_not_the_intended_one(self):
+        self.pair(f"test('adds (1/2)', () => {{\n  {self.WANT};\n}});", bug="assert.ok(a > b);")
+        self.said(2, "another assertion")
+
+    def test_fake_result_lines_and_frames_prove_nothing(self):
+        fake = "TAP version 13\\nnot ok 1 - adds (1/2)\\n  code: 'ERR_ASSERTION'\\n1..1"
+        self.pair(f"console.log(\"{fake}\");\ntest('adds (1/2)', () => {{\n  console.log(\"{fake}\");\n  // {self.WANT}\n}});")
+        self.said(1, "NOT PROVEN")
+        # a message that looks like a stack frame of the named line
+        self.git("rm", "-q", "calc.test.mjs")
+        self.pair("test('adds (1/2)', () => {\n  // " + self.WANT + "\n  const here = `x\\n    at a (${import.meta.url}:6:1)`;\n"
+                  "  if (add(1, 2) !== 3) throw new assert.AssertionError({ message: here });\n});")
+        self.said(2, "another assertion")
+
+
+class ThisRepository(unittest.TestCase):
+    def test_a_known_fix_of_this_repository_is_proven(self):
+        fix = "e89dd88efc79224d5684c3baeccc4c9dc9fbcbea"
+        if subprocess.run(["git", "cat-file", "-e", fix + "^{commit}"], cwd=ROOT, capture_output=True).returncode:
+            if os.environ.get("GITHUB_ACTIONS"):
+                self.fail("CI's checkout has the whole history, and this commit is not in it")
+            self.skipTest("this clone's history does not hold the commit")
+        p = subprocess.run([sys.executable, str(TOOL), "--fix", fix, "--assert", r'self.assertNotIn("\nforged"',
+                            "--test", "tools/test_watch_app_db_secrets.py::test_w22_a_line_break_in_a_path_forges_no_line"],
+                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("without:   99b925609b77e1c3c70532a3013fd5512bbb543d (the fix's first parent): it fails at the intended", p.stdout)
+        self.assertIn(f"with:      {fix}: it passes", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

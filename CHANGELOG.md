@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`tools/red_proof.py` shows that a regression test fails without its fix and passes with it.** It puts the fix's test file on the commit before the fix, runs the one test on both, and prints both full commit hashes for the pull request.
+  - *Proven* is only a failure of the assertion you name. A missing or skipped test, an import or set-up error, another assertion or a time-out is inconclusive (exit 2), never proven.
+  - Python (unittest) and Node (`node --test`). Your checkout and its uncommitted changes play no part. Run it only on commits of your own repository: it runs their code. How to use it is in `CONTRIBUTING.md`.
+
 - **The app-store watcher misses no change that lands during a scan, and more report lines cannot be forged** (follow-ups of #359).
   - *Watcher.* A store written while `watch_app_db_secrets.py` was scanning counted as seen until the next heartbeat (never with `--heartbeat 0`). It is scanned again now.
   - *Reports.* The watcher (its log too) and the qualification table show a control character or a line break in a path escaped, as the other checks do, also where the locale cannot decode it. The calibration evidence check no longer stops at a file name that stdout cannot hold.
