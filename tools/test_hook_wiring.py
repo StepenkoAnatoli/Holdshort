@@ -219,6 +219,15 @@ class HookWiring(unittest.TestCase):
         probs = chw.wiring_problems_for(self.root, ci=True)
         self.assertTrue(any(f"{merge} is not tracked" in p for p in probs), probs)
 
+    def test_every_hook_is_checked_out_with_lf(self):
+        # bash reads a CR as part of the command: a core.autocrlf=true checkout (Windows) must not write one
+        repo = TOOLS.parent
+        hooks = sorted(f".githooks/{p.name}" for p in (repo / ".githooks").iterdir())
+        self.assertEqual(hooks, sorted(f".githooks/{name}" for name in chw.HOOKS))
+        said = subprocess.run(["git", "check-attr", "eol", "--", *hooks], cwd=repo, capture_output=True, text=True,
+                              check=True).stdout.splitlines()
+        self.assertEqual(said, [f"{hook}: eol: lf" for hook in hooks])
+
     # --- the check must be parameterizable over roots ---------------------
 
     def test_cli_refuses_flaky_fast_when_root_param_missing(self):
