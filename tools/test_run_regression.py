@@ -1156,8 +1156,19 @@ class RequiredCheck(unittest.TestCase):
 
     @staticmethod
     def conditions(job):
-        """Every `if:` of the job and of its steps: a step that is skipped leaves its job green."""
-        return re.findall(r"""(?m)^ +(?:- +)?["']?if["']? *: *(.*)$""", job)
+        """Every `if:` of the job and of its steps, with the lines that go on with it, those indented deeper: a step
+        that is skipped leaves its job green."""
+        found, column = [], None
+        for line in job.splitlines():
+            if key := re.match(r"""( +(?:- +)?)["']?if["']? *:(.*)""", line):
+                column = len(key[1])
+                found.append(key[2].strip())
+            elif column is not None and line.strip():
+                if len(line) - len(line.lstrip()) > column:
+                    found[-1] += " " + line.strip()
+                else:
+                    column = None
+        return found
 
     def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
         text, job = self.job()

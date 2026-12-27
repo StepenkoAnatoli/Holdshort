@@ -1462,12 +1462,11 @@ class S33_CodecUnit(unittest.TestCase):
             if n == 0:
                 return {"~": "T", "k": 1, "v": [1]}
             return {"~": "T", "k": n + 1, "v": [dag(n - 1), {"~": "a", "k": n}]}
-        # refused before anything goes over it: in less time than hash() takes for the largest value that is let through
-        most = 1
-        for _ in range(g["MAX_EXPANDED"].bit_length() - 1):
-            most = (most, most)
+        # refused before anything goes over it: in less time than 2**22 steps of a loop take (not one hash(): from
+        # Python 3.14 on a tuple keeps its own)
         t0 = time.process_time()
-        hash(most)
+        for _ in range(1 << 22):
+            pass
         most = time.process_time() - t0
         for name, value in (("frozenset", {"~": "F", "v": [dag(40)]}), ("set", {"~": "S", "v": [dag(40)]}),
                             ("list", {"~": "L", "v": [dag(40)]}),
