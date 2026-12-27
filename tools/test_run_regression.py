@@ -644,6 +644,45 @@ class EveryTestFileRuns(unittest.TestCase):
         self.assertIn("test_watchdog_crash", gate.ALONE)
 
 
+class RequiredCheck(unittest.TestCase):
+    """The CI job named regression-gate, the one check main requires, is green only when the jobs it needs succeeded."""
+
+    def job(self):
+        text = (gate.REPO_ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
+        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  \S)", text)
+        self.assertEqual(text.count("    name: regression-gate\n"), 1)
+        self.assertIn("    name: regression-gate\n", job)
+        return text, job
+
+    def test_it_always_runs_and_needs_the_gate_and_the_proof(self):
+        text, job = self.job()
+        # skipped, as it would be where a job it needs failed, a required check counts as passed
+        self.assertIn("    needs: [gate-checks, onboarding-proof]\n    if: always()\n", job)
+        for line in ("GATE: ${{ needs.gate-checks.result }}", "PROOF: ${{ needs.onboarding-proof.result }}",
+                     "EVENT: ${{ github.event_name }}"):
+            self.assertIn(f"          {line}\n", job)
+        self.assertNotIn("continue-on-error", job)
+        for name, runs in (("gate-checks", "run: python tools/run_regression.py\n"),
+                           ("onboarding-proof", "bash tools/setup_machine.sh")):
+            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
+            self.assertIn(runs, needed)
+            self.assertNotIn("continue-on-error", needed)
+
+    @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
+    def test_it_is_green_only_when_both_succeeded(self):
+        _, job = self.job()
+        script = re.sub(r"(?m)^ {10}", "", job[job.index("        run: |\n") + len("        run: |\n"):])
+        ends = ("success", "failure", "cancelled", "skipped", "")
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            for checks in ends:
+                for proof in ends:
+                    with self.subTest(event=event, checks=checks, proof=proof):
+                        done = subprocess.run(["bash", "-e", "-c", script], capture_output=True,
+                                              env={**os.environ, "EVENT": event, "GATE": checks, "PROOF": proof})
+                        green = checks == "success" and (proof == "success" or (event, proof) == ("push", "skipped"))
+                        self.assertEqual(done.returncode == 0, green, done.stdout + done.stderr)
+
+
 class CaseFolded(type(Path())):
     """This platform's Path, compared as Windows' pathlib compares paths: case folded (str.lower())."""
     def __eq__(self, other):
