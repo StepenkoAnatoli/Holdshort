@@ -707,8 +707,8 @@ def _start(cmd: list, **kw) -> subprocess.Popen:
 
 
 def _processes() -> list:
-    """(pid, parent, process group, session, state, name) of every process, from /proc, else from ps (which gives no
-    session on macOS: the group again)."""
+    """(pid, parent, process group, session, state, name) of every process, from /proc, else from ps, which gives no
+    session on macOS: the kernel is asked for it."""
     rows = []
     try:
         if os.path.isdir("/proc/self"):
@@ -724,7 +724,11 @@ def _processes() -> list:
             listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], capture_output=True, timeout=30)
             for line in os.fsdecode(listed.stdout).splitlines():
                 pid, parent, group, state, *name = line.split(None, 4)
-                rows.append((int(pid), int(parent), int(group), int(group), state, "".join(name)))
+                try:
+                    session = os.getsid(int(pid))
+                except OSError:
+                    session = int(group)    # ended meanwhile
+                rows.append((int(pid), int(parent), int(group), session, state, "".join(name)))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return rows

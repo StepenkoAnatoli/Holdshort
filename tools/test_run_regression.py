@@ -581,12 +581,29 @@ class SeveralAtATime(unittest.TestCase):
             for end, status in ends.items():
                 with self.subTest(jobs=jobs, end=end):
                     code, out = self.run_gate([("leaves", leaves + end), ("after", "pass")], "--jobs", jobs)
-                    for name in ("pid", "group") if sys.platform == "linux" else ("pid",):
+                    for name in ("pid", "group"):
                         self.assert_gone(name)
                     self.assertRegex(out, rb"   left running when it ended, now ended: [12] process\(es\) \(")
                     # told, but no failure of its own
                     self.assertEqual(code, 1 if status else 0, out)
                     self.assertIn(f"1 failure(s): [('leaves', {status})]".encode() if status else b"all checks PASS", out)
+
+    @unittest.skipIf(sys.platform == "win32", "sessions")
+    def test_without_proc_a_process_is_listed_with_its_session(self):
+        # macOS, where the child in a group of its own above ran on, and with --jobs 1 held the gate's stdout (CI, #352)
+        sleeps = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], " \
+                 "preexec_fn=__import__('os').setpgrp, stdout=subprocess.DEVNULL).pid, flush=True); sys.stdin.read()"
+        p = subprocess.Popen([sys.executable, "-c", sleeps], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             start_new_session=True)
+        try:
+            child = int(p.stdout.readline())
+            with mock.patch.object(gate.os.path, "isdir", return_value=False):
+                rows = {row[0]: row[1:4] for row in gate._processes()}
+            self.assertEqual(rows[child], (p.pid, child, p.pid), "parent, group, session")
+        finally:
+            gate._end(p)
+            p.stdin.close()
+            p.stdout.close()
 
     def test_a_check_that_leaves_nothing_is_not_said_to(self):
         code, out = self.run_gate([("a", "subprocess.run([sys.executable, '-c', ''])"), ("b", "pass")], "--jobs", "2")
