@@ -8,8 +8,10 @@ silently bypassable locally:
     the same stale-copy failure that motivated 97a7e83),
   * the core.hooksPath git uses in this checkout is another one: a worktree's own
     (extensions.worktreeConfig, `git config --worktree`) overrides the repo-local,
-  * `.githooks/pre-commit` missing from the worktree or not a plain file,
-  * hook lost its executable bit (the real failure 967a179 shipped once),
+  * `.githooks/pre-commit`, or `.githooks/pre-merge-commit` (which git runs in its
+    place for a merge it completes on its own), missing from the worktree or not a
+    plain file,
+  * a hook lost its executable bit (the real failure 967a179 shipped once),
   * tracked mode in git is not 100755 (a future commit could ship an
     un-runnable hook that looks fine on Windows checkouts).
 
@@ -33,7 +35,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-HOOK = REPO_ROOT / ".githooks" / "pre-commit"
+HOOKS = ("pre-commit", "pre-merge-commit")
 EXPECTED_MODE = "100755"
 # git writes paths and config values (core.hooksPath) as raw bytes. Decoding them with the locale codec and strict
 # errors (text=True) raised UnicodeDecodeError for a value that is not ASCII under an ASCII locale (LC_ALL=C with
@@ -54,9 +56,9 @@ def _on_ci(root: Path, env: dict | None = None) -> bool:
         return False
 
 
-def tracked_mode(root: Path) -> str | None:
-    """Mode git has for the hook in `root`, or None if untracked/unreadable."""
-    out = subprocess.run(["git", "ls-files", "-s", "--", ".githooks/pre-commit"],
+def tracked_mode(root: Path, name: str = "pre-commit") -> str | None:
+    """Mode git has for the hook `name` in `root`, or None if untracked/unreadable."""
+    out = subprocess.run(["git", "ls-files", "-s", "--", f".githooks/{name}"],
                          cwd=root, capture_output=True, **PATH_TEXT)
     if out.returncode != 0:
         return None
@@ -90,20 +92,19 @@ def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
     """All Layer-1 wiring problems in `root`'s checkout (empty = wired)."""
     problems: list[str] = []
 
-    mode = tracked_mode(root)
-    if mode is None:
-        problems.append(".githooks/pre-commit is not tracked by git — the tracked, "
-                        "canonical hook is gone from the index")
-    elif mode != EXPECTED_MODE:
-        problems.append(f".githooks/pre-commit is tracked as mode {mode}, expected "
-                        f"{EXPECTED_MODE} (executable bit lost — hook will not fire on Linux)")
+    for name in HOOKS:
+        mode = tracked_mode(root, name)
+        if mode is None:
+            problems.append(f".githooks/{name} is not tracked by git — the tracked, "
+                            "canonical hook is gone from the index")
+        elif mode != EXPECTED_MODE:
+            problems.append(f".githooks/{name} is tracked as mode {mode}, expected "
+                            f"{EXPECTED_MODE} (executable bit lost — hook will not fire on Linux)")
 
     if ci:
         # Only the tracked-side assertion applies here; return early so a
         # bare CI checkout's unset config does not fail the mirror view.
         return problems
-
-    hook = root / ".githooks" / "pre-commit"
 
     configured = local_config_value("core.hooksPath", root)
     if configured is None:
@@ -120,13 +121,15 @@ def wiring_problems_for(root: Path, ci: bool = False) -> list[str]:
             problems.append(f"core.hooksPath in effect is {effective!r}, not the repo-local '.githooks': a setting of "
                             "this worktree (`git config --worktree`) or of git's command line overrides it")
 
-    if not hook.exists():
-        problems.append(f"{hook} missing from the worktree (deleted after wiring?)")
-    elif not hook.is_file():
-        problems.append(f"{hook} is not a plain file")
-    elif sys.platform != "win32" and not os.stat(hook).st_mode & stat.S_IXUSR:
-        problems.append(f"{hook} exists but is not executable "
-                        "(exec bit lost — hook is silently skipped by git)")
+    for name in HOOKS:
+        hook = root / ".githooks" / name
+        if not hook.exists():
+            problems.append(f"{hook} missing from the worktree (deleted after wiring?)")
+        elif not hook.is_file():
+            problems.append(f"{hook} is not a plain file")
+        elif sys.platform != "win32" and not os.stat(hook).st_mode & stat.S_IXUSR:
+            problems.append(f"{hook} exists but is not executable "
+                            "(exec bit lost — hook is silently skipped by git)")
 
     return problems
 

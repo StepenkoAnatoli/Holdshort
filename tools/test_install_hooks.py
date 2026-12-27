@@ -73,9 +73,17 @@ def _fresh_clone(bare_src: Path) -> dict:
 class OnboardingPath(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """Build a bare clone of the repo once (no network; local object copy)."""
+        """Build a bare clone of the repo once (no network; local object copy), with a commit of this
+        tree's hooks on top: under the pre-commit hook, HEAD is the commit before the one gated."""
         cls.bare = Path(tempfile.mkdtemp()) / "src.git"
-        subprocess.run(["git", "clone", "-q", "--bare", str(REPO), str(cls.bare)], check=True)
+        tree = cls.bare.with_name("tree")
+        subprocess.run(["git", "clone", "-q", str(REPO), str(tree)], check=True)
+        shutil.copytree(REPO / ".githooks", tree / ".githooks", dirs_exist_ok=True)
+        for args in (["add", "-A", ".githooks"],
+                     ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--no-verify",
+                      "--allow-empty", "-m", "this tree's hooks"]):
+            subprocess.run(["git", *args], cwd=tree, check=True)
+        subprocess.run(["git", "clone", "-q", "--bare", str(tree), str(cls.bare)], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -227,6 +235,23 @@ class OnboardingPath(unittest.TestCase):
                                 "refusal must not leave the repo claiming to be wired")
         finally:
             shutil.rmtree(c["tmp"], ignore_errors=True)
+
+    def test_refuses_a_merge_hook_that_is_missing_or_does_not_parse(self):
+        for broken in (None, "fi fi ( ( syntax garbage"):
+            with self.subTest(broken=broken):
+                c = _fresh_clone(self.bare)
+                self.addCleanup(shutil.rmtree, c["tmp"], ignore_errors=True)
+                merge = c["dst"] / ".githooks" / "pre-merge-commit"
+                merge.unlink() if broken is None else merge.write_text(broken, encoding="utf-8")
+                ih = _load_module()
+                err = io.StringIO()
+                with mock.patch.object(ih, "REPO_ROOT", c["dst"]), \
+                        mock.patch.object(ih, "HOOK", c["dst"] / ".githooks" / "pre-commit"), redirect_stderr(err):
+                    self.assertEqual(ih.main(), 1)
+                self.assertIn("pre-merge-commit", err.getvalue())
+                configured = subprocess.run(["git", "config", "--local", "core.hooksPath"], cwd=c["dst"], env=c["env"],
+                                            capture_output=True, text=True)
+                self.assertEqual(configured.stdout, "", "a refusal wires nothing")
 
     def test_refuses_on_unparseable_hook(self):
         c = _fresh_clone(self.bare)

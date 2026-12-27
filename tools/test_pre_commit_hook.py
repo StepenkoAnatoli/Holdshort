@@ -455,15 +455,15 @@ class Scratch:
         self.control = root / "gate-control"
         for d in (self.repo, self.tmpdir, root / "home"):
             d.mkdir()
-        empty = root / "empty-gitconfig"
-        empty.write_text("", encoding="utf-8")
+        config = root / "gitconfig"
+        config.write_text(_git_env.NO_MAINTENANCE, encoding="utf-8")
         # No git variable of the caller reaches the scratch's git: under the gate this test
         # itself runs below a hook, and git's own hook variables would redirect it.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # The hook sets HOME to the gate's checkout, and macOS's own python3 (Xcode's) writes
         # bytecode under ~/Library/Caches/com.apple.python: the stub gate would find its own
         # .pyc files in the checkout it is checking. The stub writes no bytecode.
-        self.env.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1",
+        self.env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1",
                         GIT_EDITOR="true", HOME=str(root / "home"), TMPDIR=str(self.tmpdir),
                         PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q", "-b", "main")
@@ -473,6 +473,8 @@ class Scratch:
         (self.repo / ".githooks").mkdir()
         shutil.copy2(HOOK, self.repo / ".githooks" / "pre-commit")
         os.chmod(self.repo / ".githooks" / "pre-commit", 0o755)
+        shutil.copy2(HOOK.with_name("pre-merge-commit"), self.repo / ".githooks" / "pre-merge-commit")
+        os.chmod(self.repo / ".githooks" / "pre-merge-commit", 0o755)
         (self.repo / "tools").mkdir()
         self.write("tools/run_regression.py", STUB_GATE.format(
             record=str(self.record), control=str(self.control),
@@ -1152,6 +1154,125 @@ class OperationsInProgress(HookCase):
                                  "the step wrote a new message")
                 self.assert_dirt_untouched(s, "untracked")
                 self.assert_no_leftovers(s)
+
+
+class MergeGitCompletes(HookCase):
+    """A merge without a conflict: git runs pre-merge-commit for it, not pre-commit."""
+
+    def diverged(self, branches=("side",)):
+        s = self.scratch()
+        for name in branches:
+            s.git("checkout", "-q", "-b", name, "main")
+            s.write(f"{name}.txt", f"{name}\n")
+            s.git("add", "-A")
+            s.git("commit", "-qm", name, "--no-verify")
+        s.git("checkout", "-q", "main")
+        s.write("m.txt", "m\n")
+        s.git("add", "-A")
+        s.git("commit", "-qm", "main", "--no-verify")
+        s.add_dirt("untracked")
+        return s
+
+    def test_the_merged_content_is_gated(self):
+        for branches in (("side",), ("one", "two")):    # an octopus merge too
+            with self.subTest(branches=branches):
+                s = self.diverged(branches)
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook("merge", "--no-edit", *branches)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [head, *(s.out("rev-parse", b) for b in branches)])
+                self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), head, s.committed_contents())
+                self.assertEqual({f"{b}.txt" for b in branches} - set(s.committed_contents()), set())
+                self.assert_dirt_untouched(s, "untracked")
+                self.assert_no_leftovers(s)
+
+    def test_a_failing_gate_refuses_the_merge_and_git_commit_gates_it_again(self):
+        s = self.diverged()
+        head, side = s.out("rev-parse", "HEAD"), s.out("rev-parse", "side")
+        s.set_gate("fail")
+        done = s.through_hook("merge", "--no-edit", "side")
+        self.assertNotEqual(done.returncode, 0, "a failing gate must refuse the merge")
+        self.assertIn("regression gate FAILED", done.stderr)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head, "no commit is made")
+        self.assertIn("MERGE_HEAD", s.state(), "the merge is left in progress")
+        self.assertNotEqual(s.through_hook("commit", "--no-edit").returncode, 0)
+        self.assertTrue(s.record.exists(), "git commit runs the gate for it again")
+        s.set_gate("pass")
+        done = s.through_hook("commit", "--no-edit")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [head, side])
+        self.assert_dirt_untouched(s, "untracked")
+        self.assert_no_leftovers(s)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_an_interrupted_merge_says_how_to_undo_it(self):
+        # git writes MERGE_HEAD once the hook has refused: a Ctrl-C ends it before that, the merge staged
+        s = self.diverged()
+        s.write("tools/run_regression.py", "import pathlib, time\n"
+                f"pathlib.Path({str(s.root / 'started')!r}).touch()\ntime.sleep(60)\n")
+        s.git("commit", "-qam", "a gate that waits", "--no-verify")
+        tree = s.out("rev-parse", "HEAD^{tree}")
+        with open(s.root / "err", "wb") as err:
+            p = subprocess.Popen(["git", "merge", "--no-edit", "side"], cwd=s.repo, env=s.env, stderr=err,
+                                 stdout=subprocess.DEVNULL, start_new_session=True)
+            end = time.monotonic() + 60
+            while not (s.root / "started").exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            os.killpg(p.pid, signal.SIGINT)
+            self.assertNotEqual(p.wait(timeout=60), 0)
+        while "git reset --merge" not in (s.root / "err").read_text(encoding="utf-8"):
+            self.assertLess(time.monotonic(), end, (s.root / "err").read_text(encoding="utf-8"))
+            time.sleep(0.05)
+        self.assertNotIn("MERGE_HEAD", s.state(), "precondition: git has not recorded the merge")
+        self.assertIn("A  side.txt", s.status())
+        s.git("reset", "--merge")
+        self.assertEqual(s.out("write-tree"), tree)
+        self.assertFalse((s.repo / "side.txt").exists())
+        self.assert_dirt_untouched(s, "untracked")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_signal_the_gate_does_not_show_refuses_the_merge_too(self):
+        # Codex on #352: git ends of a signal to the group whatever pre-commit does with it. pre-commit here ignores
+        # it and passes; or the hook alone meets it, as it starts, before pre-commit, or after it has passed
+        s = self.scratch()
+        hook, ran, sent = s.repo / ".githooks" / "pre-merge-commit", s.root / "ran", s.root / "sent"
+        s.write(".githooks/pre-commit", "#!/usr/bin/env bash\ntrap '' HUP INT QUIT TERM\n"
+                f"touch {shlex.quote(str(ran))}\n[ -z \"$TO\" ] || {{ kill -s \"$TO\" $PPID && : > \"$SENT\"; }}\nexit 0\n")
+        # Before the command that begins with $AT, which only the hook has, the signal $SIG to it, once. It does not
+        # ask for the hook by $0: while bash before 5.2 reads BASH_ENV, that is still "bash", and no signal was sent (CI
+        # on f4e4304b, bash 5.1 and 3.2). $SENT says that one was.
+        shim = s.root / "shim"
+        shim.write_text("trap '[ \"${BASH_COMMAND#\"$AT\"}\" = \"$BASH_COMMAND\" ] || "
+                        "{ trap - DEBUG; : > \"$SENT\"; kill -s \"$SIG\" $$; }' DEBUG\n", encoding="utf-8")
+
+        def run(**env):
+            ran.unlink(missing_ok=True)
+            sent.unlink(missing_ok=True)
+            done = subprocess.run([str(hook)], cwd=s.repo, env={**s.env, "TO": "", "SENT": str(sent), **env},
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(sent.exists(), bool(env), "the test's own signal was not sent: this says nothing of the hook")
+            return done
+
+        done = run()
+        self.assertEqual((done.returncode, done.stderr), (0, ""), "precondition: with no signal the merge is allowed")
+        for name in ("HUP", "INT", "QUIT", "TERM"):
+            for when, env, runs in (("during", {"TO": name}, True),
+                                    ("before", {"BASH_ENV": str(shim), "AT": "RUNNING=1", "SIG": name}, False),
+                                    ("after", {"BASH_ENV": str(shim), "AT": "exit \"$STATUS\"", "SIG": name}, True)):
+                with self.subTest(signal=name, when=when):
+                    done = run(**env)
+                    self.assertNotEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.stderr.count("git reset --merge"), 1, done.stderr)
+                    self.assertEqual(ran.exists(), runs)
+
+    def test_without_a_pre_commit_to_run_the_merge_is_refused(self):
+        s = self.diverged()
+        head = s.out("rev-parse", "HEAD")
+        (s.repo / ".githooks" / "pre-commit").unlink()
+        done = s.through_hook("merge", "--no-edit", "side")
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(s.record.exists())
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
 
 class FailingGate(HookCase):

@@ -30,7 +30,7 @@
 #   All artifacts are temp; nothing is committed or pushed.
 #
 # SETUP_SKIP_BASELINE_GATE=1 skips step 2 only, for a caller that has just run the
-# same regression gate on the same commit (CI's regression-gate job does). It
+# same regression gate on the same commit (CI's gate-checks job does, beside it). It
 # cannot let a red gate through: PROOF 1 runs the full gate again through the hook
 # and fails, printing the hook's output.
 set -u

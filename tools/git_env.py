@@ -1,6 +1,6 @@
 """Keep the developer's own git config, and the caller's repository, out of the gate and its tests.
 
-Six things would otherwise reach a test's git processes:
+Seven things would otherwise reach a test's git processes:
 
 * Config given on a git command line. `git -c name=value <command>` puts the setting in
   GIT_CONFIG_PARAMETERS (newer Git can also use GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n>
@@ -39,10 +39,16 @@ Six things would otherwise reach a test's git processes:
   for the worktree of each git that reads an index. Under the pre-commit hook a check or a test
   runs in the hook's temporary worktree of the user's repository, so the user's setting ran
   there (break test of 08f6ac5, H5). In place of the caller's command-line config, both
-  functions give git the one setting `git -c core.fsmonitor=` gives: an empty value, which
+  functions give git the setting `git -c core.fsmonitor=` gives: an empty value, which
   turns the monitor off. It is in GIT_CONFIG_PARAMETERS, in git's older form ('name=value'),
   which every Git reads, after every config file; a check's or a test's own `git -c` comes
   after it.
+* Automatic maintenance: after a commit, a merge or a fetch git starts `git maintenance run
+  --auto`, which newer Git (2.56 in CI) leaves running in the background. It holds
+  objects/maintenance.lock in a repository whose files a test compares: test_check_provenance
+  failed on it in CI. Both functions turn it off with maintenance.auto=false and gc.auto=0,
+  beside core.fsmonitor. That does not reach a git whose test drops GIT_CONFIG_PARAMETERS, nor
+  the receiving side of a push: there the test puts NO_MAINTENANCE in the config file it names.
 
 tools/run_regression.py runs each check with isolated_env(). Each test that starts git
 calls isolate_git_config() when it loads, so it sees the config it would see under the hook
@@ -76,9 +82,12 @@ REPOSITORY_LOCATION = frozenset({
 
 NO_REPLACE_OBJECTS = "GIT_NO_REPLACE_OBJECTS"
 ATTRIBUTE_SOURCE = "GIT_ATTR_SOURCE"
-# The command-line config every git of the gate gets in place of the caller's: no file system monitor.
+# The command-line config every git of the gate gets in place of the caller's: no file system monitor and no
+# automatic maintenance.
 CONFIG_PARAMETERS = "GIT_CONFIG_PARAMETERS"
-NO_FSMONITOR = "'core.fsmonitor='"
+GATE_CONFIG = "'core.fsmonitor=' 'maintenance.auto=false' 'gc.auto=0'"
+# The same for maintenance as a config file, for a test whose git gets no GIT_CONFIG_PARAMETERS.
+NO_MAINTENANCE = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"
 
 
 def _callers(name: str) -> bool:
@@ -89,22 +98,22 @@ def _callers(name: str) -> bool:
 def isolated_env(environ=None) -> dict:
     """A copy of `environ` (default os.environ) without the caller's command-line git config,
     without the variables that point git at a repository and without an attribute source, in
-    which git applies no replacement object and runs no file system monitor."""
+    which git applies no replacement object and runs no file system monitor or automatic maintenance."""
     environ = os.environ if environ is None else environ
     env = {k: v for k, v in environ.items() if not _callers(k)}
     env[NO_REPLACE_OBJECTS] = "1"
-    env[CONFIG_PARAMETERS] = NO_FSMONITOR
+    env[CONFIG_PARAMETERS] = GATE_CONFIG
     return env
 
 
 def isolate_git_config() -> None:
     """Make this process's git children read neither the caller's command-line config nor
-    personal config, nor attributes from a tree the caller names, run no file system monitor,
-    and find their repositories themselves."""
+    personal config, nor attributes from a tree the caller names, run no file system monitor
+    or automatic maintenance, and find their repositories themselves."""
     for name in [k for k in os.environ if _callers(k)]:
         del os.environ[name]
     os.environ[NO_REPLACE_OBJECTS] = "1"
-    os.environ[CONFIG_PARAMETERS] = NO_FSMONITOR
+    os.environ[CONFIG_PARAMETERS] = GATE_CONFIG
     os.environ["GIT_CONFIG_GLOBAL"] = _empty_config()
 
 

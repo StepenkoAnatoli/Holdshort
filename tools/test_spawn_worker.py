@@ -107,11 +107,11 @@ BRIEF = {"objective": "spawn test", "attempts": 1}
 
 
 def _env(tmp: Path) -> dict:
-    empty = tmp / "empty-gitconfig"
-    empty.write_text("", encoding="utf-8")
+    config = tmp / "gitconfig"
+    config.write_text(_git_env.NO_MAINTENANCE, encoding="utf-8")  # a push's receiving git gets no command-line config
     env = dict(os.environ)
-    env["GIT_CONFIG_GLOBAL"] = str(empty)
-    env["GIT_CONFIG_SYSTEM"] = str(empty)
+    env["GIT_CONFIG_GLOBAL"] = str(config)
+    env["GIT_CONFIG_SYSTEM"] = str(config)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
