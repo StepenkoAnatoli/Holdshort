@@ -671,8 +671,8 @@ class SeveralAtATime(unittest.TestCase):
                             time.sleep(0.02)
                         fcntl.fcntl(writer, fcntl.F_SETFL, flags)
                     cmd = self.command([("c", writes + after)], "--jobs", jobs)
-                    cmd[2] = cmd[2].replace("sys.exit(", f"line = rr._line\nrr._line = lambda text: "
-                                            f"(open({str(self.tmp / 'says')!r}, 'w').close(), line(text))\nsys.exit(")
+                    cmd[2] = cmd[2].replace("sys.exit(", f"line = rr._line\nrr._line = lambda *args: "
+                                            f"(open({str(self.tmp / 'says')!r}, 'w').close(), line(*args))\nsys.exit(")
                     p = subprocess.Popen(cmd, env=self.env(), stdout=writer, stderr=subprocess.PIPE)
                     # with --jobs 1 the check's name is written first: where not even that can be, no check starts
                     at = self.tmp / ("says" if jobs == "1" and full else "pid")
@@ -799,6 +799,105 @@ class SeveralAtATime(unittest.TestCase):
                 self.assertIn(b"   its output may be incomplete: a process it left, which was not found", out)
                 self.assertEqual((done.returncode, done.stderr), (0 if other == "pass" else 1, b""), out[-300:])
                 self.assertTrue(other == "pass" or b"1 failure(s): [('other', 7)]" in out, out[-300:])
+
+    @unittest.skipIf(sys.platform == "win32", "O_NONBLOCK, stopped processes and terminals")
+    def test_all_the_gate_writes_arrives_once(self):
+        # break test of 2f7753b6: a pipe or terminal that another program made non-blocking, or a gate stopped and
+        # continued in a write, took a part, and the gate passed (or, with Python's buffer, died of BlockingIOError)
+        import fcntl
+        import pty
+        import threading
+        prints = "for i in range(3000): print(f'line {i:05d} ' + 'x' * 40)"
+        for opened, unbuffered, stops in itertools.product((os.pipe, pty.openpty), ("", "1"), (False, True)):
+            with self.subTest(to=opened.__name__, unbuffered=unbuffered, stops=stops):
+                reader, writer = opened()
+                got, reads, done = bytearray(), threading.Event(), threading.Event()
+
+                def read():
+                    reads.wait()
+                    while not done.is_set():
+                        got.extend(os.read(reader, 4096))
+                        time.sleep(0.0005)
+                        if b"REGRESSION GATE: " in got[-200:]:
+                            done.set()
+
+                threading.Thread(target=read, daemon=True).start()
+                if not stops:
+                    fcntl.fcntl(writer, fcntl.F_SETFL, fcntl.fcntl(writer, fcntl.F_GETFL) | os.O_NONBLOCK)
+                    reads.set()
+                p = subprocess.Popen(self.command([("c", prints), ("d", "(T / 'on').touch()")], "--jobs", "2"),
+                                     env=self.env(PYTHONUNBUFFERED=unbuffered), stdout=writer, stderr=subprocess.PIPE)
+                if stops:
+                    end = time.monotonic() + 60
+                    while not (self.tmp / "on").exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                    time.sleep(1)       # into the blocked write
+                    p.send_signal(signal.SIGSTOP)
+                    time.sleep(0.3)
+                    p.send_signal(signal.SIGCONT)
+                    time.sleep(0.3)
+                    reads.set()
+                _, err = p.communicate(timeout=60)
+                self.assertEqual((p.returncode, err), (0, b""))
+                self.assertTrue(done.wait(20), got[-300:])
+                (self.tmp / "on").unlink()
+                lines = [int(n) for n in re.findall(rb"line (\d{5}) x{40}\r?\n", bytes(got))]
+                self.assertEqual(len(lines), 3000)
+                self.assertEqual(lines, list(range(3000)))
+                os.close(reader)
+                os.close(writer)
+
+    @unittest.skipIf(sys.platform == "win32", "O_NONBLOCK")
+    def test_a_signal_or_a_reader_that_is_gone_ends_the_wait_for_a_full_pipe(self):
+        import fcntl
+        for gone in (False, True):
+            with self.subTest(gone=gone):
+                reader, writer = os.pipe()
+                fcntl.fcntl(writer, fcntl.F_SETFL, fcntl.fcntl(writer, fcntl.F_GETFL) | os.O_NONBLOCK)
+                p = subprocess.Popen(self.command([("c", "print('x' * 300_000); sys.stdout.flush(); (T / 'on').touch()")],
+                                                  "--jobs", "2"), env=self.env(), stdout=writer, stderr=subprocess.PIPE)
+                os.close(writer)
+                end = time.monotonic() + 60
+                while not (self.tmp / "on").exists() and time.monotonic() < end:
+                    time.sleep(0.02)
+                time.sleep(1)
+                self.assertIsNone(p.poll(), "it waits")
+                if gone:
+                    os.close(reader)
+                else:
+                    p.send_signal(signal.SIGTERM)
+                _, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 1 if gone else 143, err)
+                self.assertEqual(b"BrokenPipeError" in err, gone, err)
+                (self.tmp / "on").unlink()
+                if not gone:
+                    os.close(reader)
+
+    @unittest.skipIf(sys.platform == "win32", "TMPDIR is left as it is, and an open file cannot be removed")
+    def test_output_that_is_gone_again_fails_the_check_by_name(self):
+        path = "pathlib.Path(os.environ['TMPDIR'] + '.out')"
+        for does, why in ((f"{path}.unlink()", b"[Errno 2]"), (f"os.truncate({path}, 1)", b"1 of 4 bytes are left")):
+            code = f"print('one', flush=True)\nwhile not ({path}.exists() and {path}.stat().st_size): pass\n{does}"
+            status, out = self.run_gate([("removes", code), ("ok", "pass")], "--jobs", "2")
+            self.assertEqual(status, 1, out)
+            self.assertIn(b"   the output of removes could not be kept: " + why, out)
+            self.assertIn(b"1 failure(s): [('removes', 1)]", out)
+
+    def test_any_error_of_the_thread_that_keeps_the_output_fails_the_check(self):
+        cmd = self.command([("c", "print('one')"), ("ok", "pass")], "--jobs", "2")
+        cmd[2] = cmd[2].replace("sys.exit(", "def keep(self): raise MemoryError\nrr._Copy._keep = keep\nsys.exit(")
+        done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (1, b""), done.stdout)
+        self.assertIn(b"   the output of c could not be kept: MemoryError", done.stdout)
+
+    @unittest.skipIf(sys.platform == "win32", "resource")
+    def test_a_great_deal_of_output_is_not_read_into_memory(self):
+        cmd = self.command([("c", "for _ in range(200): sys.stdout.write('x' * 1_000_000)"), ("ok", "pass")], "--jobs", "2")
+        cmd[2] = cmd[2].replace("sys.exit(rr.main(sys.argv[3:]))", "import resource; status = rr.main(sys.argv[3:])\n"
+                                "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, file=sys.stderr)\nsys.exit(status)")
+        done = subprocess.run(cmd, env=self.env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLess(int(done.stderr) / (1 << 20 if sys.platform == "darwin" else 1 << 10), 150, "MB")
 
     @unittest.skipIf(sys.platform == "win32", "descriptor limits")
     def test_a_pipe_select_cannot_ask_about_is_not_waited_for_either(self):

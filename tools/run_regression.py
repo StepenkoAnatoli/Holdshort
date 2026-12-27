@@ -144,6 +144,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import os
 import re
 import select
@@ -797,12 +798,18 @@ class _Copy(threading.Thread):
 
     def __init__(self, pipe: int, output: Path):
         super().__init__(daemon=True)
-        self.pipe, self.output, self.error, self.held = pipe, output, None, False
+        self.pipe, self.output, self.error, self.held, self.size = pipe, output, None, False, 0
         # times: the check's end, as over() is told of it; since when a read waits; when all the check wrote was kept
-        self.ended = self.waits = self.whole = None
+        self.ended = self.waits = self.whole = self.silent = None
         self.start()
 
     def run(self) -> None:
+        try:
+            self._keep()
+        except BaseException as e:      # no memory, say: told as any other, not only by a thread that is gone
+            self.error = self.error or e
+
+    def _keep(self) -> None:
         kept = None
         with open(self.pipe, "rb", 0) as source:
             try:
@@ -824,7 +831,9 @@ class _Copy(threading.Thread):
                     self.held = True
                 try:
                     while data and not self.error and not self.held:
-                        data = data[kept.write(data):]      # a full disk takes a part first
+                        taken = kept.write(data)        # a full disk takes a part first
+                        self.size += taken
+                        data = data[taken:]
                 except OSError as e:
                     self.error = e
                 if last and not self.whole:
@@ -845,28 +854,76 @@ class _Copy(threading.Thread):
         self.ended = self.ended or now
         if waits is not None and now - max(waits, self.ended) > 1:
             try:        # not where the pipe has its end or more to read, and only the thread has had no turn yet
-                self.held = sys.platform == "win32" or not select.select([self.pipe], [], [], 0)[0]
+                silent = sys.platform == "win32" or not select.select([self.pipe], [], [], 0)[0]
             except ValueError:
-                self.held = True    # select() takes no descriptor from 1024 on
+                silent = True       # select() takes no descriptor from 1024 on
             except OSError:
-                pass    # closed: the thread is about to end
+                silent = False      # closed: the thread is about to end
+            # seen so twice: at the first look a read can just have emptied the pipe, its thread not yet on again
+            if silent and self.silent == waits:
+                self.held = True
+            self.silent = waits if silent else None
         return self.held
 
+    def lost(self) -> str | None:
+        """Why not all is there that was to be kept, or None."""
+        if self.error:
+            return str(self.error) or type(self.error).__name__
+        try:
+            there = self.output.stat().st_size
+        except OSError as e:
+            return str(e)
+        return f"{there} of {self.size} bytes are left" if there < self.size else None
 
-def _show(output: Path) -> None:
-    """The output a check wrote, byte for byte, ending in a newline."""
-    if sys.stdout is None:      # closed by the caller (`>&-`): print() says nothing then either
+
+class _Whole(io.RawIOBase):
+    """Writes all it is given to `raw`, or raises. A raw stream may take a part: when a signal, or a stop and a continue,
+    interrupts it, or where another program has set O_NONBLOCK on the pipe or terminal; there it takes nothing while that
+    is full, and Python's buffer raises. The rest was lost, and the gate passed (break test of 2f7753b6)."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        left, pause = memoryview(data).cast("B"), 0.001
+        size = len(left)
+        while left:
+            taken = self.raw.write(left)
+            if taken:
+                left, pause = left[taken:], 0.001
+            else:       # full: asked again a little later, which every kind of descriptor allows
+                time.sleep(pause)
+                pause = min(2 * pause, 0.05)
+        return size
+
+
+def _stdout():
+    """sys.stdout as the gate writes to it, each write whole (_Whole); itself where it has no bytes below it, None where
+    the caller closed it (`>&-`)."""
+    stream = sys.stdout
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None or not getattr(stream, "encoding", None):
+        return stream
+    stream.flush()
+    return io.TextIOWrapper(_Whole(getattr(buffer, "raw", buffer)), encoding=stream.encoding, errors=stream.errors,
+                            write_through=True)
+
+
+def _show(stream, output: Path) -> None:
+    """Write the output a check wrote to `stream`, byte for byte, ending in a newline."""
+    if stream is None:
         return
-    data = output.read_bytes()
-    if data and not data.endswith(b"\n"):
-        data += b"\n"
-    raw = getattr(sys.stdout, "buffer", None)
-    if raw is None:
-        sys.stdout.write(data.decode("utf-8", "replace"))
-        return
-    sys.stdout.flush()
-    raw.write(data)
-    raw.flush()
+    # in pieces: a process that writes on until it is seen to hold the pipe can leave a great deal
+    raw, piece = getattr(stream, "buffer", None), "\n"
+    with open(output, "rb") if raw else open(output, encoding="utf-8", errors="replace", newline="") as kept:
+        while more := kept.read(1 << 16):
+            piece = more
+            (raw or stream).write(piece)
+    if piece[-1:] not in ("\n", b"\n"):
+        _line(stream, "")
 
 
 class _Writer:
@@ -874,7 +931,8 @@ class _Writer:
     write blocks, and Python goes back to it after a signal, so the gate ended for no signal and no time limit until
     the reader read on (break test of 37c24730, B2)."""
 
-    def __init__(self):
+    def __init__(self, stream):
+        self.stream = stream
         self.todo, self.now, self.error = [], None, None
         self.change = threading.Condition()
         threading.Thread(target=self._run, daemon=True).start()
@@ -888,7 +946,7 @@ class _Writer:
                 if self.now is None:    # close()
                     return
                 write, args = self.now
-                write(*args)
+                write(self.stream, *args)
             except BaseException as e:      # raised where the gate waits
                 self.error = e
             with self.change:
@@ -924,8 +982,8 @@ class _Writer:
             self.change.notify_all()
 
 
-def _line(text: str) -> None:
-    _say(text, flush=True)
+def _line(stream, text: str) -> None:
+    _say(text, file=stream, flush=True)
 
 
 class Stopped(Exception):
@@ -988,8 +1046,8 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
                 if copy is not None:
                     if not copy.over():
                         continue
-                    if copy.error:
-                        notes.append(f"the output of {todo[n][0]} could not be kept: {copy.error}")
+                    if lost := copy.lost():
+                        notes.append(f"the output of {todo[n][0]} could not be kept: {lost}")
                         status = status or 1
                     elif copy.held:
                         notes.append("its output may be incomplete: a process it left, which was not found, holds it open")
@@ -1074,7 +1132,7 @@ def main(argv=()) -> int:
         try:
             root = local_state_root(args.local_state_root)
         except ValueError as e:
-            _say(_shown(f"REGRESSION GATE: {e} — no check run"))
+            _line(_stdout(), _shown(f"REGRESSION GATE: {e} — no check run"))
             return 1
     todo = commands(root)
     stop: list = []
@@ -1088,7 +1146,7 @@ def main(argv=()) -> int:
             number = getattr(signal, name, None)
             if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
                 before[number] = signal.signal(number, lambda signum, _frame: stop.append(signum))
-    out = _Writer()
+    out = _Writer(_stdout())
     try:
         if root is not None:
             out(_line, _shown(f"(local state also audited in {root})"))
