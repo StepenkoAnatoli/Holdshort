@@ -339,16 +339,18 @@ def _while_shared(act, wait_s: float):
 
 
 def _read_baseline(path: Path) -> str | None:
-    """The baseline's text, or None where no file is there."""
-    if _WINDOWS:
-        try:        # is_file() can say no for a file that is being replaced
-            there = stat.S_ISREG(os.stat(path).st_mode)
-        except PermissionError:
+    """The baseline's text, or None where it is shown that no file is there. Any other failure to look is raised: taken for
+    no baseline, it would have an update write one without the rows there are. Path.is_file() is not asked, as it says no
+    for some of them (a link loop; from Python 3.14 on, every one)."""
+    try:
+        there = stat.S_ISREG(os.stat(path).st_mode)
+    except NotADirectoryError:
+        return None
+    except FileNotFoundError as e:
+        # Python gives this for a network share that went away too (Windows errors 53 and 67)
+        if getattr(e, "winerror", None) not in (None, 2, 3):
             raise
-        except OSError:
-            there = False
-    else:
-        there = path.is_file()
+        return None
     return path.read_text(encoding="utf-8") if there else None
 
 

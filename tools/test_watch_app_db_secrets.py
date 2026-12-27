@@ -238,6 +238,25 @@ class Watcher(unittest.TestCase):
                 self.assertEqual(watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")]), 0)
             self.assertEqual((said.getvalue(), len(calls)), ("", 6))
 
+    def test_w19_a_baseline_that_cannot_be_looked_up_in_a_pass_is_no_alarm(self):
+        real, calls = os.stat, []
+        with tempfile.TemporaryDirectory() as td:
+            app, baseline = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()}), Path(td) / "b.json"
+            baseline.write_text(json.dumps({"digests": {hashlib.sha256(FAKE.encode()).hexdigest(): cads.new_row("x", "fixture", "t")}}))
+
+            def look(path, *args, **kwargs):
+                if os.fspath(path) == str(baseline):
+                    calls.append(1)
+                    if len(calls) > 1:      # there when the watcher starts
+                        raise OSError(5, "injected")
+                return real(path, *args, **kwargs)
+            for windows in (True, False):
+                calls.clear()
+                with mock.patch.dict(os.environ), mock.patch.object(watch.cads, "_WINDOWS", windows), mock.patch.object(watch.cads.os, "stat", look), \
+                        redirect_stdout(io.StringIO()) as said:
+                    code = watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")])
+                self.assertEqual((code, "NEW" in said.getvalue(), "FAIL-CLOSED" in said.getvalue()), (2, False, True))
+
     # W5 -------------------------------------------------------------------
     def test_w5_store_change_triggers_the_scan(self):
         with tempfile.TemporaryDirectory() as td:

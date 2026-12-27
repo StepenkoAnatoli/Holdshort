@@ -339,6 +339,14 @@ class NothingIsLeft(unittest.TestCase):
                 self.assertFalse(any(x in out for x in body), "a line of the key is left")
                 self.assertIn("end 1", out)
 
+    def test_a_line_of_a_key_that_crosses_the_window_goes(self):
+        # review of 13880340: _KEY_MAX cut the line that crossed it
+        for size, count in ((10_000, 7), (33_000, 2), (60_000, 2)):
+            with self.subTest(size=size):
+                out, _ = redaction.redact_text("\n".join([private_key().splitlines()[0], *["." * size + "Ab1Cd2Ef" * 3] * count, "end 1"]))
+                self.assertFalse("Ab1Cd2Ef" in out, "a line of the key is left")
+                self.assertIn("end 1", out)
+
     def test_a_key_wrapped_at_16_goes_though_its_first_lines_hold_no_digit(self):
         body = ["AbCdEfGhIjKlMnOp", "QrStUvWxYzAbCdEf", "A1b2C3d4E5F6g7H8", "GhIjKlMnOpQrStUv"]
         out, _ = redaction.redact_text("\n".join("log | " + x for x in [private_key().splitlines()[0], *body, "end 1"]))
@@ -445,7 +453,7 @@ class NothingIsLeft(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
         # GPT review of 57752452: many runs in a line behind a header, in one line, in eight, behind many headers
         run, end = "AbCdEfGhIjKlMnOp!", "\nlog | "
-        for text in (head + end + run * 20_000, head + (end + run * 2_500) * 8, head + end + "Ab1!" * 80_000,
+        for text in (head + end + run * 20_000, (head + end + run * 4_000 + "\n") * 5, head + end + run * 3_000 + end + run * 20_000, head + (end + run * 2_500) * 8, head + end + "Ab1!" * 80_000,
                      ("log | " + head + (end + run * 4) * 8 + "\n") * 600, (head + end + run * 30 + "\n") * 600,
                      head + (("\\\\n") + "log | " + run * 2_500) * 8):
             began = time.monotonic()

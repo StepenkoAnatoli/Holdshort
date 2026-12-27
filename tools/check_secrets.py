@@ -312,10 +312,10 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
     if cut == end:
         rest = breaks.search(text, end, stop)       # what stands behind the header in its line is no line of the key
         near, at, most = [], rest.end() if rest else stop, min(stop, end + _KEY_MAX)
-        while at < most:
-            brk = breaks.search(text, at, most)
-            near.append((at, text[at:brk.start() if brk else most]))
-            at = brk.end() if brk else most
+        while at < most:        # where a line begins; it is read to its own end
+            brk = breaks.search(text, at, stop)
+            near.append((at, text[at:brk.start() if brk else stop]))
+            at = brk.end() if brk else stop
         short = _short_lines_end(near, column)
         if short:
             return short

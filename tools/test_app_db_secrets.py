@@ -95,6 +95,7 @@ Invariants under test (each one is a real failure mode, not decoration):
   A35. (same) the tracked baseline is whole
   A41. (follow-up of #348) a commit id beside a quoted header does not change the digest of the header's row
   A42. (same) two --update-baseline runs at the same time keep each other's rows
+  A44. (review of 13880340) a baseline that cannot be looked up fails CLOSED, and an update loses none of its rows
   A43. (Windows CI on a4fcd551) a baseline that Windows refuses for a moment is tried again, then fails CLOSED
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
@@ -513,6 +514,47 @@ class AppDbSecrets(unittest.TestCase):
             self.assertEqual((len(calls), len(reads)), (1, 1))
             with mock.patch.object(cads, "_WINDOWS", True):     # nothing there, or no file, is no baseline, at once
                 self.assertEqual((cads.load_baseline(Path(td) / "none"), cads.load_baseline(Path(td))), ({}, {}))
+
+    def test_a44_a_baseline_that_cannot_be_looked_up_is_not_an_absent_one(self):
+        """Review of 13880340: on Windows any failure to look read as no baseline, and an update then wrote one without the
+        rows there were."""
+        def gone(code, winerror=None):
+            e = OSError(code, "injected")
+            if winerror is not None:
+                e.winerror = winerror
+            return e
+        real = os.stat
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cads, "READ_WAIT_S", 0.1):
+            app, baseline = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "b.json"
+            args = cads.parse_args(["--baseline", str(baseline), "--update-baseline", "--note", "one"])
+            for windows in (True, False):
+                for error, absent in ((gone(errno.ENOENT), True), (gone(errno.ENOENT, 2), True), (gone(errno.ENOENT, 3), True),
+                                      (gone(errno.ENOTDIR), True), (gone(errno.ENOENT, 53), False), (gone(errno.ENOENT, 67), False),
+                                      (gone(errno.EIO), False), (gone(errno.EACCES), False), (gone(errno.ELOOP), False),
+                                      (gone(errno.EINVAL), False)):
+                    baseline.unlink(missing_ok=True)
+                    cads.save_baseline(baseline, {"0" * 64: ROW})
+                    before = baseline.read_bytes()
+
+                    def look(path, *a, **k):
+                        if os.fspath(path) == str(baseline):
+                            raise error
+                        return real(path, *a, **k)
+                    with self.subTest(error=error.errno, winerror=getattr(error, "winerror", None), windows=windows), \
+                            mock.patch.object(cads, "_WINDOWS", windows):
+                        with mock.patch.object(cads.os, "stat", look):
+                            if absent:
+                                self.assertEqual(cads.load_baseline(baseline), {})
+                                continue
+                            with self.assertRaises(cads.FailClosed):
+                                cads.load_baseline(baseline)
+                            with self.assertRaises(cads.FailClosed):
+                                cads.record(args, [("x", "1" * 64)])
+                            with contextlib.redirect_stderr(io.StringIO()):
+                                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", "0" * 8)[0], 2)
+                        self.assertEqual(baseline.read_bytes(), before, "a row is lost")
+            with mock.patch.object(cads, "_WINDOWS", False):        # and with no injection: nothing there, and a file above it
+                self.assertEqual((cads.load_baseline(Path(td) / "none"), cads.load_baseline(baseline / "b.json")), ({}, {}))
 
     def test_a40_a_quoted_header_and_a_quoted_end_line_are_no_key(self):
         """They stand in two records, and what is written between them is no part of a credential."""
