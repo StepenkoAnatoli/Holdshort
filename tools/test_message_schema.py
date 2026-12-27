@@ -567,13 +567,21 @@ class MessageSchema(unittest.TestCase):
             self.assertEqual(p.read_bytes(), before)
             done = renew(shell, *printed(p))
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            # another database, its path given by mistake, gets no table of ours
-            with closing(sqlite3.connect(Path(td) / "other.db")) as other:
-                other.execute("CREATE TABLE mine (x)")
-                other.commit()
-            before = (Path(td) / "other.db").read_bytes()
-            renew(shell, guard.RENEW, str(Path(td) / "other.db"))
-            self.assertEqual((Path(td) / "other.db").read_bytes(), before)
+        # another database, its path given by mistake, gets no table of ours, and nothing beside it changes
+        for kind, code in (("rollback journal", 0), ("WAL", 1), ("junk -wal", 1)):
+            with self.subTest(another=kind), tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "other.db"
+                with closing(sqlite3.connect(p)) as other:
+                    if kind == "WAL":
+                        other.execute("PRAGMA journal_mode=WAL")
+                    other.execute("CREATE TABLE mine (x)")
+                    other.commit()
+                if kind == "junk -wal":
+                    Path(f"{p}-wal").write_bytes(b"0123456789")
+                before = {f.name: f.read_bytes() for f in Path(td).iterdir()}
+                done = renew(shell, guard.RENEW, str(p))
+                self.assertEqual({f.name: f.read_bytes() for f in Path(td).iterdir()}, before)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         if os.name == "posix":      # `..` behind a link: the store it leads to, and no other made beside the link
             with tempfile.TemporaryDirectory() as td:
                 actual = Path(td) / "actual"
