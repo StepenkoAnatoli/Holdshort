@@ -7,7 +7,7 @@
   - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.
   - *Credential baseline.* Two `--update-baseline` runs of `check_credential_hygiene.py` at the same time keep each other's rows (the lock and the retry of the transcript-store check, whose lock is now open to everyone who may write the baseline's folder), and a baseline that cannot be looked up is no longer read as empty.
   - *Gate.* A check whose kept output is deleted or cut before it is printed fails by name. A green gate stays green under `python -bb`.
-  - *Spawn.* `spawn_worker.py` registers a worker before it creates the worktree, so an interrupted spawn can be removed with `cleanup` (with `--confirm-removed` where no worktree was made).
+  - *Spawn.* `spawn_worker.py` registers a worker before it creates the worktree, so an interrupted spawn can be removed with `cleanup` (with `--confirm-removed` where no worktree was made). `guard_launch.py --require-shared-plan` refuses the entry of a spawn that did not finish.
   - *Windows.* `review_evidence.py` ends its report in `\n` everywhere.
 
 - **The watchdog signals only what is shown to be the command's, and its files on Windows are its user's alone.**
