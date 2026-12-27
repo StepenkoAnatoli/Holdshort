@@ -411,6 +411,11 @@ if __name__=="__main__":
     # (sys.stderr.buffer set as sys.stdout), and taking out a failed sys.stderr left the message in sys.stdout.
     atexit.register(flushable,"stdout")
     atexit.register(flushable,"stderr")
+    if sys.stdout is not None and sys.stdout is sys.__stdout__:  # not a launcher's own stream
+        try:  # the report's bytes are the same everywhere: Windows ends its line in "\r\n" otherwise
+            sys.stdout.reconfigure(newline="\n")
+        except (OSError, ValueError, AttributeError):  # one that cannot be written is main()'s to tell
+            pass
     try:
         status = main(sys.argv[1:],sys.stdin,sys.stdout)
         if LOST is not None and sys.stderr is not None:

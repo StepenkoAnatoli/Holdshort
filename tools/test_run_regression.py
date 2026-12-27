@@ -1011,6 +1011,30 @@ class SeveralAtATime(unittest.TestCase):
             self.assertIn(b"   the output of removes could not be kept: " + why, out)
             self.assertIn(b"1 failure(s): [('removes', 1)]", out)
 
+    @unittest.skipIf(sys.platform == "win32", "TMPDIR")
+    def test_output_that_goes_while_it_waits_for_its_turn_fails_the_check_by_name(self):
+        """`waits` holds the turn until `takes` has deleted or cut what `loses` wrote, long after that had ended."""
+        path = "pathlib.Path(os.environ['TMPDIR']).with_name('1.out')"
+        for does, why in ((f"{path}.unlink()", b"[Errno 2]"), (f"os.truncate({path}, 1)", b"1 of 4 bytes are left"),
+                          (f"{path}.unlink(); {path}.mkdir()", b"[Errno 21]")):
+            with self.subTest(does=does):
+                (self.tmp / "taken").unlink(missing_ok=True)
+                checks = [("waits", "wait('taken')"), ("loses", "print('one')"),
+                          ("takes", f"while not ({path}.exists() and {path}.stat().st_size): time.sleep(0.01)\n"
+                                    f"time.sleep(1.5)\n{does}\n(T / 'taken').touch()"), ("last", "pass")]
+                status, out = self.run_gate(checks, "--jobs", "3")
+                self.assertEqual(status, 1, out)
+                self.assertEqual(out.count(b"   the output of loses could not be kept: "), 1, out)
+                self.assertIn(b"   the output of loses could not be kept: " + why, out)
+                self.assertIn(b"1 failure(s): [('loses', 1)]", out)
+
+    def test_a_green_gate_is_green_under_bb(self):
+        """`python -bb` makes an error of comparing bytes with text."""
+        for write in ("print('one')", "sys.stdout.write('no end')", "pass"):
+            cmd = self.command([("a", write), ("b", "pass")], "--jobs", "2")
+            done = subprocess.run([cmd[0], "-bb", *cmd[1:]], env=self.env(), capture_output=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (0, b""), done.stdout)
+
     def test_any_error_of_the_thread_that_keeps_the_output_fails_the_check(self):
         cmd = self.command([("c", "print('one')"), ("ok", "pass")], "--jobs", "2")
         cmd[2] = cmd[2].replace("sys.exit(", "def keep(self): raise MemoryError\nrr._Copy._keep = keep\nsys.exit(")

@@ -103,6 +103,12 @@ def run_cli(*args: str, env: dict | None = None):
 
 class CustodyAcl(unittest.TestCase):
 
+    def test_l1b_a_root_that_is_there_but_is_no_directory_is_not_na(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "root").write_text("x")
+            with self.assertRaisesRegex(cca.FailClosed, "not a directory"):
+                cca.na_reason(Path(td) / "root", platform="nt")
+
     # L1 -------------------------------------------------------------------
     def test_l1_absent_surface_is_na_never_a_failure(self):
         self.assertIn("N/A", cca.na_reason(Path("no-such-root"), platform="linux"))

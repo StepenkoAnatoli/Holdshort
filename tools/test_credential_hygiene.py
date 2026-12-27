@@ -5245,6 +5245,96 @@ class CredentialHygiene(unittest.TestCase):
                             ("https://me:Zq7rTx@9w.Vb2?x@github.com", False), ("https://me:x@h:Zq7rTx", False)):
             self.assertEqual([e.named for e in cch.parse_credentials_file(line)[0]], [named], line)
 
+    def test_c87_two_baseline_updates_at_the_same_time_keep_each_other_s_rows(self):
+        """As test_a42 of tools/test_app_db_secrets.py: the one that wrote last dropped the other's rows."""
+        update = ("--update-baseline", "--note", "one")
+        with tempfile.TemporaryDirectory() as td:
+            tmp, baseline = Path(td), Path(td) / "baseline.json"
+
+            def rows():
+                return set(json.loads(baseline.read_text(encoding="utf-8"))["entries"])
+            targets, runs = [f"gh:h{n}.example:me" for n in range(6)], []
+            for n, target in enumerate(targets):
+                (tmp / f"{n}.txt").write_text(f"    Target: {target}\n", encoding="utf-8")
+                runs.append(subprocess.Popen(
+                    [sys.executable, str(TOOL), "--store-listing", str(tmp / f"{n}.txt"), "--gh-config-dir",
+                     str(tmp / "no-gh"), "--baseline", str(baseline), *update], env=env_for(tmp),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            for run in runs:
+                said = run.communicate(timeout=60)[0]
+                self.assertEqual(run.returncode, 0, said)
+            self.assertEqual(rows(), set(targets))
+            # and without a race: a row that another run wrote after this one had read the baseline stays
+            real = cch.hygiene_findings
+
+            def findings(*args):
+                cch.save_baseline(baseline, {**cch.load_baseline(baseline), "gh:late.example:me": "why"}, "")
+                return real(*args)
+            with mock.patch.object(cch, "hygiene_findings", findings):
+                self.assertEqual(self.judged(tmp, [], ["gh:mine.example:me"], *update)[0], 0)
+            self.assertEqual(rows(), {*targets, "gh:late.example:me", "gh:mine.example:me"})
+            before = baseline.read_bytes()
+            with cch.cads._baseline_lock(baseline), mock.patch.object(cch.cads, "LOCK_WAIT_S", 0.1):
+                code, said = self.judged(tmp, [], ["gh:new.example:me"], *update)
+            self.assertEqual((code, "still locked by another run" in said, baseline.read_bytes()), (2, True, before))
+
+    def test_c88_a_baseline_that_is_held_for_a_moment_is_tried_again_and_one_that_cannot_be_looked_up_is_not_empty(self):
+        update = ("--update-baseline", "--note", "one")
+
+        def refusing(real, times):
+            def act(*args, **kwargs):
+                calls.append(1)
+                if len(calls) <= times:
+                    raise PermissionError(13, "Access is denied")
+                return real(*args, **kwargs)
+            return act
+        with tempfile.TemporaryDirectory() as td:
+            tmp, baseline = Path(td), Path(td) / "baseline.json"
+            cch.save_baseline(baseline, {"gh:old.example:me": "why"}, "")
+            for n, (where, name) in enumerate(((os, "replace"), (Path, "read_text"))):
+                for times, code, wait_s in ((2, 0, 60), (10 ** 6, 2, 0.3)):
+                    calls, before = [], baseline.read_bytes()
+                    with self.subTest(name, times=times), mock.patch.object(cch.cads, "_WINDOWS", True), \
+                            mock.patch.object(cch.cads, "READ_WAIT_S", wait_s), \
+                            mock.patch.object(cch.cads, "REPLACE_WAIT_S", wait_s), \
+                            mock.patch.object(where, name, refusing(getattr(where, name), times)):
+                        got, said = self.judged(tmp, [], [f"gh:h{n}.example:me"], *update)
+                    self.assertEqual(got, code, said)
+                    if code:
+                        self.assertIn("Access is denied", said)
+                        self.assertEqual(baseline.read_bytes(), before)
+            if os.name == "posix":      # a link loop: Path.is_file() says no
+                baseline.unlink()
+                baseline.symlink_to(baseline.name)
+                self.assertEqual(self.judged(tmp, [], ["gh:h.example:me"], *update)[0], 2)
+
+    def test_c89_a_name_whose_letters_hold_a_backslash_or_an_at_sign_in_a_code_page_is_a_name(self):
+        """Code page 932: the second byte of the last letter of these is 0x5C, read as a domain's end; the entry was taken
+        to hold a password, so none was recorded and an older one was dropped. 0x40 reads as the end of a password."""
+        word = "Zq7rTx"
+        for page, names in (("cp932", ("\u4f0a\u80fd", "\u4f0a\u4e88", "\u8868@corp.com", "CORP\\\u80fd\u767b", "CORP\\\u4f0a\u80fd",
+                                       "\u80fd\u767b", "\u4f0a\u80fd \u592a\u90ce", "\u30bd", "\u9414", "\u84ee", "\u5eb7\u5b97")),
+                            ("cp936", ("\u8aa0", "CORP\\\u8aa0")),
+                            ("cp950", ("\u8a31\u529f", "CORP\\\u8a31\u5927\u660e", "\u738b\u4e00", "\u529f@corp.com"))):
+            for name in names:
+                with self.subTest(name, page=page), tempfile.TemporaryDirectory() as td:
+                    target = f"git:https://{name}@git.example.com"
+                    key = target.encode(page).decode("latin-1")
+                    self.assertEqual(self.judged(Path(td), [], [target], page=page)[0], 1)
+                    for more in (["--update-baseline", "--note", "known"], [], ["--update-baseline"], []):
+                        code, said = self.judged(Path(td), [], [target], *more, page=page)
+                        self.assertEqual((code, "dropped" in said), (0, False), said)
+                        held = json.loads((Path(td) / "baseline.json").read_text(encoding="utf-8"))["entries"]
+                        self.assertEqual(list(held), [key])
+                    for secret in (f"{name}:{word}", f"{name}:p@{word}"):
+                        code, said = self.judged(Path(td), [], [f"git:https://{secret}@h.example"], page=page)
+                        self.assertEqual((code, word in said), (1, False), said)
+        # an accented letter and what follows it can be read as one letter of such a page; the rest is not shown for that
+        for name in (f"CORP\\Jos\u00e9\\{word}", f"CORP\\\u00e9\\{word}", f"CORP\\Bj\u00f6\\!{word}", f"Jos\u00e9@!{word}",
+                     f"\u00e9@!{word}", f"\u00e9\\_{word}\\x"):
+            with self.subTest(name):
+                self.assertEqual(cch.shown_key(f"git:https://{name}@h.example"), "git:https://***@h.example")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

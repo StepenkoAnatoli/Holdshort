@@ -189,7 +189,8 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). A directory that is one
     above it in the walk (user_checkout.cycle(): a junction back up) fails closed the first time it is met; the
     walk went round it until the system refused a lookup through too many links (GPT review of ec2a8f0, R22-F2).
-    The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    The watcher (tools/watch_app_db_secrets.py) calls it without only once this has failed, for the stores it can
+    still find."""
     if not strict:
         return sorted(app_dir.rglob(STORE_GLOB))
     found: list[Path] = []
@@ -383,8 +384,13 @@ def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
         _check_row(digest, row)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
+    _replace_shared(path, lambda: _replace_atomically(path, lambda fh: fh.write(text)))
+
+
+def _replace_shared(path: Path, replace) -> None:
+    """replace(), which replaces the baseline at `path`, tried again as _while_shared() does."""
     try:
-        _while_shared(lambda: _replace_atomically(path, lambda fh: fh.write(text)), REPLACE_WAIT_S)
+        _while_shared(replace, REPLACE_WAIT_S)
     except PermissionError as e:
         if not _WINDOWS:
             raise

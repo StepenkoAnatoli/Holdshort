@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).
+  - *Not readable is not "nothing found".* The app-store watcher exits 2 and names a folder it cannot list (`--once` exited 0). The secrets scan fails on a tracked file it cannot look up, the live-fill gate on a sheet that is there but is no file, and the custody check on a root that is no directory.
+  - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.
+  - *Credential baseline.* Two `--update-baseline` runs of `check_credential_hygiene.py` at the same time keep each other's rows (the lock and the retry of the transcript-store check), and a baseline that cannot be looked up is no longer read as empty. In code pages 932, 936 and 950 a name with a letter whose second byte is `\` or `@` is recorded again, unless such a letter touches an ASCII letter, digit or sign.
+  - *Gate.* A check whose kept output is deleted or cut before it is printed fails by name. A green gate stays green under `python -bb`.
+  - *Spawn.* `spawn_worker.py` registers a worker before it creates the worktree, so an interrupted spawn can be removed with `cleanup` (with `--confirm-removed` where no worktree was made).
+  - *Windows.* `review_evidence.py` ends its report in `\n` everywhere.
+
 - **The regression gate runs several checks at a time, and four holes in it are closed.**
   - *Speed.* `run_regression.py` runs one check per CPU at a time (at most 8; `--jobs N` or `HOLDSHORT_GATE_JOBS`; `--jobs 1` runs them one by one). The six watchdog suites and `test_grok_review_fixes`, which judge processes, pids and seconds, still run with nothing beside them. Each check's output comes whole under its name in the list's order, with the time it took, and the failure reported is the first in that order, as before. A check still running after 30 minutes is killed and fails the gate, which waited for it without end before. A signal to the gate ends its checks too. What a check leaves running when it ends is ended, and named in the output; that alone fails nothing.
   - *Signals.* INT, TERM, HUP or QUIT to the gate goes to the running checks, which get 3 seconds to clean up; then whatever is left of them is killed and the gate exits 128+n, also where nobody reads its output (`| less`).

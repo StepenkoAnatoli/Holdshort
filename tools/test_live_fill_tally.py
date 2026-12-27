@@ -441,6 +441,12 @@ class LiveFill(unittest.TestCase):
     # An ASCII console (LC_ALL=C with PYTHONUTF8=0 and PYTHONCOERCECLOCALE=0; the gate runs this tool there as
     # live_fill_sheet_integrity): the gate-mode PASS line's em dash and the tally's middle dot raised
     # UnicodeEncodeError out of print(), so a missing sheet failed the gate and a tally never returned its code
+    def test_a_sheet_that_is_there_but_is_no_file_fails_the_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sheet = Path(folder) / "sheet.json"
+            sheet.mkdir()
+            rc, out = self._main_on_ascii_console(["--sheet", str(sheet), "--mode", "gate"])
+            self.assertEqual((rc, b"PASS" in out), (2, False), out)
     def test_cli_prints_on_an_ascii_console(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

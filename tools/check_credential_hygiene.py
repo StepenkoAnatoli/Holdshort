@@ -151,6 +151,7 @@ from urllib.parse import quote, unquote, unquote_to_bytes
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+import check_app_db_secrets as cads  # noqa: E402  (its baseline's lock and retry)
 import user_checkout  # noqa: E402
 BASELINE_DEFAULT = TOOLS / "credential_hygiene_baseline.json"
 GH_CONFIG_ENV = "GH_CONFIG_DIR"
@@ -220,11 +221,32 @@ HOST_AND_PATH = re.compile(rf"(?:(?:[\w.%+-]+@)?{A_DOMAIN}(?::\d+)?|{A_USER}@{A_
 HOST_NAME = re.compile(r"\[[0-9A-Fa-f:.]+\]|[\w.\u00a0-\U0010ffff-]+")
 
 
+# In these code pages of a console the second byte of a letter can be `\` or `@`. A listing in one is read as Latin-1
+# (decode()), where such a letter reads as a domain's end or a user's
+TWO_BYTE_PAGES = ("cp932", "cp936", "cp950")
+_AMID_LETTERS = r"[!-'*+,/-?A-\[\]-~]"      # ASCII but for the blank and `( ) - . @ \`
+TOUCHING = re.compile(rf"[^\x00-\x7f]{_AMID_LETTERS}|{_AMID_LETTERS}[^\x00-\x7f]")
+
+
+def _plain_in_a_page(name: str) -> bool:
+    """Whether `name`, read as Latin-1, is a plain account name in one of TWO_BYTE_PAGES. Not where a letter of the page
+    touches ASCII's letters, digits or signs: `CORP\\Jos\u00e9\\WORD` can be read so too, and WORD may be a password."""
+    for page in TWO_BYTE_PAGES:
+        try:
+            read = name.encode("latin-1").decode(page)
+        except UnicodeError:
+            continue
+        if PLAIN_ACCOUNT.fullmatch(read) and not TOUCHING.search(read):
+            return True
+    return False
+
+
 def _no_password(text: str, start: int) -> str:
     """`text` with what stands between `start` and its last `@` hidden, unless it is a plain account name."""
     end = text.rfind("@")
     name = text[start:max(start, end)]
-    if name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name):
+    if (name in ("", HIDDEN) or PLAIN_ACCOUNT.fullmatch(name) or HOST_AND_PATH.fullmatch(name)
+            or _plain_in_a_page(name)):
         return text
     return text[:start] + HIDDEN + text[end:]
 
@@ -1933,11 +1955,11 @@ def committed_findings(tree: Path, checkout: Path) -> tuple[list[Finding], list[
 # ---------------------------------------------------------------- baseline
 
 def load_baseline(path: Path) -> dict[str, str]:
-    if not path.is_file():
-        return {}
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        entries = doc.get("entries", {})
+        text = cads._while_shared(lambda: cads._read_baseline(path), cads.READ_WAIT_S)
+        if text is None:
+            return {}
+        entries = json.loads(text).get("entries", {})
         if not isinstance(entries, dict):
             raise ValueError("'entries' must be an object")
         return {str(k): str(v) for k, v in entries.items()}
@@ -1967,7 +1989,7 @@ def save_baseline(path: Path, entries: dict[str, str], note: str) -> None:
         doc["last_update_note"] = noted(note)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
-    _replace_atomically(path, lambda fh: fh.write(text))
+    cads._replace_shared(path, lambda: _replace_atomically(path, lambda fh: fh.write(text)))
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
@@ -2109,8 +2131,10 @@ def run_committed(args) -> int:
         _say("  take each out of the commit (a baseline entry does not cover a credential the commit holds)")
         return 1
     if args.update_baseline:
-        drop_secret_keys(baseline, [])
-        save_baseline(args.baseline, baseline, args.note)
+        with cads._baseline_lock(args.baseline):
+            baseline = load_baseline(args.baseline)     # another run may have written it since
+            drop_secret_keys(baseline, [])
+            save_baseline(args.baseline, baseline, args.note)
         _say(f"credential_hygiene: baseline updated — 0 entry(ies) recorded in {args.baseline}")
         return 0
     # a file name the commit chose (one its .gitconfig includes) may hold a line end, which put a line of its own in
@@ -2160,13 +2184,15 @@ def run(args) -> int:
             added, note = 0, args.note
             for target in sorted((e.target for e in entries), key=len, reverse=True):
                 note = note.replace(target, shown(target))      # one pasted whole: its password may hold a space
-            for f in new:
-                if f.subject not in baseline and not f.hidden_as:
-                    baseline[f.subject] = (f"class={f.cls}; {note}" if note
-                                           else f"class={f.cls}")
-                    added += 1
-            dropped = drop_secret_keys(baseline, findings)
-            save_baseline(args.baseline, baseline, note)
+            with cads._baseline_lock(args.baseline):
+                baseline = load_baseline(args.baseline)     # another run may have written it since
+                for f in findings:
+                    if f.subject not in baseline and not f.hidden_as:
+                        baseline[f.subject] = (f"class={f.cls}; {note}" if note
+                                               else f"class={f.cls}")
+                        added += 1
+                dropped = drop_secret_keys(baseline, findings)
+                save_baseline(args.baseline, baseline, note)
             _say(f"credential_hygiene: baseline updated — {added} entry(ies) recorded in "
                  f"{args.baseline}")
             if dropped:
@@ -2195,7 +2221,7 @@ def run(args) -> int:
             _say(f"  info: {len(other)} other store entr(ies) not judged (not git:/gh: "
                  f"targets): {first}")
         return 0
-    except FailClosed as e:
+    except (FailClosed, cads.FailClosed) as e:
         _say(f"credential_hygiene: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
 
