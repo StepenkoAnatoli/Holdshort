@@ -489,19 +489,21 @@ class AppDbSecrets(unittest.TestCase):
                     raise PermissionError(13, "Access is denied")
                 return real(*args, **kwargs)
             return act
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(cads, "READ_WAIT_S", 0.3), \
-                mock.patch.object(cads, "REPLACE_WAIT_S", 0.3):
+        with tempfile.TemporaryDirectory() as td:
             app, baseline = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "b.json"
             cads.save_baseline(baseline, {"0" * 64: ROW})
             update = ("--update-baseline", "--note", "one")
-            for windows, times, code in ((True, 2, 0), (True, 10 ** 6, 2)):
+            # the wait counts from the first try, and one on a slow disk took longer than 0.3 s (Windows CI on c081a1c0): a
+            # try that is to work has a minute, though it ends at the third
+            for times, code, wait_s in ((2, 0, 60), (10 ** 6, 2, 0.3)):
                 for what, real in (("replace", real_replace), ("read", real_read)):
                     before, calls = baseline.read_bytes(), []
                     patch = mock.patch.object(*((cads.os, "replace") if what == "replace" else (Path, "read_text")), refusing(real, times, calls))
-                    with self.subTest(what=what, times=times), mock.patch.object(cads, "_WINDOWS", windows), patch, \
+                    with self.subTest(what=what, times=times), mock.patch.object(cads, "_WINDOWS", True), patch, \
+                            mock.patch.object(cads, "READ_WAIT_S", wait_s), mock.patch.object(cads, "REPLACE_WAIT_S", wait_s), \
                             contextlib.redirect_stderr(io.StringIO()) as said:
                         self.assertEqual(self._on("2026-05-01", app, baseline, *update)[0], code)
-                    self.assertGreater(len(calls), 2)
+                    self.assertGreaterEqual(len(calls), 1 if code else 3)
                     if code:
                         self.assertRegex(said.getvalue(), r"\Aapp_db_secrets: FAIL-CLOSED [^\n]*Access is denied[^\n]*\n\Z")
                         self.assertEqual(baseline.read_bytes(), before)

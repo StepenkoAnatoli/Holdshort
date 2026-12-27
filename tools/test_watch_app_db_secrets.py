@@ -234,6 +234,7 @@ class Watcher(unittest.TestCase):
             app, baseline = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()}), Path(td) / "b.json"
             baseline.write_text(json.dumps({"digests": {hashlib.sha256(FAKE.encode()).hexdigest(): cads.new_row("x", "fixture", "t")}}))
             with mock.patch.dict(os.environ), mock.patch.object(watch.cads, "_WINDOWS", True), mock.patch.object(Path, "read_text", read), \
+                    mock.patch.object(watch.cads, "READ_WAIT_S", 60), \
                     redirect_stdout(io.StringIO()) as said:
                 self.assertEqual(watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")]), 0)
             self.assertEqual((said.getvalue(), len(calls)), ("", 6))
