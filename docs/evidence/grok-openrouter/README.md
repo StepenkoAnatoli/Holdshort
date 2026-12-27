@@ -6,7 +6,7 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 
 ## After the split of PR #186 (read this first)
 
-**No result in this folder comes from the current grader or protocol.** Protocol version 10 runs every candidate twice and has the outcome `needs-review`; everything here is older:
+**No result in this folder comes from the current grader or protocol.** Protocol version 11 runs every candidate twice and has the outcome `needs-review`; everything here is older:
 
 | evidence | graded by |
 |---|---|
@@ -14,11 +14,11 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 | `validation/`, `regrade/regrade.json` | #186's first sandboxed grader (`regrade.json` names no commit; it was committed at `b21dd89`, before `b7dfe04`), each candidate run once |
 | `validation-grader-v3/` to `-v8/` | #186's two-process graders (`b7dfe04` to `1e485e8`), each candidate run once |
 
-So a "pass" here is not a pass of version 10, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
+So a "pass" here is not a pass of version 11, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
 
 PR #186 was split into three stacked PRs: dispatch and spend ledger (#187), the sandboxed grader and calibration (#188), and this evidence pack. The code and these files arrived in the split as file snapshots of #186's head `b68667e`, not as #186's commits. So the commit hashes in the tables below name commits on #186's branch (`feat/grok-openrouter-real-dispatch`), and they do not appear in `main`'s history. The early ones on that branch (`44576c0` to `c6b8ba4`) committed the hidden tests and reference solutions in plain text, and this repository is public. That is why the 66 tasks are labelled public-smoke.
 
-The split then changed the graded path several times, so `PROTOCOL-66.json` in #188 is now **version 10**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py` on #188's head. No run has used version 7, 8, 9 or 10. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
+The split then changed the graded path several times, so `PROTOCOL-66.json` was **version 10** when #188 was merged, and is now **version 11**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py`. No run has used version 7, 8, 9, 10 or 11. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
 - **Version 7** (`c1c990fa…`, supersedes #186's version 6 `54dd362e…`). Four findings in #188's review, each with a red-first test:
   - **Legacy tasks** (the 20 gpt20 tasks): a candidate could define `sorted`, `len` or `ValueError` and replace the builtins the hidden test calls, so a wrong answer graded pass. Builtin names are no longer copied into the test's namespace.
   - **Hash flooding:** a forged reply whose set members all share one hash value stalled the runner into `invalid-run`. It is now a `security-failure`.
@@ -30,6 +30,7 @@ The split then changed the graded path several times, so `PROTOCOL-66.json` in #
   - BT4: real mode keeps one spend ledger and one replay ledger per OS user, so the $4.50 stop-at cannot be split across ledger files.
 - **Version 9** (F3): a trusted runner stalled by candidate data no longer turns a failing answer into `invalid-run`: an authenticated candidate-interaction record decides. The exact text is in `outcome-classes`.
 - **Version 10:** every candidate also runs in plain Python, and a pass needs both runs. A candidate that passes only the plain run is `needs-review`: never a pass, and never a qualification. A run says whether it is `complete`, and `openrouter_run_policy.py` refuses one that does not say so. That includes both `calibration-results.json` files here, which were written before the field existed.
+- **Version 11:** follow-ups of #188 in the grader. A date crosses between the test and the candidate with its zone, the zone's name and `fold`, and a Python installed where the candidate can write is refused with that reason.
 - **#186's review 8** (`4ed0e81`, `1e485e8`, `df21638` on #186's branch; rows below) was ported into #188, with its code changes under the split's version 9, not #186's "v7".
 - The membership fix (the operand of `in` never reaches candidate code) is #186's own review 7, carried into #188 unchanged.
 

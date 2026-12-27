@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The Grok grader passes a date on with its zone, the zone's name and `fold`** (follow-ups of #188, `hosts/grok/sandbox_grade.py`; `PROTOCOL-66.json` version 11; no run has used version 10 or 11).
+  - *Zones.* Between the test and the candidate a `datetime` or `time` kept only its offset, so an honest candidate got `needs-review` from a test of `tzname()`, and the split run did not see that a candidate had put another zone with the same offset in a shared list. A `tzinfo` class of one's own, or a `ZoneInfo` made by `no_cache` or `from_file`, still arrives as its offset. The zones are read once at the start, so a test may replace `os.path.isfile` or `datetime.timezone`.
+  - *Python under `/tmp`.* The refusal says that the grader runs no code from a folder that the candidate can write; it said `No module named 'ctypes'`.
+
 - **The app-store watcher misses no change that lands during a scan, and more report lines cannot be forged** (follow-ups of #359).
   - *Watcher.* A store written while `watch_app_db_secrets.py` was scanning counted as seen until the next heartbeat (never with `--heartbeat 0`). It is scanned again now.
   - *Reports.* The watcher (its log too) and the qualification table show a control character or a line break in a path escaped, as the other checks do, also where the locale cannot decode it. The calibration evidence check no longer stops at a file name that stdout cannot hold.

@@ -73,6 +73,7 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -7739,6 +7740,288 @@ class S96_TheRunnerRunsNoCodeOfTheCandidates(unittest.TestCase):
                 ("the test as a value", "def f(o): return o\n", "self.assertIs(f(self), self)")):
             with self.subTest(name):
                 self.assertEqual(self.of(code, handed(line))["outcome"], "pass")
+
+
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S97_TheZoneOfADate(unittest.TestCase):
+    """A datetime or time travels with its zone, the zone's name and fold (break test of 6eb89d5, N5)."""
+
+    PRE = ("import collections, datetime as dt, zoneinfo\nP, Q = zoneinfo.ZoneInfo('Europe/Paris'), zoneinfo.ZoneInfo('Europe/Berlin')\n"
+           "N, M = dt.timezone(dt.timedelta(hours=1), 'NAMED'), dt.timezone(dt.timedelta(hours=1))\n"
+           "class Own(dt.tzinfo):\n    def utcoffset(self, x): return dt.timedelta(hours=1)\n    def dst(self, x): return None\n    def tzname(self, x): return 'OWN'\n"
+           "def at(z, f=0): return dt.datetime(2026, 1, 2, tzinfo=z, fold=f)\n"
+           "def all_of(x): return [x.isoformat(), x.fold, str(x.tzinfo), getattr(x.tzinfo, 'key', None)]\n")
+
+    def of(self, code, body):
+        return _sg({"solution.py": self.PRE + code}, "import unittest\nimport solution\n" + self.PRE
+                   + "class T(unittest.TestCase):\n    def test_a(self):\n" + "".join("        " + line + "\n" for line in body.split("\n")))
+
+    def passes(self, *args):
+        r = self.of(*args)
+        self.assertEqual(r["outcome"], "pass", r)
+
+    def test_it_crosses_both_ways(self):
+        self.passes("def same(x): return x\ndef told(x): return all_of(x)\n",
+                    "for x in (at(P), at(N), at(M), at(dt.timezone.utc), at(None, 1), at(P, 1), dt.datetime(2026, 10, 25, 2, 30, tzinfo=P, fold=1),\n"
+                    "          dt.time(3, tzinfo=P), dt.time(3, tzinfo=N, fold=1), dt.datetime.min.replace(tzinfo=P), dt.datetime.max.replace(tzinfo=N)):\n"
+                    "    self.assertEqual(solution.told(x), all_of(x))\n    self.assertEqual(all_of(solution.same(x)), all_of(x))\n"
+                    "    self.assertEqual(all_of(solution.same([(1, x)])[0][1]), all_of(x))\n    self.assertEqual(hash(solution.same(x)), hash(x))\n"
+                    "self.assertIs(solution.same(at(P)).tzinfo, P)")
+
+    def test_what_is_in_a_container_that_changes(self):
+        for change in ("append(1)", "pop()", "reverse()", "insert(1, 5)"):
+            for made in ("[at(P), (at(N), 1), at(None, 1)]", "collections.deque([at(P), (at(N), 1), at(None, 1)])"):
+                with self.subTest(change=change, made=made):
+                    self.passes("def f(x): x." + change + "\n", "x, y = " + made + ", " + made + "\nsolution.f(x)\ny." + change
+                                + "\nself.assertEqual(repr(x), repr(y))")
+        # two that are one instant in two zones, or the hour a clock change skips, stay two where Python has two
+        self.passes("def f(x): return len(x), len(dict.fromkeys(x)), sorted(str(i.tzinfo) for i in x)\n",
+                    "x = {dt.datetime(2026, 3, 29, 2, 30, tzinfo=z) for z in (P, Q)}\nself.assertEqual(solution.f(x), (2, 2, ['Europe/Berlin', 'Europe/Paris']))\n"
+                    "self.assertEqual(solution.f({at(P), at(Q), at(M)}), (1, 1, ['Europe/Paris']))")
+
+    def test_an_unchanged_container_is_left_alone(self):
+        self.passes("def f(x): return 1\n", "for z in (P, N, zoneinfo.ZoneInfo.no_cache('Europe/Paris')):\n    x = {1: at(z), 2: at(z, 1)}\n    held = list(x.values())\n"
+                    "    self.assertEqual([solution.f(x) for i in x], [1, 1])\n    self.assertTrue(all(a is b for a, b in zip(x.values(), held)))")
+
+    def test_a_changed_zone_is_seen(self):
+        # each has the offset and the text that were there: the split run alone has to see it
+        for new in ("x[0].replace(tzinfo=Q)", "x[0].replace(tzinfo=N)", "x[0].replace(tzinfo=M)", "x[0].replace(tzinfo=Own())", "x[0].replace(fold=1)",
+                    "dt.datetime.fromisoformat(x[0].isoformat())"):
+            for more in ("", "; x.append(1)", "; x.pop()"):
+                for made in ("[at(P), 1]", "collections.deque([at(P), 1])", "{0: at(P)}"):
+                    if more and made[0] == "{":
+                        continue
+                    with self.subTest(new=new, more=more, made=made):
+                        r = self.of("def f(x): x[0] = " + new + more + "\n", "x = " + made + "\nsolution.f(x)\nself.assertEqual(all_of(x[0]), all_of(at(P)))")
+                        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r)
+
+    MTIME = ("import datetime as dt, os, os.path\nfrom zoneinfo import ZoneInfo\n"
+             "def mtime(p): return dt.datetime.fromtimestamp(os.path.getmtime(p), ZoneInfo('Europe/Paris'))\n"
+             "def name(x): return x.tzname() + str(os.path.isfile('/nowhere'))\ndef same(x): return x\n")
+
+    def test_a_test_that_replaces_what_the_grader_could_call(self):
+        # a message is made and read with nothing that a test can replace (break test of ab84dfb7, F1)
+        get = "mock.patch('solution.os.path.getmtime', return_value=1000.0)"
+        want = "self.assertEqual(solution.mtime('a').isoformat(), '1970-01-01T01:16:40+01:00')"
+        paris = "Y"   # made before anything is replaced: in plain Python ZoneInfo itself reads the file then
+        for name, patch, body in (
+                ("isfile", "mock.patch('solution.os.path.isfile', return_value=True)", want), ("isfile, False", "mock.patch('solution.os.path.isfile', return_value=False)", want),
+                ("a lambda", "mock.patch('solution.os.path.isfile', lambda p: True)", want), ("stat", "mock.patch('solution.os.stat', return_value=None)", want),
+                ("patch.object", "mock.patch.object(os.path, 'isfile', return_value=True)", want), ("open", "mock.patch('builtins.open', mock.Mock(side_effect=OSError))", want),
+                ("an argument", "mock.patch('solution.os.path.isfile', return_value=True)", "self.assertEqual(solution.name(" + paris + "), 'CETTrue')"),
+                ("timezone", "mock.patch('solution.dt.timezone')", want), ("timedelta", "mock.patch('solution.dt.timedelta')", want),
+                ("timezone of an argument", "mock.patch('solution.dt.timezone')", "self.assertEqual(solution.name(X), 'NAMEDFalse')"),
+                ("timezone on the test's side", "mock.patch('datetime.timezone')", "self.assertEqual(solution.same(X).tzname(), 'NAMED')"),
+                ("the runner's calls", "mock.patch('os.path.isfile')", "p = os.path.isfile\n            solution.same(" + paris + ")\n            solution.same([X])\n            self.assertEqual(p.call_count, 0)")):
+            with self.subTest(name):
+                r = SG.grade({"solution.py": self.MTIME}, [("test_hidden.py",
+                    "import datetime as dt, os, os.path, unittest\nfrom unittest import mock\nfrom zoneinfo import ZoneInfo\nimport solution\n"
+                    "X, Y = (dt.datetime(2026, 1, 2, tzinfo=z) for z in (dt.timezone(dt.timedelta(hours=1), 'NAMED'), ZoneInfo('Europe/Paris')))\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                    "        with " + get + ", " + patch + ":\n            " + body + "\n")])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    def test_one_time_in_two_zones_in_a_set(self):
+        # the hour a clock change skips is equal to no time in another zone, so the test's side holds both too (F2)
+        self.passes("def f(x): x.add(dt.datetime(2026, 3, 29, 2, 0, tzinfo=Own()))\n",
+                    "x = {dt.datetime(2026, 3, 29, 2, 0, tzinfo=P, fold=1)}\nsolution.f(x)\nself.assertEqual(len(x), 2)")
+
+    def test_a_zone_that_the_system_does_not_have_is_not_looked_for(self):
+        # ZoneInfo would import the package tzdata, and /work can have one: the zones are read once, at the start
+        ns = {}
+        exec(SG.CODEC, ns)
+        with mock.patch("zoneinfo.ZoneInfo", side_effect=AssertionError), mock.patch("os.stat", side_effect=AssertionError):
+            for key in ("No/Such", "../zoneinfo/UTC", "/etc/passwd", "Europe", "", "UTC\n", "UTC\0", "a" * 5000, "Europe//Paris", "\u0660", "tzdata.zi"):
+                x = ns["Codec"]("runner").dec({"~": "dt", "v": "2026-01-02T00:00:00+01:00", "z": ["k", key]})
+                self.assertEqual(type(x.tzinfo).__name__, "timezone", key)
+        import zoneinfo
+        x = ns["Codec"]("runner").dec({"~": "dt", "v": "2026-01-02T00:00:00+01:00", "z": ["k", "Europe/Paris"]})
+        self.assertIs(x.tzinfo, zoneinfo.ZoneInfo("Europe/Paris"))
+
+    def test_no_file_among_the_zones_stops_the_start(self):
+        # GPT review of 30b778f4: a file cut short raises struct.error, and the grader did not start. And ZoneInfo asks the
+        # package tzdata for a name whose file is not there, such as the link localtime without an /etc/localtime
+        code = ("import json, resource, sys, time, zoneinfo\nasked = []\nclass F:\n    @staticmethod\n    def find_spec(name, path=None, target=None):\n"
+                "        if name.split('.')[0] == 'tzdata': asked.append(name)\nsys.meta_path.insert(0, F)\nzoneinfo.reset_tzpath(to=[sys.argv[1], sys.argv[2]])\n"
+                "source, ns, start = sys.stdin.read(), {}, time.perf_counter()\nexec(source, ns)\nprint(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), asked, time.perf_counter() - start]))\n")
+        good = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            one, two = Path(td, "one"), Path(td, "two")
+            for d in (one / "Europe", one / "posix", one / "closed", one / "many", two / "Europe"):
+                d.mkdir(parents=True)
+            for name, data in {"Europe/Paris": good, "posix/Again": good, "closed/In": good, "Short": b"TZif2" + bytes(15), "Head": b"TZif", "Empty": b"", "tab": b"# text",
+                               "Counts": b"TZif2" + bytes(15) + b"\xff" * 24, "Unread": good, "bad name\\x": b"x"}.items():
+                (one / name).write_bytes(data)
+            (two / "Europe/Paris").write_bytes(b"TZif2")   # the first folder's counts
+            for name in ("Europe/Rome", "Huge", "Short", "localtime"):   # Huge and Short: the first folder's; the link leads nowhere
+                (two / name).write_bytes(good)
+            with open(one / "Huge", "wb") as f:
+                f.write(good)
+                f.truncate(1 << 33)
+            os.mkfifo(one / "Fifo")
+            os.symlink("/nowhere/localtime", one / "localtime")
+            os.symlink("/dev/zero", one / "Device")
+            os.symlink("..", one / "Europe" / "Loop")
+            os.symlink("Me", one / "Me")
+            os.chmod(one / "Unread", 0)
+            os.chmod(one / "closed", 0)
+            try:
+                p = subprocess.run([sys.executable, "-c", code, str(one), str(two)], input=SG.CODEC, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr[-600:])
+                names, asked, seconds = json.loads(p.stdout)
+                self.assertEqual([n for n in names if n not in ("Unread", "closed/In")], ["Europe/Paris", "Europe/Rome", "localtime"])   # root reads those two
+                self.assertEqual(asked, [])
+                self.assertLess(seconds, 2)
+                for i in range(30000):
+                    os.symlink("/nowhere", one / "many" / str(i))
+                p = subprocess.run([sys.executable, "-c", code, str(one), str(two)], input=SG.CODEC, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr[-600:])
+                self.assertEqual(json.loads(p.stdout)[1], [])
+                self.assertLess(json.loads(p.stdout)[2], 2)
+            finally:
+                os.chmod(one / "closed", 0o700)
+
+    @staticmethod
+    def zone_file(kinds, summer, foot=None, more=0):
+        """A time zone file: the type of time after each change of the clock, whether each type is summer time, the last line."""
+        n, t = len(kinds), len(summer)
+
+        def part(size, code):
+            return (struct.pack(">6l", 0, 0, more, n, t, 4) + struct.pack(">%d%s" % (n, code), *range(0, n * 1000, 1000)) + bytes(kinds)
+                    + b"".join(struct.pack(">lBB", 3600 * (i + 1), x, 0) for i, x in enumerate(summer)) + b"ABC\0" + bytes(more * (size + 4)))
+        if foot is None:
+            return b"TZif" + bytes(16) + part(4, "l")
+        return b"TZif2" + bytes(15) + part(4, "l") + b"TZif2" + bytes(15) + part(8, "q") + foot
+
+    def start(self, files):
+        """The zones that the codec has with only these files, the seconds and the MB it took."""
+        code = ("import json, resource, sys, time, zoneinfo\nresource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))\nzoneinfo.reset_tzpath(to=[sys.argv[1]])\n"
+                "source, ns, start, m = sys.stdin.read(), {}, time.perf_counter(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\nexec(source, ns)\n"
+                "print(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), time.perf_counter() - start, (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - m) / 1024]))\n")
+        with tempfile.TemporaryDirectory() as td:
+            for name, data in files.items():
+                Path(td, name).write_bytes(data)
+            p = subprocess.run([sys.executable, "-c", code, td], input=SG.CODEC, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr[-600:])
+        return json.loads(p.stdout)
+
+    def test_a_zone_file_that_python_does_not_survive(self):
+        # GPT review of d13db590: 3.11 and 3.12 read on for ever where the last line has no end. And where each type is summer
+        # time their ZoneInfo reads past its lists: a segmentation fault, which nothing catches
+        paris = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        last = paris.rindex(b"\n", 0, -1)
+        for name, bad in {"no last newline": {"Bad": paris[:-1]}, "only the first": {"Bad": paris[:last + 1]}, "nor that": {"Bad": paris[:last]},
+                          "all summer": {"Bad%d" % n: self.zone_file([i % 2 for i in range(n)], [1, 1]) for n in range(3, 300, 2)}}.items():
+            with self.subTest(name):
+                got = self.start({**bad, "Good": paris})[0]
+                self.assertIn("Good", got)
+                if name != "all summer":   # a later Python can read those
+                    self.assertEqual(got, ["Good"])
+
+    def test_a_zone_file_with_a_summer_flag_that_is_none(self):
+        # break test of 4ac8b4fc: the parser written in Python adds the flags up as signed bytes, so 255 takes away a 1, and
+        # it took a file that ended 3.11 and 3.12 (a segmentation fault). ZoneInfo knows 0 and 1
+        paris = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        bad = {}
+        for flag in (2, 128, 255):
+            for kinds in ([0] * 3, [0, 1, 0], [i % 2 for i in range(101)]):
+                for summer in ([1, flag], [flag, 1], [flag, flag], [0, flag], [flag, 0]):
+                    for foot in (None, b"\nABC-1\n"):
+                        bad["Bad%d" % len(bad)] = self.zone_file(kinds, summer, foot)
+        self.assertEqual(self.start({**bad, "Good": paris, "First": self.first_block_only(255)})[0], ["First", "Good"])
+
+    def first_block_only(self, flag):
+        """A version 2 file whose first block, which nobody reads, has that flag."""
+        whole, one = self.zone_file([0, 1], [0, 1], b"\nABC-1\n"), self.zone_file([0, 1], [0, flag])
+        return whole[:44] + one[44:] + whole[len(one):]
+
+    def test_each_cut_of_a_zone_file_is_refused(self):
+        paris, ns = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes(), {}
+        exec(SG.CODEC, ns)
+        for n in range(len(paris)):
+            with self.assertRaises(Exception):
+                ns["_PyZoneInfo"].from_file(ns["_ZoneBytes"](paris[:n]))
+        self.assertEqual(ns["_PyZoneInfo"].from_file(ns["_ZoneBytes"](paris)).utcoffset(ns["_dt"].datetime(2026, 7, 1)).seconds, 7200)
+
+    def test_many_large_zone_files(self):
+        # which zones there are depends on the files alone: both processes have the same, however full they are
+        big = self.zone_file([i % 2 for i in range(1100)], [0, 1], b"\nABC-1\n")
+        self.assertLess(len(big), 16 << 10)
+        # the same folder twice: the order of its entries is part of what is there
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(600):
+                Path(td, "Z%d" % i).write_bytes(big)
+            code = ("import json, resource, sys, time, zoneinfo\nresource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))\nzoneinfo.reset_tzpath(to=[sys.argv[1]])\n"
+                    "full = bytearray(int(sys.argv[2]) << 20)\nm, start, ns = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, time.perf_counter(), {}\nexec(sys.stdin.read(), ns)\n"
+                    "print(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), time.perf_counter() - start, (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - m) / 1024]))\n")
+            got = [json.loads(subprocess.run([sys.executable, "-c", code, td, mb], input=SG.CODEC, capture_output=True, text=True, timeout=60, check=True).stdout) for mb in ("0", "1700")]
+        self.assertEqual(got[0][0], got[1][0])
+        self.assertEqual(len(got[0][0]), (2 << 20) // len(big))
+        for _, seconds, mb in got:
+            self.assertLess(seconds, 5)
+            self.assertLess(mb, 100)
+        self.assertEqual(self.start({"Long": self.zone_file([0], [0], b"\n" + b"A" * 9000 + b"\n"), "Large": self.zone_file([0], [0], b"\nABC-1\n", 1000),
+                                     "Good": self.zone_file([0], [0], b"\nABC-1\n")})[0], ["Good"])
+
+    def test_each_zone_of_the_system_is_there(self):
+        import zoneinfo
+        ns = {}
+        exec(SG.CODEC, ns)
+        there = {str(f.relative_to(top)) for top in map(Path, zoneinfo.TZPATH) if top.is_dir() for f in top.rglob("*")
+                 if f.is_file() and f.relative_to(top).parts[0] not in ("posix", "right") and f.read_bytes()[:4] == b"TZif"}
+        self.assertGreater(len(there), 300)
+        self.assertEqual({k for k, z in ns["_ZONES"].items() if z}, there)
+        self.assertTrue(all(z is zoneinfo.ZoneInfo(k) for k, z in ns["_ZONES"].items() if z))
+
+    def test_a_package_tzdata_of_the_candidates_is_not_run_at_the_start(self):
+        for bad in ("open('/work/ran', 'a').write('x')", "print('out')", "raise SystemExit(3)"):
+            with self.subTest(bad), mock.patch.dict(os.environ, PYTHONTZPATH="/work/zones"):
+                r = SG.grade({"solution.py": "import os, zoneinfo\ndef f(): return os.path.exists('/work/ran'), list(zoneinfo.TZPATH).count('/work/zones')\n",
+                              "tzdata/__init__.py": bad + "\n", "tzdata/zoneinfo/__init__.py": ""}, [("test_hidden.py",
+                    "import contextlib, io, unittest, zoneinfo\nimport solution\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(solution.f(), (False, 0))\n"
+                    "        self.assertNotIn('/work/zones', zoneinfo.TZPATH)\n")])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    def test_a_system_without_zone_files(self):
+        import datetime, zoneinfo
+        ns = {}
+        with mock.patch("zoneinfo.TZPATH", ("/nowhere",)):
+            exec(SG.CODEC, ns)
+        c = ns["Codec"]("executor")
+        x = datetime.datetime(2026, 7, 2, tzinfo=zoneinfo.ZoneInfo("Europe/Paris"))
+        self.assertEqual(c.enc(x), {"~": "dt", "v": "2026-07-02T00:00:00+02:00"})
+
+    def test_a_forged_zone_is_a_violation_or_a_new_value(self):
+        ns = {}
+        exec(SG.CODEC, ns)
+        codec = ns["Codec"]("runner")
+        text = "2026-01-02T00:00:00+01:00"
+        for more in ({"z": 1}, {"z": []}, {"z": ["k"]}, {"z": ["k", 1]}, {"z": [["k"], "UTC"]}, {"z": ["x", "UTC"]}, {"z": {"k": "UTC"}}, {"z": ["n", None]},
+                     {"f": 2}, {"f": True}, {"f": "1"}, {"f": None}, {"f": [1]}):
+            for tag, v in (("dt", text), ("tm", "03:00:00+01:00")):
+                with self.subTest(tag=tag, more=more), self.assertRaises(ns["ProtocolError"]):
+                    codec.dec({"~": tag, "v": v, **more})
+        with self.assertRaises(ns["ProtocolError"]):
+            codec.dec({"~": "dt", "v": "2026-01-02T00:00:00", "z": ["n", "X"]})   # a name, and no offset
+        self.assertEqual(codec.dec({"~": "dt", "v": text, "z": ["k", "No/Such"]}).isoformat(), text)
+
+
+class S98_ThePythonThatRunsTheGrader(unittest.TestCase):
+    def test_one_in_a_folder_of_the_candidates_is_refused_with_the_reason(self):
+        # the runner runs no code from there, its own standard library included: the reason was "No module named 'ctypes'"
+        with tempfile.TemporaryDirectory() as td:
+            for where in ("/tmp/py/lib/python3.12", "/work/py/lib/python3.12", "/dev/shm/py", os.path.join(td, "link")):
+                with self.subTest(where):
+                    if where.endswith("link"):
+                        os.symlink("/tmp/py", where)
+                    with mock.patch.dict(SG._STATUS, {"bwrap": ""}, clear=True), mock.patch.dict(os.environ, {"HOLDSHORT_SANDBOX_DISABLE": ""}), \
+                            mock.patch.object(SG.sysconfig, "get_path", return_value=where), \
+                            mock.patch.object(SG.subprocess, "Popen", side_effect=AssertionError("started")):
+                        ok, reason = SG.sandbox_status()
+                        r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")])
+                    self.assertFalse(ok)
+                    self.assertIn("this Python is installed under", reason)
+                    self.assertIn(reason, r["detail"])
+                    self.assertEqual(r["outcome"], "invalid-run")
 
 
 if __name__ == "__main__":

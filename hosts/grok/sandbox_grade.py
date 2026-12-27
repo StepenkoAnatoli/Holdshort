@@ -144,9 +144,13 @@ EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot rep
                   "the run was ended"}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, collections.abc as _abc, contextlib as _ctx
-import datetime as _dt, decimal as _dec, fractions as _fr, numbers as _num, os as _os
+import datetime as _datetime, decimal as _dec, fractions as _fr, numbers as _num, os as _os
 import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
+from io import BytesIO as _BytesIO
+from zoneinfo._common import load_data as _zone_data
+from zoneinfo._zoneinfo import ZoneInfo as _PyZoneInfo
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
+_dt = type(_sys.implementation)(**vars(_datetime))   # as it is now: a test can replace datetime.timezone
 
 MAX_MSG = 16 << 20
 MAX_DEPTH = 64
@@ -158,6 +162,8 @@ if hasattr(_sys, "set_int_max_str_digits"):
 MAX_STR = 4 << 20
 MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
 MAX_DECIMAL = 10000   # characters of one Decimal's text: read in linear time (200 refused an honest 300-digit result)
+# of the system's time zones, read at the start: it has some 600 names, 550 KB in all, the longest file 4 KB
+MAX_ZONE_FILES, MAX_ZONE_BYTES, MAX_ZONES_BYTES = 5000, 16 << 10, 2 << 20
 MAX_CLASS_NAME, MAX_CLASS_BASES = 80, 8   # of an exception class described to the runner
 MAX_ENV = 512   # environment variables one message may carry
 MAX_KEY_NODES = 1 << 20   # parts of one container's keys, counted as often as they are met: hashing a tuple meets them all
@@ -378,7 +384,99 @@ def _own_zone(x):
     """Whether a datetime or time (exact type) has a tzinfo that is not the standard library's: its methods run Python
     code, which can answer differently each time."""
     z = type(x.tzinfo)
-    return not (x.tzinfo is None or z is _dt.timezone or z is _zi.ZoneInfo)
+    return not (x.tzinfo is None or z is _dt.timezone or z is _ZONEINFO)
+
+
+class _ZoneBytes(_BytesIO):
+    """A time zone file's bytes. Reading on at their end raises, and so does the 1,000th read (a real file needs some 50): so
+    every loop over them ends. Python 3.11 and 3.12 look for the end of the last line for ever in a file cut short there."""
+    reads = 0
+
+    def read(self, n=-1):
+        self.reads += 1
+        out = super().read(n)
+        if self.reads >= 1000 or not out and n != 0:
+            raise ValueError("a time zone file cut short, or not one")
+        return out
+
+
+def _read_zones():
+    """name -> ZoneInfo, or None when its file is no use, for each zone that the system has a file of. Read once, at the
+    start: later a test can have replaced os.stat or open, which ZoneInfo calls (break test of ab84dfb7, F1). Only regular
+    files that are there are tried: for any other name ZoneInfo imports the package tzdata, which the candidate can have a
+    file of. Whatever one file raises, that name alone is left out. Each file is read here first, and parsed from those
+    bytes, so ZoneInfo opens only one that is short and whole. The limits depend on the files alone, so both processes
+    have the same zones (GPT reviews of 30b778f4 and d13db590)."""
+    out, whole, left, room = {}, set(), MAX_ZONE_FILES, MAX_ZONES_BYTES
+    for top in _zi.TZPATH:
+        todo = [""]
+        while todo:
+            folder = todo.pop()
+            try:
+                with _os.scandir(top + "/" + folder) as entries:
+                    for e in entries:
+                        left -= 1
+                        if left < 0:
+                            return out
+                        name = folder + e.name
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if name not in ("posix", "right"):   # each zone again
+                                    todo.append(name + "/")
+                            elif name not in out and e.is_file():
+                                out[name] = None   # the first folder's file counts, usable or not, as for ZoneInfo
+                                with open(e.path, "rb") as f:
+                                    data = f.read(MAX_ZONE_BYTES + 1)
+                                room -= len(data)
+                                if room < 0:
+                                    return out
+                                if len(data) <= MAX_ZONE_BYTES:
+                                    # the one written in Python first: it raises where 3.11's and 3.12's own reads past
+                                    # the end of its lists, which can end the process. Many names are one file
+                                    if data not in whole:
+                                        if not {0, 1}.issuperset(_zone_data(_ZoneBytes(data))[3]):
+                                            continue   # the parser below adds these flags up, and 255 is -1 to it
+                                        _PyZoneInfo.from_file(_ZoneBytes(data))
+                                        whole.add(data)
+                                    out[name] = _zi.ZoneInfo(name)
+                        except Exception:   # not a time zone's file (zone.tab), cut short, not readable
+                            pass
+            except OSError:   # no such folder, or not readable
+                pass
+    return out
+
+
+_ZONEINFO, _ZONES = _zi.ZoneInfo, _read_zones()
+
+
+def _zone_of(x):
+    """What isoformat() does not tell of the zone of a datetime or time (exact type): ["k", key] of a ZoneInfo that its
+    key gives, ["n", name] of a fixed offset with a name of its own, or None. None too for a zone that cannot be told
+    (a class of its own, a ZoneInfo made without the cache or from a file): its copy has the offset alone."""
+    z = x.tzinfo
+    if z is None or z is _dt.timezone.utc:
+        return None
+    if type(z) is _ZONEINFO and type(z.key) is str and _ZONES.get(z.key) is z:
+        return ["k", z.key]
+    if type(z) is _dt.timezone:
+        name = _cut(z.tzname(None), None)
+        if name[:3] != "UTC" or name != _dt.timezone(z.utcoffset(None)).tzname(None):
+            return ["n", name]
+    return None
+
+
+def _with_zone(x, zone, fold):
+    """x, read from its text, with the zone (_zone_of) and the fold that were sent beside it, or ProtocolError. They are the
+    other side's word, so they only ever make a new value; one the runner holds stays only when all of it is the same."""
+    if zone is not None:
+        if not (type(zone) is list and len(zone) == 2 and type(zone[1]) is str and len(zone[1]) <= MAX_STR
+                and (zone[0] == "k" or zone[0] == "n" and x.tzinfo is not None)):
+            raise ProtocolError("bad time zone")
+        z = _ZONES.get(zone[1]) if zone[0] == "k" else _dt.timezone(x.tzinfo.utcoffset(None), zone[1])
+        x = x if z is None else x.replace(tzinfo=z)
+    if type(fold) is not int or fold not in (0, 1):
+        raise ProtocolError("bad fold")
+    return x.replace(fold=fold)
 
 
 def _sync_plain(v, memo=None):
@@ -409,9 +507,9 @@ def _sent_text(x):
 def _sync_same(a, b, memo=None):
     """True only when a and b are the same data: the same object, or values of the same exact type that the decoder
     builds, in the same order, with every number the same bits (1, True and 1.0 differ, so do 0.0 and -0.0).
-    A value the codec carries with a loss is not the same as its copy, so a container holding one is rebuilt by
-    every sync, as before 26a9aec: a datetime or time with a tzinfo other than a fixed offset, a tzinfo's name or
-    fold=1 (isoformat keeps none of these).
+    A datetime or time is the same when its text, zone (_zone_of) and fold are. A value the codec carries with a loss is
+    not the same as its copy, so a container holding one is rebuilt by every sync, as before 26a9aec: a datetime or time
+    of the test's with a tzinfo class of its own.
     Anything else is not the same, so the caller replaces it, as before (Codex on 26a9aec: unchanged containers are
     left untouched; break test of 81b2419: every type the decoder builds, never a candidate's __eq__).
     A shared container (list, dict, set, bytearray, deque, OrderedDict, Counter, defaultdict) is the same only when it
@@ -433,9 +531,9 @@ def _sync_same(a, b, memo=None):
     if t is complex:
         return a.real.hex() == b.real.hex() and a.imag.hex() == b.imag.hex()
     if _sync_is_one_of(t, _SYNC_REPR):
-        if t is _dt.datetime or t is _dt.time:   # by the text, which is all that travels
+        if t is _dt.datetime or t is _dt.time:   # by all that travels
             sent = _sent_text(a)
-            return not _own_zone(b) and (sent is not None or not _own_zone(a)) and (sent or a.isoformat()) == b.isoformat()
+            return a.fold == b.fold and _zone_of(a) == _zone_of(b) and not _own_zone(b) and (sent is not None or not _own_zone(a)) and (sent or a.isoformat()) == b.isoformat()
         return repr(a) == repr(b)
     if t is tuple or _sync_is_namedtuple(t) or _sync_nt_shape(t) is not None:
         # tuple's own length and iterator: a namedtuple-shaped class may define __len__ or __iter__ (break test of
@@ -458,7 +556,7 @@ def _sync_same_items(a, b, memo):
 
 def _made_of(k, memo, nan=False):
     """A value without shared containers in it, by its parts: objects by identity, plain values by type and exact text, a
-    datetime or time by its text (the one it was last sent as, when its zone is the candidate's own), a NaN by identity,
+    datetime or time by its text (the one it was last sent as, when its zone is the candidate's own), zone and fold, a NaN by identity,
     or with nan by its text. A number for each different one, and each shared part of nested tuples once (memo:
     x = (x, x) many times over). No __hash__ or __eq__ of an object runs."""
     if id(k) in memo:
@@ -471,7 +569,8 @@ def _made_of(k, memo, nan=False):
         parts = ("frozenset", tuple(sorted([_made_of(i, memo, nan) for i in k])))
     elif t is _dt.datetime or t is _dt.time:
         text = _sent_text(k)
-        parts = ("object", id(k)) if text is None and _own_zone(k) else (id(t), text or k.isoformat())
+        parts = ("object", id(k)) if text is None and _own_zone(k) else (
+            id(t), text or k.isoformat(), k.fold, *(_zone_of(k) or ()))
     elif not _sync_plain(k):
         parts = ("object", id(k))
     else:
@@ -785,9 +884,17 @@ class Codec:
         return text
 
     def _iso(self, tag, x, d):
-        """A datetime or time as text; one without a text travels as a reference to the candidate's object."""
-        text = self._text_of(x)
-        return self._ref(x, d) if text is None else {"~": tag, "v": text}
+        """A datetime or time as text, with its zone and fold; one without a text travels as a reference to the
+        candidate's object."""
+        text, zone = self._text_of(x), _zone_of(x)
+        if text is None:
+            return self._ref(x, d)
+        out = {"~": tag, "v": text}
+        if zone is not None:
+            out["z"] = zone
+        if x.fold:
+            out["f"] = 1
+        return out
 
     def _grew(self, n):
         """The value being encoded expands by n more nodes on the runner's side, which charges them (_charge). Counted
@@ -1418,7 +1525,10 @@ class Codec:
                 s = v["v"]
                 if not isinstance(s, str) or len(s) > 64:
                     raise ProtocolError("bad date")
-                return {"dt": _dt.datetime, "date": _dt.date, "tm": _dt.time}[tag].fromisoformat(s)
+                if tag == "date":
+                    return _dt.date.fromisoformat(s)
+                x = (_dt.datetime if tag == "dt" else _dt.time).fromisoformat(s)
+                return _with_zone(x, v.get("z"), v.get("f", 0)) if "z" in v or "f" in v else x
             if tag == "td":
                 days, secs, us = (self._int(i) for i in v["v"])
                 return _dt.timedelta(days=days, seconds=secs, microseconds=us)
@@ -1663,6 +1773,11 @@ class ExecCodec(Codec):
                 cache[h] = None
         return cache[h]
 
+    def _copy_of(self, m):
+        """The runner's copy of a datetime or time (exact type), or None when it has no text."""
+        text = self._text_of(m)
+        return None if text is None else _with_zone(type(m).fromisoformat(text), _zone_of(m), m.fold)
+
     def _wire_hash(self, m, ask, memo, d=0):
         """A hash that is equal for two members whenever the runner's copies of them hash equal, or None when the
         runner's copy is unhashable. No candidate code runs but the __hash__ of an object, and only with ask."""
@@ -1677,9 +1792,9 @@ class ExecCodec(Codec):
         if _sync_is_one_of(t, _SYNC_SHARED):
             return None
         if t is _dt.datetime or t is _dt.time:
-            text = self._text_of(m)
-            if text is not None:
-                return hash(t.fromisoformat(text))
+            copy = self._copy_of(m)
+            if copy is not None:
+                return hash(copy)
         elif _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
             try:
                 return hash(m)
@@ -1720,13 +1835,13 @@ class ExecCodec(Codec):
 
     @staticmethod
     def _zoned(members):
-        """Whether a datetime or time whose zone is more than a fixed offset is among members or in their tuples."""
+        """Whether a datetime or time whose zone does not travel (_zone_of) is among members or in their tuples."""
         seen, todo = set(), list(members)
         while todo:
             m = todo.pop()
             t = type(m)
             if t is _dt.datetime or t is _dt.time:
-                if m.tzinfo is not None and type(m.tzinfo) is not _dt.timezone:
+                if m.tzinfo is not None and type(m.tzinfo) is not _dt.timezone and _zone_of(m) is None:
                     return True
             elif t is not str and t is not int and (t is tuple or t is frozenset or _sync_nt_shape(t) is not None):
                 if id(m) not in seen:
@@ -1744,9 +1859,15 @@ class ExecCodec(Codec):
         if self._shared_parts(members) > MAX_KEY_NODES:
             return False   # x = (x, x) twenty times over: every hash of it on the runner's side walks all of it
         if self._zoned(members):
-            # datetimes that differ here can decode to one instant: different zones, a zone of the candidate's own, or
-            # the hour a clock change skips. The runner would hold fewer members, so equal hashes are refused
-            hashes = [self._wire_hash(m, ask, memo) for m in members if type(m) is not str and type(m) is not int]
+            # datetimes that differ here can decode to one instant: a zone of the candidate's own, or the hour a clock
+            # change skips. The runner would hold fewer members, so equal copies are refused; the hour skipped equals no
+            # time in another zone. Tuples of them are judged by hash
+            hashes = []
+            for m in members:
+                t = type(m)
+                if t is not str and t is not int:
+                    copy = self._copy_of(m) if t is _dt.datetime or t is _dt.time else None
+                    hashes.append(self._wire_hash(m, ask, memo) if copy is None else copy)
             if len(set(hashes)) < len(hashes):
                 return False
         for m in members:
@@ -4225,6 +4346,15 @@ class SandboxUnavailable(RuntimeError):
     pass
 
 
+def _misplaced_python() -> str:
+    """Why this Python cannot run the grader where it is installed, or ''. The runner runs no code from a folder that the
+    candidate can write (WRITABLE in RUNNER), its own standard library included; it said only "No module named 'ctypes'"."""
+    lib = os.path.realpath(sysconfig.get_path("stdlib"))
+    top = next((d for d in ("/work", "/tmp", "/dev/shm") if lib.startswith(d + "/")), "")
+    return top and (f"this Python is installed under {top} (its standard library is {lib}), which a sandbox gives to the "
+                    "candidate, so the grader runs no code from there: use a Python installed elsewhere")
+
+
 def _interpreter_paths(exe: Path) -> list[str]:
     """What this interpreter needs besides /usr: itself, its standard library and the shared libraries beside it. Not
     its whole prefix: for ~/.local/bin/python3 that is ~/.local, with this user's keys, tokens and spend ledger in it
@@ -4829,6 +4959,8 @@ def sandbox_status(refresh: bool = False) -> tuple[bool, str]:
     try:
         if _bwrap():
             raise SandboxUnavailable(_bwrap())
+        if _misplaced_python():
+            raise SandboxUnavailable(_misplaced_python())
         seccomp_program()
         tests = [("test_probe.py", "import unittest, os\nfrom probe import f, net\nclass T(unittest.TestCase):\n"
                   "    def test_value(self): self.assertEqual(f(), 41 + 1)\n"
