@@ -1173,10 +1173,31 @@ class RequiredCheck(unittest.TestCase):
 
     def job(self):
         text = (gate.REPO_ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
-        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  \S)", text)
+        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  [^\s#])", text)
         self.assertEqual(text.count("    name: regression-gate\n"), 1)
         self.assertIn("    name: regression-gate\n", job)
         return text, job
+
+    def conditions(self, job):
+        """Every `if:` of the job and of its steps: a step that is skipped leaves its job green. YAML can spell the key in
+        many ways, so any line but a plain `key: value` fails. This guards against mistakes, not against someone who
+        changes the workflow and this test."""
+        found, script = [], None
+        for line in job.splitlines():
+            if not line.strip(" ") or script is not None and len(line) - len(line.lstrip(" ")) > script:
+                continue
+            script = None
+            if line.lstrip(" ").startswith("#"):
+                continue
+            key = re.fullmatch(r"( *(?:- +)?)([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*))?", line)
+            value = key[3] or "" if key else ""
+            if key and (key[2], value) == ("run", "|"):
+                script = len(key[1])
+            elif not key or re.match(r"[{&*!?|>]|\[(?![A-Za-z0-9_, -]*\]$)", value):
+                self.fail(f"the required check's jobs keep to plain `key: value` lines, which this test can read: {line!r}")
+            elif key[2] == "if":
+                found.append(value)
+        return found
 
     def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
         text, job = self.job()
@@ -1186,15 +1207,16 @@ class RequiredCheck(unittest.TestCase):
                      "SANDBOX: ${{ needs.grader-sandbox.result }}", "EVENT: ${{ github.event_name }}"):
             self.assertIn(f"          {line}\n", job)
         self.assertNotIn("continue-on-error", job)
-        for name, runs in (("gate-checks", "run: python tools/run_regression.py\n"),
-                           ("onboarding-proof", "bash tools/setup_machine.sh"),
-                           ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n")):
-            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
+        self.assertEqual(self.conditions(job), ["always()"])
+        # what may be skipped: the proof on a push; the sandbox's later suites once the run is cancelled, which is red
+        for name, runs, conditions in (
+                ("gate-checks", "run: python tools/run_regression.py\n", []),
+                ("onboarding-proof", "bash tools/setup_machine.sh", ["github.event_name != 'push'"]),
+                ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 3)):
+            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  [^\s#])", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
-            # skipped on a push only: the proof
-            self.assertEqual(re.findall(r"(?m)^    if: .*", needed),
-                             ["    if: github.event_name != 'push'"] if name == "onboarding-proof" else [])
+            self.assertEqual(self.conditions(needed), conditions, name)
 
     @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
     def test_it_is_green_only_when_all_succeeded(self):

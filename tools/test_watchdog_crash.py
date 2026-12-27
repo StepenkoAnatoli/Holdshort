@@ -996,7 +996,14 @@ def subreaper_needed() -> None:
             raise AssertionError(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
         raise unittest.SkipTest(why)
     if LINUX:
-        GroupIdReuse().need_subreaper((), cannot)
+        if not SUBREAPER:  # asked once: a refusal lasts for this process, and each probe starts up to two Pythons
+            GroupIdReuse().need_subreaper((), SUBREAPER.append)
+            SUBREAPER.append(None)
+        if SUBREAPER[0]:
+            cannot(SUBREAPER[0])
+
+
+SUBREAPER: list[str | None] = []  # subreaper_needed's answer once asked: why not, or None
 
 
 def fd_links_problem() -> str | None:
@@ -1441,7 +1448,7 @@ class Crash(unittest.TestCase):
         # The record starts with the watchdog's own command line and pid: production's, as this test started it (GPT's
         # sixty-ninth review, F1: it was started as a wrapper of the test's)
         kills = [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
-        self.assertTrue(kills and kills[0] == {"argv": list(map(str, p.args)), "pid": p.pid,
+        self.assertTrue(kills and dict(kills[0], argv=as_here(kills[0].get("argv"))) == {"argv": list(map(str, p.args)), "pid": p.pid,
                                                 "sitecustomize": startup_sitecustomize(p.args[0], "watchdog")},
                         f"the watchdog was not started as production's command, or its record does not say so: "
                         f"{kills[:1]} {p.args}")
@@ -1774,7 +1781,10 @@ def note(path, entry):
         out.write(json.dumps(entry) + "\n")
 def start(script):
     plan = json.loads(os.environ.get("HOLDSHORT_RECORD") or "{}")
-    entry = plan.pop(os.path.realpath(script), None)
+    # by its bytes: a runner in the C locale without UTF-8 mode names a non-ASCII path with escaped bytes, and the keeper
+    # (-E, so in UTF-8 mode there) by its characters
+    named = [path for path in plan if os.fsencode(path) == os.fsencode(os.path.realpath(script))]
+    entry = plan.pop(named[0]) if named else None
     if entry is None:
         return
     if plan:
@@ -1831,6 +1841,7 @@ PRODUCTION_KEEPER = str(ROOT / "tools" / "host_keeper.py")
 # process must report having loaded at its start (its sitecustomize) is what this runner's own interpreter loads when
 # started so (GPT's seventieth review, supplement: a sitecustomize this runner took from its user site or PYTHONPATH is
 # not one a -E -s keeper loads)
+VENV_ENV = dict(os.environ, PYTHONUTF8="1")  # venv writes its path as UTF-8, and fails on one it holds as escaped bytes
 LAUNCH_ROLES = {"keeper": ("-E", "-s"), "watchdog": ()}
 STARTUPS: dict[tuple[str, str], str | None] = {}  # (interpreter, role): the sitecustomize it loads so, as a real path
 SITECUSTOMIZE_PROBE = ("import json, os, sys\n"
@@ -2042,14 +2053,24 @@ def made(what: str, make):
         raise
 
 
+def as_here(named):
+    """What another process recorded of its command line, or named (a text, or a list of them; anything else as it is),
+    read there as UTF-8, any other byte escaped, as this runner holds the same bytes: in the C locale without UTF-8 mode
+    a non-ASCII path is all escapes here, and not in a process started with -E or -I."""
+    if isinstance(named, list):
+        return [as_here(n) for n in named]
+    return os.fsdecode(named.encode("utf-8", "surrogateescape")) if isinstance(named, str) else named
+
+
 def recording_site(python: str) -> str:
     """The site-packages directory of PYTHON whose .pth files it reads at every start: its purelib where site lists it,
     else the first directory site lists that exists (asked of PYTHON itself, -I)."""
-    ask = "import json, site, sysconfig; print(json.dumps([site.getsitepackages(), sysconfig.get_path('purelib')]))"
+    ask = ("import json, os, site, sysconfig; u = lambda p: os.fsencode(p).decode('utf-8', 'surrogateescape'); "
+           "print(json.dumps([[u(p) for p in site.getsitepackages()], u(sysconfig.get_path('purelib'))]))")
     done = run_bounded([python, "-I", "-c", ask], capture_output=True, text=True, timeout=60, check=False)
     if done.returncode != 0:
         raise AssertionError(f"{python} could not name its site-packages ({done.returncode}): {done.stderr[-1000:]}")
-    sites, purelib = json.loads(done.stdout.strip().splitlines()[-1])
+    sites, purelib = as_here(json.loads(done.stdout.strip().splitlines()[-1]))
     listed, purelib = [os.path.realpath(d) for d in sites], os.path.realpath(purelib)
     found = purelib if purelib in listed else next((d for d in listed if os.path.isdir(d)), None)
     if found is None:
@@ -2310,7 +2331,12 @@ def hide_from_proc(mode: str, owner: int) -> None:
     # and a relative one to a link to /proc, named as /proc's own links name what is no file (pipe:[...])
     to_proc, to_entry, bracketed, alias = (os.path.join(links, name)
                                            for name in ("proc", "entry", "pipe:[1]", "alias"))
-    past_name = "e" * 200  # under the deepest directory, one whose name is past PATH_MAX (H4)
+    longest = 200  # the length of its longest names, or what the file system takes where that is less (eCryptfs: 143)
+    try:
+        longest = min(longest, os.pathconf(links, "PC_NAME_MAX") % 2 ** 32)  # -1: no limit stated
+    except (OSError, ValueError):  # not said: the runner has tried a name of 200 bytes
+        pass
+    past_name = "e" * longest  # under the deepest directory, one whose name is past PATH_MAX (H4)
     entry_name = "self" if refused else str(owner)
     plain = os.path.join(links, "plain")  # a plain proc/<entry> under it, reached through a link and "..", which a
     climb = [plain]  # name normalised as written takes for /proc's (H3); the link's target this deep under it
@@ -2358,9 +2384,9 @@ def hide_from_proc(mode: str, owner: int) -> None:
         os.mkdir(os.path.join(plain, "proc"))
         os.close(os.open(os.path.join(plain, "proc", entry_name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
         os.symlink(climb[-1], os.path.join(plain, "up"))
-        while len(os.fsencode(deep[-1])) < 4094:  # in bytes, as the kernel counts; parts of 1 to 200 ("d"s)
+        while len(os.fsencode(deep[-1])) < 4094:  # in bytes, as the kernel counts; parts of 1 to LONGEST ("d"s)
             more = 4094 - len(os.fsencode(deep[-1]))
-            deep.append(os.path.join(deep[-1], "d" * (min(201, more) - (more - min(201, more) == 1) - 1)))
+            deep.append(os.path.join(deep[-1], "d" * (min(longest + 1, more) - (more - min(longest + 1, more) == 1) - 1)))
             os.mkdir(deep[-1])
         fd = real_open(deep[-1], by_path)
         try:
@@ -3780,7 +3806,7 @@ def install_recording_hook(python: str, hook: dict) -> None:
     # the probe's own record: its pid the one launched (exec keeps it), its arguments the launch's, and its command line
     # naming PYTHON, or, on macOS, the framework's Python.app, which a framework build's python execs into (its
     # sys.orig_argv, without /proc: C8 skipped there on fb214b4 for it, which F4 made a failure)
-    argv = head.get("argv") if isinstance(head, dict) else None
+    argv = as_here(head.get("argv")) if isinstance(head, dict) else None
     named = (isinstance(argv, list) and argv[1:] == launched and argv[:1] != []
              and (argv[0] == python or (sys.platform == "darwin" and str(argv[0]).endswith(MAC_FRAMEWORK_APP))))
     if proc.returncode != 0 or not named or head.get("pid") != proc.pid:
@@ -6420,7 +6446,7 @@ def keeper_opened(record: list, child: int, keeper: int, python: str, command: l
     require(record[0]["sitecustomize"] == expected,
             f"the keeper's Python did not run, at its start, the sitecustomize this runner's Python runs when started "
             f"as the keeper is, -E -s ({expected}): {record[0]}")
-    head, argv = record[0], record[0]["argv"]
+    head, argv = record[0], as_here(record[0]["argv"])
     try:
         lc_ctype = json.loads(argv[6]) if len(argv) > 6 else False
     except ValueError:
@@ -10362,7 +10388,7 @@ class GroupIdReuse(unittest.TestCase):
                     self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
                     if row == "asked":
                         head = json.loads(log.read_text().splitlines()[0])
-                        self.assertEqual(head["argv"], [sys.executable, *flags, str(script)], head)
+                        self.assertEqual(as_here(head["argv"]), [sys.executable, *flags, str(script)], head)
                         self.assertEqual(head["sitecustomize"], startup_sitecustomize(sys.executable, role), head)
                     else:
                         self.assertFalse(log.exists(), f"the hook recorded a process it was not asked to: {row}")
@@ -10385,7 +10411,7 @@ class GroupIdReuse(unittest.TestCase):
         from unittest import mock
         where = self.dir / "probe-defects"
         made_venv = run_bounded([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
-                                   capture_output=True, text=True, timeout=120, check=False)
+                                   capture_output=True, text=True, timeout=120, check=False, env=VENV_ENV)
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
         site_dir = recording_site(python)
@@ -10620,7 +10646,7 @@ class GroupIdReuse(unittest.TestCase):
                 if hooks["stuck"].get("lock") is not None:
                     self.assertEqual(close_all([hooks["stuck"].pop("lock")]), [])
             self.assertIn("stuck", str(raised.exception))
-            self.assertIn(str(stuck), str(raised.exception))
+            self.assertIn(repr(str(stuck))[1:-1], str(raised.exception).replace("\\\\", "\\"))  # a repr's repr
             self.assertNotIn("removable", str(raised.exception))
             try:
                 held = os.readlink(f"/proc/self/fd/{fd}")
@@ -10741,9 +10767,8 @@ class GroupIdReuse(unittest.TestCase):
                         self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
                     if why:
                         self.skipTest(f"the stand-in reads descriptors' files in /proc: {why}")
-                    try:  # its fixture's names, of 200 bytes, where TMPDIR (this test's directory) takes them: a file
-                        # system whose names are shorter (eCryptfs: 143) is an identified refusal, not a sweeper that
-                        # fails (the break test of 3779ba3, H5: its fixture could not be made, and both rows failed)
+                    try:  # its fixture's names, of 200 bytes or what TMPDIR's file system takes (eCryptfs: 143; the
+                        # break test of 3779ba3, H5): one that takes fewer than 64 is an identified refusal
                         most = os.pathconf(self.dir, "PC_NAME_MAX")
                     except (OSError, ValueError):  # not said: a name of 200 bytes tried instead (the low-cost GPT's
                         # review of c1c32136: one refused there failed the row without a cause)
@@ -10755,9 +10780,9 @@ class GroupIdReuse(unittest.TestCase):
                             if e.errno != errno.ENAMETOOLONG:
                                 raise
                             most = "fewer than 200"
-                    if most is not None and (isinstance(most, str) or 0 <= most < 200):  # -1: no limit stated
+                    if most is not None and (isinstance(most, str) or 0 <= most < 64):  # -1: no limit stated
                         # (ChatGPT's review of c1c32136, P2-02: it was taken for a limit under 200; the rows skipped)
-                        why = f"names in {self.dir} are of at most {most} bytes; the stand-in's fixture makes 200"
+                        why = f"names in {self.dir} are of at most {most} bytes, too short for the stand-in's fixture"
                         if os.environ.get("HOLDSHORT_REQUIRE_PIDNS") == "1":
                             self.fail(f"HOLDSHORT_REQUIRE_PIDNS=1, but {why}")
                         self.skipTest(why)
@@ -10861,7 +10886,7 @@ class GroupIdReuse(unittest.TestCase):
         from unittest import mock
         where = self.dir / "bounds"
         made_venv = run_bounded([sys.executable, "-m", "venv", "--without-pip", str(where / "venv")],
-                                   capture_output=True, text=True, timeout=120, check=False)
+                                   capture_output=True, text=True, timeout=120, check=False, env=VENV_ENV)
         self.assertEqual(made_venv.returncode, 0, made_venv.stderr)
         python = str(where / "venv" / "bin" / "python")
         record = ("import json, os, sys\n"  # the probe's own record, as the recorder writes it: it is otherwise sound
@@ -11430,7 +11455,8 @@ class GroupIdReuse(unittest.TestCase):
         later, script = where / "later", where / "script.py"
         later.mkdir(parents=True)
         made = run_bounded([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages",
-                               str(where / "venv")], capture_output=True, text=True, timeout=120, check=False)
+                               str(where / "venv")], capture_output=True, text=True, timeout=120, check=False,
+                           env=VENV_ENV)
         self.assertEqual(made.returncode, 0, made.stderr)
         python = str(where / "venv" / "bin" / "python")
         site_dir = Path(recording_site(python))
@@ -11443,7 +11469,7 @@ class GroupIdReuse(unittest.TestCase):
                                                    "    DECISION = 'the later module was seen'\n"
                                                    "except ImportError:\n"
                                                    "    DECISION = 'the later module was missing'\n")
-        (site_dir / "zzzzzz_later.pth").write_text(f"{later}\n")  # read after the hook's zzzz_ .pth
+        (site_dir / "zzzzzz_later.pth").write_text(f"{os.path.relpath(later, site_dir)}\n")  # read after the hook's zzzz_ .pth
         (site_dir / "zzzzzz_modules.pth").write_text("import sys; sys.holdshort_later_pth = sorted(sys.modules)\n")
         script.write_text("import json, os, sys\n"
                           "custom = sys.modules.get('sitecustomize')\n"
@@ -11464,7 +11490,7 @@ class GroupIdReuse(unittest.TestCase):
             done = run_bounded([python, *flags, str(script)], capture_output=True, text=True, timeout=60, env=base,
                                   check=False)
             self.assertEqual(done.returncode, 0, done.stderr)
-            found = json.loads(done.stdout.strip().splitlines()[-1])["sitecustomize"]
+            found = as_here(json.loads(done.stdout.strip().splitlines()[-1])["sitecustomize"])
             if found is None or os.path.realpath(found) != os.path.realpath(site_dir / "sitecustomize.py"):
                 why = (f"{python} imports another sitecustomize ({found}) ahead of its site-packages' in the {role}'s "
                        f"launch, so the startup order cannot be shown through it")
@@ -11495,7 +11521,7 @@ class GroupIdReuse(unittest.TestCase):
                                 f"the later .pth or the sitecustomize did not keep the modules it found: {states}")
                 record = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
                 self.assertTrue(record, f"the recorded launch was not recorded: {states}")
-                self.assertEqual(record[0]["sitecustomize"], os.path.realpath(site_dir / "sitecustomize.py"), record)
+                self.assertEqual(as_here(record[0]["sitecustomize"]), os.path.realpath(site_dir / "sitecustomize.py"), record)
                 self.assertEqual([e["call"] for e in record[1:]], ["pidfd_open"], record)
                 self.assertEqual(record[1]["pid"], record[0]["pid"], record)
 
