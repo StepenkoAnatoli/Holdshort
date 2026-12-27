@@ -499,11 +499,28 @@ class NothingIsLeft(unittest.TestCase):
         lines = ["Qzru73gD" + "CzbZhaLU", "vfcxJlrX" + "xifVgYvp", "heb3CWWD" + "SgyiPAQU", "P1Av++fV" + "rI2EYCG0", "Yy7Zz9"]
         for fields in ([], ["Proc-Type: 4,ENCRYPTED", "DEK-Info: AES-256-CBC," + "0A" * 16, ""]):
             for after in ("", '"', "<br>", " |"):
-                for body in (lines, [*lines[:-1], "key " + lines[-1]]):
-                    text = "\n".join(x + after for x in [head, *fields, *body])
-                    for value in (text, json.dumps(text), json.dumps({"k": "see " + text, "n": 1})):
-                        with self.subTest(fields=len(fields), after=after, word=body is not lines, json=value != text):
-                            self.assertFalse(any(x in redaction.redact_text(value)[0] for x in lines), "a line of the key is left")
+                text = "\n".join(x + after for x in [head, *fields, *lines])
+                for value in (text, json.dumps(text), json.dumps({"k": "see " + text, "n": 1})):
+                    with self.subTest(fields=len(fields), after=after, json=value != text):
+                        self.assertFalse(any(x in redaction.redact_text(value)[0] for x in lines), "a line of the key is left")
+
+    def test_the_last_line_of_a_key_goes_where_escaped_and_real_breaks_are_mixed(self):
+        # review of e3675fe7: the line before the last was taken to begin at the header, a real break behind it
+        head, lines, last = private_key("RSA ").split("\n")[0], ["Ab1Cd2Ef" * 8, "Gh3Ij4Kl" * 8], "Mn5Op6Qr"
+        for after in (" |", '",', "</td>", ""):
+            for escaped in ("\\n", "\\r\\n", "\\\\n"):
+                for real in ("\n", "\r\n"):
+                    for breaks in ((escaped, escaped, real), (real, escaped, real), (escaped, real, real), (real, real, escaped), (escaped, real, escaped)):
+                        text = "".join(x + after + brk for x, brk in zip([head, *lines], breaks)) + last + after
+                        with self.subTest(after=after, breaks=breaks):
+                            self.assertFalse(last in redaction.redact_text(text)[0] or last.encode() in redaction.redact_bytes(text.encode())[0], "the last line is left")
+
+    def test_the_lines_of_a_log_after_a_key_wrapped_short_stay(self):
+        # review of e3675fe7: a shorter word in the next line was taken for the key's last one, whatever stood before it
+        head, lines = private_key("RSA ").split("\n")[0], ["Qzru73gD" + "CzbZhaLU", "vfcxJlrX" + "xifVgYvp", "heb3CWWD" + "SgyiPAQU"]
+        for log in ("status OK", "GET /health", "took 12ms", "wrote /var/log/App1", "at 10:00:00Z", "It is done, says X1"):
+            out, _ = redaction.redact_text("\n".join("log | " + x for x in [head, *lines, log, "end"]))
+            self.assertTrue(out.endswith(f"\nlog | {log}\nlog | end"), log)
 
     def test_an_escaped_key_ends_where_it_ends(self):
         key = private_key("RSA ")
