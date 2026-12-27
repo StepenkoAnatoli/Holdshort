@@ -800,6 +800,33 @@ class SeveralAtATime(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stderr), (0 if other == "pass" else 1, b""), out[-300:])
                 self.assertTrue(other == "pass" or b"1 failure(s): [('other', 7)]" in out, out[-300:])
 
+    @unittest.skipIf(sys.platform == "win32", "descriptor limits")
+    def test_a_pipe_select_cannot_ask_about_is_not_waited_for_either(self):
+        # Codex on 0a9fb6b9: select() takes no descriptor from 1024 on, and a silent process held the gate for ever
+        import fcntl
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < 1200:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (1200, hard))
+            except (OSError, ValueError) as e:
+                self.skipTest(f"no descriptor above 1024 here: {e}")
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        low, writer = os.pipe()
+        high = fcntl.fcntl(low, fcntl.F_DUPFD_CLOEXEC, 1100)
+        os.close(low)
+        copy = gate._Copy(high, self.tmp / "out")       # closes it
+        try:
+            os.write(writer, b"one")
+            end = time.monotonic() + 20
+            while not copy.over() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue(copy.held)
+        finally:
+            os.close(writer)
+            copy.join(20)
+        self.assertEqual((self.tmp / "out").read_bytes(), b"one")
+
     def test_a_check_that_cannot_be_started_fails_by_name(self):
         for jobs in ("1", "2"):
             cmd = self.command([("a", "pass"), ("gone", "pass"), ("after", "pass")], "--jobs", jobs)

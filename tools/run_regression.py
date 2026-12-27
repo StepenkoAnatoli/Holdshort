@@ -846,7 +846,9 @@ class _Copy(threading.Thread):
         if waits is not None and now - max(waits, self.ended) > 1:
             try:        # not where the pipe has its end or more to read, and only the thread has had no turn yet
                 self.held = sys.platform == "win32" or not select.select([self.pipe], [], [], 0)[0]
-            except (OSError, ValueError):
+            except ValueError:
+                self.held = True    # select() takes no descriptor from 1024 on
+            except OSError:
                 pass    # closed: the thread is about to end
         return self.held
 
