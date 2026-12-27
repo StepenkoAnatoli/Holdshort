@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The required CI check covers the grader's sandbox.** `regression-gate` is green only when the job `grader-sandbox` succeeded too (the owner's decision of 2026-12-27). That job installs bubblewrap in up to three tries.
 - **The regression gate runs several checks at a time, and four holes in it are closed.**
   - *Speed.* `run_regression.py` runs one check per CPU at a time (at most 8; `--jobs N` or `HOLDSHORT_GATE_JOBS`; `--jobs 1` runs them one by one). The six watchdog suites and `test_grok_review_fixes`, which judge processes, pids and seconds, still run with nothing beside them. Each check's output comes whole under its name in the list's order, with the time it took, and the failure reported is the first in that order, as before. A check still running after 30 minutes is killed and fails the gate, which waited for it without end before. A signal to the gate ends its checks too. What a check leaves running when it ends is ended, and named in the output; that alone fails nothing.
   - *Signals.* INT, TERM, HUP or QUIT to the gate goes to the running checks, which get 3 seconds to clean up; then whatever is left of them is killed and the gate exits 128+n, also where nobody reads its output (`| less`).
