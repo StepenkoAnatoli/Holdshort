@@ -117,7 +117,7 @@ Request fields: `taskId`, `objective`, `category`, `unit`, `permittedEffects`, `
 profile; it also bounds who may review), `allowDirect` (default true), `hostOptIns` (`speculative`, `nested-allowed`,
 `max-nesting-depth`, `human-gate`, for this task: section 'Enforced vs advisory in this host'). Three optional additions are accepted: `uncertainty: "high"`
 (the only way to reach `speculative`, and only with the host opt-in; it also raises the difficulty floor to T3), `requiredIsolation` (a lower bound on the
-§6 lattice: it raises the isolation the work needs and never lowers it) and `difficultyTier` (`"T1" | "T2" | "T3"`, section 'Difficulty tiers'). Every command takes `--trace <dir>` and `--policy <file>`. `dispatch`, `outcome`, `rate` and `usage`
+§6 lattice: it raises the isolation the work needs and never lowers it) and `difficultyTier` (`"T1" | "T2" | "T3"`, section 'Difficulty tiers'). Every command takes `--trace <dir>` and `--policy <file>` (an empty one is refused, exit 2). `dispatch`, `outcome`, `rate` and `usage`
 also take `--now <iso>`. `dispatch` requires `--project-stop <json>` and takes `--deviation <reason>`.
 Every time the adapter reads (`now`, `deadline`, `--now`, a reading's `resets-at`, a ledger record's `ts`, a window's
 `ratified-at`) is ISO-8601 at a UTC time from 0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999Z, the times it can
@@ -265,9 +265,9 @@ when the entry at the stats' path was not found to be the copy this run wrote, t
 rename is renamed over the stats, and the command succeeds (exit 0), and one put there between the look and the removal
 is removed: the copy's name is known (`qualification-stats.json.<pid>.tmp`), and a process that can write the trace can
 do that, as it can write the stats themselves. Any failure before the append (a folder that cannot be made, a decision or Outcome file that cannot
-be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. One exception: a
-`decisions` in the trace that is a file, not a folder, is an unexpected error (exit 1, its path redacted) for `decide`
-and `rate`, which list it before anything is written, unless the policy's typed references name that trace as their
+be created, the ledger's read) is exit 4 the same way, and so is a trace folder the lock cannot make. So is a
+`decisions` in the trace that cannot be read, such as a file of that name, for `decide` and `rate`, which list it before
+anything is written, unless the policy's typed references name that trace as their
 outcome store: the policy is checked against that store first, so it is invalid (exit 2), the store named with the
 error's code. The lock makes a missing trace folder
 one folder at a time, so it knows which it made (one another run made meanwhile is not its own); a folder another run
@@ -342,10 +342,10 @@ it is, and the ledger stays refused.
 | Difficulty tier (host-policy-5) | **enforced** under `"difficulty-tiers": "enforced"`: a declared `difficultyTier` below the mechanical floor is exit 2; Gate 2 passes a profile only at the request's tier or above; the required reviewer is walked at `review@T1`; the tier is printed (`DifficultyTier`) and recorded on the decision, the Brief and the ledger decision record, so `dispatch`'s recheck binds it. Whether the declared tier is honest is **the lead's duty** (the rubric in 'Difficulty tiers') | `decide`, `dispatch`, lead |
 | Verification prerequisites | **enforced** structurally (host-policy-10): the policy's `verification-contracts` gives each verification name a contract, and a name with no contract blocks Gate 3, as does a category with no verification. A command contract is one or more alternatives, each an argv prefix and the exact `expect`; a check satisfies it only when its `command` is one plain argv (no operator, redirection, expansion, unquoted pathname pattern, brace or tilde, comment or control character, as a POSIX shell would read it) that starts with an alternative's argv, the words after it are what may follow it (the alternative's `extra-args`: nothing, operands only, one or more operands, or anything; an option is never an operand), and its `expect` is that alternative's, character for character. Text that names the verification satisfies nothing (`echo unittest` does not satisfy `unittest`). A review contract is satisfied by the required reviewer. Only a frozen copy of revisions 1-9 (a policy under `trace/policies/` with no contracts, with the content it was frozen with: a relabelled or edited copy is structural) keeps the archived text rule, a case-insensitive match of the name in a check's command or expect, so its goldens stand. A required review needs a reviewer drawn from the request's `candidates` (never the lead-direct profile) that passes Gate 1 and Gate 2 for the `review` category, with headroom checked against the review median, and has a price. The decision file lists each would-be reviewer's first failing gate under `review-candidates` | `decide` |
 | Call slots (6 per task) | **enforced**: `used + 1 <= limit` in `decide` and again in `dispatch` | `decide`, `dispatch` |
-| Same-profile repairs (1 per task) | **enforced**: counted from the ledger by identity (harness, provider, model, effort, config); renaming a profile in the policy does not reset them | `decide`, `dispatch` |
+| Same-profile repairs (1 per task) | **enforced**: counted from the ledger by identity (harness, provider, model, effort, config); renaming a profile in the policy does not reset them. Each member of a speculative set that would be a repair counts as one, so a set that does not fit the repairs left is not routed speculative. A task that has used more than a policy lowered since allows is blocked at Gate 4, while `outcome` still records how it ended; such a record's `repairs-allowed` (and `calls-limit`) is what was used, since a ledger record holds no more used than allowed | `decide`, `dispatch` |
 | Reconcile first | **enforced**: `dispatch` refuses while an earlier dispatch of the task has no later outcome naming its dispatch seq, whatever profile either names, so two workers never own one task and no provider switch follows effects of unknown acceptance (SKILL.md 'Hard prohibitions', spec-v2 §7, §12). The other members of the same speculative decision are the only exception | `dispatch` |
 | Deadline | **enforced**: `now` strictly before; capped at 12 h from the task's first ledger event (the policy's `deadline-per-task-hours`, counted exactly in milliseconds from the value as written and rounded down, so the cap is never later than the policy allows), the millisecond written being the one compared | `decide`, `dispatch` |
-| Pre-dispatch recheck | **enforced**: `dispatch` re-runs Gates 1-5 on the stored request with the current policy, `now` and project-stop state; a decision file whose request does not hash to its `inputs-sha256`, whose `difficulty-tier` is not its ledger decision's (or is no tier), whose `brief-fingerprint` is not that decision's, or whose Brief does not hash to its `brief-fingerprint`, was edited after it was decided and is refused (exit 4; decide the task again). An edited request, tier or `brief-fingerprint` also tells no outcome, nor does such a file with its `ledger-seq` taken out (it still holds the digest only `decide` writes: it is read as a hand-walked file only as decided, with the tier and Brief of one of its task's ledger decisions): that decision's outcomes count as `unknown`, `rate` prints a `FLAG` line naming the file, a policy citing one of them is invalid, and every other task goes on as before. Where another file holds the same decision as it was decided (a backup copy beside the edited one), the outcomes count by that file and the `FLAG` line says so. The digest tells an edit, not one that writes it anew, and the ledger holds no category to check one against; the decided profile must still be eligible and still the route's choice, and the recomputed Brief must have the decided brief fingerprint, so the worker is never handed an allowance (calls, attempts, deadline, cash) that no longer matches the task (gates.md 'Qualification, freshness and pre-dispatch binding' items 3-4). A host deviation is bound the same way: it is handed the decided Brief, so its record carries that fingerprint, the same comparison refuses it when the Brief changed, and its same-profile repair status must match the decided profile's, since the Brief's `attempts` assume it (re-review finding R3-1). A decision record with no decision file behind it is unknown evidence and is refused | `dispatch` |
+| Pre-dispatch recheck | **enforced**: `dispatch` re-runs Gates 1-5 on the stored request with the current policy, `now` and project-stop state; a decision file whose request does not hash to its `inputs-sha256`, whose `difficulty-tier` is not its ledger decision's (or is no tier), whose `brief-fingerprint` is not that decision's, or whose Brief does not hash to its `brief-fingerprint`, was edited after it was decided and is refused (exit 4; decide the task again). An edited request, tier or `brief-fingerprint` also tells no outcome, nor does such a file with its `ledger-seq` taken out (it still holds the digest only `decide` writes: it is read as a hand-walked file only as decided, with the tier and Brief of one of its task's ledger decisions): that decision's outcomes count as `unknown`, `rate` prints a `FLAG` line naming the file, a policy citing one of them is invalid, and every other task goes on as before. Where another file holds the same decision as it was decided (a backup copy beside the edited one), the outcomes count by that file and the `FLAG` line says so. A file at no recorded decision's ledger seq, as a `decide` stopped before its ledger record leaves one, tells no outcome either; where its task has recorded decisions and none has its tier and Brief, its `FLAG` line says that it is no recorded decision, and not that it was changed. A decision file that a version before the review of f926e30e wrote for a library caller whose request held a `Date` or another object JSON writes as something else reads as edited too. The digest tells an edit, not one that writes it anew, and the ledger holds no category to check one against; the decided profile must still be eligible and still the route's choice, and the recomputed Brief must have the decided brief fingerprint, so the worker is never handed an allowance (calls, attempts, deadline, cash) that no longer matches the task (gates.md 'Qualification, freshness and pre-dispatch binding' items 3-4). A host deviation is bound the same way: it is handed the decided Brief, so its record carries that fingerprint, the same comparison refuses it when the Brief changed, and its same-profile repair status must match the decided profile's, since the Brief's `attempts` assume it (re-review finding R3-1). A decision record with no decision file behind it is unknown evidence and is refused | `dispatch` |
 | Lead-direct profile | **enforced**: the lead profile is walked only as `direct`, eligible up to `direct-max-tokens` (Gate 5); `dispatch` refuses it as a delegated worker, `--deviation` or not | `decide`, `dispatch` |
 | Isolation | **enforced as a lower bound**: `worktree+branch` for delegated work, and a request's `requiredIsolation` only raises it (`none` leaves it as it is); a stronger requirement than the host's capability is denied at Gate 1 | `decide` |
 | Cash | **advisory**: the conservative bound (tokens x output rate) is computed, recorded and printed, never a cap. The Uncertainty line always says `cash: estimate only, no host accounting (subscription); not a strict cap`. The Brief's `allowance.cash` and a speculative set's `shared-budget.cash` (also that decision's `all-in-bound-usd`) are the computed bound rounded **up** to four decimals, never to the nearest, so a positive bound is never handed on as less: one token at $20 per million is $0.00002 and a Brief of $0.0001, not $0 (GPT review of #193, round 47: R47-6). The bound they are rounded from is exact, the sum of its parts, each a count of tokens at a price as written, so a bound of four decimals is handed on as itself: the double sum of $0.64 and $1.00, 1.6400000000000001, was handed on as $1.6401 beside an `all-in-bound-usd` of 1.64 (thirteenth break test of #193: F11). A candidate's bounds and a direct or delegate decision's `all-in-bound-usd` are shown to the nearest $0.0001, each rounded a half up from its exact value, so a direct candidate's work bound is its all-in bound (fourteenth break test of #193: H2; before, the parts were rounded from their doubles: $0.00015 showed work 0.0001 beside an all-in of 0.0002), and the Reservations line to the cent | `decide` |
@@ -723,7 +723,8 @@ the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`
 exported, checks each value it is given as the reader of that value checks it: the policy object as `loadPolicy` does, a
 typed reference by its form only (it is resolved against the policy file's directory, which only `loadPolicy` knows);
 each reading as `usage.jsonl`'s reader reads a line, nested at most 128 deep (`MAX_TRACE_JSON_DEPTH`), then a usage
-reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`). A policy changed after
+reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`), its `previousResult`
+counted from that Outcome's own top, so an Outcome as deep as `outcome` stores is read. A policy changed after
 loading, or never loaded, and a reading or a request its reader would refuse are refused (exit 2) with the reader's
 reason: not met as a TypeError where a value is used (thirteenth break test of #193: F12), nor decided where the reader
 refuses it (GPT review of #193, round 53: R53-F1: a reading 129 deep and a request 65 deep were decided, and a request
@@ -745,7 +746,9 @@ text gives either, is walked by the depth check once for each depth it is met at
 the usage readings computeDecision is given are walked with one memo, so an object several readings hold is walked once
 for each depth too (fourteenth break test of #193: H4; before, once for each reading that holds it); the
 credential scans of the request (Gate 1) and of the policy walk it once for each path. The ledger records and the
-category map it is given are not checked. In a policy file or object alike, a category or a profile that is not an
+category map it is given are checked once, at its entry: each record as the ledger's reader checks a line (its fields, its
+depth, each task's seqs from 1 without a gap), and each task's entry as a bare category or the tables `categoryMap()`
+makes. Another value is refused (exit 2; before, it was counted as far as it could be read, or threw a TypeError). In a policy file or object alike, a category or a profile that is not an
 object (`null`, a number, a string, a boolean, a list) is refused by its name or its index, exit 2: a `null` one was
 read for its fields, and every command that loads the policy stopped on a TypeError, exit 1 (found in the audit for
 round 52: R52-A1).
@@ -759,7 +762,9 @@ grade entry supports nothing. Every grade entry of such a policy, the lead's inc
 reference is: `trace/calibration-<n>/observations.json`, under the directory references resolve against, must exist and
 hold that grade for the profile (its model and effort) in that category at that tier, `n=<k>` times; otherwise the
 policy is invalid, exit 2 (`... cannot be resolved: ...`). Before, only its form was read, and a grade of a run that
-does not exist qualified a profile. The validator still counts no passes (the lead's rules do); an entry with nothing typed
+does not exist qualified a profile. A run one of whose observations holds a malformed task (a `pin`, `fix` or `gate` that
+is no task object, a tier or category of the wrong form) supports no grade entry, whichever task the entry names, as
+`rate` refuses it; a run that only names a category this policy lacks still does. The validator still counts no passes (the lead's rules do); an entry with nothing typed
 behind it is exit 2 naming the profile and the entry: `invalid policy: profile <id> qualified-for '<entry>' has no
 typed evidence behind it (a PASS grade entry or an accepted outcome reference for <category> at T<k> or above; free
 text supports nothing)`. Extra references that support no entry are allowed: they are the record. A new profile with
@@ -2005,18 +2010,28 @@ writes the policy.
   category, tier), the stats keys and proposals reading `<category>@T<k>` (section 'Difficulty tiers'): accepted, verification-failed, partial, cost-overrun,
   cancelled, blocked, escalated, plus how many came from host deviations. It counts **one outcome per dispatch**:
   a later outcome record for the same dispatch supersedes the earlier one (spec-v2 §10.5, decision-trace.md §4),
-  so recording a correction never double-counts. It writes `trace/qualification-stats.json`
+  so recording a correction never double-counts. The correction takes the place of the dispatch's first outcome: the
+  dispatches stay in the order they first ended in, so a correction that repeats a result makes no two failures
+  consecutive that were not, and does not make the result a newer one. An outcome that names another profile's dispatch is `unknown`.
+  It writes `trace/qualification-stats.json`
   (`outcomes-counted` after supersession, `outcome-records` before), which is byte-identical when regenerated from
   the same ledger.
 - It proposes **demotion** of a profile from a category after two consecutive `verification-failed` outcomes there
-  since its `qualified-at`, or after any `cost-overrun`.
-- It proposes **qualification** after three `accepted` outcomes in a category the profile is not qualified for.
+  since its `qualified-at`, or after any `cost-overrun` since then. An outcome counts since `qualified-at` when it has had
+  its result since then. One from before it is neither of the two failures; if it is itself a `verification-failed` or a
+  `cost-overrun` it does not stand between them, and any other result does.
+- It proposes **qualification** after three `accepted` outcomes in a category the profile is not qualified for, counted
+  after its last outcomes that demote (two consecutive `verification-failed`, or a `cost-overrun`, at that tier or a lower one), so an applied demotion
+  is not followed by a proposal to undo it from the runs before it.
   `dispatch` refuses such runs, so these outcomes can only come from runs the lead recorded by hand (see 'How to
-  add evidence'). The `PROPOSAL` line ends with the typed references the lead would paste, one per accepted outcome
+  add evidence'), and never for a category the policy does not define. The `PROPOSAL` line ends with the typed references the lead would paste, one per accepted outcome
   (host-policy-6, E7):
   `PROPOSAL qualify <id> for <category>[@T<k>]: 3 accepted while unqualified (host deviations: ...); not applied — the lead ratifies by editing host-policy.json; typed evidence to paste: "outcome: <task> <category>[@T<k>] accepted <YYYY-MM-DD> (<path>)", ...`.
   With `--trace` outside the policy file's directory there is nothing to paste: the line ends with
   `; no typed evidence to paste: the outcome store <dir> is outside the policy file's directory <dir>, and a reference cannot leave it (E1)`.
+  Each line is read by the policy check's own rules first. One that check would refuse (a trace folder named `trace (2)`,
+  an Outcome file that is gone) is not offered, and the line says so: `; no typed evidence to paste for <n> of them:
+  <the first reason>`.
   For a policy under `trace/policies/` that directory is the one holding `trace/`, where E1 resolves its references
   (since host-policy-10; before, `rate` used the file's own folder and could offer lines E1 resolves elsewhere).
 - It proposes a **`headroom-tested` raise** when an accepted outcome (the latest per dispatch) completed more tokens
@@ -2035,7 +2050,8 @@ writes the policy.
   qualification rules, never a proposal: proposals stay outcome-based. An unreadable observations file stops `rate`
   with exit 4.
 - Proposals are printed, never applied. Until the lead edits the policy, `decide` routes by the policy as it
-  stands, and its Uncertainty line names every pending proposal for the chosen profile, e.g.
+  stands, and its Uncertainty line names every pending proposal to demote, qualify or re-qualify the chosen profile (the `headroom-tested` and usage
+  coefficient proposals are `rate`'s alone), e.g.
   `pending proposal (not applied): demote cc-opus-high from fix: 2 consecutive verification-failed (f-1, f-2)`.
 
 - With usage windows configured, `rate` also derives **observed usage coefficients** from paired readings and
@@ -2279,8 +2295,9 @@ more than the whole window, which no pair of readings can show.
 
 **Learning the coefficients.** `rate` pairs consecutive readings. For each pair with no reset of the window between
 them (the same `resets-at` instant, however each reading writes it, not passed by the later reading), it computes
-`observed = (u2 - u1) / (T / 1e6)`, where `T` sums the `tokens` of the outcome records with `ts` in `(ts1, ts2]`
-(one outcome per dispatch). A pair is skipped and counted under `skipped` when any outcome in it has unknown tokens,
+`observed = (u2 - u1) / (T / 1e6)`, where `T` sums the `tokens` of the dispatches whose first outcome has its `ts` in
+`(ts1, ts2]`, each as its latest outcome gives them: a correction written after a later reading changes the count, not
+when it was spent. A pair is skipped and counted under `skipped` when any outcome in it has unknown tokens,
 when `T` is past 2^53 - 1 (`inexact-tokens`: each count is at most that, their sum need not be, and a double does not
 hold it exactly), when `T` = 0 (only unrecorded tokens moved the window), or when utilization fell under one `resets-at`
 (`negative-delta`: a rolling window shedding old usage, or a mistaken paste, says nothing about what the tokens
