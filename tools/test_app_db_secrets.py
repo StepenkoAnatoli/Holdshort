@@ -95,6 +95,7 @@ Invariants under test (each one is a real failure mode, not decoration):
   A35. (same) the tracked baseline is whole
   A41. (follow-up of #348) a commit id beside a quoted header does not change the digest of the header's row
   A42. (same) two --update-baseline runs at the same time keep each other's rows
+  A43. (Windows CI on a4fcd551) a baseline that Windows refuses for a moment is tried again, then fails CLOSED
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -474,6 +475,44 @@ class AppDbSecrets(unittest.TestCase):
                 self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", late[:8])[0], 2)
             self.assertIn("still locked by another run", said.getvalue())
             self.assertEqual(baseline.read_bytes(), before)
+
+    def test_a43_a_baseline_that_windows_holds_for_a_moment_is_tried_again(self):
+        """Windows CI on a4fcd551: os.replace() is refused while another run reads the baseline, which takes no lock, and
+        the reading while it is replaced. Simulated here; test_a42 meets it on Windows."""
+        real_replace, real_read = os.replace, Path.read_text
+
+        def refusing(real, times, calls):
+            def act(*args, **kwargs):
+                calls.append(1)
+                if len(calls) <= times:
+                    raise PermissionError(13, "Access is denied")
+                return real(*args, **kwargs)
+            return act
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cads, "READ_WAIT_S", 0.3), \
+                mock.patch.object(cads, "REPLACE_WAIT_S", 0.3):
+            app, baseline = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "b.json"
+            cads.save_baseline(baseline, {"0" * 64: ROW})
+            update = ("--update-baseline", "--note", "one")
+            for windows, times, code in ((True, 2, 0), (True, 10 ** 6, 2)):
+                for what, real in (("replace", real_replace), ("read", real_read)):
+                    before, calls = baseline.read_bytes(), []
+                    patch = mock.patch.object(*((cads.os, "replace") if what == "replace" else (Path, "read_text")), refusing(real, times, calls))
+                    with self.subTest(what=what, times=times), mock.patch.object(cads, "_WINDOWS", windows), patch, \
+                            contextlib.redirect_stderr(io.StringIO()) as said:
+                        self.assertEqual(self._on("2026-05-01", app, baseline, *update)[0], code)
+                    self.assertGreater(len(calls), 2)
+                    if code:
+                        self.assertRegex(said.getvalue(), r"\Aapp_db_secrets: FAIL-CLOSED [^\n]*Access is denied[^\n]*\n\Z")
+                        self.assertEqual(baseline.read_bytes(), before)
+                    self.assertEqual([p.name for p in Path(td).iterdir() if p.name.endswith(".tmp")], [])
+            # elsewhere it is no moment that passes: tried once, as before
+            for patch, error in ((mock.patch.object(cads.os, "replace", refusing(real_replace, 1, calls := [])), PermissionError),
+                                 (mock.patch.object(Path, "read_text", refusing(real_read, 1, reads := [])), cads.FailClosed)):
+                with mock.patch.object(cads, "_WINDOWS", False), patch, self.assertRaises(error):
+                    cads.save_baseline(baseline, {}) if error is PermissionError else cads.load_baseline(baseline)
+            self.assertEqual((len(calls), len(reads)), (1, 1))
+            with mock.patch.object(cads, "_WINDOWS", True):     # nothing there, or no file, is no baseline, at once
+                self.assertEqual((cads.load_baseline(Path(td) / "none"), cads.load_baseline(Path(td))), ({}, {}))
 
     def test_a40_a_quoted_header_and_a_quoted_end_line_are_no_key(self):
         """They stand in two records, and what is written between them is no part of a credential."""

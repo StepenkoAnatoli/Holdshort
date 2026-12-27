@@ -108,6 +108,8 @@ RELATIVE_FROM_CHECKOUT = (APP_DIR_ENV, "USERPROFILE")
 STORE_GLOB = "desktop-v2.*"
 BASELINE_DEFAULT = TOOLS / "app_db_secrets_baseline.json"
 LOCK_WAIT_S = 60  # how long a run that writes the baseline waits for the one before it
+_WINDOWS = os.name == "nt"
+READ_WAIT_S, REPLACE_WAIT_S = 2, 10  # how long either is tried again on Windows (_while_shared())
 MAX_BYTES = 512 * 1024 * 1024  # a store bigger than this is fail-closed, not skipped
 
 # The keys told by their own prefix. `check_secrets.py`'s matchers that go by a name before the value (key-assignment,
@@ -322,13 +324,42 @@ def new_row(name: str, status: str, note: str) -> dict[str, str]:
             "expires": (today + datetime.timedelta(days=LIFETIME_DAYS[status])).isoformat(), "note": note}
 
 
+def _while_shared(act, wait_s: float):
+    """What act() returns, tried again for `wait_s` while Windows refuses it: there a file that another process holds open
+    cannot be replaced, and one that is being replaced cannot be opened. Both last a moment. The readers of the baseline
+    take no lock. Elsewhere act() is run once: neither happens there."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return act()
+        except PermissionError:
+            if not _WINDOWS or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
+def _read_baseline(path: Path) -> str | None:
+    """The baseline's text, or None where no file is there."""
+    if _WINDOWS:
+        try:        # is_file() can say no for a file that is being replaced
+            there = stat.S_ISREG(os.stat(path).st_mode)
+        except PermissionError:
+            raise
+        except OSError:
+            there = False
+    else:
+        there = path.is_file()
+    return path.read_text(encoding="utf-8") if there else None
+
+
 def load_baseline(path: Path) -> dict[str, dict[str, str]]:
     """Every row of the baseline, expired ones too: a date never refuses a commit (expired_warnings()). A row that is not whole
     fails closed, as a baseline that cannot be read does."""
-    if not path.is_file():
-        return {}
     try:
-        digests = json.loads(path.read_text(encoding="utf-8")).get("digests", {})
+        text = _while_shared(lambda: _read_baseline(path), READ_WAIT_S)
+        if text is None:
+            return {}
+        digests = json.loads(text).get("digests", {})
         if not isinstance(digests, dict):
             raise ValueError("'digests' must be an object")
         for digest, row in digests.items():
@@ -350,7 +381,13 @@ def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
         _check_row(digest, row)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
-    _replace_atomically(path, lambda fh: fh.write(text))
+    try:
+        _while_shared(lambda: _replace_atomically(path, lambda fh: fh.write(text)), REPLACE_WAIT_S)
+    except PermissionError as e:
+        if not _WINDOWS:
+            raise
+        raise FailClosed(f"the baseline {path} cannot be replaced ({e}): does another program hold it open? Nothing was "
+                         "written") from e
 
 
 def unproven_warnings(baseline: dict[str, dict[str, str]], met: set[str]) -> list[str]:

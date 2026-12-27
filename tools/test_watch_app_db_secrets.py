@@ -220,6 +220,24 @@ class Watcher(unittest.TestCase):
             r = self._run(app, "--once", *args)
             self.assertEqual((r.returncode, r.stdout.count(expired), "may be valid" in r.stdout), (0, 1, False), r.stdout)
 
+    def test_w18_a_baseline_that_is_being_replaced_does_not_stop_the_watch_or_alarm(self):
+        """Windows refuses the reading for a moment (test_app_db_secrets.py, A43)."""
+        real, calls = Path.read_text, []
+
+        def read(path, *args, **kwargs):
+            if path.name == "b.json":
+                calls.append(1)
+                if len(calls) % 3:
+                    raise PermissionError(13, "Access is denied")
+            return real(path, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as td:
+            app, baseline = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()}), Path(td) / "b.json"
+            baseline.write_text(json.dumps({"digests": {hashlib.sha256(FAKE.encode()).hexdigest(): cads.new_row("x", "fixture", "t")}}))
+            with mock.patch.dict(os.environ), mock.patch.object(watch.cads, "_WINDOWS", True), mock.patch.object(Path, "read_text", read), \
+                    redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")]), 0)
+            self.assertEqual((said.getvalue(), len(calls)), ("", 6))
+
     # W5 -------------------------------------------------------------------
     def test_w5_store_change_triggers_the_scan(self):
         with tempfile.TemporaryDirectory() as td:
