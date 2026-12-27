@@ -141,6 +141,13 @@ class Coverage(unittest.TestCase):
                         self.assertEqual(len(findings), 1)
                         self.assertTrue(out.startswith(before) and out.endswith(after), "a byte outside the value changed")
 
+    def test_a_value_beside_white_space_of_latin_1_has_the_digest_of_its_bytes(self):
+        # review of e31541e7: the digest was that of the text the value was found in
+        for space in (b"\x85", b"\xa0"):
+            value = b'pass' + b'word="' + MIXED.encode() * 2 + space + b'tail'
+            _, findings = redaction.redact_bytes(b"\xe9 " + value + b'" \xc2\x85\xc2\xa0')
+            self.assertEqual([f["digest"] for f in findings], [hashlib.sha256(value).hexdigest()])
+
     def test_no_character_is_cut_where_latin_1_reads_white_space(self):
         # the second byte of U+00E0 is 0xA0, that of U+2005 is 0x80 and its third 0x85
         for char in "\u00e0\u0105\u2005\u2020\U0001f4a0":
@@ -419,23 +426,40 @@ class NothingIsLeft(unittest.TestCase):
             with self.subTest(log=log[0][:12]):
                 self.assertEqual([x for x in log if x not in redaction.redact_text(text)[0]], [])
 
-    def test_a_quoted_header_takes_two_lines_of_a_log_at_most_where_all_hold_a_value_a_path_or_a_name(self):
+    def test_a_quoted_header_takes_no_line_of_a_log_that_holds_a_value_a_path_or_a_name(self):
         """Break test of c081a1c0, F1: hundreds of them went where they had one length."""
         header, rng = private_key("RSA ").split("\n")[0], random.Random(3)
         def b64(size): return base64.b64encode(rng.randbytes(size)).decode()[:size]
         def word(size): return "".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=size))
-        shapes = {"value": (0, lambda n: f"INFO {n % 60:02} session={b64(24)}"), "value, text": (0, lambda n: f"INFO session={b64(24)} served"),
-                  "named": (0, lambda n: f"INFO id:{b64(24)}"), "under it": (0, lambda n: f"log | session={b64(24)}"),
-                  "path": (2, lambda n: f"INFO open /srv/app{n % 10}/src/{word(6).title()}/{word(8)}/x{n % 10}"),
-                  "class": (2, lambda n: f"  at {word(4)}{word(7).title()}{word(6).title()}{n % 10}")}
-        for name, (most, line) in shapes.items():
+        shapes = {"value": lambda n: f"INFO {n % 60:02} session={b64(24)}", "value, text": lambda n: f"INFO session={b64(24)} served",
+                  "named": lambda n: f"INFO id:{b64(24)}", "under it": lambda n: f"log | session={b64(24)}",
+                  "path": lambda n: f"INFO open /srv/app{n % 10}/src/{word(6).title()}/{word(8)}/x{n % 10}",
+                  "class": lambda n: f"  at {word(4)}{word(7).title()}{word(6).title()}{n % 10}"}
+        for name, line in shapes.items():
             for before in (f'WARN looks for "{header}" here', f"INFO pattern {header}", f"log | {header}", f"WARN header {header} seen"):
                 for count in (2, 10, 300):
-                    log = [line(n) for n in range(count)]
-                    out = redaction.redact_text("\n".join([before, *log, "end of log"]))[0].split("\n")
+                    log = [*(line(n) for n in range(count)), "end of log"]
+                    out = redaction.redact_text("\n".join([before, *log]))[0].split("\n")
                     with self.subTest(name, count=count):
-                        self.assertLessEqual(sum(x not in out for x in log), most)
-                        self.assertEqual(out[-1], "end of log")
+                        self.assertEqual(sum(x not in out for x in log), 0)
+
+    def test_no_line_of_a_cut_off_key_stays_whatever_its_letters_and_what_stands_around_it(self):
+        """Review of e31541e7: a line stayed where most of its letters were small ones, or a word stood before it. A run against
+        c081a1c0 found the others."""
+        head, wide = private_key("RSA ").split("\n")[0], "Gh1Jk2Mn" * 8
+        small = ["bbxot3Kc" + "bltt7aik", "tEyXdtoU" + "YqnViy3m", "FdLRlhdd" + "1r98hnke"]
+        long, last = ["aS9QC/z6zE8kK94S" + "PVQGYtRMULkyRVr1", "i6opzNSv4ck/CZj2" + "WjLbVy4f5Da9QZs2", "utxs73bC0dE1fG2h" + "I3jK4lM5nO6pQ7r8"], "Yy7" * 3
+        for name, before, prefix, after, lines in (
+                ("small letters", "log | ", "log | ", "", small), ("a word before the last", "log | ", "log | ", "", [wide, wide, "key " + last]),
+                ("and nothing before the others", "", "", "", [wide, wide, "key " + last]), ("and more behind it", "> ", "> ", '",', [wide, wide, "key " + last]),
+                ("a tag", "", "", "<br>", [wide, wide, last]), ("another end of the header", 'x "', "log | ", " |", [*long, last]),
+                ("a name before all", "line=", "line=", "", [*long, last]), ("one line and a short one", "", "app 1 | ", "", [long[0], long[1][:17]])):
+            for newline in ("\n", "\r\n", "\r", "%0A", "\\u000a", "\\\\n"):
+                text = newline.join([before + head + (" here" if name.startswith("another") else after), *(prefix + x + after for x in lines)])
+                for how in (text, '{"k":"' + text + '"}'):
+                    with self.subTest(name, newline=newline, json=how != text):
+                        out, _ = redaction.redact_text(how)
+                        self.assertFalse(any(x.removeprefix("key ") in out for x in lines), "a line of the key is left")
 
     def test_an_escaped_key_ends_where_it_ends(self):
         key = private_key("RSA ")
@@ -537,6 +561,15 @@ class NothingIsLeft(unittest.TestCase):
             began = time.monotonic()
             redaction.redact_text(text)
             self.assertLess(time.monotonic() - began, 3)        # 0.1 s; 4 s for the first at 8,000 runs, once
+        # review of e31541e7: what stands behind a header in its line; 11 s for the first
+        for text in (head[:-1] + " " * 40_000 + "!\nlog | " + MIXED * 3, (head[:-1] + " " * 400 + "!\nlog | " + MIXED * 3 + "\n") * 400,
+                     head[:-1] + "\\ r" * 40_000 + "!\nlog | " + MIXED * 3 + " \\" * 40_000 + "!", head + MIXED * 8 + "\n" + "a" * 60_000 + "\\" * 60_000 + "!",
+                     head + ("log | " + "Ab1Cd2Ef" * 3 + "!") * 8_000 + "\nlog | " + "Ab1Cd2Ef!" * 25_000,
+                     head + ("log | " + "a" * 60_000 + "Ab" * 8 + "+!\n") * 3, head + ("log | " + "aB" * 30_000 + "+!\n") * 3,
+                     head + "x " * 40_000 + MIXED * 8 + "\n" + "x " * 80_000):
+            began = time.monotonic()
+            redaction.redact_text(text)
+            self.assertLess(time.monotonic() - began, 3)
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30, "token: str | ", "--api-key ",
                      "--a-b-c-d-", "token_1", 'token=b"', "8Q~", "aB18Q~", "1:AA", "12345678:AA", "SG.", "-----BEGIN%20", "A%20", "%25", "\\"):
             text = unit * (400_000 // len(unit))
