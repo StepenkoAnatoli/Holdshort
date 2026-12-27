@@ -43,19 +43,6 @@ MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 SQLITE_MAGIC = b"SQLite format 3\x00"   # the first 16 bytes of every SQLite database file
 
 
-OLD = "is not the one of today"         # what this guard says of an older trigger
-
-# Opens a store once with open_store() where this guard has read an older trigger in it, and nowhere else: any other
-# database, given by mistake, is left as it is, and so are the files beside it. open_store() keeps old triggers without
-# an error where it cannot write (another connection holds the store, or it is read-only), so the guard has the last
-# word, and its exit code. The command asks for the path: in it, a shell would read `$(...)`, `%x%` or a backtick in a
-# folder's name. The same text for sh, cmd.exe and PowerShell.
-RENEW = ("python" if os.name == "nt" else "python3") + (
-    " -c \"import sys, pathlib; sys.path.insert(0, 'tools'); import check_message_schema as c; "
-    "p = pathlib.Path(input('store: ')).resolve(); p.is_file() or sys.exit('no store there'); "
-    "any(c.OLD in f for f in c.check_store(p)) and c.ms.open_store(p).close(); sys.exit(c.main(['--store', str(p)]))\"")
-
-
 def check_store(path: Path) -> list[str]:
     findings: list[str] = []
     # Clean only where nothing is at the name. Path.exists() follows a link, so a link that leads
@@ -156,10 +143,8 @@ def check_store(path: Path) -> list[str]:
                 findings.append(
                     f"{path}: trigger {want} neutered (RAISE/shape markers incomplete)")
             elif sql != ms._trigger_sql(want, when):    # as open_store() tells one to replace
-                findings.append(f"{path}: trigger {want} {OLD}, so it may let newer key classes "
-                                f"through; to replace it, run this in the checkout:\n      {RENEW}\n    and give it this "
-                                f"path:\n      {os.path.realpath(path)}\n    Where it still fails, another program has the store "
-                                "open or it is read-only: mend that and run it again.")
+                findings.append(f"{path}: trigger {want} is not the one of today, so it may let newer key classes "
+                                "through; open the store once with tools/message_store.open_store(), which replaces it")
     except sqlite3.Error as e:
         findings.append(f"{path}: inspection failed ({e})")
     finally:

@@ -4,7 +4,7 @@
 
 - **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).
   - *Not readable is not "nothing found".* The app-store watcher exits 2 and names a folder it cannot list (`--once` exited 0). The secrets scan fails on a tracked file it cannot look up, the live-fill gate on a sheet that is there but is no file, and the custody check on a root that is no directory.
-  - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** run the command it prints, which opens the store once and so replaces them.
+  - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.
   - *Credential baseline.* Two `--update-baseline` runs of `check_credential_hygiene.py` at the same time keep each other's rows (the lock and the retry of the transcript-store check, whose lock is now open to everyone who may write the baseline's folder), and a baseline that cannot be looked up is no longer read as empty.
   - *Gate.* A check whose kept output is deleted or cut before it is printed fails by name. A green gate stays green under `python -bb`.
   - *Spawn.* `spawn_worker.py` registers a worker before it creates the worktree, so an interrupted spawn can be removed with `cleanup` (with `--confirm-removed` where no worktree was made).

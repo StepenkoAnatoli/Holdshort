@@ -523,84 +523,20 @@ class MessageSchema(unittest.TestCase):
             for name in (ms.TRIGGER_BI, ms.TRIGGER_BU):
                 self.assertIn(f"trigger {name} is not the one of today", r.stdout)
             self.assertEqual(p.read_bytes(), before)
-        # the command it prints works from the checkout as it is copied, in each shell, with the path it prints
-        shells = ({"cmd": None, "powershell": ["powershell", "-NoProfile", "-Command"]} if os.name == "nt" else
-                  {"sh": ["sh", "-c"]})
-
-        def renew(shell, command, path):
-            return subprocess.run([*shells[shell], command] if shells[shell] else command, shell=not shells[shell],
-                                  cwd=REPO, input=path + "\n", capture_output=True, text=True, timeout=120)
-
-        def printed(store):
-            lines = self._guard(store).stdout.split("\n")
-            at = next(n for n, line in enumerate(lines) if "run this in the checkout:" in line)
-            return lines[at + 1].strip(), lines[at + 3][6:]
-        names = ["a store's", "$(New-Item made)$(touch made)", "%PATH%", "a`b`$HOME"]
-        for shell in shells:
-            for name in names:
-                with self.subTest(shell=shell, name=name), tempfile.TemporaryDirectory() as td:
-                    p = Path(td) / name / "m.db"
-                    with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
-                        ms.open_store(p).close()
-                    done = renew(shell, *printed(p))
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    r = self._guard(p)
-                    self.assertEqual(r.returncode, 0, r.stdout)
-                    self.assertFalse((REPO / "made").exists())
-                    done = renew(shell, guard.RENEW, str(Path(td) / "none" / "m.db"))
-                    self.assertNotEqual(done.returncode, 0)
-                    self.assertIn("no store there", done.stderr)
-                    self.assertFalse((Path(td) / "none").exists())
-        # a store another connection holds is left as it is by open_store(), without an error: not said to be done
-        shell = next(iter(shells))
-        with tempfile.TemporaryDirectory() as td:
-            p = fresh_db(Path(td))
-            with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
-                ms.open_store(p).close()
-            before = p.read_bytes()
-            with closing(sqlite3.connect(p)) as other:
-                other.execute("BEGIN IMMEDIATE")
-                done = renew(shell, *printed(p))
-                other.rollback()
-            self.assertNotEqual(done.returncode, 0, done.stdout)
-            self.assertIn(f"trigger {ms.TRIGGER_BI} is not the one of today", done.stdout)
-            self.assertEqual(p.read_bytes(), before)
-            done = renew(shell, *printed(p))
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        # another database, its path given by mistake, gets no table of ours, and nothing beside it changes
-        for kind, code in (("rollback journal", 0), ("WAL", 1), ("junk -wal", 1)):
-            with self.subTest(another=kind), tempfile.TemporaryDirectory() as td:
-                p = Path(td) / "other.db"
-                with closing(sqlite3.connect(p)) as other:
-                    if kind == "WAL":
-                        other.execute("PRAGMA journal_mode=WAL")
-                    other.execute("CREATE TABLE mine (x)")
-                    other.commit()
-                if kind == "junk -wal":
-                    Path(f"{p}-wal").write_bytes(b"0123456789")
-                before = {f.name: f.read_bytes() for f in Path(td).iterdir()}
-                done = renew(shell, guard.RENEW, str(p))
-                self.assertEqual({f.name: f.read_bytes() for f in Path(td).iterdir()}, before)
-                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
-        if os.name == "posix":      # `..` behind a link: the store it leads to, and no other made beside the link
+            ms.open_store(p).close()
+            r = self._guard(p)
+            self.assertEqual(r.returncode, 0, r.stdout)
+        if os.name == "posix":      # an older SQLite (3.37.2) read the store beside the link, and the guard passed the other
             with tempfile.TemporaryDirectory() as td:
                 actual = Path(td) / "actual"
                 (actual / "child").mkdir(parents=True)
                 (Path(td) / "link").symlink_to(actual / "child")
                 with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
                     ms.open_store(actual / "m.db").close()
-                command, path = printed(Path(td) / "link" / ".." / "m.db")
-                there = sorted(Path(td).rglob("*"))
-                done = renew("sh", command, path)
-                self.assertEqual((done.returncode, sorted(Path(td).rglob("*"))), (0, there), done.stderr)
-                r = self._guard(actual / "m.db")
-                self.assertEqual(r.returncode, 0, r.stdout)
-                # an older SQLite (3.37.2) read the store beside the link, and the guard passed the one it was given
-                with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
-                    ms.open_store(actual / "m.db").close()
                 fresh_db(Path(td))
                 r = self._guard(Path(td) / "link" / ".." / "m.db")
                 self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("is not the one of today", r.stdout)
 
 
 if __name__ == "__main__":
