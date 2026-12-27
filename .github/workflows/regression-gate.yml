@@ -670,4 +670,13 @@ jobs:
           # requests (Settings → Actions → General): otherwise the probe cannot open
           # its throwaway PR and exits 3 (CANNOT PROBE) instead of reporting a verdict.
           GH_TOKEN: ${{ secrets.CANARY_TOKEN || github.token }}
-        run: python tools/strict_canary.py --repo "$GITHUB_REPOSITORY"
+        # exec: a cancelled job signals the step's shell, which passes nothing on; so the signal reaches the tool, and
+        # it cleans up.
+        run: exec python tools/strict_canary.py --repo "$GITHUB_REPOSITORY"
+      # What a probe killed outright leaves behind. It touches this run's own pull request and branch, no other's, and
+      # exits 0 when nothing of it is left.
+      - name: Close what this run left behind
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CANARY_TOKEN || github.token }}
+        run: exec python tools/strict_canary.py --repo "$GITHUB_REPOSITORY" --sweep "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
