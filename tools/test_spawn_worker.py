@@ -1466,6 +1466,21 @@ class SpawnWorker(unittest.TestCase):
         sw.cleanup(self.repo, ours, "a3f9c1d2", confirm_removed=True, env=self.env)
         self.assertEqual(json.loads(ours.read_text())["workers"], {})
 
+    def test_s50_an_older_entry_interrupted_after_its_brief_is_cleaned_up_as_before(self):
+        # Codex on 8f6fb3bd: 6f24b654 wrote the Brief first and the git directory at the end, so such an entry has none,
+        # and the Brief is its own; the refusal was for good, and named a registry that is not there.
+        for task_id, finished in (("a3f9c1d2", False), ("b4e0d2e3", True)):
+            with self.subTest(finished=finished):
+                self._spawn(task_id=task_id)
+                doc = json.loads(self.reg.read_text())
+                del doc["workers"][task_id]["gitdir_before_brief"]
+                if not finished:
+                    doc["workers"][task_id].update(gitdir="", base_commit="")
+                self.reg.write_text(json.dumps(doc))
+                self.assertTrue((self.wts / task_id / sw.BRIEF_FILENAME).is_file())
+                sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self._nothing_spawned(task_id)
+
     def test_s50_a_spawn_killed_after_its_brief_is_still_cleaned_up(self):
         real, saves = sw.save_registry, []
 

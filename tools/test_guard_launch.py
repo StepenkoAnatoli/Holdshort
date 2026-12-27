@@ -347,6 +347,11 @@ class GuardLaunch(unittest.TestCase):
         r = guard()
         self.assertEqual(r.returncode, 0, r.stderr)
         doc = json.loads(reg.read_text(encoding="utf-8"))
+        older = json.loads(json.dumps(doc))     # as 6f24b654 left one interrupted after its Brief
+        del older["workers"][task]["gitdir_before_brief"]
+        older["workers"][task].update(gitdir="", base_commit="")
+        reg.write_text(json.dumps(older), encoding="utf-8")
+        self.assertIn("did not finish", guard().stderr)
         del doc["workers"][task]["gitdir"], doc["workers"][task]["base_commit"]     # a record of before they were kept
         reg.write_text(json.dumps(doc), encoding="utf-8")
         r = guard()

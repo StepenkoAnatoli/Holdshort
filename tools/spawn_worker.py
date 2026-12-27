@@ -374,7 +374,8 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
         fp = brief_fingerprint(raw)
         record = {"path": str(path), "branch": branch, "profile": profile, "brief_fingerprint": fp, "shared": plan,
-                  "gitdir": "", "base_commit": ""}  # both found after the add, both strings
+                  "gitdir": "", "base_commit": "",  # both found after the add, both strings
+                  "gitdir_before_brief": True}  # the order they are registered in: an older entry has no such key
         json.dumps({**reg, "workers": {**reg["workers"], chosen: record}}, indent=2, sort_keys=True)
     except (TypeError, ValueError, RecursionError) as e:
         raise Refused(f"the Brief or the registry record cannot be written as JSON ({e}) — nothing created") from e
@@ -739,7 +740,8 @@ def _cleanup(repo: Path, registry_path: Path, task_id: str, *, base: str, allow_
         if isinstance(spawned, str) and spawned and not _same_path(spawned, gitdir):
             raise FailClosed(f"worktree {path} is not the one spawned there (git directory {gitdir}, spawned with "
                              f"{spawned}) — reconcile by hand; nothing removed")
-        if spawned == "" and _path_kind(path / BRIEF_FILENAME, follow=False) != "absent":
+        if spawned == "" and rec.get("gitdir_before_brief") is True and (
+                _path_kind(path / BRIEF_FILENAME, follow=False) != "absent"):
             raise FailClosed(f"worktree {path} holds a Brief, but the spawn this entry is of stopped before it wrote one: "
                              f"another registry has spawned a worker there since — its own cleanup removes it, then "
                              f"finish this entry with --confirm-removed; nothing removed")
