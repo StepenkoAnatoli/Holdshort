@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import os
+import random
 import sqlite3
 import subprocess
 import sys
@@ -127,6 +128,14 @@ class MessageSchema(unittest.TestCase):
                 for text in (value, f"see {value} then", *quoted):
                     with self.subTest(cls=name), self.assertRaises(sqlite3.IntegrityError):
                         conn.execute(add, (text,))
+            header, rng = dict(cs.PATTERNS)["private-key"], random.Random(350)     # GPT review of 57752452: "BEGIN+RSA%20PRIVATE KEY"
+            for _ in range(300):
+                words = ["-----BEGIN", *rng.choices(("RSA", "EC", "OPENSSH", "ENCRYPTED", "PGP", "X9"), k=rng.randrange(4)), "PRIVATE", "KEY",
+                         *rng.choices(("BLOCK",), k=rng.randrange(2))]
+                text = "".join(w + rng.choice((" ", "+", "%20", "%2520", "%252520")) for w in words[:-1]) + words[-1] + "-----"
+                self.assertTrue(header.search(text), "precondition")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(add, (text,))
             for text in ORDINARY:
                 if not text.startswith("hf_"):      # small letters only: GLOB cannot ask for a capital among them
                     conn.execute(add, (f"see {text} then, and what stands in the rest of the line after it",))

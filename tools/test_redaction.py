@@ -125,6 +125,29 @@ class Coverage(unittest.TestCase):
         raw = bytes(range(1, 256))      # any byte passes as it was
         self.assertEqual(redaction.redact_bytes(raw), (raw, []))
 
+    def test_a_digest_is_the_store_check_s_whatever_characters_stand_in_and_around_a_key(self):
+        """GPT review of 57752452: a no-break space is white space in the text, and two other characters in the store."""
+        rng = random.Random(350)
+        odd = "\u00a0\u0085\u2028\u3000\u00e0\u00e9\u2019\u00d7\U0001f511\u1680\ufeff"
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "desktop-v2.db"
+            for name, _ in appdb.PATTERNS:
+                for n in range(60 if name == "private-key" else 12):
+                    key = SAMPLES[name]
+                    if name == "private-key":
+                        key = key.replace("\n", rng.choice(("\n", "\r\n", "\\n", "%0A")))[:rng.choice((None, None, 60, 120, 200))]
+                        for _ in range(rng.randrange(4)):      # behind its header
+                            at = rng.randrange(31, len(key))
+                            key = key[:at] + rng.choice(odd) + key[at:]
+                    data = f"{rng.choice(odd)}{rng.choice(('', ' ', 'x '))}{key}{rng.choice(('', ' '))}{rng.choice(odd)} end".encode()
+                    if n % 4 == 3:
+                        data = b"\xff " + data + b" \xe0"       # bytes that are no UTF-8
+                    store.write_bytes(data)
+                    there = [(cls, digest) for cls, _, digest in appdb.scan_store(store)]
+                    for found in (redaction.redact_bytes(data)[1], *([redaction.redact_text(data.decode())[1]] if n % 4 != 3 else [])):
+                        with self.subTest(cls=name, n=n):
+                            self.assertEqual([(f["class"], f["digest"]) for f in found], there[:1])
+
     def test_utf16_logs_redacted_with_and_without_bom(self):
         sample = SAMPLES["github-oauth"]
         for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
@@ -410,6 +433,14 @@ class NothingIsLeft(unittest.TestCase):
                      head + "\\" * 200_000, head + "%25" * 60_000, head + "\\\\n" * 50_000, "app | " + head + ("app | " + MIXED * 3 + "\n") * 4_000):
             redaction.redact_text(text)
         self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
+        # GPT review of 57752452: many runs in a line behind a header, in one line, in eight, behind many headers
+        run, end = "AbCdEfGhIjKlMnOp!", "\nlog | "
+        for text in (head + end + run * 20_000, head + (end + run * 2_500) * 8, head + end + "Ab1!" * 80_000,
+                     ("log | " + head + (end + run * 4) * 8 + "\n") * 600, (head + end + run * 30 + "\n") * 600,
+                     head + (("\\\\n") + "log | " + run * 2_500) * 8):
+            began = time.monotonic()
+            redaction.redact_text(text)
+            self.assertLess(time.monotonic() - began, 3)        # 0.1 s; 4 s for the first at 8,000 runs, once
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30, "token: str | ", "--api-key ",
                      "--a-b-c-d-", "token_1", 'token=b"', "8Q~", "aB18Q~", "1:AA", "12345678:AA", "SG.", "-----BEGIN%20", "A%20", "%25", "\\"):
             text = unit * (400_000 // len(unit))

@@ -156,6 +156,7 @@ _HEX = re.compile(r"[0-9a-fA-F]+")
 # a commit id or a digest, and a letter on either side of it: an SQLite record writes the length of a column right before it
 _HEX_ID = re.compile(r"[A-Za-z0-9+/]{0,2}(?:[0-9a-f]{40,}|[0-9A-F]{40,})[A-Za-z0-9+/]{0,2}")
 _KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
+_PREFIXED = 512         # a line's prefix and a run of a key wrapped short, with room to spare
 _KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
 
 
@@ -215,9 +216,10 @@ def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
 def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
     """Where the key text ends in `lines` (each with its place), the lines behind a header that stands at `column` of its
     own, when it is wrapped shorter than _KEY_RUN and stands behind a log's prefix. One line of it is told by its place
-    under the header, two by theirs under each other and their one length: a name or an id in a log has neither."""
+    under the header, two by theirs under each other and their one length: a name or an id in a log has neither. Of each
+    line only the first _PREFIXED characters are looked at, so the work for a line has a bound."""
     def runs(line):     # (place, size, what follows it, whether it looks random)
-        line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line)     # the last line has no line break after it
+        line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line[:_PREFIXED])     # the last line has no line break after it
         return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
                 for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
     skip = 0
@@ -232,10 +234,10 @@ def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
         return None
     body = lines[n:]
     # a line of 16 characters often lacks a digit: one of the first eight that looks random is enough
-    near = [[r for r in runs(line) if r[1] >= 16] for _, line in body[:8]]
-    for start, size, tail, mixed in near[0]:
-        same = [[r[3] for r in line if r[1] == size and abs(r[0] - start) <= 2] for line in near]
-        if not (mixed and abs(start - column) <= 2 or len(same) > 1 and same[1] and any(map(any, same))):
+    near = [{(at, size): mixed for at, size, _, mixed in runs(line) if size >= 16} for _, line in body[:8]]
+    for start, size, tail, mixed in runs(body[0][1]):
+        same = [[line[at, size] for at in range(start - 2, start + 3) if (at, size) in line] for line in near]
+        if size < 16 or not (mixed and abs(start - column) <= 2 or len(same) > 1 and same[1] and any(map(any, same))):
             continue
         end = body[0][0] + len(body[0][1])
         for at, line in body[1:]:
@@ -311,11 +313,11 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
         pos = brk.end() if brk else stop
     if cut == end:
         rest = breaks.search(text, end, stop)       # what stands behind the header in its line is no line of the key
-        near, at = [], rest.end() if rest else stop
-        while at < min(stop, end + _KEY_MAX):
-            brk = breaks.search(text, at, stop)
-            near.append((at, text[at:brk.start() if brk else stop]))
-            at = brk.end() if brk else stop
+        near, at, most = [], rest.end() if rest else stop, min(stop, end + _KEY_MAX)
+        while at < most:
+            brk = breaks.search(text, at, most)
+            near.append((at, text[at:brk.start() if brk else most]))
+            at = brk.end() if brk else most
         short = _short_lines_end(near, column)
         if short:
             return short

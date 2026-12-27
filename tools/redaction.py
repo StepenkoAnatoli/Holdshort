@@ -63,6 +63,17 @@ def _digest(value: str, errors: str = "surrogatepass") -> str:
     return hashlib.sha256(value.encode("utf-8", errors)).hexdigest()
 
 
+def _stored_digests(text: str, names: set, errors: str) -> dict:
+    """{(class, byte offset): digest} as check_app_db_secrets.py finds them in a store that holds `text`: it reads the bytes
+    as latin-1, where a no-break space is two characters and no white space, so a private key can be told by other parts
+    of it than in the text. What is replaced goes by the text; the digest by this reading. A class the store check does
+    not look for (a value told by its name), and a credential it does not find at the same byte, keeps the digest of the
+    bytes the text's own reading gives."""
+    patterns = [p for p in PATTERNS if p[0] in names and p[0] not in cs._ASSIGNED]
+    return {(name, start): hashlib.sha256(what.encode("latin-1")).hexdigest()
+            for name, start, what in cs.credential_matches(text.encode("utf-8", errors).decode("latin-1"), patterns)}
+
+
 def redact_text(text: str, errors: str = "surrogatepass") -> Tuple[str, List[dict]]:
     """Strip credential-shaped substrings, each whole to its end (check_secrets.credential_spans()); return
     (redacted, findings). `errors` is how a lone surrogate is written for a digest (redact_bytes())."""
@@ -71,11 +82,16 @@ def redact_text(text: str, errors: str = "surrogatepass") -> Tuple[str, List[dic
     matches = cs.credential_spans(text)
     if not matches:
         return text, []
+    stored = {} if text.isascii() else _stored_digests(text, {name for _, _, name, _ in matches}, errors)
     out: List[str] = []
     findings: List[dict] = []
-    pos = 0
+    pos = at = 0
     for start, end, name, matched in matches:
-        digest = _digest(matched, errors)
+        if stored:
+            at += len(text[pos:start].encode("utf-8", errors))
+        digest = stored.get((name, at)) or _digest(matched, errors)
+        if stored:
+            at += len(text[start:end].encode("utf-8", errors))
         out.append(text[pos:start])
         out.append(MARKER.format(cls=name, digest=digest[:16]))
         findings.append({"class": name, "digest": digest})
@@ -91,8 +107,7 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
     is a text filter, not a sanitizer for compressed or encrypted content.
     Other bytes are read as UTF-8, and one that is none passes as it was: read
     as latin-1, a character could be cut in two (the second byte of an a with a
-    grave accent is white space there), and a digest was of other bytes than
-    the ones check_app_db_secrets.py reads.
+    grave accent is white space there).
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"redact_bytes expects bytes, got {type(data).__name__}")

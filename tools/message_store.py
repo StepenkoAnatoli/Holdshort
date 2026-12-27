@@ -48,8 +48,9 @@ SHAPE_GLOBS: tuple[tuple[str, str], ...] = tuple((name, f"*{glob}*") for name, g
     ("xai-key", "xai-" + _ALNUM * 40),
     ("aws-access-key-id", "[^A-Z0-9]AKIA" + "[A-Z2-7]" * 16 + "[^A-Za-z0-9]"),
     ("aws-session-key-id", "[^A-Z0-9]ASIA" + "[A-Z2-7]" * 16 + "[^A-Za-z0-9]"),
-    *(("private-key", f"-----BEGIN{space}*PRIVATE{space}KEY{end}-----")
-      for space in (" ", "+", "%*20") for end in ("", f"{space}BLOCK")),
+    # each of its spaces can be written in its own way: " ", "+", "%20", "%2520"
+    *(("private-key", f"-----BEGIN[ +%]*PRIVATE{space}KEY{end}-----")
+      for space in ("[ +]", "%*20") for end in ("", "[ +]BLOCK", "%*20BLOCK")),
     ("google-api-key", "AIza" + _TOKEN * 35),
     ("google-auth-key", "AQ.Ab" + _TOKEN * 40),
     ("google-client-key", "GOCSPX-" + _TOKEN * 28),
