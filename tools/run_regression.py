@@ -926,24 +926,47 @@ def _stdout():
                             write_through=True)
 
 
-def _show(stream, output: Path) -> None:
+def _show(stream, copy: _Copy) -> str | None:
     """Write the output a check wrote to `stream`, byte for byte, ending in a newline. A Windows console, and a stream
-    without bytes, gets the characters those bytes are in UTF-8."""
+    without bytes, gets the characters those bytes are in UTF-8. Returns why not all of it was there, or None."""
     if stream is None:
-        return
+        return copy.lost()
     raw = getattr(stream, "buffer", None)
     text = raw is None or isinstance(getattr(raw, "raw", None), CONSOLE)
     # in pieces: a process that writes on until it is seen to hold the pipe can leave a great deal
-    piece = "\n"
-    with open(output, encoding="utf-8", errors="replace", newline="") if text else open(output, "rb") as kept:
+    piece = end = "\n" if text else b"\n"
+    size = copy.size
+    try:
+        kept = open(copy.output, encoding="utf-8", errors="replace", newline="") if text else open(copy.output, "rb")
+    except OSError as e:
+        return str(e)
+    with kept:
         while more := kept.read(1 << 16):
             piece = more
             if raw is None:
                 stream.write(piece)
             else:
                 raw.write(piece.encode() if text else piece)
-    if piece[-1:] not in ("\n", b"\n"):
+        there = (kept.buffer if text else kept).tell()
+    if piece[-1:] != end:
         (stream.write if raw is None else raw.write)("\n" if raw is None else b"\n")
+    return f"{there} of {size} bytes are left" if there < size else None
+
+
+def _tell(stream, name: str, copy: _Copy | None, ended: dict, n: int) -> None:
+    """Print what check `n` wrote and how it ended (`ended[n]`). Its output waited for its turn in a file, which another
+    check can have deleted or cut since it was kept: looked at as it is printed, and the check then fails."""
+    status, seconds, notes = ended[n]
+    if copy is not None:
+        _line(stream, f"== {_shown(name)} ==")
+        lost = _show(stream, copy)
+        if lost and not any("could not be kept" in note for note in notes):
+            notes = [*notes, f"the output of {name} could not be kept: {lost}"]
+            status = status or 1
+            ended[n] = (status, seconds, notes)
+    for note in notes:
+        _line(stream, _shown(f"   {note}"))
+    _line(stream, f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)")
 
 
 class _Writer:
@@ -1112,14 +1135,7 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
                     if streams:
                         os.close(end)
             while turn in ended and (bad is None or turn <= bad):
-                status, seconds, notes = ended[turn]
-                if scratch is not None:
-                    out(_line, f"== {_shown(todo[turn][0])} ==")
-                    if (scratch / f"{turn}.out").exists():
-                        out(_show, scratch / f"{turn}.out")
-                for note in notes:
-                    out(_line, _shown(f"   {note}"))
-                out(_line, f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)")
+                out(_tell, todo[turn][0], copies.get(turn), ended, turn)
                 turn += 1
             if running or closing:
                 time.sleep(0.05)
@@ -1134,6 +1150,7 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
             copy.join(max(0, end - time.monotonic()))
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
+    bad = min((n for n in ended if ended[n][0] != 0), default=None)     # _tell() may have failed one since
     return None if bad is None else (todo[bad][0], ended[bad][0])
 
 

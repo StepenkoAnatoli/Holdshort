@@ -394,6 +394,19 @@ class Cli(unittest.TestCase):
                                       capture_output=True,env=base)
                 self.assertEqual((done.returncode,done.stdout.strip(),done.stderr),(want,line,b""))
 
+    def test_the_report_is_the_same_bytes_where_stdout_ends_a_line_in_crlf(self):
+        # Windows' stdout does; here the interpreter's own is made to before the tool starts. A launcher's own stream
+        # keeps its line ends.
+        base = {k:v for k,v in os.environ.items() if k!="PYTHONUNBUFFERED"}
+        for own,end in (("",b"\n"),("sys.stdout=open(1,'w',newline='\\r\\n',closefd=False);",b"\r\n")):
+            for env in (base,dict(base,PYTHONUNBUFFERED="1")):
+                with self.subTest(own=own,unbuffered="PYTHONUNBUFFERED" in env):
+                    call = ("import runpy,sys;sys.stdout.reconfigure(newline='\\r\\n');"+own+
+                            "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
+                    done = subprocess.run([sys.executable,"-c",call,str(TOOL),PIN,PIN],input=json.dumps(good_rows()).encode(),
+                                          capture_output=True,env=env)
+                    self.assertEqual((done.returncode,done.stdout,done.stderr),(0,b'{"gaps": []}'+end,b""))
+
     def test_wrong_argument_count_is_refused(self):
         for argv in ([],[PIN],[PIN,PIN,"checks.json"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as stop:

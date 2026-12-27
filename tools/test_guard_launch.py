@@ -14,6 +14,8 @@
   G12. a repository, worktree and git directory whose names begin or end in whitespace are judged
   G13. a repository under a directory whose name holds a line separator (CR, U+2028) is judged
   G14. a worktree on a branch that only strips to the worker's branch is REFUSED
+  G16. the registry entry of a spawn that did not finish is REFUSED, saying so; a finished one, and one from before the
+       entry named its git directory, are judged by their plan
   G15. G10 holds with git's trace (GIT_TRACE=1) on stderr
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
@@ -21,12 +23,14 @@ isolated git config, no network.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Git here reads neither a calling `git -c` nor personal config; see tools/git_env.py.
 _git_env_spec = importlib.util.spec_from_file_location(
@@ -308,6 +312,45 @@ class GuardLaunch(unittest.TestCase):
         self.env = dict(self.env, GIT_TRACE="1")
         self._judge_under(b"r\xe9po", self.env)
         self.assertIn(b"trace: ", _git(self.repo, "rev-parse", "HEAD", env=self.env).stderr, "git's trace was on")
+
+    # G16 ---------------------------------------------------------------------
+    # Break test of 97ff4750: spawn_worker.py registers a worker before it makes the worktree, and the entry of a spawn
+    # killed in between was taken for a finished one: a worker was started in a half-made worktree without a Brief.
+    def test_g16_the_entry_of_a_spawn_that_did_not_finish_is_refused(self):
+        spec = importlib.util.spec_from_file_location("spw_guard", REPO / "tools" / "spawn_worker.py")
+        sw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sw)
+        task, reg, real = "b4e0d2e3", self.tmp / "reg.json", sw._git
+
+        def interrupted(cwd, *args, env=None):
+            done = real(cwd, *args, env=env)
+            if args[:2] == ("worktree", "add"):
+                raise KeyboardInterrupt
+            return done
+
+        def spawn():
+            return sw.spawn(self.repo, self.tmp / "wts", "work", {"objective": "x"}, "p", reg, task_id=task,
+                            env=self.env, shared={"no_shared_surface": True}, require_shared_plan=True)
+
+        def guard():
+            return self._run(*self._base(self.tmp / "wts" / task), "--task-id", task, "--branch", f"sr/{task}/work",
+                             "--registry", str(reg), "--require-shared-plan")
+        with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+            spawn()
+        self.assertTrue((self.tmp / "wts" / task).is_dir(), "precondition: the worktree is there")
+        r = guard()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"the spawn of {task} did not finish", r.stderr)
+        self.assertIn("spawn_worker.py cleanup", r.stderr)
+        sw.cleanup(self.repo, reg, task, env=self.env)      # as it says
+        spawn()
+        r = guard()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(reg.read_text(encoding="utf-8"))
+        del doc["workers"][task]["gitdir"]
+        reg.write_text(json.dumps(doc), encoding="utf-8")
+        r = guard()
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

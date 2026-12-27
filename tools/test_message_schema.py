@@ -36,6 +36,7 @@ Invariants:
   T16. (same) open_store() gives a store that has the triggers of before those of today.
   T17. (break test of c081a1c0) a store with the triggers of before that cannot be written (read-only, or locked by another
       connection) opens with them and gets those of today the next time; one that has none does not open.
+  T18. a store with the triggers of before fails the guard until open_store() has opened it.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -508,6 +509,34 @@ class MessageSchema(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(f"{via / 'm.db'}: a -wal file is beside it", r.stdout)
                 self.assertEqual(files(linked), before, "nothing is made beside the store")
+
+    def test_t18_a_store_with_the_triggers_of_before_fails_until_it_is_opened(self):
+        """The guard asked for nine classes' markers alone, and passed a store whose triggers know no others."""
+        nine = [(n, g) for n, g in ms.SHAPE_GLOBS if any(m in g for m in guard.MARKERS)]
+        with tempfile.TemporaryDirectory() as td:
+            p = fresh_db(Path(td))
+            with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                ms.open_store(p).close()
+            before = p.read_bytes()
+            r = self._guard(p)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            for name in (ms.TRIGGER_BI, ms.TRIGGER_BU):
+                self.assertIn(f"trigger {name} is not the one of today", r.stdout)
+            self.assertEqual(p.read_bytes(), before)
+            ms.open_store(p).close()
+            r = self._guard(p)
+            self.assertEqual(r.returncode, 0, r.stdout)
+        if os.name == "posix":      # an older SQLite (3.37.2) read the store beside the link, and the guard passed the other
+            with tempfile.TemporaryDirectory() as td:
+                actual = Path(td) / "actual"
+                (actual / "child").mkdir(parents=True)
+                (Path(td) / "link").symlink_to(actual / "child")
+                with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                    ms.open_store(actual / "m.db").close()
+                fresh_db(Path(td))
+                r = self._guard(Path(td) / "link" / ".." / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("is not the one of today", r.stdout)
 
 
 if __name__ == "__main__":

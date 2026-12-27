@@ -79,13 +79,19 @@ def _must(cwd: Path, *args: str, what: str) -> bytes:
 
 
 def _shared_attested(registry: Path | None, task_id: str, branch: str, launch_dir: Path) -> bool:
-    """True when the registry record carries an attested shared-surface plan (G7)."""
+    """True when the registry record carries an attested shared-surface plan (G7). Raises Refused for the record of a
+    spawn that did not finish: spawn_worker.py makes it before the worktree, and fills in its git directory last, after
+    the Brief. A record from before that key existed has none, and is judged as before."""
     if registry is None or not task_id:
         return False
     try:
         import json as _json
         doc = _json.loads(registry.read_text(encoding="utf-8"))
         rec = doc.get("workers", {}).get(task_id, {})
+        if not rec.get("gitdir", True):
+            raise Refused(f"the spawn of {task_id} did not finish (its registry entry names no git directory), so its "
+                          "worktree may be half made and without a Brief — remove it with `spawn_worker.py cleanup`, "
+                          "then spawn again")
         shared = rec.get("shared")
         if (not branch or rec.get("branch") != branch
                 or Path(rec["path"]).resolve() != launch_dir
@@ -95,6 +101,8 @@ def _shared_attested(registry: Path | None, task_id: str, branch: str, launch_di
         validator = _load("shared_guard", TOOLS / "spawn_worker.py")
         validator.check_shared_plan(shared, {"workers": {}})
         return True
+    except Refused:
+        raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         return False
 
