@@ -44,6 +44,13 @@ Added after GPT's review of #164:
   F13. Before anything runs, every failure is LaunchError (or FileNotFoundError), never another OSError (third review):
        POSIX, the keeper's control pipe cannot be made (the report socketpair made before it is closed, no descriptor
        leaks); Windows, the suspended command cannot be created (PermissionError).
+
+Added with the follow-up of 2026-12-27:
+
+  F14. Linux: a sandbox answers signal 0 through another process's pidfd with EPERM, whether that process is there or
+       not (its probe on the caller's own pidfd passes). EPERM was taken for "unreaped", so a reaped parent whose pid
+       another process had taken vouched for that process's child, which was signalled. The kernel's record of the
+       pidfd decides now; where it cannot be read, nothing is signalled and the result says so.
 """
 from __future__ import annotations
 
@@ -442,6 +449,101 @@ class Failures(unittest.TestCase):
         self.assertIn("kill its processes", r["message"])
         self.assertEqual(r["pids"], [], "the command was created")
         self.assertIsNone(self.grandchild(), "the command ran")
+
+    PIDFD_CASE = r'''
+import json, os, signal, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import host_execution as he
+case, real, me = sys.argv[2], signal.pidfd_send_signal, os.getpid()
+own = lambda fd: f"Pid:\t{me}\n" in open(f"/proc/self/fdinfo/{fd}").read()
+def refused(fd, sig, *args):  # as a selective seccomp filter: signal 0 to any process but this one, there or not
+    if sig == 0 and not own(fd):
+        raise PermissionError(1, "Operation not permitted (a stand-in)")
+    return real(fd, sig, *args)
+signal.pidfd_send_signal = refused
+sleeper = lambda: he._Child(["sleep", "60"], start_new_session=True)
+out = {}
+if case == "answers":  # what _unreaped says of a running process, a zombie and a reaped one
+    p = sleeper()
+    fd = os.pidfd_open(p.pid)
+    out["running"], out["held"] = he._unreaped(fd), he._owns_unreaped(p, None, fd)
+    p.kill()
+    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+    out["zombie"] = he._unreaped(fd)
+    shows = getattr(he, "_pidfd_shows_unreaped", None)
+    he._pidfd_shows_unreaped = lambda fd: None
+    out["unknown_held"], out["still_held"] = he._owns_unreaped(p, None, fd), p.held
+    he._pidfd_shows_unreaped = shows
+    p.wait()
+    out["reaped"] = he._unreaped(fd)
+elif case == "reused":  # PID was a child of this process, is reaped, and names a stranger's process now, with a child
+    gone = sleeper()
+    gone_fd = os.pidfd_open(gone.pid)
+    gone.kill()
+    gone.wait()
+    stranger = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, text=True)
+    child = int(stranger.stdout.readline())
+    open_, stat_ = os.pidfd_open, he._proc_stat
+    os.pidfd_open = lambda pid: os.dup(gone_fd) if pid == stranger.pid else open_(pid)
+    he._proc_stat = lambda pid: ("S", me, me) if pid == stranger.pid else stat_(pid)
+    he._signal_shown(signal.SIGKILL, {me: [stranger.pid], stranger.pid: [child]}, me)
+    time.sleep(0.5)
+    out["child_alive"] = (stat_(child) or "Z")[0] != "Z"
+    if out["child_alive"]:
+        os.kill(child, signal.SIGKILL)
+    stranger.kill()
+    stranger.wait()
+elif case == "unproven":  # nothing shows whether the command is reaped: the kernel's record cannot be read either
+    if not he._become_subreaper():
+        out["unusable"] = he._why_no_subreaper()
+    else:
+        he._pidfd_shows_unreaped = lambda fd: None
+        p = sleeper()
+        out["cleanup"], out["detail"] = he._terminate_posix(p, 0.5)
+        out["pid"], out["alive"] = p.pid, p.poll() is None
+        p.kill()
+        p.wait()
+print(json.dumps(out))
+'''
+
+    def pidfd_case(self, name: str) -> dict:
+        r = subprocess.run([sys.executable, "-c", self.PIDFD_CASE, str(TOOLS), name], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def need_pidfd_record(self) -> None:
+        """F14 needs pidfds, and the kernel's record of them as _pidfd_shows_unreaped reads it (Linux 5.5)."""
+        import host_execution
+        if not host_execution._pidfds():
+            self.skipTest("pidfds cannot be used here")
+        fd = os.pidfd_open(os.getpid())
+        try:
+            if "NSpid:" not in Path(f"/proc/self/fdinfo/{fd}").read_text():
+                self.skipTest("this kernel's /proc/self/fdinfo shows no NSpid for a pidfd")
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_f14_a_refused_signal_0_is_no_proof_that_a_process_is_unreaped(self):
+        self.need_pidfd_record()
+        r = self.pidfd_case("answers")
+        self.assertEqual((r["running"], r["zombie"], r["reaped"]), (True, True, False), r)
+        self.assertEqual((r["held"], r["unknown_held"], r["still_held"]), (True, False, True), r)
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_f14_a_reaped_parent_vouches_for_no_child_of_the_process_that_took_its_pid(self):
+        self.need_pidfd_record()
+        self.assertTrue(self.pidfd_case("reused")["child_alive"], "another task's process was signalled")
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_f14_what_cannot_be_shown_ours_is_not_signalled_and_the_result_says_so(self):
+        self.need_pidfd_record()
+        r = self.pidfd_case("unproven")
+        if "unusable" in r:
+            self.skipTest(f"no subreaper here: {r['unusable']}")
+        self.assertEqual((r["cleanup"], r["alive"]), ("failed", True), r)
+        self.assertIn(f"nothing was signalled to {r['pid']} or below", r["detail"])
 
 
 if __name__ == "__main__":

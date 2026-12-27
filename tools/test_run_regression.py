@@ -1178,33 +1178,38 @@ class RequiredCheck(unittest.TestCase):
         self.assertIn("    name: regression-gate\n", job)
         return text, job
 
-    def test_it_always_runs_and_needs_the_gate_and_the_proof(self):
+    def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
         text, job = self.job()
         # skipped, as it would be where a job it needs failed, a required check counts as passed
-        self.assertIn("    needs: [gate-checks, onboarding-proof]\n    if: always()\n", job)
+        self.assertIn("    needs: [gate-checks, onboarding-proof, grader-sandbox]\n    if: always()\n", job)
         for line in ("GATE: ${{ needs.gate-checks.result }}", "PROOF: ${{ needs.onboarding-proof.result }}",
-                     "EVENT: ${{ github.event_name }}"):
+                     "SANDBOX: ${{ needs.grader-sandbox.result }}", "EVENT: ${{ github.event_name }}"):
             self.assertIn(f"          {line}\n", job)
         self.assertNotIn("continue-on-error", job)
         for name, runs in (("gate-checks", "run: python tools/run_regression.py\n"),
-                           ("onboarding-proof", "bash tools/setup_machine.sh")):
+                           ("onboarding-proof", "bash tools/setup_machine.sh"),
+                           ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n")):
             (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
+            # skipped on a push only: the proof
+            self.assertEqual(re.findall(r"(?m)^    if: .*", needed),
+                             ["    if: github.event_name != 'push'"] if name == "onboarding-proof" else [])
 
     @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
-    def test_it_is_green_only_when_both_succeeded(self):
+    def test_it_is_green_only_when_all_succeeded(self):
         _, job = self.job()
         script = re.sub(r"(?m)^ {10}", "", job[job.index("        run: |\n") + len("        run: |\n"):])
         ends = ("success", "failure", "cancelled", "skipped", "")
         for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
-            for checks in ends:
-                for proof in ends:
-                    with self.subTest(event=event, checks=checks, proof=proof):
-                        done = subprocess.run(["bash", "-e", "-c", script], capture_output=True,
-                                              env={**os.environ, "EVENT": event, "GATE": checks, "PROOF": proof})
-                        green = checks == "success" and (proof == "success" or (event, proof) == ("push", "skipped"))
-                        self.assertEqual(done.returncode == 0, green, done.stdout + done.stderr)
+            for checks, proof, sandbox in itertools.product(ends, repeat=3):
+                with self.subTest(event=event, checks=checks, proof=proof, sandbox=sandbox):
+                    done = subprocess.run(["bash", "-e", "-c", script], capture_output=True,
+                                          env={**os.environ, "EVENT": event, "GATE": checks, "PROOF": proof,
+                                               "SANDBOX": sandbox})
+                    green = (checks == sandbox == "success"
+                             and (proof == "success" or (event, proof) == ("push", "skipped")))
+                    self.assertEqual(done.returncode == 0, green, done.stdout + done.stderr)
 
 
 class CaseFolded(type(Path())):

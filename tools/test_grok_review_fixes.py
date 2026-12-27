@@ -5201,6 +5201,32 @@ class Coord25_IntegrationOf26570ad(Base):
                     f.unlink(missing_ok=True)
                 self._refused(st / name)
 
+    def test_a_ledger_reached_by_another_path_of_a_state_directory_still_to_be_made_is_refused(self):
+        """Two paths of one directory that no link joins (a bind mount; macOS's /System/Volumes/Data): os.path.samefile
+        knows them for one, realpath does not. While the --state-dir below was absent, the names were compared: the
+        ledger passed as elsewhere, the reservation wrote it where the supervisor keeps its state, and the supervisor
+        refused that state after the decision was used. SAMEFILE stands in for the mount."""
+        D = load("dispatch.py")
+        a, b, other = self.dir / "a", self.dir / "b", self.dir / "other"
+        for d in (a, b, other):
+            d.mkdir()
+        real, one = os.path.samefile, {a.resolve(), b.resolve()}
+
+        def samefile(x, y):
+            return real(x, y) or {Path(x).resolve(), Path(y).resolve()} <= one
+        with mock.patch.object(os.path, "samefile", samefile):
+            for new in ("new", "new/deep"):
+                for name in ("watchdog-state.json", "watchdog-state.json.lock", ".hs-0123456789abcdef.tmp"):
+                    with self.subTest(new=new, name=name):
+                        why = D.supervisor_problem(a / new, "general-task", 30, ledger=b / new / name)
+                        self.assertIn("the ledger file", why or "")
+                        self.assertEqual(list(a.iterdir()), [])  # refused before anything is made
+            for ledger in (b / "new" / "ledger.txt", b / "else" / "watchdog-state.json", b / "watchdog-state.json",
+                           other / "new" / "watchdog-state.json"):
+                with self.subTest(ledger=str(ledger.relative_to(self.dir))):  # controls: other files
+                    self.assertIsNone(D.supervisor_problem(a / "new", "general-task", 30, ledger=ledger))
+                    shutil.rmtree(a / "new")
+
     def test_a_request_log_only_resembling_a_temporary_name_is_used(self):
         self.limits = {"calls-limit": 50}
         # #185 (GPT on 26570ad, 9) refuses only the supervisor's exact temporary names, .hs-<SIBLING_HEX hex>.tmp; real

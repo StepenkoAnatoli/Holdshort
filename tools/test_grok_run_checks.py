@@ -1888,13 +1888,14 @@ class ChecksRunOnACopy(Base):
         self.assertEqual((left, (work / "f").exists()), (["'f' (Input/output error)"], False))
 
     def test_l7_a_log_that_is_written_all_the_time_is_copied_and_named(self):
-        (self.ws / "log").write_bytes(b"line\n" * 400000)
+        # so large that the writer gets its turn in each copy, on a busy machine too (with 2 MB: 23 of 30 runs red)
+        (self.ws / "log").write_bytes(b"line\n" * 20_000_000)
         (self.ws / "c.py").write_text("assert open('log').read().startswith('line\\nline\\n')\n")
         brief, stop = self.brief("python3 c.py"), threading.Event()
 
         def log():
             with open(self.ws / "log", "ab", buffering=0) as fh:
-                while not stop.is_set() and fh.tell() < 200 << 20:
+                while not stop.is_set() and fh.tell() < 400 << 20:
                     fh.write(b"line\n")
         t = threading.Thread(target=log)
         t.start()
