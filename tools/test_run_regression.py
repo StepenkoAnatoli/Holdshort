@@ -657,7 +657,6 @@ class SeveralAtATime(unittest.TestCase):
                                                            ("time.sleep(600)", "pass")):
             if jobs == "1" and after == "pass":
                 continue    # the check itself waits for the reader
-            starts = not (jobs == "1" and full)     # its name comes first
             number = signal.SIGINT if full else signal.SIGTERM
             with self.subTest(jobs=jobs, to=opened.__name__, full=full, after=after):
                 reader, writer = opened()
@@ -665,24 +664,32 @@ class SeveralAtATime(unittest.TestCase):
                     if full:        # not even the first line can be written
                         flags = fcntl.fcntl(writer, fcntl.F_GETFL)
                         fcntl.fcntl(writer, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-                        with contextlib.suppress(BlockingIOError):
-                            while os.write(writer, b"x" * 512):
-                                pass
+                        for size in (512, *[1] * 9):    # a terminal that was full takes some more a moment later
+                            with contextlib.suppress(BlockingIOError):
+                                while os.write(writer, b"x" * size):
+                                    pass
+                            time.sleep(0.02)
                         fcntl.fcntl(writer, fcntl.F_SETFL, flags)
-                    p = subprocess.Popen(self.command([("c", writes + after)], "--jobs", jobs), env=self.env(),
-                                         stdout=writer, stderr=subprocess.PIPE)
+                    cmd = self.command([("c", writes + after)], "--jobs", jobs)
+                    cmd[2] = cmd[2].replace("sys.exit(", f"line = rr._line\nrr._line = lambda text: "
+                                            f"(open({str(self.tmp / 'says')!r}, 'w').close(), line(text))\nsys.exit(")
+                    p = subprocess.Popen(cmd, env=self.env(), stdout=writer, stderr=subprocess.PIPE)
+                    # with --jobs 1 the check's name is written first: where not even that can be, no check starts
+                    at = self.tmp / ("says" if jobs == "1" and full else "pid")
                     end = time.monotonic() + 60
-                    while starts and not (self.tmp / "pid").exists() and time.monotonic() < end:
+                    while not at.exists() and time.monotonic() < end:
                         time.sleep(0.02)
-                    time.sleep(0.5 if starts else 2)    # into the blocked write
+                    time.sleep(0.5)     # into the blocked write
                     self.assertIsNone(p.poll())
                     p.send_signal(number)
                     _, err = p.communicate(timeout=30)
-                    self.assertEqual((p.returncode, err), (128 + number, b""))
-                    self.assertEqual((self.tmp / "pid").exists(), starts)
-                    if starts:
+                    self.assertEqual(p.returncode, 128 + number, err)
+                    # none of the gate's own; with --jobs 1 the check has the gate's stderr, for its KeyboardInterrupt
+                    self.assertNotIn(b"run_regression.py", err)
+                    if (self.tmp / "pid").exists():
                         self.assert_gone("pid")
                         (self.tmp / "pid").unlink()
+                    (self.tmp / "says").unlink()
                     self.assertEqual(list((self.tmp / "tmp").iterdir()), [])
                 finally:
                     os.close(reader)
