@@ -515,6 +515,22 @@ class NothingIsLeft(unittest.TestCase):
                         with self.subTest(after=after, breaks=breaks):
                             self.assertFalse(last in redaction.redact_text(text)[0] or last.encode() in redaction.redact_bytes(text.encode())[0], "the last line is left")
 
+    def test_the_last_line_of_a_cut_off_key_goes_behind_a_line_that_holds_a_field_and_key_text(self):
+        # review of a488ebe4: the search ended at the field
+        head, long, last = private_key("RSA ").split("\n")[0], ["Ab1Cd2Ef" * 8, "Gh3Ij4Kl" * 8, "Uv5Wx6Yz" * 8], "Mn5Op6Qr"
+        for field in ("Comment: ", "Version: ", "Hash: "):
+            for at in range(3):
+                body = [field * (n == at) + x for n, x in enumerate(long)]
+                for prefix, after in (("", ""), ("log | ", ""), ("log | ", " |"), ('\\"', "")):
+                    for newline in ("\n", "\r\n", "\r\r\n", "\\n"):
+                        with self.subTest(field=field, at=at, prefix=prefix, after=after, newline=newline):
+                            out, _ = redaction.redact_text(newline.join(prefix + x + after for x in [head, *body, last]))
+                            self.assertFalse(last in out or any(x in out for x in long), "a line of the key is left")
+        for newline in ("\n", "\r\n", "\r", "\\n"):       # and behind a line that holds nothing but fields
+            for prefix, after in (("", ""), ("log | ", ""), ("log | ", " |"), ("<td>", "</td>"), ("", '\\",')):
+                text = newline.join(prefix + x + after for x in [head, *long, "Comment: x", "Version: 1", last])
+                self.assertFalse(last in redaction.redact_text(text)[0], "a line of the key is left")
+
     def test_the_lines_of_a_log_after_a_key_wrapped_short_stay(self):
         # review of e3675fe7: a shorter word in the next line was taken for the key's last one, whatever stood before it
         head, lines = private_key("RSA ").split("\n")[0], ["Qzru73gD" + "CzbZhaLU", "vfcxJlrX" + "xifVgYvp", "heb3CWWD" + "SgyiPAQU"]
@@ -629,6 +645,8 @@ class NothingIsLeft(unittest.TestCase):
                      head + ("log | " + "a" * 60_000 + "Ab" * 8 + "+!\n") * 3, head + ("log | " + "aB" * 30_000 + "+!\n") * 3,
                      *(head + MIXED * 8 + x * 60_000 + end + MIXED * 8 for x in ("\r", "\\r", "\\\\r", "%0D", "\n\r", "\r\r\n", "\\r\\n", "\u2028", "\r\\r", "\\u000d")
                        for end in ("", "!", "\\")),
+                     head + "Comment: x\n" * 20_000, head + ("Hash: " + MIXED * 8 + "\n") * 5_000, (head + "Version: 1\n" * 20) * 1_000,
+                     head + "Comment: " * 20_000 + "\n" + MIXED * 3, head + ("log | Comment: " + MIXED * 3 + "\n") * 5_000 + "Mn5Op6Qr",
                      head + "x " * 40_000 + MIXED * 8 + "\n" + "x " * 80_000):
             began = time.monotonic()
             redaction.redact_text(text)

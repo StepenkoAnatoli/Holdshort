@@ -194,23 +194,34 @@ def _line_begin(text: str, begin: int, end: int, breaks=("\n", "\\n")) -> int:
     return max([begin, *(at + size for at, size in found if at >= 0)])
 
 
+# lines behind the key text that hold a field, and no run of base64 alone as its value
+_KEY_FIELD_LINES = re.compile(rf"""(?:(?:\n|\\n)+(?:\\+")?[^\n\\]{{0,80}}{_KEY_FIELD}(?![A-Za-z0-9+/]{{4,}}=*(?! \w|[\w.]))(?:[^\n\\]|\\(?!n))*(?=\n|\\n))+""")
+
+
 def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
     """Where the short last line ends that stands behind the lines of key text from `begin` to `cut`, or `cut`."""
     if text[cut - 1] == "=":        # the padding ends the body
         return cut
-    brk = re.compile(r"(?:\n|\\n)+").match(text, cut, stop)
+    fields = _KEY_FIELD_LINES.match(text, cut, stop)
+    return max(_last_line_behind(text, begin, cut, at, stop) for at in {cut, fields.end() if fields else cut})
+
+
+def _last_line_behind(text: str, begin: int, cut: int, at: int, stop: int) -> int:
+    """_key_last_line() where the last line begins behind the line break at `at`."""
+    brk = re.compile(r"(?:\n|\\n)+").match(text, at, stop)
     ends = [cut]
     # an escaped break inside a line that a real one ends is a part of it (a record of a log), or ends the line before it
     for begun in {_line_begin(text, begin, cut), _line_begin(text, begin, cut, ("\n",) if brk and brk[0][0] == "\n" else ("\n", "\\n"))}:
         plain = _KEY_BARE.fullmatch(text, begun, cut) or re.compile(_KEY_FIELD).match(text, begun, cut)
         # the furthest of what can be it: where the line before it is bare, what stands behind its end; the last word of the
         # next line; the word that stands under the run of the line before it; the one with the same behind it as that run
-        ends += [m.end() for m in (plain and _KEY_LAST_LINE.match(text, cut, stop), _KEY_LAST_PREFIXED.match(text, cut, stop),
-                                   _KEY_LAST_QUOTED.match(text, cut, stop)) if m]
+        ends += [m.end() for m in (plain and _KEY_LAST_LINE.match(text, at, stop), _KEY_LAST_PREFIXED.match(text, at, stop),
+                                   _KEY_LAST_QUOTED.match(text, at, stop)) if m]
         under = max(re.finditer(r"[A-Za-z0-9+/]+=*", text[begun:cut]), key=lambda m: len(m[0]), default=None)
         if under and brk:
-            at = brk.end() + under.start()
-            words = [_KEY_LAST_WORD.match(text, near, stop) for near in range(max(brk.end(), at - 2), min(at + 3, stop))
+            field = re.search(_KEY_FIELD, text[begun:cut])      # the last line does not hold it
+            words = [_KEY_LAST_WORD.match(text, near, stop) for place in {under.start(), under.start() - len(field[0] if field else "")}
+                     for near in range(brk.end() + max(0, place - 2), min(brk.end() + place + 3, stop))
                      if near == brk.end() or not (re.match(r"[A-Za-z0-9+/]", text[near - 1]) or _KEY_BREAK.search(text, brk.end(), near + 1))]
             ends += [m.end() for m in words if m]
             tail, line_end = text[begun + under.end():cut].strip(), _KEY_BREAK.search(text, brk.end(), stop)
@@ -386,11 +397,10 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
                 near.append((at, text[at:brk.start() if brk else stop]))
             at = brk.end() if brk else stop
         short = _short_lines_end(near, before)
-        if short:
-            return max(short, cut)
         if not fields:
-            last = _KEY_ONLY_LINE.match(text, end, stop)
-            return last.end() if last else end
+            last = None if short else _KEY_ONLY_LINE.match(text, end, stop)
+            return short or (last.end() if last else end)
+        cut = max(short or 0, cut)
     return max(_key_last_line(text, end, at, stop) for at in {cut, lines.end() if lines else cut})
 
 
