@@ -7,8 +7,9 @@ name: regression-gate
 # The REQUIRED branch-protection context is "regression-gate" (the runbook
 # documented name). The check-run name = "<job display name>" — the job keeps
 # name: regression-gate for the context to match. That job runs nothing itself:
-# it is green only when gate-checks (the full gate) and onboarding-proof, which
-# run beside each other, both succeeded, and red for any other end of either.
+# it is green only when gate-checks (the full gate), onboarding-proof and
+# grader-sandbox, which run beside each other, all succeeded, and red for any
+# other end of one of them.
 #
 # On: every push to main and every pull_request (any branch), so a green
 # status is produced for exactly the commits protection looks at.
@@ -74,7 +75,9 @@ name: regression-gate
 #
 # grader-sandbox runs the Grok grader's and run_checks.py's suites in a real
 # bubblewrap sandbox, where a missing sandbox is a failure. In the two gate jobs
-# those tests skip. It is not a required status context.
+# those tests skip. The required regression-gate job needs it (the owner's
+# decision of 2026-12-27); a required context of its own would stop the strict
+# canary, as said of onboarding-proof above.
 #
 # adapter-tests (display name claude-code-adapter-tests) runs the Claude Code host
 # adapter's Node suite (node --test hosts/claude-code/route.test.mjs) on every
@@ -117,17 +120,19 @@ jobs:
   gate:
     name: regression-gate
     runs-on: ubuntu-24.04
-    needs: [gate-checks, onboarding-proof]
+    needs: [gate-checks, onboarding-proof, grader-sandbox]
     if: always()
     steps:
-      - name: Both the full gate and the onboarding proof succeeded
+      - name: The full gate, the onboarding proof and the grader's sandbox succeeded
         env:
           EVENT: ${{ github.event_name }}
           GATE: ${{ needs.gate-checks.result }}
           PROOF: ${{ needs.onboarding-proof.result }}
+          SANDBOX: ${{ needs.grader-sandbox.result }}
         run: |
-          echo "gate-checks: $GATE; onboarding-proof: $PROOF (event: $EVENT)"
+          echo "gate-checks: $GATE; onboarding-proof: $PROOF; grader-sandbox: $SANDBOX (event: $EVENT)"
           [ "$GATE" = success ] || exit 1
+          [ "$SANDBOX" = success ] || exit 1
           # a push to main does not run the proof (see the top of this file)
           if [ "$EVENT" = push ] && [ "$PROOF" = skipped ]; then exit 0; fi
           [ "$PROOF" = success ] || exit 1
@@ -619,8 +624,12 @@ jobs:
           python-version: "3.12"
       - name: Install bubblewrap and allow unprivileged user namespaces (this throwaway runner only)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          # the package mirror may fail for a moment, and this job blocks every merge
+          for wait in 15 30 0; do
+            if sudo apt-get update && sudo apt-get install -y bubblewrap; then break; fi
+            sleep "$wait"
+          done
+          bwrap --version
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: The grader in its sandbox
         run: python tools/test_grading_sandbox.py
