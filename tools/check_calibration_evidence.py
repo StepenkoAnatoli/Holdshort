@@ -54,6 +54,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from datetime import datetime
@@ -204,16 +205,25 @@ def guarded(r: "Report", rule: str, fn, *args, default=None):
 def label(folder: Path) -> str:
     try:
         return folder.resolve().relative_to(ROOT).as_posix()
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):    # not below ROOT; or a link loop (RuntimeError before Python 3.13)
         return folder.as_posix()
+
+
+def mode_of(path: Path) -> int:
+    """st_mode, 0 where nothing is there. OSError where that cannot be told: is_file() and is_dir() raise it or say False,
+    by Python version."""
+    try:
+        return os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
 
 
 def read_json(folder: Path, name: str):
     """(document, None) or (None, the reason it cannot be read)."""
     path = folder / name
-    if not path.is_file():
-        return None, f"{name} is missing"
     try:
+        if not stat.S_ISREG(mode_of(path)):
+            return None, f"{name} is missing"
         return json.loads(path.read_text(encoding="utf-8")), None
     except (OSError, ValueError) as e:
         return None, f"{name} is unreadable or not JSON ({e.__class__.__name__})"
@@ -591,9 +601,13 @@ def no_secrets_or_bodies(r: Report) -> None:
             rule, f"{label(Path(e.filename))} cannot be listed ({e.strerror}): what it holds was not scanned")):
         pass    # rglob() passes over such a folder without a word
     for f in sorted(r.folder.rglob("*")):
-        if not f.is_file():
-            continue
         rel = f.relative_to(r.folder).as_posix()
+        try:
+            if not stat.S_ISREG(mode_of(f)):
+                continue
+        except OSError as e:
+            r.fail(rule, f"{rel}: cannot be looked up ({e.strerror}), so it was not scanned")
+            continue
         if any(rx.fullmatch(f.name) for rx in FORBIDDEN_NAMES):
             r.fail(rule, f"{rel}: a prompt body, journal or transcript does not belong in an evidence folder")
             continue
@@ -1164,8 +1178,17 @@ def check_legacy(r: Report, obs, adjudication) -> None:
 
 
 def check_folder(folder: Path) -> Report:
+    """The folder's own verdict. What cannot be read there is its failure, and never stops the other folders' verdicts."""
     r = Report(folder)
-    if not folder.is_dir():
+    try:
+        return judge_folder(r, folder)
+    except OSError as e:
+        r.fail("protocol-frozen", f"{e.filename or folder} cannot be read ({e.strerror or e}), so the folder was not judged")
+        return r
+
+
+def judge_folder(r: Report, folder: Path) -> Report:
+    if not stat.S_ISDIR(mode_of(folder)):
         r.fail("protocol-frozen", f"{folder} is not a directory")
         return r
     protocol, err = read_json(folder, "protocol.json")
@@ -1229,8 +1252,14 @@ def run_key(folder: Path):
 
 
 def discover(root: Path = ROOT) -> list[Path]:
+    def there(p: Path) -> bool:    # or not to be told: given, and fails
+        try:
+            return stat.S_ISDIR(mode_of(p))
+        except OSError:
+            return True
+
     ev = root / "docs" / "evidence"
-    found = {p for pat in ("*/claude-code-calibration*", "*/*-calibration-*") for p in ev.glob(pat) if p.is_dir()}
+    found = {p for pat in ("*/claude-code-calibration*", "*/*-calibration-*") for p in ev.glob(pat) if there(p)}
     for day in (ev, *ev.glob("*")):    # one that cannot be listed is given as it is, and fails: glob() finds nothing in it
         try:
             os.listdir(day)

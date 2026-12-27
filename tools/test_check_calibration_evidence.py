@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,13 @@ FAILING = {
 
 def load_check():
     spec = importlib.util.spec_from_file_location("check_calibration_evidence", CHECK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_table():
+    spec = importlib.util.spec_from_file_location("qualification_table", CHECK.with_name("qualification_table.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -344,6 +352,50 @@ class KitRuns(unittest.TestCase):
         self.assertRegex(fails[0][1], "shut cannot be listed .Permission denied.: what it holds was not scanned")
         self.assertIn(day, found)
         self.assertTrue(any("cannot be listed" in text for _, text in unread), unread)
+
+    def test_what_cannot_be_entered_fails_its_own_folder_and_no_other(self):
+        """Break test of 4928ed5b: is_file() raised PermissionError for a day of mode 000, and no folder's verdict was
+        printed. Each case beside a run with a real failure; the mock refuses to list, to enter and to open."""
+        check, table = load_check(), load_table()
+        for case in ("day", "folder", "inside", "loop"):
+            root = self.root / case
+            ev = root / "docs" / "evidence"
+            broken = ev / "2026-01-01" / "fixture-host-calibration-2"
+            broken.mkdir(parents=True)
+            shut = {"day": ev / "2026-01-02", "folder": ev / "2026-01-02" / FOLDER, "loop": ev / "2026-01-02",
+                    "inside": ev / "2026-01-02" / FOLDER / "shut"}[case]
+            if case == "loop":
+                try:
+                    shut.symlink_to(shut)
+                except OSError as e:    # Windows without the right to make one
+                    self.skipTest(f"no link can be made here: {e}")
+            else:
+                shutil.copytree(FIXTURES / "pass" / FOLDER, ev / "2026-01-02" / FOLDER)
+                shut.mkdir(exist_ok=True)
+                (shut / "note.md").write_text("x\n", encoding="utf-8")
+
+            def refused(real, itself):
+                def call(path=".", *a, **k):
+                    at = os.fspath(path) if not isinstance(path, int) else ""
+                    if at.startswith(str(shut) + os.sep) or (itself and at == str(shut)):
+                        raise PermissionError(13, "Permission denied", at)
+                    return real(path, *a, **k)
+                return call
+            out = io.StringIO()
+            with self.subTest(case), contextlib.ExitStack() as on:
+                if case != "loop":
+                    for name, itself in (("stat", False), ("lstat", False), ("open", True), ("scandir", True), ("listdir", True)):
+                        on.enter_context(mock.patch.object(os, name, refused(getattr(os, name), itself)))
+                on.enter_context(contextlib.redirect_stdout(out))
+                find = check.discover
+                on.enter_context(mock.patch.object(check, "discover", lambda: find(root)))
+                on.enter_context(mock.patch.object(table.CHECK, "discover", lambda: find(root)))
+                self.assertEqual(check.main([]), 1)
+                self.assertIn(f"FAIL {broken.as_posix()} protocol-frozen: protocol.json is missing", out.getvalue())
+                self.assertRegex(out.getvalue(), rf"FAIL [^\n]*{re.escape(shut.name)}[^\n]*cannot be ")
+                self.assertRegex(out.getvalue().splitlines()[-1], r"^check_calibration_evidence: \d folder.s., \d+ failure")
+                self.assertEqual(table.main(["--check"]), 1)
+                self.assertIn("qualification_table: refused: the evidence check fails", out.getvalue())
 
     @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
     def test_a_line_break_in_a_path_forges_no_line(self):
