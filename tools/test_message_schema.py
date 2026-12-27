@@ -523,17 +523,46 @@ class MessageSchema(unittest.TestCase):
             for name in (ms.TRIGGER_BI, ms.TRIGGER_BU):
                 self.assertIn(f"trigger {name} is not the one of today", r.stdout)
             self.assertEqual(p.read_bytes(), before)
-        # the command it prints works from the checkout as it is copied, in each shell
-        for shell in (["cmd"], ["powershell", "-NoProfile", "-Command"]) if os.name == "nt" else (["sh", "-c"],):
-            with self.subTest(shell=shell[0]), tempfile.TemporaryDirectory(prefix="a store's ") as td:
-                p = fresh_db(Path(td))
+        # the command it prints works from the checkout as it is copied, in each shell, with the path it prints
+        shells = ({"cmd": None, "powershell": ["powershell", "-NoProfile", "-Command"]} if os.name == "nt" else
+                  {"sh": ["sh", "-c"]})
+
+        def renew(shell, command, path):
+            return subprocess.run([*shells[shell], command] if shells[shell] else command, shell=not shells[shell],
+                                  cwd=REPO, input=path + "\n", capture_output=True, text=True, timeout=120)
+
+        def printed(store):
+            lines = self._guard(store).stdout.split("\n")
+            at = next(n for n, line in enumerate(lines) if "run this in the checkout:" in line)
+            return lines[at + 1].strip(), lines[at + 3][6:]
+        names = ["a store's", "$(New-Item made)$(touch made)", "%PATH%", "a`b`$HOME"]
+        for shell in shells:
+            for name in names:
+                with self.subTest(shell=shell, name=name), tempfile.TemporaryDirectory() as td:
+                    p = Path(td) / name / "m.db"
+                    with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                        ms.open_store(p).close()
+                    done = renew(shell, *printed(p))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    r = self._guard(p)
+                    self.assertEqual(r.returncode, 0, r.stdout)
+                    self.assertFalse((REPO / "made").exists())
+                    done = renew(shell, guard.RENEW, str(Path(td) / "none" / "m.db"))
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("no store there", done.stderr)
+                    self.assertFalse((Path(td) / "none").exists())
+        if os.name == "posix":      # `..` behind a link: the store it leads to, and no other made beside the link
+            with tempfile.TemporaryDirectory() as td:
+                actual = Path(td) / "actual"
+                (actual / "child").mkdir(parents=True)
+                (Path(td) / "link").symlink_to(actual / "child")
                 with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
-                    ms.open_store(p).close()
-                command = self._guard(p).stdout.split("in the checkout: ")[1].split("\n")[0]
-                done = subprocess.run(command, shell=True, cwd=REPO, capture_output=True) if shell == ["cmd"] else \
-                    subprocess.run([*shell, command], cwd=REPO, capture_output=True)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                r = self._guard(p)
+                    ms.open_store(actual / "m.db").close()
+                command, path = printed(Path(td) / "link" / ".." / "m.db")
+                there = sorted(Path(td).rglob("*"))
+                done = renew("sh", command, path)
+                self.assertEqual((done.returncode, sorted(Path(td).rglob("*"))), (0, there), done.stderr)
+                r = self._guard(actual / "m.db")
                 self.assertEqual(r.returncode, 0, r.stdout)
 
 
