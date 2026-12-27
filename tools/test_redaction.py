@@ -616,17 +616,22 @@ class NothingIsLeft(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(redaction.redact_text(text), (text, []))
 
+    def _soon(self, text: str):
+        """In CPU time and each text on its own, so other work on the machine hardly counts: at most 0.6 s here, and 14 s or
+        more for one text at least of each group where the time was quadratic."""
+        began = time.process_time()
+        redaction.redact_text(text)
+        self.assertLess(time.process_time() - began, 7)
+
     def test_time_is_linear(self):
         head = "-----BEGIN " + "PRIVATE " + "KEY-----\n"
-        began = time.monotonic()
         for text in (head + "1" * 60_000, head + "1" * 60_000 + "!", head + "+" * 60_000 + "-----", (head + "A" * 50 + "\n") * 5_000,
                      # GPT review of 3436ef8e, 3: _KEY_LINES reads each of these in one way only
                      head + "A" * 16 * 4_000 + "-", head + ("A" * 15 + "/") * 4_000 + ".", head + ("A" * 16 + "+") * 4_000 + "_",
                      head + ("A" * 16 + "\n") * 4_000 + "-", head + "x " * 30_000 + head.replace("BEGIN", "END"),
                      # a long run of what begins an escape, and of lines wrapped short
                      head + "\\" * 200_000, head + "%25" * 60_000, head + "\\\\n" * 50_000, "app | " + head + ("app | " + MIXED * 3 + "\n") * 4_000):
-            redaction.redact_text(text)
-        self.assertLess(time.monotonic() - began, 3)        # 23 s for the first of them, once
+            self._soon(text)
         # GPT review of 57752452: many runs in a line behind a header, in one line, in eight, behind many headers
         run, end = "AbCdEfGhIjKlMnOp!", "\nlog | "
         for text in (head + end + run * 20_000, (head + end + run * 4_000 + "\n") * 5, head + end + run * 3_000 + end + run * 20_000, head + (end + run * 2_500) * 8, head + end + "Ab1!" * 80_000,
@@ -635,9 +640,7 @@ class NothingIsLeft(unittest.TestCase):
                      # break test of c081a1c0: what stands before a header, and lines that break at CR
                      "1" * 200_000 + head + "1" * 200_000 + "\n" + run, ("9" * 50 + head[:-1]) * 4_000, (head + "log | " + MIXED * 3 + "\r") * 4_000,
                      "=" * 100_000 + head + "=" * 100_000 + run, head + ("log | " + MIXED * 8 + "\r") * 5_000):
-            began = time.monotonic()
-            redaction.redact_text(text)
-            self.assertLess(time.monotonic() - began, 3)        # 0.1 s; 4 s for the first at 8,000 runs, once
+            self._soon(text)
         # review of e31541e7: what stands behind a header in its line; 11 s for the first
         for text in (head[:-1] + " " * 40_000 + "!\nlog | " + MIXED * 3, (head[:-1] + " " * 400 + "!\nlog | " + MIXED * 3 + "\n") * 400,
                      head[:-1] + "\\ r" * 40_000 + "!\nlog | " + MIXED * 3 + " \\" * 40_000 + "!", head + MIXED * 8 + "\n" + "a" * 60_000 + "\\" * 60_000 + "!",
@@ -648,9 +651,7 @@ class NothingIsLeft(unittest.TestCase):
                      head + "Comment: x\n" * 20_000, head + ("Hash: " + MIXED * 8 + "\n") * 5_000, (head + "Version: 1\n" * 20) * 1_000,
                      head + "Comment: " * 20_000 + "\n" + MIXED * 3, head + ("log | Comment: " + MIXED * 3 + "\n") * 5_000 + "Mn5Op6Qr",
                      head + "x " * 40_000 + MIXED * 8 + "\n" + "x " * 80_000):
-            began = time.monotonic()
-            redaction.redact_text(text)
-            self.assertLess(time.monotonic() - began, 3)
+            self._soon(text)
         # review of b24d3e09: many runs in a line, each refused for one reason and only the last a key's; 2.6 s for 1,000 names
         name, path, key = "bbxotKcblttaik73!", "abc/dtoUyqnViy33!", MIXED * 3
         for label, first, second, third in (
@@ -662,16 +663,11 @@ class NothingIsLeft(unittest.TestCase):
                 lines = [first * n, *[second * n] * more, third * n]
                 lines = [x + "?" * (len(lines[0]) - len(x)) + "??" + key for x in lines]
                 with self.subTest(label, lines=len(lines)):
-                    began = time.monotonic()
-                    redaction.redact_text(head + "".join("log | " + x + "\n" for x in lines))
-                    self.assertLess(time.monotonic() - began, 3)
+                    self._soon(head + "".join("log | " + x + "\n" for x in lines))
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30, "token: str | ", "--api-key ",
                      "--a-b-c-d-", "token_1", 'token=b"', "8Q~", "aB18Q~", "1:AA", "12345678:AA", "SG.", "-----BEGIN%20", "A%20", "%25", "\\"):
-            text = unit * (400_000 // len(unit))
-            began = time.monotonic()
-            redaction.redact_text(text)
-            # 0.1 s; 6 s where each match read on to the end of the run they share
-            self.assertLess(time.monotonic() - began, 3)
+            # twice for the one whose matches each read on to the end of the run they share, once
+            self._soon(unit * ((800_000 if unit[:4] == "ghp_" else 400_000) // len(unit)))
 
 
 class CLI(unittest.TestCase):
