@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 from pathlib import Path
 
@@ -137,6 +138,33 @@ class EnvGuard(unittest.TestCase):
                      "SECRET_KEY=<>", "API_KEYS=<>", '"db_password" => "<>"', 'x: "{\\"access_token\\": \\"<>\\"}"'):
             with self.subTest(form):
                 self._whole(form, value, "named-secret")
+
+    def test_a_named_value_is_found_behind_a_type_a_literal_s_prefix_an_option_or_a_numbered_name(self):
+        aws, value, mixed = "wJa1rXUtnF3MI/K7MD+NG/" + "bPxRfiCYq2w3e4r5t6", "A1b2C3d4E5" * 3, "Ab1-Cd2_" * 4
+        for form in ('OPENAI_API_KEY: str = "<>"', 'api_key: Optional[str] = "<>"', 'token: str | None = "<>"', "const apiKey: string = '<>'",
+                     'API_KEY = b"<>"', "token = rb'<>'", 'secret=b\\"<>\\"', "--api-key <>", 'run --client-secret  "<>"', "--token <>",
+                     "--db-password '<>'", "API_KEY_1=<>", 'OPENAI_API_KEY_2="<>"', "CLIENT_SECRET1: <>", 'os.environ["API_KEY_12"] = "<>"'):
+            with self.subTest(form):
+                self._whole(form, value, "named-secret")
+                self._whole(form, mixed, "named-secret-mixed")
+        for form in ('aws_secret_access_key: str = "<>"', 'AWS_SECRET_ACCESS_KEY = b"<>"', "AWS_SECRET_ACCESS_KEY_2=<>"):
+            with self.subTest(form):
+                self._whole(form, aws, "aws-secret-key")
+
+    def test_a_private_key_in_a_url_is_found(self):
+        from credential_samples import KEY_BODY, private_key
+        for kind in ("", "RSA ", "PGP "):
+            key = private_key(kind)
+            if kind == "PGP ":
+                key = key.replace("KEY-----", "KEY BLOCK-----")
+            quoted = urllib.parse.quote(key, safe="")
+            for how, text in (("quote", quoted), ("quote_plus", urllib.parse.quote_plus(key)), ("twice", quoted.replace("%", "%25"))):
+                with self.subTest(kind=kind, how=how):
+                    line = f"GET /?k={text}&n=1"
+                    self.assertIn("private-key", [n for n, p in cs.PATTERNS if p.search(line)])
+                    self.assertEqual(cs.without_credentials(line), "GET /?k=[private-key]&n=1")
+                    cut = cs.without_credentials(line[:line.index("Qq8")])
+                    self.assertFalse(KEY_BODY[:12] in cut, "a line of the key is left")
 
     def test_a_random_value_behind_a_name_is_nearly_always_found(self):
         rng = random.Random(1224)

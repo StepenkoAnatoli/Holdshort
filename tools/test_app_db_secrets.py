@@ -93,6 +93,10 @@ Invariants under test (each one is a real failure mode, not decoration):
   A37. (GPT review of 3436ef8e) a row passes one private key or app token, not every one with the same header
   A38. (same) an expired row is named where there is no store to read too
   A35. (same) the tracked baseline is whole
+  A41. (follow-up of #348) a commit id beside a quoted header does not change the digest of the header's row
+  A42. (same) two --update-baseline runs at the same time keep each other's rows
+  A44. (review of 13880340) a baseline that cannot be looked up fails CLOSED, and an update loses none of its rows
+  A43. (Windows CI on a4fcd551) a baseline that Windows refuses for a moment is tried again, then fails CLOSED
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -431,6 +435,128 @@ class AppDbSecrets(unittest.TestCase):
                 if not n:
                     self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
                 self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, ident)
+
+    def test_a41_a_commit_id_beside_a_quoted_header_does_not_change_its_row(self):
+        """SQLite writes the length of a column, which can be a letter, right before it."""
+        header = private_key("RSA ").split("\n")[0]
+        commit = "9ecb6f74f1812a2bd8c18ac258558bed2a79de7e"
+        for near in (commit, "M" + commit, commit + "Zq", "aM" + commit.upper(), "M" + commit * 2):
+            for between in ("\n", " done. ", " a\n b\n"):
+                self.assertEqual([w for _, _, w in cads.cs.credential_matches(header + between + near + "\x01", cads.PATTERNS)], [header])
+        # key text that begins as a commit id does is key text
+        self.assertNotEqual(cads.cs.credential_matches(header + "\n" + commit + "Zq9/" * 6, cads.PATTERNS)[0][2], header)
+
+    def test_a42_two_baseline_updates_at_the_same_time_keep_each_other_s_rows(self):
+        """Each reads the baseline, scans and writes it: the one that wrote last dropped the other's rows."""
+        values = ["ghp_" + f"{n:04}" * 9 for n in range(6)]
+        with tempfile.TemporaryDirectory() as td:
+            baseline, runs = Path(td) / "b.json", []
+            for n, value in enumerate(values):
+                app = make_app(Path(td) / str(n), {"desktop-v2.db": value.encode()})
+                runs.append(subprocess.Popen([sys.executable, str(TOOL), "--db-dir", str(app), "--baseline", str(baseline),
+                                              "--update-baseline", "--note", "one"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            for run in runs:
+                said = run.communicate(timeout=60)[0]
+                self.assertEqual(run.returncode, 0, said)
+            self.assertEqual(set(cads.load_baseline(baseline)), {hashlib.sha256(v.encode()).hexdigest() for v in values})
+            # and without a race: a row that another run wrote during this one's scan stays
+            app, late = make_app(Path(td) / "late", {"desktop-v2.db": FAKE.encode()}), hashlib.sha256(b"late").hexdigest()
+            real = cads.scan_store
+
+            def scan(store):
+                cads.save_baseline(baseline, {**cads.load_baseline(baseline), late: ROW})
+                return real(store)
+            with mock.patch.object(cads, "scan_store", scan):
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "two")[0], 0)
+            self.assertLessEqual({late, hashlib.sha256(FAKE.encode()).hexdigest()}, set(cads.load_baseline(baseline)))
+            # a run that cannot have the baseline to itself says so, and writes nothing
+            before = baseline.read_bytes()
+            with cads._baseline_lock(baseline), mock.patch.object(cads, "LOCK_WAIT_S", 0.1), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", late[:8])[0], 2)
+            self.assertIn("still locked by another run", said.getvalue())
+            self.assertEqual(baseline.read_bytes(), before)
+
+    def test_a43_a_baseline_that_windows_holds_for_a_moment_is_tried_again(self):
+        """Windows CI on a4fcd551: os.replace() is refused while another run reads the baseline, which takes no lock, and
+        the reading while it is replaced. Simulated here; test_a42 meets it on Windows."""
+        real_replace, real_read = os.replace, Path.read_text
+
+        def refusing(real, times, calls):
+            def act(*args, **kwargs):
+                calls.append(1)
+                if len(calls) <= times:
+                    raise PermissionError(13, "Access is denied")
+                return real(*args, **kwargs)
+            return act
+        with tempfile.TemporaryDirectory() as td:
+            app, baseline = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "b.json"
+            cads.save_baseline(baseline, {"0" * 64: ROW})
+            update = ("--update-baseline", "--note", "one")
+            # the wait counts from the first try, and one on a slow disk took longer than 0.3 s (Windows CI on c081a1c0): a
+            # try that is to work has a minute, though it ends at the third
+            for times, code, wait_s in ((2, 0, 60), (10 ** 6, 2, 0.3)):
+                for what, real in (("replace", real_replace), ("read", real_read)):
+                    before, calls = baseline.read_bytes(), []
+                    patch = mock.patch.object(*((cads.os, "replace") if what == "replace" else (Path, "read_text")), refusing(real, times, calls))
+                    with self.subTest(what=what, times=times), mock.patch.object(cads, "_WINDOWS", True), patch, \
+                            mock.patch.object(cads, "READ_WAIT_S", wait_s), mock.patch.object(cads, "REPLACE_WAIT_S", wait_s), \
+                            contextlib.redirect_stderr(io.StringIO()) as said:
+                        self.assertEqual(self._on("2026-05-01", app, baseline, *update)[0], code)
+                    self.assertGreaterEqual(len(calls), 1 if code else 3)
+                    if code:
+                        self.assertRegex(said.getvalue(), r"\Aapp_db_secrets: FAIL-CLOSED [^\n]*Access is denied[^\n]*\n\Z")
+                        self.assertEqual(baseline.read_bytes(), before)
+                    self.assertEqual([p.name for p in Path(td).iterdir() if p.name.endswith(".tmp")], [])
+            # elsewhere it is no moment that passes: tried once, as before
+            for patch, error in ((mock.patch.object(cads.os, "replace", refusing(real_replace, 1, calls := [])), PermissionError),
+                                 (mock.patch.object(Path, "read_text", refusing(real_read, 1, reads := [])), cads.FailClosed)):
+                with mock.patch.object(cads, "_WINDOWS", False), patch, self.assertRaises(error):
+                    cads.save_baseline(baseline, {}) if error is PermissionError else cads.load_baseline(baseline)
+            self.assertEqual((len(calls), len(reads)), (1, 1))
+            with mock.patch.object(cads, "_WINDOWS", True):     # nothing there, or no file, is no baseline, at once
+                self.assertEqual((cads.load_baseline(Path(td) / "none"), cads.load_baseline(Path(td))), ({}, {}))
+
+    def test_a44_a_baseline_that_cannot_be_looked_up_is_not_an_absent_one(self):
+        """Review of 13880340: on Windows any failure to look read as no baseline, and an update then wrote one without the
+        rows there were."""
+        def gone(code, winerror=None):
+            e = OSError(code, "injected")
+            if winerror is not None:
+                e.winerror = winerror
+            return e
+        real = os.stat
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cads, "READ_WAIT_S", 0.1):
+            app, baseline = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "b.json"
+            args = cads.parse_args(["--baseline", str(baseline), "--update-baseline", "--note", "one"])
+            for windows in (True, False):
+                for error, absent in ((gone(errno.ENOENT), True), (gone(errno.ENOENT, 2), True), (gone(errno.ENOENT, 3), True),
+                                      (gone(errno.ENOTDIR), True), (gone(errno.ENOENT, 53), False), (gone(errno.ENOENT, 67), False),
+                                      (gone(errno.EIO), False), (gone(errno.EACCES), False), (gone(errno.ELOOP), False),
+                                      (gone(errno.EINVAL), False)):
+                    baseline.unlink(missing_ok=True)
+                    cads.save_baseline(baseline, {"0" * 64: ROW})
+                    before = baseline.read_bytes()
+
+                    def look(path, *a, **k):
+                        if os.fspath(path) == str(baseline):
+                            raise error
+                        return real(path, *a, **k)
+                    with self.subTest(error=error.errno, winerror=getattr(error, "winerror", None), windows=windows), \
+                            mock.patch.object(cads, "_WINDOWS", windows):
+                        with mock.patch.object(cads.os, "stat", look):
+                            if absent:
+                                self.assertEqual(cads.load_baseline(baseline), {})
+                                continue
+                            with self.assertRaises(cads.FailClosed):
+                                cads.load_baseline(baseline)
+                            with self.assertRaises(cads.FailClosed):
+                                cads.record(args, [("x", "1" * 64)])
+                            with contextlib.redirect_stderr(io.StringIO()):
+                                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", "0" * 8)[0], 2)
+                        self.assertEqual(baseline.read_bytes(), before, "a row is lost")
+            with mock.patch.object(cads, "_WINDOWS", False):        # and with no injection: nothing there, and a file above it
+                self.assertEqual((cads.load_baseline(Path(td) / "none"), cads.load_baseline(baseline / "b.json")), ({}, {}))
 
     def test_a40_a_quoted_header_and_a_quoted_end_line_are_no_key(self):
         """They stand in two records, and what is written between them is no part of a credential."""

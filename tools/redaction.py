@@ -57,25 +57,41 @@ PATTERNS: List[Tuple[str, Any]] = cs.PATTERNS
 MARKER = "[REDACTED:{cls}:sha256={digest}]"
 
 
-def _digest(value: str) -> str:
+def _digest(value: str, errors: str = "surrogatepass") -> str:
     # Of what tells the credential (check_secrets.credential_spans()): a key then has the digest that
     # check_app_db_secrets.py gives it. A private key's text can hold any character, a lone surrogate too.
-    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", errors)).hexdigest()
 
 
-def redact_text(text: str) -> Tuple[str, List[dict]]:
+def _stored_digests(text: str, names: set, errors: str) -> dict:
+    """{(class, byte offset): digest} as check_app_db_secrets.py finds them in a store that holds `text`: it reads the bytes
+    as latin-1, where a no-break space is two characters and no white space, so a private key can be told by other parts
+    of it than in the text. What is replaced goes by the text; the digest by this reading. A class the store check does
+    not look for (a value told by its name), and a credential it does not find at the same byte, keeps the digest of the
+    bytes the text's own reading gives."""
+    patterns = [p for p in PATTERNS if p[0] in names and p[0] not in cs._ASSIGNED]
+    return {(name, start): hashlib.sha256(what.encode("latin-1")).hexdigest()
+            for name, start, what in cs.credential_matches(text.encode("utf-8", errors).decode("latin-1"), patterns)}
+
+
+def redact_text(text: str, errors: str = "surrogatepass") -> Tuple[str, List[dict]]:
     """Strip credential-shaped substrings, each whole to its end (check_secrets.credential_spans()); return
-    (redacted, findings)."""
+    (redacted, findings). `errors` is how a lone surrogate is written for a digest (redact_bytes())."""
     if not isinstance(text, str):
         raise TypeError(f"redact_text expects str, got {type(text).__name__}")
     matches = cs.credential_spans(text)
     if not matches:
         return text, []
+    stored = {} if text.isascii() else _stored_digests(text, {name for _, _, name, _ in matches}, errors)
     out: List[str] = []
     findings: List[dict] = []
-    pos = 0
+    pos = at = 0
     for start, end, name, matched in matches:
-        digest = _digest(matched)
+        if stored:
+            at += len(text[pos:start].encode("utf-8", errors))
+        digest = stored.get((name, at)) or _digest(matched, errors)
+        if stored:
+            at += len(text[start:end].encode("utf-8", errors))
         out.append(text[pos:start])
         out.append(MARKER.format(cls=name, digest=digest[:16]))
         findings.append({"class": name, "digest": digest})
@@ -89,24 +105,78 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
 
     NUL-containing ambiguous data is refused rather than passed through. This
     is a text filter, not a sanitizer for compressed or encrypted content.
+    Other bytes are read as UTF-8 and as latin-1 (_redact_utf8()), and no
+    character of UTF-8 is cut in two.
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"redact_bytes expects bytes, got {type(data).__name__}")
     data = bytes(data)
-    prefix, body, encoding = b"", data, "latin-1"
+    prefix, body, encoding, errors = b"", data, "utf-8", "surrogateescape"
     if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         raise ValueError("UTF-32 text is unsupported")
     if data.startswith(b"\xff\xfe"):
-        prefix, body, encoding = data[:2], data[2:], "utf-16-le"
+        prefix, body, encoding, errors = data[:2], data[2:], "utf-16-le", "strict"
     elif data.startswith(b"\xfe\xff"):
-        prefix, body, encoding = data[:2], data[2:], "utf-16-be"
+        prefix, body, encoding, errors = data[:2], data[2:], "utf-16-be", "strict"
     elif b"\x00" in data:
         even, odd = data[::2].count(0), data[1::2].count(0)
         if len(data) % 2 or even == odd:
             raise ValueError("ambiguous NUL-containing text is unsupported")
-        encoding = "utf-16-le" if odd > even else "utf-16-be"
-    redacted, findings = redact_text(body.decode(encoding, errors="strict"))
-    return prefix + redacted.encode(encoding), findings
+        encoding, errors = "utf-16-le" if odd > even else "utf-16-be", "strict"
+    if encoding == "utf-8":
+        return _redact_utf8(data)
+    redacted, findings = redact_text(body.decode(encoding, errors), errors)
+    return prefix + redacted.encode(encoding, errors), findings
+
+
+def _whole_characters(data: bytes, start: int, end: int) -> Tuple[int, int]:
+    """`start` and `end` moved apart to where no UTF-8 character of `data` is cut."""
+    def around(at: int) -> Tuple[int, int]:
+        for lead in range(at - 1, max(at - 4, -1), -1):
+            if data[lead] >= 0xC0:
+                size = 2 + (data[lead] >= 0xE0) + (data[lead] >= 0xF0)
+                try:
+                    data[lead:lead + size].decode("utf-8")
+                except UnicodeDecodeError:
+                    break
+                return (lead, lead + size) if lead + size > at else (at, at)
+        return at, at
+    return around(start)[0], around(end)[1]
+
+
+def _redact_utf8(data: bytes) -> Tuple[bytes, List[dict]]:
+    """redact_bytes() for text that is UTF-8, latin-1 or both: what either reading takes for a credential goes. The two
+    bytes that are white space in latin-1 alone (0x85, 0xA0) end a value in both, where they are no part of a character."""
+    errors = "surrogateescape"
+    text, spans, at, pos = data.decode("utf-8", errors), [], 0, 0
+    read = text.replace("\udc85", "\x85").replace("\udca0", "\xa0")
+    for start, end, name, what in cs.credential_spans(read):
+        if read.startswith(what, start):        # a digest is taken of the bytes there were
+            what = text[start:start + len(what)]
+        begin = at + len(text[pos:start].encode("utf-8", errors))
+        at, pos = begin + len(text[start:end].encode("utf-8", errors)), end
+        spans.append((begin, at, name, what.encode("utf-8", errors)))
+    if not data.isascii():
+        latin = data.decode("latin-1")      # the characters of UTF-8 that end a line do so here too
+        read = re.sub("\xe2\x80[\xa8\xa9]", "\r\r\n", latin.replace("\xc2\x85", "\r\n"))
+        for start, end, name, what in cs.credential_spans(read):
+            what = latin[start:start + len(what)] if read.startswith(what, start) else what
+            spans.append((*_whole_characters(data, start, end), name, what.encode("latin-1")))
+    if not spans:
+        return data, []
+    stored = {} if data.isascii() else _stored_digests(text, {name for _, _, name, _ in spans}, errors)
+    out: List[bytes] = []
+    findings: List[dict] = []
+    pos = 0
+    for start, end, name, what in sorted(spans, key=lambda s: s[0]):    # stable: of two that begin together, the text's
+        if start < pos:
+            pos = max(pos, end)
+            continue
+        digest = stored.get((name, start)) or hashlib.sha256(what).hexdigest()
+        out += [data[pos:start], MARKER.format(cls=name, digest=digest[:16]).encode()]
+        findings.append({"class": name, "digest": digest})
+        pos = end
+    return b"".join(out) + data[pos:], findings
 
 
 _PROBE = "A1b2C3d4E5F6g7H8i9J0"      # a value that every name of a credential makes one

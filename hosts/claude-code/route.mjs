@@ -448,7 +448,7 @@ export const SECRET_PATTERNS = [
   ['xai-key', 'xai-[A-Za-z0-9]{40,}'],
   ['aws-access-key-id', '(?<![A-Z0-9])AKIA[A-Z2-7]{16}(?![A-Za-z0-9])'],
   ['aws-session-key-id', '(?<![A-Z0-9])ASIA[A-Z2-7]{16}(?![A-Za-z0-9])'],
-  ['private-key', '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'],
+  ['private-key', '-----BEGIN(?: |\\+|%(?:25)*20)(?:[A-Z0-9]+(?: |\\+|%(?:25)*20))*PRIVATE(?: |\\+|%(?:25)*20)KEY(?:(?: |\\+|%(?:25)*20)BLOCK)?-----'],
   ['google-api-key', 'AIza[A-Za-z0-9_\\-]{35}'],
   ['google-auth-key', 'AQ\\.Ab[A-Za-z0-9_\\-]{40,}'],
   ['google-client-key', 'GOCSPX-[A-Za-z0-9_\\-]{28}'],
@@ -463,9 +463,12 @@ export const SECRET_PATTERNS = [
   ['groq-key', 'gsk_[A-Za-z0-9]{40,}'],
   ['stripe-key', 'sk_live_[A-Za-z0-9]{20,}'],
   ['stripe-restricted-key', 'rk_live_[A-Za-z0-9]{20,}'],
-  ['aws-secret-key', '(?i)secret[_\\-. ]?(?:access[_\\-. ]?)?key[\\\\\'"\\]\\s=:,>|\\-]+[A-Za-z0-9/+]{40,}'],
-  ['named-secret', '(?i)(?:[a-z0-9_\\-](?:secret|token|password)|api[_\\-]?keys?|secret[_\\-]?key)[\\\\\'"\\]\\s]*(?:=>|:=|[=:>]|[\'"],)\\s*[\\\\\'"]*(?=[a-z_\\-+]*[0-9])(?=[a-z0-9_\\-+]*[a-z0-9]{16})[a-z0-9_\\-+]{20,}'],
-  ['named-secret-mixed', '(?:[A-Za-z0-9_\\-](?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\\-]?(?:[Kk]eys?|KEYS?)|(?:[Ss]ecret|SECRET)[_\\-]?(?:[Kk]ey|KEY))[\\\\\'"\\]\\s]*(?:=>|:=|[=:>]|[\'"],)\\s*[\\\\\'"]*(?=[A-Z0-9_\\-+]*[a-z])(?=[a-z0-9_\\-+]*[A-Z])(?=(?:[A-Za-z_\\-+]*[0-9]){2})[A-Za-z0-9_\\-+]{20,}']
+  ['sendgrid-key', 'SG\\.[A-Za-z0-9_\\-]{22}\\.[A-Za-z0-9_\\-]{43}'],
+  ['azure-client-secret', '[A-Za-z0-9_~.\\-]{3}[0-9]Q~[A-Za-z0-9_~.\\-]{31,}'],
+  ['telegram-bot-key', '(?<![0-9])[0-9]{8,12}:AA[A-Za-z0-9_\\-]{33}'],
+  ['aws-secret-key', '(?i)secret[_\\-. ]?(?:access[_\\-. ]?)?key(?:[_\\-]?[0-9]{1,3})?(?:[\'"\\s]*:\\s*[a-z][a-z0-9_.\\[\\]| ]{0,40}=)?[\\\\\'"\\]\\s=:,>|\\-]+(?:[bru]{1,2}\\\\*[\'"]+)?[A-Za-z0-9/+]{40,}'],
+  ['named-secret', '(?i)(?:(?:[a-z0-9_\\-]?(?:secret|token|password)|api[_\\-]?keys?|secret[_\\-]?key)(?:[_\\-]?[0-9]{1,3})?[\\\\\'"\\]\\s]*(?:=>|:=|:\\s*[a-z][a-z0-9_.\\[\\]| ]{0,40}=|[=:>]|[\'"],)|--(?:[a-z0-9]{1,20}-){0,4}(?:secret|token|password|api-?key)\\s)\\s*(?:[bru]{1,2}(?=\\\\*[\'"]))?[\\\\\'"]*(?=[a-z_\\-+]*[0-9])(?=[a-z0-9_\\-+]*[a-z0-9]{16})[a-z0-9_\\-+]{20,}'],
+  ['named-secret-mixed', '(?:(?:[A-Za-z0-9_\\-]?(?:[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Pp]assword|PASSWORD)|(?:[Aa]pi|API)[_\\-]?(?:[Kk]eys?|KEYS?)|(?:[Ss]ecret|SECRET)[_\\-]?(?:[Kk]ey|KEY))(?:[_\\-]?[0-9]{1,3})?[\\\\\'"\\]\\s]*(?:=>|:=|:\\s*[A-Za-z][A-Za-z0-9_.\\[\\]| ]{0,40}=|[=:>]|[\'"],)|--(?:[a-z0-9]{1,20}-){0,4}(?:secret|token|password|api-?key)\\s)\\s*(?:[BbRrUu]{1,2}(?=\\\\*[\'"]))?[\\\\\'"]*(?=[A-Z0-9_\\-+]*[a-z])(?=[a-z0-9_\\-+]*[A-Z])(?=(?:[A-Za-z_\\-+]*[0-9]){2})[A-Za-z0-9_\\-+]{20,}']
 ].map(([name, python]) => Object.freeze({ name, python, re: pythonRegex(python) }));
 
 // the pattern names that match a string, in pattern order

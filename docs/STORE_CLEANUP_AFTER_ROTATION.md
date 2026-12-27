@@ -10,9 +10,12 @@ fails. This procedure decides per digest, with the check itself as the oracle.
 
 A row passes one exact string at rest in this machine's stores: its key is the sha256 of the whole string. It never
 passes a store that a commit holds. Each row has a `status` and an expiry. From the day after it, every run of the
-check on this machine names the row (`EXPIRED ROW ...; triage it`) until it is triaged once more. The exit code does not
-change, so a date never refuses a commit; a string with no row does, as before. `--update-baseline` adds rows for
-strings that have none and changes no other. One row is triaged again by name:
+check on this machine names the row (`EXPIRED ROW ...; triage it`) until it is triaged once more. The watcher
+(`tools/watch_app_db_secrets.py`) names it too, once in each run, and so it does an `unproven` one that it meets. The
+exit code does not change, so a date never refuses a commit; a string with no row does, as before. `--update-baseline`
+adds rows for strings that have none and changes no other. Two runs that write the baseline wait for each other (a lock
+on `tools/.app_db_secrets_baseline.json.lock`, which stays there and is ignored by git). One row is triaged again by
+name:
 
 ```bash
 python tools/check_app_db_secrets.py --update-baseline --row <first 8 digits> --status revoked --note "revoked <date>"
@@ -34,6 +37,9 @@ expire on 2027-12-27.
 
 Remove a private key from a store rather than triage it: a row for one in a long record can stop passing when SQLite
 reorganises the database, because the bytes of a page then stand inside the key's text. The check refuses it again.
+The same can happen to the row of a quoted header (`-----BEGIN ...` with no key behind it) where 40 or more characters with
+a small letter, a capital and a digit, a long path for one, come to stand close behind it. A commit id or a digest does not
+do that.
 
 ## 0. Preconditions (in order)
 

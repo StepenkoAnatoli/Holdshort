@@ -4408,6 +4408,9 @@ test('Gate 1: the credential patterns are tools/check_secrets.py\'s - the same n
     // GPT review of #193: Python's whitespace beyond JavaScript's, its (?i) i, and U+FEFF (whitespace to JavaScript only)
     ...['\u001c', '\u001d', '\u001e', '\u001f', '\u0085', '\ufeff'].flatMap((ws) => [`token${ws}=${pad(12)}`, `authorization:${ws}bearer${ws}${pad(16)}`, `api_key=${ws}"${pad(12)}`]),
     'ap\u0130_key=' + pad(12), 'AP\u0131KEY: ' + pad(12), 'author\u0130zation: bearer ' + pad(16), 'Author\u0131zation=bearer ' + pad(16),
+    // follow-up of #348: a type, a literal's prefix, an option, a number behind the name, a header in a URL
+    ...['a1B2'.repeat(6), 'a1-B2_'.repeat(5)].flatMap((v) => [`api_key: str = "${v}"`, `token: Optional[str]\u0085= "${v}"`, `API_KEY = b"${v}"`, `--api-key ${v}`, `--db-password\u001c'${v}'`, `ap\u0131-key_1=${v}`, `CLIENT_SECRET2="${v}"`, `--api-key-file ${v}`]),
+    ...['+', '%20', '%2520', '%2F'].map((sp) => ['-----BEGIN', 'RSA', 'PRIVATE', 'KEY-----'].join(sp)), `aws_secret_access_key: str = b"${'a1B/'.repeat(10)}"`,
     '\u0130sk-' + pad(30), 'sk-' + pad(24) + '\u0131', 'tok\u0130n=' + pad(12), '\u2c00sk-' + pad(30), 'sk-' + pad(24, 'A') + '\u{1e030}'
   ];
   const got = corpus.map((s) => route.SECRET_PATTERNS.map((p) => p.re.test(s)));

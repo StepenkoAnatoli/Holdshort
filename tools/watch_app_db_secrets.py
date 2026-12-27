@@ -15,12 +15,12 @@ Design, in one place:
     seconds. A scan itself is NOT cheap: this store is 23 MB and a pass costs ~2.3 s of CPU,
     which is the check's own cost and is paid only on change or heartbeat.
   * The scan reuses the check's audited pattern set by importing it, never by copying it,
-    and adds a literal-prefix prefilter. Every pattern in that set begins with a literal, so
+    and adds a literal-prefix prefilter. Every match of that set holds a literal, so
     a store whose bytes contain none of those literals cannot contain a hit: on a 16 MB
     corpus with no token-shaped literal a pass drops from 1.3 s to 0.15 s. That is a
     short-circuit, not a general speedup — this machine's store DOES contain token-shaped
     text (the baselined hits), so a real pass still pays the full regex cost. If any pattern
-    ever loses its literal prefix, `prefilter_prefixes` returns None and the prefilter
+    ever loses its literal, `prefilter_prefixes` returns None and the prefilter
     disables itself rather than under-scan — the tests pin exactly that.
   * Same reporting discipline as the check: class + byte offset + sha256 digest of the
     match. A value is never printed, logged, or stored, so triaging cannot re-leak.
@@ -50,6 +50,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -60,7 +61,8 @@ TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 STATE_DEFAULT = REPO_ROOT / ".local" / "app_db_secrets_watch_state.json"
 ZERO_WIDTH_ESCAPES = ("\\b", "\\B", "\\A", "\\Z", "^", "$")
-LITERAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/")
+LITERAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/~:")
+LEADING_CLASS = re.compile(r"\[\^?(?:\\.|[^\]\\])+\](?:\{[0-9,]+\}|[+*])?")
 
 
 def _load_check():
@@ -83,7 +85,9 @@ def literal_prefix(pattern: str) -> str | None:
     Conservative by construction: zero-width anchors and inline flags are stepped over, a
     case-insensitive flag disables the derivation (a case-sensitive substring test would be
     unsound), and the walk gives up at the first character that can consume anything other
-    than itself — including escapes and alternation. None means "always scan this one".
+    than itself — including escapes and alternation. A character class before the first literal is
+    stepped over: what stands before the literal does not change that a match contains it.
+    None means "always scan this one".
     """
     i = 0
     while i < len(pattern):
@@ -99,6 +103,10 @@ def literal_prefix(pattern: str) -> str | None:
             if pattern[i:i + 2] not in ZERO_WIDTH_ESCAPES:
                 return None                     # an escape that consumed a class or a char
             i += 2
+            continue
+        leading = LEADING_CLASS.match(pattern, i)
+        if leading:
+            i = leading.end()
             continue
         if pattern[i] in LITERAL_CHARS:
             out = []
@@ -308,8 +316,18 @@ def main(argv: list[str] | None = None) -> int:
             log.write(line + "\n")
             log.flush()
 
+    warned: set[str] = set()
+
+    def warn(warnings: list[str]) -> None:
+        """Each once in a run of the watcher: a pass repeats what the one before it found."""
+        for w in warnings:
+            if w not in warned:
+                warned.add(w)
+                emit(f"{now_iso()} WARN {w}")
+
     try:
-        cads.load_baseline(args.baseline)      # a malformed baseline is fatal, not "clean"
+        # a malformed baseline is fatal, not "clean"; an expired row is named with a store to read or none, as the check does
+        warn(cads.expired_warnings(cads.load_baseline(args.baseline)))
     except cads.FailClosed as e:
         print(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
@@ -327,7 +345,6 @@ def main(argv: list[str] | None = None) -> int:
     alerted: dict[str, dict] = state.get("alerted", {})
     scans = int(state.get("scans", 0))
     alerts = int(state.get("alerts", 0))
-    warned: set[str] = set()
     first_sig: dict[str, list[int]] | None = None
     last_scan: float | None = None
     quiet_since: float | None = None
@@ -339,16 +356,14 @@ def main(argv: list[str] | None = None) -> int:
         started = time.perf_counter()
         hits, warnings, incomplete = scan_stores(stores, args.max_bytes)
         cost = time.perf_counter() - started
-        for w in warnings:
-            if w not in warned:
-                warned.add(w)
-                emit(f"{now_iso()} WARN {w}")
+        warn(warnings)
         try:
             baseline = cads.load_baseline(args.baseline)   # re-read: triage can change it
         except cads.FailClosed as e:
             emit(f"{now_iso()} FAIL-CLOSED {e}")
             verdict = 2
             return 0, True
+        warn(cads.expired_warnings(baseline) + cads.unproven_warnings(baseline, {d for *_, d in hits}))
         fresh = [(s, n, o, d) for (s, n, o, d) in hits if d not in baseline]
         new_alerts = [h for h in fresh if h[3] not in alerted]
         for store, name, offset, digest in sorted(new_alerts, key=lambda h: (str(h[0]), h[2])):

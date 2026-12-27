@@ -41,6 +41,9 @@ SAMPLES = {
     "groq-key": "gsk_" + MIXED * 5,
     "stripe-key": "sk_live_" + MIXED * 3,
     "stripe-restricted-key": "rk_live_" + MIXED * 3,
+    "sendgrid-key": "SG" + "." + MIXED * 2 + "Zz" + "." + MIXED * 4 + "Zz9",
+    "azure-client-secret": "aB18Q" + "~" + MIXED * 3 + "Zz_9",
+    "telegram-bot-key": "1234567890" + ":AA" + MIXED * 3 + "Zz_",
     "anthropic-key": "sk-ant-" + "fake0123456789" + "abcdef0123",
     "openai-style-key": "sk-proj-" + MIXED * 4,
     "generic-sk-key": "sk-" + MIXED * 4,
@@ -73,4 +76,9 @@ ORDINARY = (
     'os.environ["ANTHROPIC_API_KEY"] = "dummy-end_turn-input_tokens-assistant-model-5-5"',
     "OPENAI_API_KEY=Your-Key-Goes-Here-For-2",
     "password: hunter2", "sk_live_ keys", "aws_secret_access_key = <your secret>", "AIza...", "ya29.", "glpat-xxxx",
-    "Authorization: Bearer <token>", "task-0123456789-abcdefghijklmnop-qrstuvwxyz")
+    "Authorization: Bearer <token>", "task-0123456789-abcdefghijklmnop-qrstuvwxyz",
+    # what stands near the forms of a named value, and near the shapes of SendGrid's, Azure's and Telegram's keys
+    "api_key: str = os.environ['OPENAI_API_KEY']", "token: Optional[str] = None", "def f(token: str, secret: bytes = b''): pass",
+    "--api-key $OPENAI_API_KEY", "--token <your token>", "--password-file /run/secrets/db_password_2024",
+    "use --token to pass a token", "API_KEY_1=", "token_1 = tokens[1]", "MSG.sender.name", "SG.", "8Q~", "at 12345678:AA", "12:AAAA",
+    "-----BEGIN%20CERTIFICATE-----", "-----BEGIN+PUBLIC+KEY-----")

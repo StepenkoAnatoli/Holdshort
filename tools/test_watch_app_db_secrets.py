@@ -198,6 +198,66 @@ class Watcher(unittest.TestCase):
             self.assertEqual(cads.scan_store(app / "projects" / "p1" / "desktop-v2.db"),
                              watch.scan_text(f"x {known} y", prefixes))
 
+    def test_w17_an_expired_and_an_unproven_row_are_named_as_the_check_names_them(self):
+        digest = hashlib.sha256(FAKE.encode()).hexdigest()
+        rows = {digest: {**cads.new_row("github-pat-fine-grained", "unproven", "t")},
+                "0" * 64: {"class": "x", "status": "revoked", "triaged": "2025-01-01", "expires": "2025-02-01", "note": "t"}}
+        expired = "WARN EXPIRED ROW 00000000 (x): recorded as revoked, not looked at since 2025-01-01, expired 2025-02-01"
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
+            baseline, log = Path(td) / "b.json", Path(td) / "w.log"
+            baseline.write_text(json.dumps({"digests": rows}))
+            args = ("--baseline", str(baseline), "--state", str(Path(td) / "s.json"), "--log", str(log))
+            for extra in (("--once",), ("--max-scans", "3", "--poll", "0.01", "--debounce", "0", "--heartbeat", "0.01")):
+                Path(td, "s.json").unlink(missing_ok=True)
+                log.write_text("")
+                r = self._run(app, *extra, *args)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                for said in (r.stdout, log.read_text(encoding="utf-8")):    # each once, however many passes
+                    self.assertEqual((said.count(expired), said.count("WARN 1 baselined string(s) in these stores may be valid")), (1, 1), said)
+            # with no store to read, the expired one
+            (app / "projects" / "p1" / "desktop-v2.db").unlink()
+            r = self._run(app, "--once", *args)
+            self.assertEqual((r.returncode, r.stdout.count(expired), "may be valid" in r.stdout), (0, 1, False), r.stdout)
+
+    def test_w18_a_baseline_that_is_being_replaced_does_not_stop_the_watch_or_alarm(self):
+        """Windows refuses the reading for a moment (test_app_db_secrets.py, A43)."""
+        real, calls = Path.read_text, []
+
+        def read(path, *args, **kwargs):
+            if path.name == "b.json":
+                calls.append(1)
+                if len(calls) % 3:
+                    raise PermissionError(13, "Access is denied")
+            return real(path, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as td:
+            app, baseline = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()}), Path(td) / "b.json"
+            baseline.write_text(json.dumps({"digests": {hashlib.sha256(FAKE.encode()).hexdigest(): cads.new_row("x", "fixture", "t")}}))
+            with mock.patch.dict(os.environ), mock.patch.object(watch.cads, "_WINDOWS", True), mock.patch.object(Path, "read_text", read), \
+                    mock.patch.object(watch.cads, "READ_WAIT_S", 60), \
+                    redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")]), 0)
+            self.assertEqual((said.getvalue(), len(calls)), ("", 6))
+
+    def test_w19_a_baseline_that_cannot_be_looked_up_in_a_pass_is_no_alarm(self):
+        real, calls = os.stat, []
+        with tempfile.TemporaryDirectory() as td:
+            app, baseline = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()}), Path(td) / "b.json"
+            baseline.write_text(json.dumps({"digests": {hashlib.sha256(FAKE.encode()).hexdigest(): cads.new_row("x", "fixture", "t")}}))
+
+            def look(path, *args, **kwargs):
+                if os.fspath(path) == str(baseline):
+                    calls.append(1)
+                    if len(calls) > 1:      # there when the watcher starts
+                        raise OSError(5, "injected")
+                return real(path, *args, **kwargs)
+            for windows in (True, False):
+                calls.clear()
+                with mock.patch.dict(os.environ), mock.patch.object(watch.cads, "_WINDOWS", windows), mock.patch.object(watch.cads.os, "stat", look), \
+                        redirect_stdout(io.StringIO()) as said:
+                    code = watch.main(["--once", "--db-dir", str(app), "--baseline", str(baseline), "--state", str(Path(td) / "s.json")])
+                self.assertEqual((code, "NEW" in said.getvalue(), "FAIL-CLOSED" in said.getvalue()), (2, False, True))
+
     # W5 -------------------------------------------------------------------
     def test_w5_store_change_triggers_the_scan(self):
         with tempfile.TemporaryDirectory() as td:
@@ -264,7 +324,7 @@ class Watcher(unittest.TestCase):
             self.assertTrue(prefix, f"{name} lost its literal prefix")
             match = pat.search("x " + SAMPLES[name] + " y")
             self.assertIsNotNone(match, name)
-            self.assertTrue(match[0].startswith(prefix), f"{name}: derived prefix {prefix!r} must begin a real match")
+            self.assertIn(prefix, match[0][:len(prefix) + 12], f"{name}: derived literal {prefix!r} must stand at the start of a real match")
 
         text = f"nothing to see {PARTIAL} plus {FAKE} and {FAKE_ANTHROPIC}"
         self.assertFalse(watch.prefilter_hit("no shapes here at all", prefixes))

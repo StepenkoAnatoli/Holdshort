@@ -83,7 +83,9 @@ another transcript.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -91,6 +93,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -104,6 +107,9 @@ APP_DIR_ENV = "FREEBUFF_APP_DB_DIR"
 RELATIVE_FROM_CHECKOUT = (APP_DIR_ENV, "USERPROFILE")
 STORE_GLOB = "desktop-v2.*"
 BASELINE_DEFAULT = TOOLS / "app_db_secrets_baseline.json"
+LOCK_WAIT_S = 60  # how long a run that writes the baseline waits for the one before it
+_WINDOWS = os.name == "nt"
+READ_WAIT_S, REPLACE_WAIT_S = 2, 10  # how long either is tried again on Windows (_while_shared())
 MAX_BYTES = 512 * 1024 * 1024  # a store bigger than this is fail-closed, not skipped
 
 # The keys told by their own prefix. `check_secrets.py`'s matchers that go by a name before the value (key-assignment,
@@ -318,13 +324,44 @@ def new_row(name: str, status: str, note: str) -> dict[str, str]:
             "expires": (today + datetime.timedelta(days=LIFETIME_DAYS[status])).isoformat(), "note": note}
 
 
-def load_baseline(path: Path) -> dict[str, dict[str, str]]:
-    """Every row of the baseline, expired ones too: a date never refuses a commit (_say_expired()). A row that is not whole
-    fails closed, as a baseline that cannot be read does."""
-    if not path.is_file():
-        return {}
+def _while_shared(act, wait_s: float):
+    """What act() returns, tried again for `wait_s` while Windows refuses it: there a file that another process holds open
+    cannot be replaced, and one that is being replaced cannot be opened. Both last a moment. The readers of the baseline
+    take no lock. Elsewhere act() is run once: neither happens there."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return act()
+        except PermissionError:
+            if not _WINDOWS or time.monotonic() >= deadline:
+                raise
+        time.sleep(0.05)
+
+
+def _read_baseline(path: Path) -> str | None:
+    """The baseline's text, or None where it is shown that no file is there. Any other failure to look is raised: taken for
+    no baseline, it would have an update write one without the rows there are. Path.is_file() is not asked, as it says no
+    for some of them (a link loop; from Python 3.14 on, every one)."""
     try:
-        digests = json.loads(path.read_text(encoding="utf-8")).get("digests", {})
+        there = stat.S_ISREG(os.stat(path).st_mode)
+    except NotADirectoryError:
+        return None
+    except FileNotFoundError as e:
+        # Python gives this for a network share that went away too (Windows errors 53 and 67)
+        if getattr(e, "winerror", None) not in (None, 2, 3):
+            raise
+        return None
+    return path.read_text(encoding="utf-8") if there else None
+
+
+def load_baseline(path: Path) -> dict[str, dict[str, str]]:
+    """Every row of the baseline, expired ones too: a date never refuses a commit (expired_warnings()). A row that is not whole
+    fails closed, as a baseline that cannot be read does."""
+    try:
+        text = _while_shared(lambda: _read_baseline(path), READ_WAIT_S)
+        if text is None:
+            return {}
+        digests = json.loads(text).get("digests", {})
         if not isinstance(digests, dict):
             raise ValueError("'digests' must be an object")
         for digest, row in digests.items():
@@ -346,25 +383,71 @@ def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
         _check_row(digest, row)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
-    _replace_atomically(path, lambda fh: fh.write(text))
+    try:
+        _while_shared(lambda: _replace_atomically(path, lambda fh: fh.write(text)), REPLACE_WAIT_S)
+    except PermissionError as e:
+        if not _WINDOWS:
+            raise
+        raise FailClosed(f"the baseline {path} cannot be replaced ({e}): does another program hold it open? Nothing was "
+                         "written") from e
 
 
-def _say_unproven(baseline: dict[str, dict[str, str]], met: set[str]) -> None:
+def unproven_warnings(baseline: dict[str, dict[str, str]], met: set[str]) -> list[str]:
     """How many unproven strings are among those `met` in the stores; the exit code does not change."""
     unproven = [baseline[d] for d in met & set(baseline) if baseline[d]["status"] == "unproven"]
-    if unproven:
-        _say(f"app_db_secrets: WARNING — {len(unproven)} baselined string(s) in these stores may be valid credentials (no "
-             "record that they were revoked). Revoke them: docs/STORE_CLEANUP_AFTER_ROTATION.md")
+    return [f"{len(unproven)} baselined string(s) in these stores may be valid credentials (no record that they were "
+            "revoked). Revoke them: docs/STORE_CLEANUP_AFTER_ROTATION.md"] if unproven else []
 
 
-def _say_expired(baseline: dict[str, dict[str, str]]) -> None:
+def expired_warnings(baseline: dict[str, dict[str, str]]) -> list[str]:
     """Every expired row, by the start of its digest, on every run, with a store to read or none; the exit code does not
     change."""
+    said = []
     for digest, row in sorted(baseline.items()):
         if _expired(row):
             what = "not proven revoked" if row["status"] == "unproven" else f"recorded as {row['status']}, not looked at"
-            _say(f"app_db_secrets: WARNING — EXPIRED ROW {digest[:8]} ({row['class']}): {what} since {row['triaged']}, "
-                 f"expired {row['expires']}; triage it (--update-baseline --row {digest[:8]} --status ...)")
+            said.append(f"EXPIRED ROW {digest[:8]} ({row['class']}): {what} since {row['triaged']}, expired "
+                        f"{row['expires']}; triage it (--update-baseline --row {digest[:8]} --status ...)")
+    return said
+
+
+def _warn(warnings: list[str]) -> None:
+    for said in warnings:
+        _say(f"app_db_secrets: WARNING — {said}")
+
+
+@contextlib.contextmanager
+def _baseline_lock(path: Path):
+    """Held from the reading of the baseline to its replacement: of two runs that read it at the same time, the one that
+    wrote last dropped the other's rows. A lock of the operating system on a file beside the baseline, which stays there
+    (a waiter could hold a removed one); a holder that is killed lets it go."""
+    target = Path(os.path.realpath(path))
+    lock = target.parent / f".{target.name}.lock"
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except OSError as e:
+        raise FailClosed(f"the lock of the baseline {lock} cannot be opened ({e}); nothing was written") from e
+    try:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                    raise FailClosed(f"the baseline cannot be locked ({lock}: {e}); nothing was written") from e
+                if time.monotonic() >= deadline:
+                    raise FailClosed(f"the baseline is still locked by another run after {LOCK_WAIT_S} s ({lock}); "
+                                     "nothing was written") from e
+            time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)        # lets the lock go
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
@@ -524,32 +607,36 @@ def committed_stores(tree: Path, checkout: Path, app_dirs: list[tuple[Path, "use
     return stores
 
 
-def record(args, baseline: dict[str, dict[str, str]], hits: list[tuple[str, str]]) -> int:
+def record(args, hits: list[tuple[str, str]]) -> int:
     """A row for each of the `hits` (class, digest) that has none; how many. A row that is there is left as it is,
-    expired or not: what was found out about one string says nothing of another (triage_rows())."""
-    new: dict[str, dict[str, str]] = {}
-    for name, digest in hits:
-        if digest not in baseline:
-            new.setdefault(digest, new_row(name, args.status or "unproven", args.note))
-    save_baseline(args.baseline, {**baseline, **new})
+    expired or not: what was found out about one string says nothing of another (triage_rows()). The baseline is read
+    again here: the scan took its time, and another run may have written it since."""
+    with _baseline_lock(args.baseline):
+        baseline = load_baseline(args.baseline)
+        new: dict[str, dict[str, str]] = {}
+        for name, digest in hits:
+            if digest not in baseline:
+                new.setdefault(digest, new_row(name, args.status or "unproven", args.note))
+        save_baseline(args.baseline, {**baseline, **new})
     return len(new)
 
 
 def triage_rows(args) -> int:
     """--row: new dates for each row named, and the status and the note where given."""
-    baseline = load_baseline(args.baseline)
-    done: dict[str, dict[str, str]] = {}
-    for named in args.row:
-        found = [d for d in baseline if re.fullmatch(r"[0-9a-f]{8,64}", named) and d.startswith(named)]
-        if len(found) != 1:
-            raise FailClosed(f"--row {named!r} names {len(found)} rows of {args.baseline}, not one (8 to 64 small hex "
-                             "digits); nothing was written")
-        old = baseline[found[0]]
-        done[found[0]] = new_row(old["class"], args.status or old["status"], args.note or old["note"])
-    save_baseline(args.baseline, {**baseline, **done})
+    with _baseline_lock(args.baseline):
+        baseline = load_baseline(args.baseline)
+        done: dict[str, dict[str, str]] = {}
+        for named in args.row:
+            found = [d for d in baseline if re.fullmatch(r"[0-9a-f]{8,64}", named) and d.startswith(named)]
+            if len(found) != 1:
+                raise FailClosed(f"--row {named!r} names {len(found)} rows of {args.baseline}, not one (8 to 64 small hex "
+                                 "digits); nothing was written")
+            old = baseline[found[0]]
+            done[found[0]] = new_row(old["class"], args.status or old["status"], args.note or old["note"])
+        save_baseline(args.baseline, {**baseline, **done})
     for digest, row in sorted(done.items()):
         _say(f"app_db_secrets: row {digest[:8]} ({row['class']}) triaged: {row['status']} until {row['expires']}")
-    _say_expired({**baseline, **done})
+    _warn(expired_warnings({**baseline, **done}))
     return 0
 
 
@@ -568,7 +655,7 @@ def run_committed(args) -> int:
     except ValueError as e:
         raise FailClosed(str(e)) from e
     baseline = load_baseline(args.baseline)
-    _say_expired(baseline)
+    _warn(expired_warnings(baseline))
     app_dirs = committed_app_dirs(tree, checkout)
     stores = committed_stores(tree, checkout, app_dirs, machine_stores())
     if not stores:
@@ -579,7 +666,7 @@ def run_committed(args) -> int:
     hits = [(s, mine, root, n, o, d) for s, mine, root in stores for n, o, d in scan_store(s)]
     new_hits = [h for h in hits if h[1] or h[5] not in baseline]
     if not args.update_baseline:
-        _say_unproven(baseline, {h[5] for h in hits if not h[1]})
+        _warn(unproven_warnings(baseline, {h[5] for h in hits if not h[1]}))
     if new_hits and (not args.update_baseline or any(mine for _s, mine, *_ in new_hits)):
         print(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) with the commit in {tree} — "
               "DO NOT COMMIT until triaged:")
@@ -596,7 +683,7 @@ def run_committed(args) -> int:
                   "--status ... --note \"...\"")
         return 1
     if args.update_baseline:
-        added = record(args, baseline, [(name, digest) for *_, name, _offset, digest in hits])
+        added = record(args, [(name, digest) for *_, name, _offset, digest in hits])
         print(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
         return 0
     print(f"app_db_secrets: the commit in {tree} is clean ({len(stores)} store(s))")
@@ -633,7 +720,7 @@ def run(args) -> int:
             if args.db_dir is not None:
                 os.environ[APP_DIR_ENV] = str(args.db_dir)
             baseline = load_baseline(args.baseline)
-            _say_expired(baseline)
+            _warn(expired_warnings(baseline))
             app_dir = resolve_app_dir()
         if app_dir is None:
             _say("app_db_secrets: SKIP — no Freebuff app dir on this machine "
@@ -654,15 +741,15 @@ def run(args) -> int:
                 else:
                     new_hits.append((store, name, offset, digest))
         if args.update_baseline:
-            _say_unproven(baseline, {digest for _, digest in met})
-            added = record(args, baseline, met)
+            _warn(unproven_warnings(baseline, {digest for _, digest in met}))
+            added = record(args, met)
             _say(f"app_db_secrets: baseline updated — {added} digest(s) recorded in {args.baseline}")
             left = len({digest for _, digest in met}) - added
             if left:
                 _say(f"app_db_secrets: {left} string(s) that have a row already were left as they were; triage one with "
                      "--row (docs/STORE_CLEANUP_AFTER_ROTATION.md)")
             return 0
-        _say_unproven(baseline, {digest for _, digest in met})
+        _warn(unproven_warnings(baseline, {digest for _, digest in met}))
         if new_hits:
             _say(f"app_db_secrets: {len(new_hits)} NEW token-shaped hit(s) — DO NOT COMMIT "
                  f"until triaged (app dir: {app_dir}):")
