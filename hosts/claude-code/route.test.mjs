@@ -13337,6 +13337,49 @@ test('R52-A1: a policy whose category or profile is not an object is refused by 
   }
 });
 
+// twenty-first break test of #193, H8: the README says that every Outcome outcome stores is one the task's next request
+// reads, and outcome stores one 64 deep, but the request that held it as its previousResult was 65 deep and refused, by
+// decide and by computeDecision. A request's previousResult is now counted from its own top, and the rest of the request
+// from the request's, so neither may be more than 64 deep
+test('twenty-first break test of #193 (H8): the task\'s next request reads an Outcome as deep as outcome stores, 64, and no deeper; the rest of the request keeps its own bound', () => {
+  const nested = (n) => { let v = 'x'; for (let i = 0; i < n; i += 1) v = [v]; return v; };
+  const said = (f) => { try { return f(); } catch (e) { return `exit ${e.code} ${e.message}`; } };
+  const policy = loadPolicy(POLICY_PATH);
+  const read = [];
+  for (const n of [61, 62, 63, 64, 65]) {
+    const t = tmp();
+    const d = run(req({ taskId: 'h8', category: 'fix' }), { traceDir: t });
+    dispatch('h8', 'cc-opus-high', { projectStop: CLEAR, traceDir: t, policyPath: POLICY_PATH, now: NOW });
+    // an Outcome n deep: the list in evidence.extra is met two objects down
+    const o = outcome({ 'task-id': 'h8', 'original-brief-fingerprint': d.briefFingerprint });
+    o.evidence.extra = nested(n - 2);
+    assert.ok(!route.nestsDeeper(o, n) && route.nestsDeeper(o, n - 1), `the Outcome is ${n} deep`);
+    read.push(`an Outcome ${n} deep: outcome: ${said(() => (recordOutcome(o, { traceDir: t, policyPath: POLICY_PATH, now: NOW }), 'stored'))}`);
+    const stored = existsSync(join(t, 'outcomes', 'h8-3.json')) ? JSON.parse(readFileSync(join(t, 'outcomes', 'h8-3.json'), 'utf8')) : o;
+    const next = req({ taskId: 'h8', category: 'fix', previousResult: stored });
+    read.push(`  as previousResult: computeDecision: ${said(() => computeDecision(next, policy, readLedger(t)).route)}`);
+    // decided and, where it was stored, dispatched: the recheck reads the request back from its decision file
+    read.push(`  as previousResult: decide: ${said(() => run(next, { traceDir: t }).decision.route)}`);
+    if (n <= 64) read.push(`  then dispatch: ${said(() => dispatch('h8', 'cc-opus-high', { projectStop: CLEAR, traceDir: t, policyPath: POLICY_PATH, now: NOW }).kind)}`);
+  }
+  const deep = (what) => `exit 2 ${what} nests objects and arrays more than 64 deep, so nothing is read from it or written`;
+  assert.deepEqual(read, [
+    ...[61, 62, 63, 64].flatMap((n) => [`an Outcome ${n} deep: outcome: stored`, '  as previousResult: computeDecision: delegate', '  as previousResult: decide: delegate', '  then dispatch: dispatch']),
+    `an Outcome 65 deep: outcome: ${deep('the Outcome')}`,
+    `  as previousResult: computeDecision: ${deep('the request')}`,
+    `  as previousResult: decide: ${deep('the request')}`
+  ]);
+  // the rest of the request keeps its bound beside a previousResult at its own: one more key 63 deep makes it 64 deep
+  // and is read, one 64 deep makes it 65 and is refused, and so is a previousResult that holds the request
+  const at64 = outcome({ 'task-id': 'h8' });
+  at64.evidence.extra = nested(62);
+  const beside = (n) => req({ taskId: 'h8', category: 'fix', previousResult: at64, extra: nested(n) });
+  const loop = req({ taskId: 'h8', category: 'fix' });
+  loop.previousResult = loop;
+  assert.deepEqual([beside(63), beside(64), loop].flatMap((r) => [said(() => computeDecision(r, policy, []).route), said(() => decide(r, { traceDir: tmp(), policyPath: POLICY_PATH }).decision.route)]),
+    ['delegate', 'delegate', deep('the request'), deep('the request'), deep('the request'), deep('the request')]);
+});
+
 // GPT review of #193, round 53 (R53-F1): F12 said computeDecision checks the readings it is given as usage.jsonl is read,
 // but usageAt refuses a line nested more than 128 deep (MAX_TRACE_JSON_DEPTH) before it reads its shape, and
 // computeDecision did not: a reading 129 deep, or one that holds itself, was decided. The request was read the same way:
@@ -14408,6 +14451,7 @@ test('twentieth break test of #193 (H6): under an untiered policy outcomes at di
     'The split applies under any policy, tiered or not: an observation\'s tier is a fact of the cell, not of the policy, so under an untiered policy a tiered observation also prints `<category>@T<k>` and is not counted in the bare line.',
     'Before host-policy-5 such an observation counted in the bare line; no committed trace holds one, so no untiered output changes (the lead may gate the split on an enforced policy instead, if D1 is read as overriding D8).'
   ].join(' '), 'the README\'s learning-loop paragraph is these sentences and no other');
+  assert.ok(!readFileSync(join(HERE, 'README.md'), 'utf8').replace(/\s+/g, ' ').includes('in the category and at the tier of the decision its dispatch was made under, under any policy'), 'the README no longer says the tier counts under any policy');
 });
 
 // the class of R58-F1 on the decision's side: a decision file is found by its ledger seq as a key of the category map's

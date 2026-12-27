@@ -723,7 +723,8 @@ the entry, from every command (`decide`, `dispatch`, `outcome`, `status`, `rate`
 exported, checks each value it is given as the reader of that value checks it: the policy object as `loadPolicy` does, a
 typed reference by its form only (it is resolved against the policy file's directory, which only `loadPolicy` knows);
 each reading as `usage.jsonl`'s reader reads a line, nested at most 128 deep (`MAX_TRACE_JSON_DEPTH`), then a usage
-reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`). A policy changed after
+reading; and the request as `decide` reads it, nested at most 64 deep (`MAX_JSON_DEPTH`), its `previousResult`
+counted from that Outcome's own top, so an Outcome as deep as `outcome` stores is read. A policy changed after
 loading, or never loaded, and a reading or a request its reader would refuse are refused (exit 2) with the reader's
 reason: not met as a TypeError where a value is used (thirteenth break test of #193: F12), nor decided where the reader
 refuses it (GPT review of #193, round 53: R53-F1: a reading 129 deep and a request 65 deep were decided, and a request

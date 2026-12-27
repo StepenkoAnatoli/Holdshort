@@ -135,15 +135,23 @@ function entriesBeforeHole(list) {
   return entries;
 }
 const nestedMore = (limit) => `nests objects and arrays more than ${limit} deep`;
+// nestsDeeper for a request, whose previousResult is an Outcome with a bound of its own: it is counted from its own top,
+// not from the request's. Counted from the request's, an Outcome that outcome stored, 64 deep, made the task's next
+// request 65 deep, and decide refused it (twenty-first break test of #193: H8)
+function requestDeeper(r, limit) {
+  if (r === null || typeof r !== 'object' || !Object.hasOwn(r, 'previousResult')) return nestsDeeper(r, limit);
+  const { previousResult, ...rest } = r;
+  return nestsDeeper(rest, limit) || nestsDeeper(previousResult, limit);
+}
 // what the lead gives route.mjs is refused first, named, as invalid input (exit 2): a list with a hole, then its depth,
 // before any other walk. The hole check stops at a list's first missing index, where the depth walk and the credential
 // scan read up to its nominal length: the credential scan alone walked new Array(2 ** 32 - 1) for more than a minute
 // before the policy's hole was named (GPT review of #193, round 53: R53-F2). `invalidAs` begins the hole's reason, as
 // the input's own checks begin theirs
-function checkInputDepth(value, what, invalidAs) {
+function checkInputDepth(value, what, invalidAs, deeper = nestsDeeper) {
   const hole = holeIn(value);
   if (hole !== null) throw invalid(`${invalidAs}${holeText(hole)}`);
-  if (nestsDeeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
+  if (deeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
 }
 // the first hole in a value, an index of a list with no entry, as its path ('profiles[1]', 'readings[0]'), else null.
 // JSON has no holes, so nothing route.mjs parses holds one, but a list built in code can (new Array(1), [, x], delete
@@ -1250,7 +1258,7 @@ function validateRequest(r, policy, depth) {
   // then its depth, as decide reads a request (checkInputDepth), before Gate 1's scan and the fingerprints walk it by
   // recursion: computeDecision decided a request nested 65 deep that decide refuses, and one nested 100000 deep, or one
   // that holds itself, threw "RangeError: Maximum call stack size exceeded" (GPT review of #193, round 53: R53-F1)
-  if (nestsDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
+  if (requestDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
   // and only then its shape, as decide checks a request (checkInputDepth, then this): a request that is a list was "not an
   // object" here and its hole or its depth to decide (fourteenth break test of #193: H6)
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
@@ -3692,7 +3700,7 @@ function reviewerFor(ctx, ids, leadId) {
 export function computeDecision(req, policy, records = [], catMap = {}, opts = {}) {
   return decision(req, policy, records, catMap, opts, MAX_JSON_DEPTH);
 }
-// the decision, with the request nested at most `requestDepth` deep: MAX_JSON_DEPTH for computeDecision and decide; the
+// the decision, with the request nested at most `requestDepth` deep (requestDeeper): MAX_JSON_DEPTH for computeDecision and decide; the
 // recheck re-walks the request a decision file stored, which that file's read bounds at MAX_TRACE_JSON_DEPTH - 1, with
 // the project-stop state (at most MAX_JSON_DEPTH) in it
 function decision(req, policy, records, catMap, { probe = null, readings = [] } = {}, requestDepth) {
@@ -3906,7 +3914,7 @@ export function decide(req, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
-  checkInputDepth(req, 'the request', 'invalid request: ');
+  checkInputDepth(req, 'the request', 'invalid request: ', requestDeeper);
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
