@@ -366,6 +366,62 @@ def _sibling_name(path: Path) -> Path:
     return path.with_name(f"{SIBLING_PREFIX}{os.urandom(SIBLING_HEX // 2).hex()}{SIBLING_SUFFIX}")
 
 
+def _open_windows(path: Path, access: int, disposition: int, attributes: int, fd_flags: int, *,
+                  owner_only: bool = False) -> int:
+    """Windows: CreateFileW, as a descriptor that no child inherits, for what os.open cannot ask for: opening a link
+    itself (attributes), or, with owner_only, a security descriptor for a file this call creates. That one makes this
+    process's user the owner and the only one with access, and inherits nothing from the directory. An OSError where
+    anything fails: a file is never made without the descriptor asked for."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as w
+    k32, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("advapi32", use_last_error=True)
+    ref, void = ctypes.byref, ctypes.c_void_p
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", void), ("inherit", w.BOOL)]
+
+    k32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(SecurityAttributes), w.DWORD, w.DWORD, w.HANDLE]
+    k32.CreateFileW.restype = k32.GetCurrentProcess.restype = w.HANDLE
+    k32.GetCurrentProcess.argtypes = []
+    k32.CloseHandle.argtypes, k32.LocalFree.argtypes, k32.LocalFree.restype = [w.HANDLE], [void], void
+    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    adv.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, void, w.DWORD, ctypes.POINTER(w.DWORD)]
+    adv.ConvertSidToStringSidW.argtypes = [void, ctypes.POINTER(void)]
+    adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(void), void]
+
+    def failed() -> OSError:
+        code = ctypes.get_last_error()
+        return OSError(0, ctypes.FormatError(code).strip(), str(path), code)  # errno comes from the Windows code
+
+    token, sid, descriptor, security = w.HANDLE(), void(), void(), None
+    try:
+        if owner_only:
+            user, size = ctypes.create_string_buffer(256), w.DWORD()  # TOKEN_USER and its SID: at most 84 bytes
+            if not (adv.OpenProcessToken(k32.GetCurrentProcess(), 0x8, ref(token))  # TOKEN_QUERY
+                    and adv.GetTokenInformation(token, 1, user, len(user), ref(size))  # TokenUser
+                    and adv.ConvertSidToStringSidW(void.from_buffer(user), ref(sid))):
+                raise failed()
+            me = ctypes.wstring_at(sid.value)
+            if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(  # P: nothing inherited; FA: full access
+                    f"O:{me}D:P(A;;FA;;;{me})", 1, ref(descriptor), None):
+                raise failed()
+            security = ref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False))
+        handle = k32.CreateFileW(str(path), access, 0x3, security, disposition, attributes, None)  # shared read, write
+        if handle in (None, void(-1).value):
+            raise failed()
+    finally:
+        k32.LocalFree(descriptor)  # NULL: nothing to free
+        k32.LocalFree(sid)
+        if token:
+            k32.CloseHandle(token)
+    try:
+        return msvcrt.open_osfhandle(handle, fd_flags)
+    except BaseException:
+        k32.CloseHandle(handle)
+        raise
+
+
 def _new_sibling(path: Path) -> tuple[int, Path]:
     """A new file in path's directory, created exclusively (O_EXCL, never through a link) and opened for writing: the
     descriptor and its name. No file that already exists, under any name, is opened (GPT on 1d5ac28, F1: the fixed
@@ -373,8 +429,11 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
     state in place before the rename). Its name is short and independent of path's (24 bytes), so it fits wherever
     path's own name fits (GPT on a723774, F3: the pid and 16 hex appended to a 240-byte state name exceeded the 255-byte
     limit of a name). It is created owner-only (0600, narrowed further by the umask), so what is written there is
-    never readable by others, even before the rename (GPT on a723774, F1)."""
+    never readable by others, even before the rename (GPT on a723774, F1). On Windows it is created with a security
+    descriptor that gives access to this process's user alone (_open_windows), which the rename keeps."""
     tmp = _sibling_name(path)
+    if os.name == "nt":  # GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+        return _open_windows(tmp, 0x40000000, 1, 0x80, os.O_WRONLY | os.O_BINARY, owner_only=True), tmp
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     return os.open(tmp, flags, 0o600), tmp
 
@@ -382,7 +441,7 @@ def _new_sibling(path: Path) -> tuple[int, Path]:
 def _narrow_to(fd: int, path: Path) -> None:
     """Narrow the new file open at fd so that it allows no more than the regular file at path, which it is about to
     replace (a 0400 report stays 0400; the new file is already at most 0600). The mode is never widened. Not on
-    Windows, whose files have no POSIX modes."""
+    Windows, whose files have no POSIX modes: there _new_sibling's descriptor lets nobody else in."""
     if not hasattr(os, "fchmod"):
         return
     try:
@@ -403,10 +462,8 @@ def _write_replacing(path: Path, text: str, *, durable: bool) -> None:
     a723774, F1: an owner-only report became 0644 under umask 022); before, a save kept whatever mode the fixed
     temporary file was created with (the umask's), and the report kept its own. The sibling is removed if anything
     before the rename fails.
-    Known limit on Windows (owner decision, 2026-12-08; a follow-up fixes it): Windows has no POSIX modes, and the new
-    file takes the directory's inherited access-control list, so a replaced report that had a narrower one can become
-    as readable as the directory. The Grok dispatch host never reaches this on Windows: its ledger lock needs
-    fcntl.flock (hosts/grok/dispatch.py _flocked), so it refuses before the supervisor runs."""
+    On Windows the new file's access list names this process's user alone (_new_sibling), whatever the directory's
+    or the replaced file's gave."""
     fd, tmp = _new_sibling(path)
     try:
         f = os.fdopen(fd, "w", encoding="utf-8")
@@ -509,8 +566,14 @@ LOCK_SUFFIX = ".lock"  # _TaskLock's name for <state>: <state>.lock, which stays
 STATE_MAX_BYTES = 16 * 1024 * 1024
 
 
+def _file_name(name: str, windows: bool = os.name == "nt") -> str:
+    """The name of the file that name opens: Windows drops dots and spaces at a name's end, so there "foo" and "foo."
+    are one state, and need one lock."""
+    return windows and name.rstrip(". ") or name
+
+
 def _named_like_a_lock(path: Path) -> bool:
-    """Whether path's name is reserved for a supervisor's lock. Windows drops dots and spaces at a name's end."""
+    """Whether path's name is reserved for a supervisor's lock, on Windows also with dots or spaces at its end."""
     return _folded(path.name).rstrip(". ").endswith(LOCK_SUFFIX)
 
 
@@ -559,8 +622,8 @@ def _supervisors_file(path: Path) -> str | None:
 
 def _folded(name) -> str:
     """name as a case-insensitive filesystem compares it: NFD normalized and case folded, also where the filesystem
-    tells such names apart (a name too many is refused there, never one too few)."""
-    return unicodedata.normalize("NFD", str(name)).casefold()
+    tells such names apart (a name too many is refused there, never one too few); on Windows as _file_name has it."""
+    return unicodedata.normalize("NFD", _file_name(str(name))).casefold()
 
 
 def _same_place(a: Path, b: Path) -> bool:
@@ -729,7 +792,7 @@ class _TaskLock:
     WINDOWS_RETRY_S = 3.0
 
     def __init__(self, state: Path):
-        self.path = state.with_name(state.name + LOCK_SUFFIX)
+        self.path = state.with_name(_file_name(state.name) + LOCK_SUFFIX)
         self.error = ""
         self._file = None
 
@@ -738,24 +801,22 @@ class _TaskLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             # opened without blocking and checked through its descriptor: a FIFO there must not stall the supervisor
             # or a dispatcher's preflight (GPT on 1d5ac28, F3). Never through a link (GPT on a723774, F4: O_CREAT
-            # through a dangling symbolic link created its target): O_NOFOLLOW where the platform has it, and an lstat
-            # first everywhere, which is the only check on Windows (no O_NOFOLLOW there), refusing a symbolic link or
-            # any reparse point. On Windows a link made between that lstat and the open is still followed: a known limit
-            # (owner decision, 2026-12-08; a follow-up opens the lock with FILE_FLAG_OPEN_REPARSE_POINT and checks the
-            # handle). The Grok dispatch host takes this lock in its preflight on Windows too, then refuses at its
-            # ledger lock (fcntl.flock, hosts/grok/dispatch.py _flocked) before the supervisor runs.
+            # through a dangling symbolic link created its target): an lstat first, refusing a symbolic link or any
+            # reparse point, and an open that never follows one made after it: O_NOFOLLOW, or on Windows
+            # FILE_FLAG_OPEN_REPARSE_POINT, which opens the link itself, seen through its handle and refused.
+            def refuse_link(st) -> None:
+                if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError(f"{self.path} is a link; the lock is never taken through one")
+            with contextlib.suppress(FileNotFoundError):
+                refuse_link(os.lstat(self.path))
+            if os.name == "nt":  # GENERIC_READ, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT
+                fd = _open_windows(self.path, 0x80000000, 4, 0x00200000, os.O_RDONLY | os.O_BINARY)
+            else:
+                fd = os.open(self.path, os.O_RDONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
             try:
-                st = os.lstat(self.path)
-            except FileNotFoundError:
-                st = None
-            if st is not None and (stat.S_ISLNK(st.st_mode)
-                                   or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise OSError(f"{self.path} is a link; the lock is never taken through one")
-            flags = (os.O_RDONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-                     | getattr(os, "O_BINARY", 0))
-            fd = os.open(self.path, flags, 0o666)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                found = os.fstat(fd)
+                refuse_link(found)
+                if not stat.S_ISREG(found.st_mode):
                     raise OSError(f"{self.path} is not a regular file")
                 f = os.fdopen(fd, "rb")
             except BaseException:

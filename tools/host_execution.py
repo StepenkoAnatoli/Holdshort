@@ -432,17 +432,41 @@ def _pidfds() -> bool:
     return True
 
 
-def _unreaped(pidfd: int) -> bool:
+def _unreaped(pidfd: int) -> bool | None:
     """Whether the process a pidfd names is not yet reaped, running or a zombie: signal 0 through a pidfd reaches a
     zombie, and fails with ESRCH once the process is reaped. An unreaped process keeps its pid, so while this holds,
-    its pid names it and no other process."""
+    its pid names it and no other process.
+
+    EPERM proves nothing alone: the kernel gives it for a process that is there and that this one may not signal, and a
+    seccomp filter gives it without looking for the process, a reaped one too. The kernel's own record of the pidfd
+    decides then (_pidfd_shows_unreaped). None: it cannot be shown either way (any other error too), and nothing may be
+    signalled on it."""
     try:
         signal.pidfd_send_signal(pidfd, 0)
-    except PermissionError:
-        return True  # it was found; this process may not signal it
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return _pidfd_shows_unreaped(pidfd)
+    except OSError:
+        return None
     return True
+
+
+def _pidfd_shows_unreaped(pidfd: int) -> bool | None:
+    """_unreaped's answer without a signal: /proc/self/fdinfo/<pidfd> gives "Pid:" as -1 once the process is reaped, and
+    as its pid until then, a zombie's too. Read only where "NSpid:" is there as well (Linux 5.5): Linux 5.3 went on
+    giving a reaped process's pid. None where it cannot be read, or gives neither (0: a process outside /proc's pid
+    namespace)."""
+    try:
+        with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii", errors="replace") as f:
+            fields = dict(line.split(":", 1) for line in f if ":" in line)
+        pid = int(fields["Pid"]) if "NSpid" in fields else 0
+    except (OSError, ValueError, KeyError):
+        return None
+    return True if pid > 0 else False if pid == -1 else None
+
+
+_unproven: set[int] = set()  # the pids the last sweep signalled nothing to, nor to their descendants: _unreaped said None
 
 
 def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
@@ -458,6 +482,7 @@ def _signal_descendants(sig: int, command: subprocess.Popen) -> list[int]:
     own child, whose pid is not given to another process before this process reaps it (and the keeper reaps only in its
     one thread). So only this process's children are signalled, by pid; a deeper descendant is reached once its
     parent's end makes it this process's child, which a subreaper's sweep, repeated, sees (GPT's second review)."""
+    _unproven.clear()
     table = _proc_table()
     me = os.getpid()
     live = _descendants(table, me, set())
@@ -483,8 +508,9 @@ def _signal_shown(sig: int, children: dict[int, list[int]], me: int) -> None:
     again, named as its parent this process or a descendant already shown whose pidfd also still names an unreaped
     process after that read. An unreaped process keeps its pid, so each pid read in between named the process its
     pidfd holds: the entry was that process's, and its parent was that descendant. A process whose entry no longer fits
-    is left for the next sweep, which a newly orphaned one reaches as this process's child. Only the pidfds of the
-    current path are held, one per level of the tree."""
+    is left for the next sweep, which a newly orphaned one reaches as this process's child. One that cannot be shown
+    unreaped (_unreaped's None) is not signalled, nor is anything below it, and _unproven names it for the cleanup's
+    result. Only the pidfds of the current path are held, one per level of the tree."""
     stack: list[tuple[int, int | None, object]] = [(me, None, iter(children.get(me, [])))]
     try:
         while stack:
@@ -500,8 +526,11 @@ def _signal_shown(sig: int, children: dict[int, list[int]], me: int) -> None:
             except OSError:
                 continue  # gone already, or no descriptor left: the next sweep
             row = _proc_stat(pid)
-            if (row is None or row[1] != parent or (parent_fd is not None and not _unreaped(parent_fd))
-                    or not _unreaped(fd)):
+            shown = (row is not None and row[1] == parent and (parent_fd is None or _unreaped(parent_fd))
+                     and _unreaped(fd))
+            if not shown:
+                if shown is None:
+                    _unproven.add(pid)
                 os.close(fd)
                 continue
             if row[0] != "Z":
@@ -752,7 +781,7 @@ def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None, pi
       reaped while that lasted is never held again;
     - the exit watch has not found the child gone (_ExitWatch.lost, from ECHILD);
     - where a pidfd for it is known (the keeper's own, which it sends; Linux): it still names an unreaped process, which
-      shows its pid to be its own whatever happened before;
+      shows its pid to be its own whatever happened before (where that cannot be shown, it is not held now);
     - the kernel still lists it as a child of this process (_waitid_finds: waitid with WNOWAIT, which reaps nothing;
       libc's on macOS, whose Python has none). A reaped child stays unlisted, so this also catches a reap long before
       the check, by any waiter, once SIGCHLD's disposition has been restored.
@@ -769,7 +798,10 @@ def _owns_unreaped(proc: subprocess.Popen, watch: "_ExitWatch | None" = None, pi
     if _children_auto_reaped():  # it may exit and be reaped while that lasts, and its pid be taken after: for good
         proc.held = False
         return False
-    lost = (pidfd is not None and not _unreaped(pidfd)) or not _waitid_finds(proc.pid)
+    unreaped = True if pidfd is None else _unreaped(pidfd)
+    if unreaped is None:  # not shown to be held now, nor lost: nothing is signalled by its id
+        return False
+    lost = not unreaped or not _waitid_finds(proc.pid)
     if lost:
         proc.held = False
         if watch is not None:
@@ -909,7 +941,10 @@ def _terminate_posix(proc: subprocess.Popen, grace_s: float) -> tuple[str, str]:
             return VERIFIED, ""
         left = _descendants(_proc_table(), me, set())
         return FAILED, (f"the keeper still has children after SIGKILL; the scan sees {len(left)} live: "
-                        f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}")
+                        f"{', '.join(map(str, left[:10])) or 'none (one it cannot see)'}"
+                        + ("" if not _unproven else
+                           f"; nothing was signalled to {', '.join(map(str, sorted(_unproven)[:10]))} or below, which "
+                           "could not be shown to be the command's (signal 0 through its pidfd was refused)"))
     pgid = proc.pid
     if not _owns_unreaped(proc):
         return FAILED, _not_held_text(proc)

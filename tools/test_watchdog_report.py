@@ -425,7 +425,8 @@ class EscalationOut(unittest.TestCase):
             d = Path(td)
             state = d / "runs" / "state.json"
             state.parent.mkdir()
-            with patch.object(wd.os, "open", no_new_files):
+            no_new_file = patch.object(wd, "_open_windows", side_effect=PermissionError(13, "Permission denied"))
+            with patch.object(wd.os, "open", no_new_files), no_new_file:  # os.open, and what makes a file on Windows
                 for out in (d / "new" / "r.json", d / "new" / "deep" / "r.json"):
                     self.assertIsNone(wd.report_write_problem(out, state))
                 self.assertIn("cannot be created beside", wd.report_write_problem(d / "r.json", state))
@@ -656,6 +657,95 @@ class OneIsARepairGrant(unittest.TestCase):
                                 "--", sys.executable, "-c", "pass"], capture_output=True, text=True, timeout=60, cwd=td)
             self.assertEqual(r.returncode, 3, r.stderr)
             self.assertIn("incomplete copy", r.stderr)
+
+
+class OwnFiles(unittest.TestCase):
+    """The state, the report and the lock on Windows (the known limits of 2026-12-08), and what POSIX already held."""
+
+    STATE = {"task_id": "t", "attempts": 0, "repairs_used": 0, "history": []}
+
+    @staticmethod
+    def access(path, like: str | None = None) -> str:
+        """Windows: the owner and access list of path, or of the security descriptor that LIKE writes, as one text."""
+        import ctypes
+        from ctypes import wintypes as w
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        sd, text, size = ctypes.create_string_buffer(65536), ctypes.c_wchar_p(), w.DWORD()
+        adv.GetFileSecurityW.argtypes = [w.LPCWSTR, w.DWORD, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
+        adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [w.LPCWSTR, w.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+        adv.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+            ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.c_wchar_p), ctypes.c_void_p]
+        if like is None:
+            ok, at = adv.GetFileSecurityW(str(path), 0x5, sd, len(sd), ctypes.byref(size)), sd  # its owner and DACL
+        else:
+            at = ctypes.c_void_p()
+            ok = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(like, 1, ctypes.byref(at), None)
+        if not (ok and adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(at, 1, 0x5, ctypes.byref(text), None)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return text.value.replace("D:PAI(", "D:P(")  # AI: a mark of how it was made, which grants nothing
+
+    @unittest.skipUnless(os.name == "nt", "access lists are Windows; POSIX modes: test_host_watchdog")
+    def test_a_new_or_replaced_state_or_report_is_its_users_alone(self):
+        me = re.search(r"S-1-[\d-]+", subprocess.run(["whoami", "/user"], capture_output=True, text=True, check=True).stdout)[0]
+        alone = self.access(None, f"O:{me}D:P(A;;FA;;;{me})")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            subprocess.run(["icacls", td, "/grant", "*S-1-1-0:(OI)(CI)F"], capture_output=True, check=True)
+            state, out, plain = d / "state.json", d / "stop.json", d / "plain"
+            plain.write_text("")
+            self.assertIn(";;;WD)", self.access(plain))  # control: a file made here is everyone's
+            wd.save_state(state, self.STATE)
+            self.assertEqual(self.access(state), alone)
+            out.write_text("{}")  # to be replaced; the default report is new
+            for extra, report in ((("--escalation-out", str(out)), out), ((), wd.package_path(state, "blocked"))):
+                r = run_watchdog(state, "t", "--timeout", "10", "--allowance", "0", *extra,
+                                 cmd=[sys.executable, "-c", "import sys; sys.exit(1)"])
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], "blocked")
+                self.assertEqual((self.access(report), self.access(state)), (alone, alone))
+            self.assertEqual([p.name for p in d.iterdir() if p.suffix == ".tmp"], [])
+
+    def test_a_link_made_at_the_lock_after_its_check_is_not_followed(self):
+        for there in (False, True):
+            with self.subTest(target_exists=there), tempfile.TemporaryDirectory() as td:
+                lock, target, real = wd._TaskLock(Path(td) / "s.json"), Path(td) / "target", os.lstat
+                if there:
+                    target.write_text("")
+                try:
+                    os.symlink(target, Path(td) / "probe")
+                except OSError as e:
+                    self.skipTest(f"no symbolic link can be made here ({e})")
+
+                made: list = []
+
+                def then_a_link(path, *args, **kw):
+                    try:
+                        return real(path, *args, **kw)
+                    finally:
+                        if str(path) == str(lock.path) and not made:
+                            made.append(os.symlink(target, lock.path))
+                self.addCleanup(lock.release)
+                with patch.object(wd.os, "lstat", then_a_link):
+                    self.assertEqual(lock.acquire(), lock.FAILED)
+                self.assertTrue(os.path.islink(lock.path))
+                self.assertEqual(os.path.exists(target), there)
+                self.assertIn("link", lock.error)
+
+    def test_names_that_windows_takes_for_one_file_share_one_lock(self):
+        for name in ("foo.", "foo ", "foo. ."):
+            self.assertEqual((wd._file_name(name, True), wd._file_name(name, False)), ("foo", name))
+        self.assertEqual((wd._file_name("foo.json", True), wd._file_name("..", True)), ("foo.json", ".."))
+        with tempfile.TemporaryDirectory() as td:
+            first, second = wd._TaskLock(Path(td) / "foo"), wd._TaskLock(Path(td) / "foo.")
+            self.assertEqual(first.acquire(), first.OK)
+            try:
+                self.assertEqual(second.acquire(), second.BUSY if os.name == "nt" else second.OK)
+            finally:
+                first.release()
+                second.release()
+            report = Path(td) / f"foo.blocked.{'0' * 16}.json."  # another task's default report, on Windows
+            self.assertEqual(wd.state_name_problem(report) is not None, os.name == "nt")
+            self.assertEqual(wd._same_place(Path(td) / "s.json", Path(td) / "s.json."), os.name == "nt")
 
 
 class ImportedStreams(unittest.TestCase):

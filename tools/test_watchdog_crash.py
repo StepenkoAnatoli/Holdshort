@@ -987,6 +987,18 @@ def own_pid_view(why: str | None = None) -> None:
         raise unittest.SkipTest(f"this test reads pids in /proc: {why}")
 
 
+def subreaper_needed() -> None:
+    """On Linux, a test whose expected cleanup rests on production's keeper being a child subreaper asks this first:
+    where a sandbox refuses that (PR_SET_CHILD_SUBREAPER), production reports the cleanup it cannot verify, as it
+    should, and the test skips with the reason, or fails with HOLDSHORT_REQUIRE_SECCOMP=1, as B1 does."""
+    def cannot(why: str) -> None:
+        if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
+            raise AssertionError(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
+        raise unittest.SkipTest(why)
+    if LINUX:
+        GroupIdReuse().need_subreaper((), cannot)
+
+
 def fd_links_problem() -> str | None:
     """Why this runner's /proc cannot show the file a descriptor names (/proc/self/fd), or None where it can: what
     hide_from_proc reads a descriptor's file, and walks a name, by. Both hidden rows ask it; the "hidden" row asks
@@ -1239,6 +1251,7 @@ class Crash(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "a descendant outside the process group is found only through the Linux subreaper")
     def test_c2_linux_a_killed_watchdog_leaves_no_escaped_descendant(self):
+        subreaper_needed()
         _, grand = self.crash("setsid")
         self.assertTrue(gone_within(grand, 10), f"the setsid grandchild {grand} survived its supervisor")
 
@@ -1304,6 +1317,7 @@ class Crash(unittest.TestCase):
         return lines[0]
 
     def test_c9_cleanup_on_exit_ends_a_background_child_left_in_the_group(self):
+        subreaper_needed()
         r = self.run_flagged("reap", self.tree("detach"), "first")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         _, grand = self.pids_of_tree()
@@ -1319,6 +1333,7 @@ class Crash(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "setsid is POSIX")
     def test_c10_cleanup_on_exit_and_a_background_child_that_left_the_group(self):
+        subreaper_needed()
         r = self.run_flagged("reap", self.tree("detach-setsid"), "first")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         _, grand = self.pids_of_tree()
@@ -1332,6 +1347,7 @@ class Crash(unittest.TestCase):
 
     def test_c11_cleanup_on_exit_when_nothing_is_left(self):
         own_pid_view()  # what production does here rests on its own /proc being its PID view (_proc_is_ours)
+        subreaper_needed()
         for code, rc, name in (("print('done')", 0, "ok"), ("import sys; sys.exit(1)", 1, "failed")):
             with self.subTest(name):
                 self.state.unlink(missing_ok=True)
@@ -1492,6 +1508,8 @@ class Crash(unittest.TestCase):
         self.thread_exit_ok()
         for mode in ("plain-thread-exit", "setsid-thread-exit"):
             with self.subTest(mode):
+                if mode.startswith("setsid"):  # outside the command's group: only a subreaper finds it
+                    subreaper_needed()
                 self.fresh_tree_files()
                 r = subprocess.run([sys.executable, str(TOOL), "--task-id", f"t1-{mode}", "--state", str(self.state),
                                     "--timeout", "3", "--escalation-out", str(self.dir / f"t1-{mode}.esc.json"), "--",
@@ -1504,6 +1522,7 @@ class Crash(unittest.TestCase):
 
     def test_t2_cleanup_on_exit_ends_a_process_whose_main_thread_ended(self):
         self.thread_exit_ok()
+        subreaper_needed()
         for mode in ("detach-thread-exit", "detach-setsid-thread-exit"):
             with self.subTest(mode):
                 self.fresh_tree_files()
@@ -1517,6 +1536,8 @@ class Crash(unittest.TestCase):
         self.thread_exit_ok()
         for mode in ("plain-thread-exit", "setsid-thread-exit"):
             with self.subTest(mode):
+                if mode.startswith("setsid"):  # outside the command's group: only a subreaper finds it
+                    subreaper_needed()
                 self.fresh_tree_files()
                 child, grand = self.crash(mode)
                 self.assertTrue(gone_within(grand, 10), f"{grand}, whose main thread had ended, survived its supervisor")
@@ -4812,7 +4833,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
         nearest living ancestor that is a subreaper); this case becomes a subreaper only for the cleanup it checks, once
         its own children are reaped (the break test of 29e724b, H5: it said "only a PID namespace or a cgroup").
         A policy that answers a call CPython retries with a made-up EINTR (waitid, read: PEP 475) makes that call spin:
-        the case then ends at case()'s 120 s timeout, and B3 fails as inconclusive, after any trap-control or cleanup
+        its reaper then ends the case, 60 s in where it is still in its preflight, 120 s in after it, and B3 fails as
+        inconclusive, after any trap-control or cleanup
         failure the case reported before that stall, never passes (the break test of 360fb6d, H3; the owner's decision
         of 2026-12-09). Only the cleanup's waitid with P_ALL is asked first in a child, given 5 s and then SIGKILL and 5
         s more. That preflight skips B3 only on an identified unavailable prerequisite (a refusal with an errno from a
@@ -5388,7 +5410,7 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
             # as gone, and killed a healthy asker: B3 skipped, 10 of 10 (the break test of e9c2101, H3). Ordinary late
             # polls are discounted alike: with every poll 0.3 s late, the 5 s take about 16 s of wall time (GPT's
             # forty-fifth review). Each poll counts at least its own sleep, so the wait ends within about 500 polls,
-            # and case()'s 120 s timeout bounds B3 in wall time
+            # and B3's reaper bounds the whole preflight in wall time, at 60 s (b3_run)
             waited, last = 0.0, time.monotonic()
             while True:
                 pid, status = os.waitpid(asker, os.WNOHANG)
@@ -5494,6 +5516,8 @@ elif case == "send-trapped":  # B3: a policy that traps pidfd_send_signal (SIGSY
     if "cleanup_unusable" in out or "preflight_inconclusive" in out:
         print(json.dumps(out))
         sys.exit(0)
+    if os.environ.get("B3_PREFLIGHT"):  # the preflight is over: B3's reaper, which bounds it, looks for this file
+        os.close(os.open(os.environ["B3_PREFLIGHT"].partition(" ")[2], os.O_WRONLY | os.O_CREAT, 0o600))
     # The cleanup's commands get none of case()'s pipes: a `true` found first on PATH, in a directory a child could
     # write (setup-python's bin, ~/.local/bin), ran here and handed its stdout, case()'s pipe, to a process that had
     # left the session (setsid), which wrote a passing result line after the case's own; with the filter made not to
@@ -6076,10 +6100,16 @@ def main(argv, prctl=None, popen=subprocess.Popen, clock=time.monotonic, sigchld
         try:
             proc = popen(case)  # its only child; stdin, stdout and stderr are this reaper's, which are the runner's
             deadline = clock() + limit
-            while proc.poll() is None and clock() < deadline:
+            # B3's preflight has a shorter bound of its own (B3_PREFLIGHT: its seconds, and the file the case makes once
+            # it is over), kept here, outside the process its policies and its filter are in force in
+            seconds, _, over = os.environ.get("B3_PREFLIGHT", "").partition(" ")
+            preflight = clock() + float(seconds or limit)
+            while proc.poll() is None and clock() < deadline and (
+                    clock() < preflight or not over or os.path.exists(over)):
                 time.sleep(0.05)
             if proc.poll() is None:  # the outer bound: its own direct child, killed and reaped
                 report["stalled"] = True
+                report["preflight_stalled"] = bool(over) and not os.path.exists(over)
                 proc.kill()
                 try:
                     proc.wait(timeout=10)
@@ -6915,8 +6945,57 @@ class GroupIdReuse(unittest.TestCase):
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
+    def test_a_refused_subreaper_skips_the_tests_that_rest_on_it(self):
+        """A sandbox that refuses PR_SET_CHILD_SUBREAPER (a real seccomp filter, EPERM): each test of this file that
+        expects the subreaper's cleanup failed there, though production reported a cleanup it could not verify, as it
+        should. Each skips now, naming the refusal, or fails on it with HOLDSHORT_REQUIRE_SECCOMP=1."""
+        number = {"x86_64": 157, "aarch64": 167}.get(os.uname().machine)  # prctl
+        if number is None:
+            self.skipTest(f"no filter written for {os.uname().machine}")
+        subreaper_needed()  # refused here already: nothing of this test's own to show
+        names = ["Crash.test_c2_linux_a_killed_watchdog_leaves_no_escaped_descendant",
+                 "Crash.test_c9_cleanup_on_exit_ends_a_background_child_left_in_the_group",
+                 "Crash.test_c10_cleanup_on_exit_and_a_background_child_that_left_the_group",
+                 "Crash.test_c11_cleanup_on_exit_when_nothing_is_left",
+                 "Crash.test_t1_a_timeout_ends_a_process_whose_main_thread_ended",
+                 "Crash.test_t2_cleanup_on_exit_ends_a_process_whose_main_thread_ended",
+                 "Crash.test_t3_a_killed_watchdog_ends_a_process_whose_main_thread_ended",
+                 "GroupIdReuse.test_r1_linux_cleanup_signals_no_group_id_after_the_leader_is_reaped",
+                 "GroupIdReuse.test_r8_linux_without_pidfds_only_the_keepers_children_are_signalled_by_pid",
+                 "GroupIdReuse.test_r10_linux_the_supervisor_death_sweep_does_not_stop_at_an_empty_scan",
+                 "GroupIdReuse.test_b3s_stand_in_case_passes_only_on_what_it_says_it_did"]
+        refuse = ("import ctypes, os, struct, sys\n"
+                  "ins = [(0x20, 0, 0, 0), (0x15, 0, 3, int(sys.argv[1])), (0x20, 0, 0, 16), (0x15, 0, 1, 36),\n"
+                  "       (0x06, 0, 0, 0x00050001), (0x06, 0, 0, 0x7FFF0000)]  # prctl(36, ...): EPERM\n"
+                  "code = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *i) for i in ins))\n"
+                  "class Prog(ctypes.Structure):\n"
+                  "    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]\n"
+                  "libc, prog = ctypes.CDLL(None, use_errno=True), Prog(len(ins), ctypes.addressof(code))\n"
+                  "if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.byref(prog), 0, 0):\n"
+                  "    sys.exit(f'no filter: {os.strerror(ctypes.get_errno())}')\n"
+                  "os.execv(sys.executable, [sys.executable, *sys.argv[2:]])\n")
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                r = run_bounded([sys.executable, "-c", refuse, str(number), str(Path(__file__).resolve()), *names],
+                                capture_output=True, text=True, timeout=120,
+                                env=dict(os.environ, HOLDSHORT_REQUIRE_SECCOMP=strict))
+                if r.stderr.startswith("no filter: "):
+                    self.pidfds_unusable(r.stderr.strip())
+                why = "a process here cannot become a child subreaper, as production's keeper must"
+                self.assertIn(f"Ran {len(names)} tests", r.stderr)
+                if strict:
+                    self.assertEqual(r.stderr.count(f"AssertionError: HOLDSHORT_REQUIRE_SECCOMP=1, but {why}"),
+                                     len(names), r.stderr[-3000:])
+                    self.assertIn(f"FAILED (failures={len(names)})", r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+                    self.assertEqual(r.stderr.count(f"skipped '{why}") + r.stderr.count(f'skipped "{why}'), len(names),
+                                     r.stderr[-3000:])
+
+    @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_r1_linux_cleanup_signals_no_group_id_after_the_leader_is_reaped(self):
         own_pid_view()  # what production does here rests on its own /proc being its PID view (_proc_is_ours)
+        subreaper_needed()
         for name in ("exit", "timeout"):
             with self.subTest(name):
                 r = self.case(name)
@@ -7024,6 +7103,7 @@ class GroupIdReuse(unittest.TestCase):
     @unittest.skipUnless(LINUX, "the subreaper and /proc are Linux")
     def test_r8_linux_without_pidfds_only_the_keepers_children_are_signalled_by_pid(self):
         own_pid_view()  # what production does here rests on its own /proc being its PID view (_proc_is_ours)
+        subreaper_needed()
         r = self.case("nopidfd")
         self.assertFalse(r["pidfds"], r)
         self.assertEqual(r["child_rc"], -9, r)
@@ -7110,6 +7190,7 @@ class GroupIdReuse(unittest.TestCase):
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_r10_linux_the_supervisor_death_sweep_does_not_stop_at_an_empty_scan(self):
         own_pid_view()  # what production does here rests on its own /proc being its PID view (_proc_is_ours)
+        subreaper_needed()
         r = self.case("killall-empty-scan")
         self.assertEqual(r["child_rc"], -9, f"the sweep stopped at a scan that missed a child: {r}")
         self.assertGreaterEqual(r["sweeps"], 2, r)
@@ -7454,6 +7535,8 @@ class GroupIdReuse(unittest.TestCase):
         verdict, why = self.b3_verdict(r, stalled, reaper, output)
         if verdict == "fail":
             self.fail(why)
+        if not verdict:  # else its reaper would have taken a cleanup that stalls for the preflight
+            self.assertTrue((self.dir / "preflight-over").exists(), "B3's case did not say that its preflight was over")
         if verdict == "skip":
             if os.environ.get("HOLDSHORT_REQUIRE_SECCOMP") == "1":
                 self.fail(f"HOLDSHORT_REQUIRE_SECCOMP=1, but {why}")
@@ -7475,6 +7558,29 @@ class GroupIdReuse(unittest.TestCase):
         self.assertIs(r.get("imports_closed"), True, f"B3's case could import a module its children wrote: {r}")
         self.assertEqual(r["timeout"], ["verified", ""], r)
         self.assertEqual(r["exit"], ["none-left", ""], r)
+
+    @unittest.skipUnless(LINUX, "B3's reaper is Linux")
+    def test_b3_preflight_has_a_bound_of_its_own_outside_its_case(self):
+        """B3's preflight had only the whole case's 120 s. A case held in it (a stand-in: its fork of the child that
+        asks waitid never returns) is now ended by its reaper at the preflight's own bound, its teardown clean, and B3
+        is inconclusive, saying so. One whose preflight is over by then keeps the case's bound (held 13 s in
+        its first cleanup): it goes on, and passes."""
+        held = "import os, time\nos.fork = lambda: time.sleep(600)\n"
+        r, stalled, reaper, output = self.b3_run(held, preflight=12.0)
+        self.b3_skip_unavailable(reaper, self.pidfds_unusable)
+        if r.get("unusable") or r.get("filter") or r.get("probe_cleanup_refused") or r.get("cleanup_unusable"):
+            self.pidfds_unusable(f"B3's preflight does not reach the held call here: {r}")
+        self.assertEqual((reaper["stalled"], reaper["case"]), (True, -int(signal.SIGKILL)), (reaper, output))
+        self.assertEqual((stalled, reaper["unresolved"]), ("its preflight did not finish within its reaper's 12 s", None))
+        verdict, why = self.b3_verdict(r, stalled, reaper, output)
+        self.assertEqual(verdict, "fail")
+        self.assertIn("B3 is inconclusive: its preflight did not finish", why)
+        slow = ("import os, sys, time\nsys.path.insert(0, sys.argv[2])\nimport host_execution as he\n"
+                "real = he._terminate_posix\n"
+                "def held(*args):\n    time.sleep(13)\n    return real(*args)\nhe._terminate_posix = held\n")
+        r, stalled, reaper, output = self.b3_run(slow, preflight=12.0)
+        self.assertEqual((stalled, reaper["case"]), (None, 0), (reaper, output))
+        self.assertEqual((r["timeout"], r["exit"]), (["verified", ""], ["none-left", ""]), r)
 
     def test_b3_reaper_signals_only_its_own_children_in_its_own_view(self):
         # B3's reaper (B3_REAPER) takes for its children only the entries of /proc whose parent field is itself, and
@@ -9151,15 +9257,25 @@ class GroupIdReuse(unittest.TestCase):
                 + (f"; /proc entries it could not read: {unreadable}" if unreadable else "")
                 + f"; kills refused: {refused}")
 
-    def b3_run(self) -> tuple[dict, str | None, dict, str]:
+    def b3_run(self, prelude: str = "", preflight: float = 60.0) -> tuple[dict, str | None, dict, str]:
         """B3's case run under its reaper: (its last report, why it stalled or None, the reaper's report, its
-        output)."""
+        output). Its preflight, everything before the cleanup under test, has PREFLIGHT seconds, which its reaper
+        keeps: a second or so where nothing stalls, and 50 s at most where one of its children does (30 s, then 10 s
+        each for its kill and its session's scan), so that such a stall is still said by the case itself. PRELUDE: as
+        case()'s, for this file's test of that bound."""
         for f in ("child.pid", "grandchild.pid", "deep.pid", "unrelated.pid", "keeper.pid"):
             (self.dir / f).unlink(missing_ok=True)
         case = [sys.executable, str(self.dir / "reuse.py"), str(ROOT / "tools"), str(self.dir),
                 str(self.dir / "tree.py"), "send-trapped"]
-        reaper, output = self.b3_reap(case, env=dict(os.environ, OLD_KERNEL="0"))
-        stalled = "its case did not finish within its reaper's 120 s" if reaper.get("stalled") else None
+        if prelude:
+            case[1:1] = ["-c", f"{prelude}\nimport runpy, sys\nsys.argv = sys.argv[1:]\n"
+                               "runpy.run_path(sys.argv[0], run_name='__main__')"]
+        over = self.dir / "preflight-over"
+        over.unlink(missing_ok=True)
+        reaper, output = self.b3_reap(case, env=dict(os.environ, OLD_KERNEL="0", B3_PREFLIGHT=f"{preflight} {over}"))
+        stalled = (None if not reaper.get("stalled") else
+                   f"its preflight did not finish within its reaper's {preflight:g} s" if reaper.get("preflight_stalled")
+                   else "its case did not finish within its reaper's 120 s")
         return self.b3_last_report(output), stalled, reaper, output
 
     @classmethod
@@ -11731,6 +11847,7 @@ class GroupIdReuse(unittest.TestCase):
         if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
             self.pidfds_unusable("this Python lacks a pidfd call B3's stand-in case needs")
         own_pid_view()  # the case identifies its parent by its pid in /proc
+        subreaper_needed()  # B3's reaper and the stand-in adopter are subreapers
         prefix = self.stand_in_prefix()
         # this runner's own pidfd calls as the nested rows make them, each asked on its own of a disposable child of
         # this test's that ignores SIGINT and SIGTERM (both set before it says it is ready, so that no probe ends it):
