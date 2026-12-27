@@ -5245,6 +5245,69 @@ class CredentialHygiene(unittest.TestCase):
                             ("https://me:Zq7rTx@9w.Vb2?x@github.com", False), ("https://me:x@h:Zq7rTx", False)):
             self.assertEqual([e.named for e in cch.parse_credentials_file(line)[0]], [named], line)
 
+    def test_c87_two_baseline_updates_at_the_same_time_keep_each_other_s_rows(self):
+        """As test_a42 of tools/test_app_db_secrets.py: the one that wrote last dropped the other's rows."""
+        update = ("--update-baseline", "--note", "one")
+        with tempfile.TemporaryDirectory() as td:
+            tmp, baseline = Path(td), Path(td) / "baseline.json"
+
+            def rows():
+                return set(json.loads(baseline.read_text(encoding="utf-8"))["entries"])
+            targets, runs = [f"gh:h{n}.example:me" for n in range(6)], []
+            for n, target in enumerate(targets):
+                (tmp / f"{n}.txt").write_text(f"    Target: {target}\n", encoding="utf-8")
+                runs.append(subprocess.Popen(
+                    [sys.executable, str(TOOL), "--store-listing", str(tmp / f"{n}.txt"), "--gh-config-dir",
+                     str(tmp / "no-gh"), "--baseline", str(baseline), *update], env=env_for(tmp),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            for run in runs:
+                said = run.communicate(timeout=60)[0]
+                self.assertEqual(run.returncode, 0, said)
+            self.assertEqual(rows(), set(targets))
+            # and without a race: a row that another run wrote after this one had read the baseline stays
+            real = cch.hygiene_findings
+
+            def findings(*args):
+                cch.save_baseline(baseline, {**cch.load_baseline(baseline), "gh:late.example:me": "why"}, "")
+                return real(*args)
+            with mock.patch.object(cch, "hygiene_findings", findings):
+                self.assertEqual(self.judged(tmp, [], ["gh:mine.example:me"], *update)[0], 0)
+            self.assertEqual(rows(), {*targets, "gh:late.example:me", "gh:mine.example:me"})
+            before = baseline.read_bytes()
+            with cch.cads._baseline_lock(baseline), mock.patch.object(cch.cads, "LOCK_WAIT_S", 0.1):
+                code, said = self.judged(tmp, [], ["gh:new.example:me"], *update)
+            self.assertEqual((code, "still locked by another run" in said, baseline.read_bytes()), (2, True, before))
+
+    def test_c88_a_baseline_that_is_held_for_a_moment_is_tried_again_and_one_that_cannot_be_looked_up_is_not_empty(self):
+        update = ("--update-baseline", "--note", "one")
+
+        def refusing(real, times):
+            def act(*args, **kwargs):
+                calls.append(1)
+                if len(calls) <= times:
+                    raise PermissionError(13, "Access is denied")
+                return real(*args, **kwargs)
+            return act
+        with tempfile.TemporaryDirectory() as td:
+            tmp, baseline = Path(td), Path(td) / "baseline.json"
+            cch.save_baseline(baseline, {"gh:old.example:me": "why"}, "")
+            for n, (where, name) in enumerate(((os, "replace"), (Path, "read_text"))):
+                for times, code, wait_s in ((2, 0, 60), (10 ** 6, 2, 0.3)):
+                    calls, before = [], baseline.read_bytes()
+                    with self.subTest(name, times=times), mock.patch.object(cch.cads, "_WINDOWS", True), \
+                            mock.patch.object(cch.cads, "READ_WAIT_S", wait_s), \
+                            mock.patch.object(cch.cads, "REPLACE_WAIT_S", wait_s), \
+                            mock.patch.object(where, name, refusing(getattr(where, name), times)):
+                        got, said = self.judged(tmp, [], [f"gh:h{n}.example:me"], *update)
+                    self.assertEqual(got, code, said)
+                    if code:
+                        self.assertIn("Access is denied", said)
+                        self.assertEqual(baseline.read_bytes(), before)
+            if os.name == "posix":      # a link loop: Path.is_file() says no
+                baseline.unlink()
+                baseline.symlink_to(baseline.name)
+                self.assertEqual(self.judged(tmp, [], ["gh:h.example:me"], *update)[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1011,6 +1011,30 @@ class SeveralAtATime(unittest.TestCase):
             self.assertIn(b"   the output of removes could not be kept: " + why, out)
             self.assertIn(b"1 failure(s): [('removes', 1)]", out)
 
+    @unittest.skipIf(sys.platform == "win32", "TMPDIR")
+    def test_output_that_goes_while_it_waits_for_its_turn_fails_the_check_by_name(self):
+        """`waits` holds the turn until `takes` has deleted or cut what `loses` wrote, long after that had ended."""
+        path = "pathlib.Path(os.environ['TMPDIR']).with_name('1.out')"
+        for does, why in ((f"{path}.unlink()", b"[Errno 2]"), (f"os.truncate({path}, 1)", b"1 of 4 bytes are left"),
+                          (f"{path}.unlink(); {path}.mkdir()", b"[Errno 21]")):
+            with self.subTest(does=does):
+                (self.tmp / "taken").unlink(missing_ok=True)
+                checks = [("waits", "wait('taken')"), ("loses", "print('one')"),
+                          ("takes", f"while not ({path}.exists() and {path}.stat().st_size): time.sleep(0.01)\n"
+                                    f"time.sleep(1.5)\n{does}\n(T / 'taken').touch()"), ("last", "pass")]
+                status, out = self.run_gate(checks, "--jobs", "3")
+                self.assertEqual(status, 1, out)
+                self.assertEqual(out.count(b"   the output of loses could not be kept: "), 1, out)
+                self.assertIn(b"   the output of loses could not be kept: " + why, out)
+                self.assertIn(b"1 failure(s): [('loses', 1)]", out)
+
+    def test_a_green_gate_is_green_under_bb(self):
+        """`python -bb` makes an error of comparing bytes with text."""
+        for write in ("print('one')", "sys.stdout.write('no end')", "pass"):
+            cmd = self.command([("a", write), ("b", "pass")], "--jobs", "2")
+            done = subprocess.run([cmd[0], "-bb", *cmd[1:]], env=self.env(), capture_output=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (0, b""), done.stdout)
+
     def test_any_error_of_the_thread_that_keeps_the_output_fails_the_check(self):
         cmd = self.command([("c", "print('one')"), ("ok", "pass")], "--jobs", "2")
         cmd[2] = cmd[2].replace("sys.exit(", "def keep(self): raise MemoryError\nrr._Copy._keep = keep\nsys.exit(")
@@ -1149,10 +1173,31 @@ class RequiredCheck(unittest.TestCase):
 
     def job(self):
         text = (gate.REPO_ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
-        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  \S)", text)
+        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  [^\s#])", text)
         self.assertEqual(text.count("    name: regression-gate\n"), 1)
         self.assertIn("    name: regression-gate\n", job)
         return text, job
+
+    def conditions(self, job):
+        """Every `if:` of the job and of its steps: a step that is skipped leaves its job green. YAML can spell the key in
+        many ways, so any line but a plain `key: value` fails. This guards against mistakes, not against someone who
+        changes the workflow and this test."""
+        found, script = [], None
+        for line in job.splitlines():
+            if not line.strip(" ") or script is not None and len(line) - len(line.lstrip(" ")) > script:
+                continue
+            script = None
+            if line.lstrip(" ").startswith("#"):
+                continue
+            key = re.fullmatch(r"( *(?:- +)?)([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*))?", line)
+            value = key[3] or "" if key else ""
+            if key and (key[2], value) == ("run", "|"):
+                script = len(key[1])
+            elif not key or re.match(r"[{&*!?|>]|\[(?![A-Za-z0-9_, -]*\]$)", value):
+                self.fail(f"the required check's jobs keep to plain `key: value` lines, which this test can read: {line!r}")
+            elif key[2] == "if":
+                found.append(value)
+        return found
 
     def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
         text, job = self.job()
@@ -1162,15 +1207,16 @@ class RequiredCheck(unittest.TestCase):
                      "SANDBOX: ${{ needs.grader-sandbox.result }}", "EVENT: ${{ github.event_name }}"):
             self.assertIn(f"          {line}\n", job)
         self.assertNotIn("continue-on-error", job)
-        for name, runs in (("gate-checks", "run: python tools/run_regression.py\n"),
-                           ("onboarding-proof", "bash tools/setup_machine.sh"),
-                           ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n")):
-            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
+        self.assertEqual(self.conditions(job), ["always()"])
+        # what may be skipped: the proof on a push; the sandbox's later suites once the run is cancelled, which is red
+        for name, runs, conditions in (
+                ("gate-checks", "run: python tools/run_regression.py\n", []),
+                ("onboarding-proof", "bash tools/setup_machine.sh", ["github.event_name != 'push'"]),
+                ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 3)):
+            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  [^\s#])", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
-            # skipped on a push only: the proof
-            self.assertEqual(re.findall(r"(?m)^    if: .*", needed),
-                             ["    if: github.event_name != 'push'"] if name == "onboarding-proof" else [])
+            self.assertEqual(self.conditions(needed), conditions, name)
 
     @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
     def test_it_is_green_only_when_all_succeeded(self):

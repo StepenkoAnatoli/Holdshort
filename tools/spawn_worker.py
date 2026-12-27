@@ -10,7 +10,8 @@ that primitive (library + CLI), stdlib only:
     uniqueness), `git worktree add -b sr/<id>/<slug>` in the OUTSIDE form, inject the
     EXACT Brief bytes (`HOLDSHORT_BRIEF.json`, untracked — never committed, so parallel
     merges cannot conflict on it), record task_id → {path, branch, profile} in the
-    registry. Any step failing leaves no half-spawn (worktree removed, registry untouched).
+    registry. Any step failing leaves no half-spawn (worktree removed, no registry entry). The entry is made
+    first, so a spawn that is interrupted leaves a registered worker, which `cleanup` removes.
   * Shared-surface plan (G7 — worktrees isolate git only, not ports/DBs/env):
     `spawn(..., shared=...)` records the per-task plan: `{"no_shared_surface": True}`
     for stateless file tasks, or `{"env_scope": ..., "ports": [...],
@@ -131,13 +132,13 @@ def _branch_tip(repo: Path, branch: str, env: dict | None) -> str:
     return tip
 
 
-def _open_lock(path: Path):
+def _open_lock(path: Path, flags: int = 0):
     """The lock file, open. Whoever may write its directory (a repository shared with `git init --shared`, say) must be
     able to lock it, whatever the umask of the one who made it, and so must a repository's owner after one spawn by
     root: a new one is given the directory's write permissions and is readable by all, and one that cannot be written is
     opened to read, which is enough to lock it. Only a regular file is taken, and opening it never waits (a FIFO's
-    would)."""
-    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    would). tools/check_app_db_secrets.py opens its baseline's lock with it, and `flags` of its own."""
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     for wait in (0.05, 0.2, 1.0, None):
         try:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o666)
@@ -415,11 +416,27 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
                 left.append(f"the branch {branch} is still there")
         except FailClosed as e:
             left.append(f"the branch could not be read again ({e})")
+        if registered:
+            del reg["workers"][chosen]
+            try:
+                save_registry(registry_path, reg)
+            except OSError as e:
+                left.append(f"the registry still holds {chosen} ({e})")
         if not left:
             return FailClosed(f"{why}, spawn rolled back")
         return FailClosed(f"{why}, spawn NOT fully rolled back ({'; '.join(left)}) — remove the worktree {path} and "
                           f"the branch {branch} by hand")
 
+    # Registered before anything is created: a spawn that is interrupted (Ctrl-C, killed, the power) left a worktree and
+    # a branch no registry named, which cleanup refused and no later spawn could reuse. cleanup() takes this entry.
+    registered = False
+    reg["workers"][chosen] = record
+    try:
+        save_registry(registry_path, reg)
+    except (OSError, TypeError, ValueError) as e:
+        temporary = [f"the temporary registry file {e.left} is still there"] if isinstance(e, TemporaryLeft) else []
+        raise rolled_back(f"registry write failed ({e})", temporary) from e
+    registered = True
     # The branch main itself, by its full name: git reads a short name first as a file of that name in its own
     # directory and then as a tag, before the branch (gitrevisions(7)). `git worktree add` can fail after creating
     # the worktree and the branch (a post-checkout hook that exits 1 makes it exit 1 with both in place): what it

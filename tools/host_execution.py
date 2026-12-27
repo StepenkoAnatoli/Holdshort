@@ -509,8 +509,10 @@ def _signal_shown(sig: int, children: dict[int, list[int]], me: int) -> None:
     process after that read. An unreaped process keeps its pid, so each pid read in between named the process its
     pidfd holds: the entry was that process's, and its parent was that descendant. A process whose entry no longer fits
     is left for the next sweep, which a newly orphaned one reaches as this process's child. One that cannot be shown
-    unreaped (_unreaped's None) is not signalled, nor is anything below it, and _unproven names it for the cleanup's
-    result. Only the pidfds of the current path are held, one per level of the tree."""
+    unreaped (_unreaped's None) is signalled by pid where it is this process's own child, whose pid is not given away
+    before this process reaps it (_signal_descendants), and what is below it is left for the sweep after its end. Any
+    other is not signalled, nor is anything below it, and _unproven names it for the cleanup's result. Only
+    the pidfds of the current path are held, one per level of the tree."""
     stack: list[tuple[int, int | None, object]] = [(me, None, iter(children.get(me, [])))]
     try:
         while stack:
@@ -529,8 +531,13 @@ def _signal_shown(sig: int, children: dict[int, list[int]], me: int) -> None:
             shown = (row is not None and row[1] == parent and (parent_fd is None or _unreaped(parent_fd))
                      and _unreaped(fd))
             if not shown:
-                if shown is None:
+                if shown is None and parent_fd is not None:
                     _unproven.add(pid)
+                elif shown is None and row[0] != "Z":
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        pass
                 os.close(fd)
                 continue
             if row[0] != "Z":

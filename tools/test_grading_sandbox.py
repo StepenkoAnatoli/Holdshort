@@ -66,6 +66,7 @@ fails closed (invalid-run) without a sandbox.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -1426,16 +1427,20 @@ class S33_CodecUnit(unittest.TestCase):
         c = g["Codec"]("runner")
         P = (1 << 61) - 1
         flood = [k * P for k in range(1, 20000)]
+        # refused before it is built: in less time than Python takes to build half of it, a quarter of the work
+        t0 = time.process_time()
+        set(flood[:10000])
+        half = time.process_time() - t0
         for name, value in (("set", {"~": "S", "v": flood}), ("frozenset", {"~": "F", "v": flood}),
                             ("dict", {"~": "D", "v": [[k, 0] for k in flood]}),
                             ("OrderedDict", {"~": "OD", "v": [[k, 0] for k in flood]}),
                             ("Counter", {"~": "CT", "v": [[k, 1] for k in flood]}),
                             ("tuple members", {"~": "S", "v": [{"~": "T", "v": [k, 1]} for k in flood]})):
             with self.subTest(container=name):
-                t0 = time.monotonic()
+                t0 = time.process_time()
                 with self.assertRaises(g["ProtocolError"]):
                     c.dec(value)
-                self.assertLess(time.monotonic() - t0, 5)
+                self.assertLess(time.process_time() - t0, half)
 
     def test_up_to_the_bucket_limit_and_ordinary_containers_decode(self):
         g = _codec()
@@ -1457,14 +1462,20 @@ class S33_CodecUnit(unittest.TestCase):
             if n == 0:
                 return {"~": "T", "k": 1, "v": [1]}
             return {"~": "T", "k": n + 1, "v": [dag(n - 1), {"~": "a", "k": n}]}
+        # refused before anything goes over it: in less time than 2**22 steps of a loop take (not one hash(): from
+        # Python 3.14 on a tuple keeps its own)
+        t0 = time.process_time()
+        for _ in range(1 << 22):
+            pass
+        most = time.process_time() - t0
         for name, value in (("frozenset", {"~": "F", "v": [dag(40)]}), ("set", {"~": "S", "v": [dag(40)]}),
                             ("list", {"~": "L", "v": [dag(40)]}),
                             ("dict key", {"~": "D", "v": [[dag(40), 0]]})):
             with self.subTest(container=name):
-                t0 = time.monotonic()
+                t0 = time.process_time()
                 with self.assertRaises(g["ProtocolError"]):
                     c.dec_value(value)
-                self.assertLess(time.monotonic() - t0, 5)
+                self.assertLess(time.process_time() - t0, most)
 
     def test_honest_aliasing_still_decodes(self):
         g = _codec()
@@ -5211,9 +5222,9 @@ class S77_TheFindingsOn3ce9a92(unittest.TestCase):
             d = {(object(), i): i for i in range(n)}
             ids, times = {id(k) for k in d}, []
             for _ in range(3):
-                start = time.perf_counter()
+                start = time.process_time()
                 self.assertEqual(len(g["CODEC"]._carried(d, ids)), n)
-                times.append(time.perf_counter() - start)
+                times.append(time.process_time() - start)
             return min(times)
         self.assertLess(cost(16000), 9 * cost(4000))   # n log n: about 5 times; quadratic: 16 times and more
 
@@ -6790,9 +6801,16 @@ class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
             top.mkdir()
             for i in range(100000):
                 os.close(os.open(top / ("e%d" % i), os.O_CREAT | os.O_WRONLY))
-            t0 = time.monotonic()
-            self.assertEqual(SG._over(top), "it made more than 20000 files")
-            self.assertLess(time.monotonic() - t0, 2)   # it stops at the limit: about 0.05 s here
+            real, looked = os.scandir, []
+
+            def listing(folder):
+                with real(folder) as entries:
+                    for e in entries:
+                        looked.append(1)
+                        yield e
+            with mock.patch.object(SG.os, "scandir", listing):
+                self.assertEqual(SG._over(top), "it made more than 20000 files")
+            self.assertEqual(len(looked), 20001)   # it stops at the limit
             self.assertEqual(SG._remove(top), "")
             self.assertEqual(os.listdir(td), [])
 
@@ -6848,13 +6866,21 @@ class S88_WhatACandidateLeavesOnTheHost(unittest.TestCase):
             (top / "work" / "closed").mkdir(parents=True)
             for i in range(100000):
                 os.close(os.open(top / "work" / "closed" / ("e%d" % i), os.O_CREAT | os.O_WRONLY))
-            for i in range(3000):
-                (top / "work" / ("d%d" % i)).mkdir()
             os.chmod(top / "work" / "closed", 0)
-            with mock.patch.dict(SG.LIMITS, remove_s=0.05):   # the time holds inside a large folder too
-                t0 = time.monotonic()
+            real, gone, clock = os.unlink, [], itertools.count()
+
+            def unlink(*a, **k):
+                gone.append(1)
+                real(*a, **k)
+            # the time holds inside a large folder too: on this clock, 1 ms from one look to the next, it ends in 50
+            with mock.patch.dict(SG.LIMITS, remove_s=0.05), mock.patch.object(SG.os, "unlink", unlink), \
+                    mock.patch.object(SG.time, "monotonic", lambda: next(clock) / 1000):
                 self.assertEqual(SG._remove(top), str(top))
-                self.assertLess(time.monotonic() - t0, 2)
+            self.assertIn(len(gone), range(1, 60))
+            for i in range(3000):
+                (top / ("d%d" % i)).mkdir()
+            for folder in top.iterdir():   # the large one is among them, under another name
+                os.chmod(folder, 0)
             tracemalloc.start()
             try:
                 self.assertEqual(SG._remove(top), "")

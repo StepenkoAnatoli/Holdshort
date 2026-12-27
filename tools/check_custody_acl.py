@@ -142,6 +142,14 @@ def na_reason(root: Path, platform: str | None = None) -> str | None:
                          "move its files into that folder if it already exists (ADR-0003, "
                          "CHANGELOG migration)")
     if not root.is_dir():
+        try:
+            os.lstat(root)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as e:
+            raise FailClosed(f"the custody root {root} cannot be looked up ({e})") from e
+        else:
+            raise FailClosed(f"the custody root {root} is there but is not a directory, so its files are not verified")
         return f"N/A — no custody root at {root} (nothing to verify on this machine)"
     return None
 

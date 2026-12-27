@@ -20,6 +20,7 @@ Invariants under test (each a real failure mode):
   W10. --on-new receives the digest (and the class/store) in its environment, never the value
   W11. the loop's scan policy is pure and correct for each trigger
   W15. tools/ci_watcher_once_proof.py reads a watcher console that writes a path's own bytes
+  W20. a folder below the app root that cannot be listed is incomplete (exit 2), never "nothing to watch"
   W16. a failed CI proof is reported, not crashed, on an ASCII console
 
 Every subprocess runs against an isolated EMPTY baseline (created in setUpClass), never
@@ -600,6 +601,30 @@ class Watcher(unittest.TestCase):
         self.assertGreater(sig[str(store)][1], 0)
         self.assertEqual(sig[str(Path(td) / "gone.db")], [-1, -1],
                          "a missing store is a state, not an exception")
+
+    def test_w20_a_folder_that_cannot_be_listed_is_incomplete_not_clean(self):
+        """It was passed over in silence: --once said nothing and exited 0. A leak that can still be read is told."""
+        real = os.scandir
+
+        def refused(path="."):
+            if os.fspath(path) == str(shut):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {})
+            shut, state = app / "projects" / "p2", str(Path(td) / "s.json")
+            shut.mkdir()
+            for leak, code in ((b"", 2), (FAKE.encode(), 1)):
+                if leak:
+                    make_app(Path(td), {"desktop-v2.db": leak})
+                for bound in (["--once"], ["--max-scans", "1", "--poll", "0.01", "--debounce", "0"]):
+                    with self.subTest(leak=bool(leak), bound=bound), mock.patch.object(os, "scandir", refused), \
+                            redirect_stdout(io.StringIO()) as said, mock.patch.dict(os.environ):
+                        self.assertEqual(watch.main(["--db-dir", str(app), "--baseline", str(self.empty_baseline),
+                                                     "--state", state, *bound]), code)
+                    self.assertRegex(said.getvalue(), r"WARN [^\n]*p2 below the app root cannot be listed")
+        # one that is refused while the watch runs is a change: a pass is due, with a heartbeat or without
+        self.assertNotEqual(watch.store_signature([]), watch.store_signature([], "p2 cannot be listed"))
 
 
 if __name__ == "__main__":
