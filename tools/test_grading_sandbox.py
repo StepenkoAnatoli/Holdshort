@@ -73,6 +73,7 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -7878,6 +7879,81 @@ class S97_TheZoneOfADate(unittest.TestCase):
                 self.assertLess(json.loads(p.stdout)[2], 2)
             finally:
                 os.chmod(one / "closed", 0o700)
+
+    @staticmethod
+    def zone_file(kinds, summer, foot=None, more=0):
+        """A time zone file: the type of time after each change of the clock, whether each type is summer time, the last line."""
+        n, t = len(kinds), len(summer)
+
+        def part(size, code):
+            return (struct.pack(">6l", 0, 0, more, n, t, 4) + struct.pack(">%d%s" % (n, code), *range(0, n * 1000, 1000)) + bytes(kinds)
+                    + b"".join(struct.pack(">lBB", 3600 * (i + 1), x, 0) for i, x in enumerate(summer)) + b"ABC\0" + bytes(more * (size + 4)))
+        if foot is None:
+            return b"TZif" + bytes(16) + part(4, "l")
+        return b"TZif2" + bytes(15) + part(4, "l") + b"TZif2" + bytes(15) + part(8, "q") + foot
+
+    def start(self, files):
+        """The zones that the codec has with only these files, the seconds and the MB it took."""
+        code = ("import json, resource, sys, time, zoneinfo\nresource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))\nzoneinfo.reset_tzpath(to=[sys.argv[1]])\n"
+                "source, ns, start, m = sys.stdin.read(), {}, time.perf_counter(), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\nexec(source, ns)\n"
+                "print(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), time.perf_counter() - start, (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - m) / 1024]))\n")
+        with tempfile.TemporaryDirectory() as td:
+            for name, data in files.items():
+                Path(td, name).write_bytes(data)
+            p = subprocess.run([sys.executable, "-c", code, td], input=SG.CODEC, capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr[-600:])
+        return json.loads(p.stdout)
+
+    def test_a_zone_file_that_python_does_not_survive(self):
+        # GPT review of d13db590: 3.11 and 3.12 read on for ever where the last line has no end. And where each type is summer
+        # time their ZoneInfo reads past its lists: a segmentation fault, which nothing catches
+        paris = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        last = paris.rindex(b"\n", 0, -1)
+        for name, bad in {"no last newline": {"Bad": paris[:-1]}, "only the first": {"Bad": paris[:last + 1]}, "nor that": {"Bad": paris[:last]},
+                          "all summer": {"Bad%d" % n: self.zone_file([i % 2 for i in range(n)], [1, 1]) for n in range(3, 300, 2)}}.items():
+            with self.subTest(name):
+                got = self.start({**bad, "Good": paris})[0]
+                self.assertIn("Good", got)
+                if name != "all summer":   # a later Python can read those
+                    self.assertEqual(got, ["Good"])
+
+    def test_each_cut_of_a_zone_file_is_refused(self):
+        paris, ns = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes(), {}
+        exec(SG.CODEC, ns)
+        for n in range(len(paris)):
+            with self.assertRaises(Exception):
+                ns["_PyZoneInfo"].from_file(ns["_ZoneBytes"](paris[:n]))
+        self.assertEqual(ns["_PyZoneInfo"].from_file(ns["_ZoneBytes"](paris)).utcoffset(ns["_dt"].datetime(2026, 7, 1)).seconds, 7200)
+
+    def test_many_large_zone_files(self):
+        # which zones there are depends on the files alone: both processes have the same, however full they are
+        big = self.zone_file([i % 2 for i in range(1100)], [0, 1], b"\nABC-1\n")
+        self.assertLess(len(big), 16 << 10)
+        # the same folder twice: the order of its entries is part of what is there
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(600):
+                Path(td, "Z%d" % i).write_bytes(big)
+            code = ("import json, resource, sys, time, zoneinfo\nresource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))\nzoneinfo.reset_tzpath(to=[sys.argv[1]])\n"
+                    "full = bytearray(int(sys.argv[2]) << 20)\nm, start, ns = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, time.perf_counter(), {}\nexec(sys.stdin.read(), ns)\n"
+                    "print(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), time.perf_counter() - start, (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - m) / 1024]))\n")
+            got = [json.loads(subprocess.run([sys.executable, "-c", code, td, mb], input=SG.CODEC, capture_output=True, text=True, timeout=60, check=True).stdout) for mb in ("0", "1700")]
+        self.assertEqual(got[0][0], got[1][0])
+        self.assertEqual(len(got[0][0]), (2 << 20) // len(big))
+        for _, seconds, mb in got:
+            self.assertLess(seconds, 5)
+            self.assertLess(mb, 100)
+        self.assertEqual(self.start({"Long": self.zone_file([0], [0], b"\n" + b"A" * 9000 + b"\n"), "Large": self.zone_file([0], [0], b"\nABC-1\n", 1000),
+                                     "Good": self.zone_file([0], [0], b"\nABC-1\n")})[0], ["Good"])
+
+    def test_each_zone_of_the_system_is_there(self):
+        import zoneinfo
+        ns = {}
+        exec(SG.CODEC, ns)
+        there = {str(f.relative_to(top)) for top in map(Path, zoneinfo.TZPATH) if top.is_dir() for f in top.rglob("*")
+                 if f.is_file() and f.relative_to(top).parts[0] not in ("posix", "right") and f.read_bytes()[:4] == b"TZif"}
+        self.assertGreater(len(there), 300)
+        self.assertEqual({k for k, z in ns["_ZONES"].items() if z}, there)
+        self.assertTrue(all(z is zoneinfo.ZoneInfo(k) for k, z in ns["_ZONES"].items() if z))
 
     def test_a_package_tzdata_of_the_candidates_is_not_run_at_the_start(self):
         for bad in ("open('/work/ran', 'a').write('x')", "print('out')", "raise SystemExit(3)"):
