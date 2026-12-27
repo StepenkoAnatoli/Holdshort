@@ -2011,13 +2011,15 @@ writes the policy.
   cancelled, blocked, escalated, plus how many came from host deviations. It counts **one outcome per dispatch**:
   a later outcome record for the same dispatch supersedes the earlier one (spec-v2 §10.5, decision-trace.md §4),
   so recording a correction never double-counts. The correction takes the place of the dispatch's first outcome: the
-  dispatches stay in the order they first ended in, so a correction makes no two failures consecutive that were not, and
-  one that repeats a result does not make it a newer one. An outcome that names another profile's dispatch is `unknown`.
+  dispatches stay in the order they first ended in, so a correction that repeats a result makes no two failures
+  consecutive that were not, and does not make the result a newer one. An outcome that names another profile's dispatch is `unknown`.
   It writes `trace/qualification-stats.json`
   (`outcomes-counted` after supersession, `outcome-records` before), which is byte-identical when regenerated from
   the same ledger.
 - It proposes **demotion** of a profile from a category after two consecutive `verification-failed` outcomes there
-  since its `qualified-at`, or after any `cost-overrun`.
+  since its `qualified-at`, or after any `cost-overrun` since then. An outcome counts since `qualified-at` when it has had
+  its result since then. One from before it is neither of the two failures; if it is itself a `verification-failed` or a
+  `cost-overrun` it does not stand between them, and any other result does.
 - It proposes **qualification** after three `accepted` outcomes in a category the profile is not qualified for, counted
   after its last outcomes that demote (two consecutive `verification-failed`, or a `cost-overrun`, at that tier or a lower one), so an applied demotion
   is not followed by a proposal to undo it from the runs before it.

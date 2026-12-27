@@ -3301,12 +3301,15 @@ function learn(policy, records, catMap, reference = () => null) {
       const counts = (o) => since === null || o?.told >= since;
       const all = streams[pid][label].list;
       const list = all.filter(counts);
-      // the second of two consecutive failures that count: consecutive among all of the stream's outcomes, so one from
-      // before the qualification still stands between two
+      // a stream's outcomes without those from before the qualification that themselves demote: such a one does not stand
+      // between two failures that count (three failures in a row proposed nothing), and any other still does
+      const run = (l) => l.filter((o) => counts(o) || !['verification-failed', 'cost-overrun'].includes(o.value));
+      // the second of two consecutive failures of a run that count
       const failedTwice = (l, i) => [l[i - 1], l[i]].every((o) => o?.value === 'verification-failed' && counts(o));
       if (qualified) {
-        const second = all.findIndex((_, i) => failedTwice(all, i));
-        const hit = second < 0 ? null : [all[second - 1].task, all[second].task];
+        const inRun = run(all);
+        const second = inRun.findIndex((_, i) => failedTwice(inRun, i));
+        const hit = second < 0 ? null : [inRun[second - 1].task, inRun[second].task];
         const overrun = list.filter((o) => o.value === 'cost-overrun').map((o) => o.task);
         if (hit) proposals.push({ kind: 'demote', profile: pid, category: label, reason: `2 consecutive verification-failed (${hit.join(', ')})` });
         else if (overrun.length) proposals.push({ kind: 'demote', profile: pid, category: label, reason: `cost-overrun (${overrun.join(', ')})` });
@@ -3314,7 +3317,7 @@ function learn(policy, records, catMap, reference = () => null) {
         // since the last outcomes that demote, at this tier or a lower one (a fail there is a fail here): the runs before an
         // applied demotion proposed to undo it (twenty-first break test of #193: H3)
         const demoted = Math.max(-1, ...Object.values(streams[pid]).filter((x) => x.cat === cat && tierRank(x.tier) <= tierRank(tier))
-          .map((x) => x.list.findLast((o, i) => counts(o) && (o.value === 'cost-overrun' || failedTwice(x.list, i)))?.place ?? -1));
+          .map((x) => run(x.list).findLast((o, i, l) => counts(o) && (o.value === 'cost-overrun' || failedTwice(l, i)))?.place ?? -1));
         const accepted = list.filter((o) => o.value === 'accepted' && o.place > demoted);
         const acc = accepted.map((o) => o.task);
         // E7: the typed references the lead would paste, one per accepted outcome behind the proposal

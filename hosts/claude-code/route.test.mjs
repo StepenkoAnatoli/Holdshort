@@ -15602,3 +15602,37 @@ test('follow-up (H3, second form): failures at a lower tier cut the passes befor
   assert.deepEqual(proposed([...three('T3'), ['T2', F], ['T2', F]]), []);
   assert.deepEqual(proposed([...three('T2'), ['T3', F], ['T3', F]]), ['qualify fix@T2']);
 });
+
+test('follow-up (H3): an outcome from before the qualification that itself demotes does not stand between two failures that count, and is neither of the two', () => {
+  const [F, A, O] = ['verification-failed', 'accepted', 'cost-overrun'];
+  const qualified = (held) => policyWith((p) => {
+    const x = p.profiles.find((q) => q.id === 'cc-opus-high');
+    x['qualified-at'] = isoAt(NOW_MS + 30 * MIN);
+    if (!held) x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'fix');
+  });
+  // p1 passed and p2 ended as `second` before the qualification; after it p1 is corrected to a failure, then `later` run
+  const after = (second, later) => {
+    const trace = tmp();
+    const p1 = unitOf(trace, 'p1', 0, A);
+    unitOf(trace, 'p2', 5, second);
+    p1(F, 40);
+    later.forEach((v, i) => unitOf(trace, `p${i + 3}`, 50 + 5 * i, v));
+    return proposedBy(trace, qualified(true));
+  };
+  for (const second of [F, O]) assert.deepEqual(after(second, [F]), failedTwice('p1', 'p3'), second);
+  for (const second of [A, 'partial']) assert.deepEqual(after(second, [F]), [], second);
+  assert.deepEqual(after(F, []), [], 'one failure that counts, beside one that does not');
+  assert.deepEqual(after(F, [A, F]), [], 'a pass that counts stands between');
+  // the same run cuts the passes before it from a qualify proposal: three partial runs corrected to passes, then as above
+  const offered = (second) => {
+    const trace = tmp();
+    const passes = ['a', 'b', 'c'].map((id, i) => unitOf(trace, id, 2 * i, 'partial'));
+    const p1 = unitOf(trace, 'p1', 10, A);
+    unitOf(trace, 'p2', 15, second);
+    for (const record of [...passes.map((r) => () => r(A, 40)), () => p1(F, 40)]) record();
+    unitOf(trace, 'p3', 50, F);
+    return proposedBy(trace, qualified(false));
+  };
+  for (const second of [F, O]) assert.deepEqual(offered(second), [], second);
+  assert.deepEqual(offered(A), ['qualify cc-opus-high fix: 3 accepted while unqualified (host deviations: a, b, c)']);
+});
