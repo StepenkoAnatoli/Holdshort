@@ -1271,8 +1271,15 @@ def discover(root: Path = ROOT) -> list[Path]:
 
 
 def _say(text: str) -> None:
-    """print() of one line: a control character or a line break in a path is shown escaped, and forges no other line."""
-    print(re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], text))
+    """print() of one line: a control character or a line break in a path is shown escaped, and forges no other line,
+    and what stdout cannot hold is escaped too."""
+    text, encoding = user_checkout.one_line(text), getattr(sys.stdout, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(sys.stdout, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+    print(text)
 
 
 def main(argv=None) -> int:

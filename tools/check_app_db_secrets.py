@@ -702,7 +702,7 @@ def _say(text: str = "", **kw) -> None:
     so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
     unchanged; one it cannot is written with backslash escapes for what it cannot hold. A control character or a line
     break, which a path may hold, is written so too: it would forge a line of the report."""
-    text = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], text)
+    text = user_checkout.one_line(text)
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:

@@ -64,6 +64,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+BREAKS = "[\x00-\x1f\x7f-\x9f\u2028\u2029]"
+ALONE = "[\udc80-\udc9f]"     # a byte of a C1 control that belongs to no character
+
+
+def one_line(text: str) -> str:
+    """`text` as one line of a check's report: a control character or a line break, which a path may hold, is written
+    escaped, or it would forge a line. So are the bytes of one that the locale could not decode (LC_ALL=C: U+2028 is
+    three surrogates, and stdout writes them back as its bytes); the bytes of any other character stay."""
+    def undecoded(run: re.Match) -> str:
+        shown = []
+        for ch in run[0].encode("utf-8", "surrogateescape").decode("utf-8", "surrogateescape"):
+            raw = ch.encode("utf-8", "surrogateescape").decode("ascii", "surrogateescape")
+            shown.append(ascii(raw)[1:-1] if re.match(f"{BREAKS}|{ALONE}", ch) else raw)
+        return "".join(shown)
+    text = re.sub(BREAKS, lambda c: ascii(c[0])[1:-1], text)
+    return re.sub("[\udc80-\udcff]+", undecoded, text)
+
+
 def adopt(checkout: Path, relative_from_checkout: tuple[str, ...]) -> None:
     """HOME=checkout, and each relative path among `relative_from_checkout` taken from it,
     as when the check ran in that checkout. An empty or unset variable is left as it is.
