@@ -90,6 +90,7 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import codecs
 import contextlib
 import importlib.util
 import io
@@ -800,6 +801,88 @@ class SeveralAtATime(unittest.TestCase):
                 self.assertEqual((done.returncode, done.stderr), (0 if other == "pass" else 1, b""), out[-300:])
                 self.assertTrue(other == "pass" or b"1 failure(s): [('other', 7)]" in out, out[-300:])
 
+    def test_a_windows_console_gets_whole_characters(self):
+        # Codex on d30917d5: _WindowsConsoleIO.write() (CPython 3.13) leaves a character that is not all there, takes at
+        # most 16383 UTF-16 units, and returns 0 for a part of a character alone: the gate asked again for ever. This
+        # stands in for it; no real console has run this.
+        import threading
+
+        class Console(io.RawIOBase):
+            def __init__(self):
+                self.got = bytearray()
+
+            def writable(self):
+                return True
+
+            def whole(self, data):      # winconsoleio.c, _find_last_utf8_boundary()
+                for back in range(1, min(3, len(data)) + 1):
+                    size = next((n for n, lead, mask in ((1, 0, 0x80), (2, 0xC0, 0xE0), (3, 0xE0, 0xF0), (4, 0xF0, 0xF8))
+                                 if data[-back] & mask == lead), None)
+                    if size:
+                        return data[:-back] if back < size else data
+                return data
+
+            def write(self, data):
+                data = self.whole(bytes(data)[:16383 * 3])
+                while len(data.decode("utf-8", "replace").encode("utf-16-le")) > 2 * 16383:
+                    data = self.whole(data[:len(data) // 2])
+                self.got += data
+                return len(data)
+
+        outputs = {"cut at 64 KiB": b"a" * 65535 + "\u00e9\n".encode(), "ends in a part": b"abc\xc3",
+                   "long": ("\u00e9\u6f22\U0001f600x" * 30_000).encode(), "bytes that are no text": b"\xff\x00\r\n\xe2\x82" * 20_000}
+        for (label, data), buffered in itertools.product(outputs.items(), (True, False)):
+            with self.subTest(output=label, buffered=buffered):
+                console = Console()
+                stdout = io.TextIOWrapper(io.BufferedWriter(console) if buffered else console, encoding="utf-8",
+                                          newline="", write_through=not buffered)
+                (self.tmp / "out").write_bytes(data)
+                code = "sys.stdout.buffer.write((T / 'out').read_bytes())"
+                checks = [(n, [sys.executable, "-c", f"import pathlib, sys; T = pathlib.Path({str(self.tmp)!r}); {code}"])
+                          for n in ("one", "two")]
+                status = []
+                with mock.patch.object(gate, "CONSOLE", Console, create=True), mock.patch.object(sys, "stdout", stdout), \
+                        mock.patch.object(gate, "CHECKS", checks):
+                    gates = threading.Thread(target=lambda: status.append(gate.main(["--jobs", "2"])), daemon=True)
+                    gates.start()
+                    gates.join(60)
+                self.assertEqual(status, [0])
+                shown, said = data.decode("utf-8", "replace"), console.got.decode("utf-8").replace("\r\n", "\n")
+                shown = (shown + "\n" * (not shown.endswith("\n"))).replace("\r\n", "\n")
+                self.assertTrue(f"== one ==\n{shown}   PASS" in said and f"== two ==\n{shown}   PASS" in said)
+
+    def test_a_stream_that_will_not_take_the_rest_is_an_error(self):
+        asked = [0] * 50    # then StopIteration, where it asks on and on
+        with self.assertRaisesRegex(OSError, "takes no more"):
+            gate._Whole(mock.Mock(write=mock.Mock(side_effect=asked))).write(b"x")
+
+    def test_a_byte_order_mark_stands_where_stdout_writes_one(self):
+        # Codex on d30917d5: none was written to a file, which could then not be read
+        def to(name, cmd):
+            path = self.tmp / name
+            path.unlink(missing_ok=True)
+            env = self.env(PYTHONIOENCODING="utf-16")
+            if name == "pipe":
+                return subprocess.run(cmd, env=env, capture_output=True, timeout=60).stdout
+            with open(path, "ab") as f:
+                f.write(b"" if name == "file" else b"ab")
+                f.flush()
+                subprocess.run(cmd, env=env, stdout=f, timeout=60)
+            return path.read_bytes()
+
+        for name in ("pipe", "file", "appended"):
+            with self.subTest(to=name):
+                line = to(name, [sys.executable, "-c", "print('(2')"])
+                out = to(name, self.command([("a", "pass"), ("b", "pass")], "--jobs", "2"))
+                self.assertEqual(out[:len(line) - 2 * len(os.linesep)], line[:-2 * len(os.linesep)])
+                self.assertEqual(out.count(codecs.BOM_UTF16), line.count(codecs.BOM_UTF16))
+
+    def test_a_serial_run_tells_how_a_check_ended_before_it_names_the_next(self):
+        code, out = self.run_gate([(n, f"print({n + n!r})") for n in "abc"], "--jobs", "1")
+        self.assertEqual(code, 0, out)
+        blocks = "".join(f"== {n} ==\n{n + n}\n   PASS (exit 0, N s)\n" for n in "abc")
+        self.assertIn(blocks.encode(), re.sub(rb"\d+\.\d s", b"N s", out.replace(b"\r\n", b"\n")))
+
     @unittest.skipIf(sys.platform == "win32", "O_NONBLOCK, stopped processes and terminals")
     def test_all_the_gate_writes_arrives_once(self):
         # break test of 2f7753b6: a pipe or terminal that another program made non-blocking, or a gate stopped and
@@ -808,6 +891,40 @@ class SeveralAtATime(unittest.TestCase):
         import pty
         import threading
         prints = "for i in range(3000): print(f'line {i:05d} ' + 'x' * 40)"
+        sent = b"".join(b"line %05d %s\n" % (n, b"x" * 40) for n in range(3000))
+
+        def told(got):      # the text without what a terminal adds, and how many lines it gave more than one "\r"
+            return re.sub(rb"\r+\n", b"\n", got), len(re.findall(rb"\r\r+\n", got))
+
+        def wrong(text):
+            there = [int(n) for n in re.findall(rb"line (\d{5}) x{40}\n", text)]
+            missing, twice = sorted(set(range(3000)) - set(there)), sorted({n for n in there if there.count(n) > 1})
+            return f"missing {missing[:9]}, twice {twice[:9]}, in order {there == sorted(there)}"
+
+        def plainly(opened):        # the same lines in a loop of os.write(), read as slowly
+            reader, writer = opened()
+            os.set_blocking(writer, False)
+            got, ended = bytearray(), threading.Event()
+
+            def read():
+                while not got.endswith(b"end"):
+                    got.extend(os.read(reader, 4096))
+                    time.sleep(0.0005)
+                ended.set()
+
+            threading.Thread(target=read, daemon=True).start()
+            left = memoryview(sent + b"end")
+            while left:
+                try:
+                    left = left[os.write(writer, left):]
+                except BlockingIOError:
+                    time.sleep(0.001)
+            ended.wait(20)
+            if ended.is_set():
+                os.close(reader)
+                os.close(writer)
+            return bytes(got)
+
         for opened, unbuffered, stops in itertools.product((os.pipe, pty.openpty), ("", "1"), (False, True)):
             with self.subTest(to=opened.__name__, unbuffered=unbuffered, stops=stops):
                 reader, writer = opened()
@@ -841,9 +958,20 @@ class SeveralAtATime(unittest.TestCase):
                 self.assertEqual((p.returncode, err), (0, b""))
                 self.assertTrue(done.wait(20), got[-300:])
                 (self.tmp / "on").unlink()
-                lines = [int(n) for n in re.findall(rb"line (\d{5}) x{40}\r?\n", bytes(got))]
-                self.assertEqual(len(lines), 3000)
-                self.assertEqual(lines, list(range(3000)))
+                text, ends = told(bytes(got))
+                at = text.find(b"line 00000")
+                whole = text[at:at + len(sent)] == sent and text.count(b"line ") == 3000
+                if whole and not ends:
+                    os.close(reader)
+                    os.close(writer)
+                    continue
+                # macOS's terminal gave a few of 3000 lines another end (CI run 52102172541): do plain writes, too?
+                plain, plain_ends = told(plainly(opened))
+                says = (f"the gate's lines: {wrong(text)}, ended by more than one \\r: {ends}; "
+                        f"plain writes: {wrong(plain)}, {plain_ends}")
+                print(f"\n{opened.__name__}, unbuffered={unbuffered!r}, stops={stops}: {says}", file=sys.stderr)
+                near = next((n for n, (a, b) in enumerate(zip(text[at:], sent)) if a != b), 0) + at
+                self.assertTrue(whole, f"{says}; at {near}: {text[max(0, near - 80):near + 80]!r}")
                 os.close(reader)
                 os.close(writer)
 

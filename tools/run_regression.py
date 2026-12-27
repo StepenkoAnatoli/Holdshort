@@ -887,6 +887,15 @@ class _Whole(io.RawIOBase):
     def writable(self) -> bool:
         return True
 
+    def seekable(self) -> bool:     # so that a text stream writes a byte order mark where sys.stdout would
+        return self.raw.seekable()
+
+    def tell(self) -> int:
+        return self.raw.tell()
+
+    def seek(self, *to) -> int:
+        return self.raw.seek(*to)
+
     def write(self, data) -> int:
         left, pause = memoryview(data).cast("B"), 0.001
         size = len(left)
@@ -894,10 +903,15 @@ class _Whole(io.RawIOBase):
             taken = self.raw.write(left)
             if taken:
                 left, pause = left[taken:], 0.001
+            elif taken == 0:    # not full, but it will not have this: a Windows console and a part of a character
+                raise OSError(f"stdout takes no more of {bytes(left[:9])!r}")
             else:       # full: asked again a little later, which every kind of descriptor allows
                 time.sleep(pause)
                 pause = min(2 * pause, 0.05)
         return size
+
+
+CONSOLE = getattr(io, "_WindowsConsoleIO", ())      # it takes whole UTF-8 characters only
 
 
 def _stdout():
@@ -913,17 +927,23 @@ def _stdout():
 
 
 def _show(stream, output: Path) -> None:
-    """Write the output a check wrote to `stream`, byte for byte, ending in a newline."""
+    """Write the output a check wrote to `stream`, byte for byte, ending in a newline. A Windows console, and a stream
+    without bytes, gets the characters those bytes are in UTF-8."""
     if stream is None:
         return
+    raw = getattr(stream, "buffer", None)
+    text = raw is None or isinstance(getattr(raw, "raw", None), CONSOLE)
     # in pieces: a process that writes on until it is seen to hold the pipe can leave a great deal
-    raw, piece = getattr(stream, "buffer", None), "\n"
-    with open(output, "rb") if raw else open(output, encoding="utf-8", errors="replace", newline="") as kept:
+    piece = "\n"
+    with open(output, encoding="utf-8", errors="replace", newline="") if text else open(output, "rb") as kept:
         while more := kept.read(1 << 16):
             piece = more
-            (raw or stream).write(piece)
+            if raw is None:
+                stream.write(piece)
+            else:
+                raw.write(piece.encode() if text else piece)
     if piece[-1:] not in ("\n", b"\n"):
-        _line(stream, "")
+        (stream.write if raw is None else raw.write)("\n" if raw is None else b"\n")
 
 
 class _Writer:
@@ -1063,7 +1083,7 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
                 n = waiting[0]
                 if len([k for k in running if k in longest]) < jobs - 1:
                     n = next((k for k in longest if k in waiting), n)
-                if n in alone and running:
+                if n in alone and running or scratch is None and turn in ended:     # serial: first how that one ended
                     break
                 own, streams = env, {}
                 if scratch is None:
