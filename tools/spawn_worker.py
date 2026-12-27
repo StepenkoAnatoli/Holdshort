@@ -374,8 +374,8 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raw = (json.dumps(brief, indent=2, sort_keys=True) + "\n").encode("utf-8")
         fp = brief_fingerprint(raw)
         record = {"path": str(path), "branch": branch, "profile": profile, "brief_fingerprint": fp, "shared": plan,
-                  "gitdir": "", "base_commit": "",  # both found after the add, both strings
-                  "gitdir_before_brief": True}  # the order they are registered in: an older entry has no such key
+                  "gitdir": "", "base_commit": "",  # both registered at the end, both strings
+                  "worktree_gitdir": ""}  # the same git directory, registered before the Brief is written
         json.dumps({**reg, "workers": {**reg["workers"], chosen: record}}, indent=2, sort_keys=True)
     except (TypeError, ValueError, RecursionError) as e:
         raise Refused(f"the Brief or the registry record cannot be written as JSON ({e}) — nothing created") from e
@@ -457,9 +457,9 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raise rolled_back(f"worktree git directory unreadable ({e})") from e
     if found.returncode != 0:
         raise rolled_back(f"worktree git directory unreadable (exit {found.returncode})")
-    # Registered before the Brief is written: a worktree with a Brief, at the path of an entry that names no git
-    # directory, is not that entry's. The base commit is registered last: an entry without one did not finish.
-    record["gitdir"] = ti.git_path(found.stdout)
+    # Registered before the Brief is written: a worktree with a Brief, at the path of an entry whose `worktree_gitdir`
+    # is empty, is not that entry's. `gitdir` stays empty until the end: guard_launch.py takes it for "finished".
+    record["worktree_gitdir"] = ti.git_path(found.stdout)
     try:
         save_registry(registry_path, reg)
     except (OSError, TypeError, ValueError) as e:
@@ -476,7 +476,7 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raise rolled_back(f"the new branch could not be read ({e})") from e
     if not base_commit:
         raise rolled_back(f"the new branch {branch} is not there")
-    reg["workers"][chosen] = {**record, "base_commit": base_commit}
+    reg["workers"][chosen] = {**record, "gitdir": record["worktree_gitdir"], "base_commit": base_commit}
     try:
         save_registry(registry_path, reg)
     except (OSError, TypeError, ValueError) as e:
@@ -736,12 +736,11 @@ def _cleanup(repo: Path, registry_path: Path, task_id: str, *, base: str, allow_
         if _path_kind(gitdir) != "dir" or _same_path(gitdir, path):
             raise FailClosed(f"worktree {path}: its git directory {gitdir!r} is not a linked worktree's — refusing "
                              f"cleanup, nothing removed")
-        spawned = rec.get("gitdir")
+        spawned = rec.get("gitdir") or rec.get("worktree_gitdir")  # an interrupted entry has at most the second
         if isinstance(spawned, str) and spawned and not _same_path(spawned, gitdir):
             raise FailClosed(f"worktree {path} is not the one spawned there (git directory {gitdir}, spawned with "
                              f"{spawned}) — reconcile by hand; nothing removed")
-        if spawned == "" and rec.get("gitdir_before_brief") is True and (
-                _path_kind(path / BRIEF_FILENAME, follow=False) != "absent"):
+        if spawned == "" and _path_kind(path / BRIEF_FILENAME, follow=False) != "absent":
             raise FailClosed(f"worktree {path} holds a Brief, but the spawn this entry is of stopped before it wrote one: "
                              f"another registry has spawned a worker there since — its own cleanup removes it, then "
                              f"finish this entry with --confirm-removed; nothing removed")

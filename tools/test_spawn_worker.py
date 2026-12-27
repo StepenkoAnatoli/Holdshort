@@ -1473,7 +1473,7 @@ class SpawnWorker(unittest.TestCase):
             with self.subTest(finished=finished):
                 self._spawn(task_id=task_id)
                 doc = json.loads(self.reg.read_text())
-                del doc["workers"][task_id]["gitdir_before_brief"]
+                del doc["workers"][task_id]["worktree_gitdir"]
                 if not finished:
                     doc["workers"][task_id].update(gitdir="", base_commit="")
                 self.reg.write_text(json.dumps(doc))
@@ -1481,19 +1481,37 @@ class SpawnWorker(unittest.TestCase):
                 sw.cleanup(self.repo, self.reg, task_id, env=self.env)
                 self._nothing_spawned(task_id)
 
-    def test_s50_a_spawn_killed_after_its_brief_is_still_cleaned_up(self):
-        real, saves = sw.save_registry, []
+    def test_s50_an_entry_is_unfinished_until_the_end_and_owns_its_worktree_before_its_brief(self):
+        """Codex on b63e73ab: `gitdir` was filled in before the Brief, and the launch guard of 6f24b654 takes that for a
+        finished spawn."""
+        real = sw.save_registry
+        for task_id, last in (("a3f9c1d2", 2), ("b4e0d2e3", 3)):    # killed before the Brief, and after it
+            saves = []
 
-        def killed_at_the_last(path, doc):
-            saves.append(path)
-            if len(saves) == 3:
-                raise KeyboardInterrupt
-            real(path, doc)
-        with mock.patch.object(sw, "save_registry", killed_at_the_last), self.assertRaises(KeyboardInterrupt):
-            self._spawn(task_id="a3f9c1d2")
-        self.assertTrue((self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME).is_file())
-        sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
-        self._nothing_spawned("a3f9c1d2")
+            def killed(path, doc):
+                saves.append(path)
+                if len(saves) == 3:
+                    raise KeyboardInterrupt
+                real(path, doc)
+                if len(saves) == last:
+                    raise KeyboardInterrupt
+            with self.subTest(last=last):
+                with mock.patch.object(sw, "save_registry", killed), self.assertRaises(KeyboardInterrupt):
+                    self._spawn(task_id=task_id)
+                doc = json.loads(self.reg.read_text())
+                rec = doc["workers"][task_id]
+                self.assertEqual((rec["gitdir"], rec["base_commit"]), ("", ""))
+                self.assertEqual((self.wts / task_id / sw.BRIEF_FILENAME).is_file(), last == 3)
+                own = rec["worktree_gitdir"]
+                self.assertTrue(Path(own).is_dir())
+                rec["worktree_gitdir"] = own + "1"
+                real(self.reg, doc)
+                with self.assertRaisesRegex(sw.FailClosed, "is not the one spawned there"):
+                    sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                rec["worktree_gitdir"] = own
+                real(self.reg, doc)
+                sw.cleanup(self.repo, self.reg, task_id, env=self.env)
+                self._nothing_spawned(task_id)
 
 
 if __name__ == "__main__":
