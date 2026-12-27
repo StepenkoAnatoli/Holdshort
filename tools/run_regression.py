@@ -789,16 +789,59 @@ def _end(proc) -> list:
     return sorted(row[5] for row in left)
 
 
-def _copy(pipe: int, output: Path) -> None:
-    """Keep in `output` what a check writes. It gets a pipe, not the file: opened again (`> /dev/stdout`), a file is
-    emptied, and the check's earlier output was lost."""
-    with open(pipe, "rb", 0) as source, open(output, "wb", 0) as kept:
-        shutil.copyfileobj(source, kept)
+class _Copy(threading.Thread):
+    """Keeps in `output` what a check writes. It gets a pipe, not the file: opened again (`> /dev/stdout`), a file is
+    emptied, and the check's earlier output was lost. The pipe is read to its end even where the output cannot be kept
+    (`error`), so that the check does not end for that."""
+
+    def __init__(self, pipe: int, output: Path):
+        super().__init__(daemon=True)
+        self.pipe, self.output, self.error, self.held = pipe, output, None, False
+        self.got, self.waits, self.ended = 0, None, None
+        self.start()
+
+    def run(self) -> None:
+        kept = None
+        with open(self.pipe, "rb", 0) as source:
+            try:
+                kept = open(self.output, "wb", 0)
+            except OSError as e:
+                self.error = e
+            while True:
+                self.waits = time.monotonic()
+                try:
+                    data = memoryview(source.read(65536))
+                except OSError as e:
+                    self.error = self.error or e
+                    break
+                self.waits = None
+                if not data:
+                    break
+                self.got += len(data)
+                try:
+                    while data and not self.error and not self.held:
+                        data = data[kept.write(data):]      # a full disk takes a part first
+                except OSError as e:
+                    self.error = e
+        try:
+            if kept is not None:
+                kept.close()
+        except OSError as e:
+            self.error = self.error or e
+
+    def over(self) -> bool:
+        """Whether all is kept that the check wrote, asked once it has ended. Then only a process _end() did not find
+        can still hold the pipe (`held`): it is silent for a second, or writes more than a pipe can hold."""
+        if not self.is_alive():
+            return True
+        now, waits = time.monotonic(), self.waits
+        self.ended = self.ended or (now, self.got)
+        self.held = (waits is not None and now - max(waits, self.ended[0]) > 1) or self.got - self.ended[1] > 1 << 20
+        return self.held
 
 
-def _show(output: Path, copy: threading.Thread) -> None:
+def _show(output: Path) -> None:
     """The output a check wrote, byte for byte, ending in a newline."""
-    copy.join(1)        # over once the check has ended, but for a process _end() did not find
     if sys.stdout is None:      # closed by the caller (`>&-`): print() says nothing then either
         return
     data = output.read_bytes()
@@ -900,8 +943,9 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
     longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
     waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
     running: dict = {}      # number of the check: (process, when it started)
-    copies: dict = {}       # number of the check: the thread that keeps its output
-    ended: dict = {}        # number of the check: (status, seconds, a line on how it ended or None)
+    copies: dict = {}       # number of the check: what keeps its output
+    closing: dict = {}      # as `ended`, of those whose output is not all kept yet
+    ended: dict = {}        # number of the check: (status, seconds, lines on how it ended)
     bad = None              # the first in order that failed, of those ended
     scratch = Path(tempfile.mkdtemp(prefix="holdshort-gate-")) if jobs > 1 else None
     if scratch is not None:
@@ -909,7 +953,7 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
     turn = 0                # the next check to print
     named = None            # the last check a serial run has named
     try:
-        while waiting or running or not out.wait(0.05):
+        while waiting or running or closing or not out.wait(0.05):
             if stop:
                 names = ", ".join(_shown(todo[n][0]) for n in sorted(running))
                 raise Stopped(f"stopped by {signal.Signals(stop[0]).name} while running: {names or 'nothing'}")
@@ -920,17 +964,30 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
                     continue
                 left = _end(proc)
                 del running[n]
-                note = None
+                notes = []
                 if not over:
-                    note = f"still running after {CHECK_TIMEOUT} s: killed"
+                    notes = [f"still running after {CHECK_TIMEOUT} s: killed"]
                 elif left:
-                    note = f"left running when it ended, now ended: {len(left)} process(es) ({', '.join(left)})"
-                ended[n] = (proc.returncode if over else TIMED_OUT, seconds, note)
+                    notes = [f"left running when it ended, now ended: {len(left)} process(es) ({', '.join(left)})"]
+                closing[n] = (proc.returncode if over else TIMED_OUT, seconds, notes)
+            for n, (status, seconds, notes) in list(closing.items()):
+                copy = copies.get(n)
+                if copy is not None:
+                    if not copy.over():
+                        continue
+                    if copy.error:
+                        notes.append(f"the output of {todo[n][0]} could not be kept: {copy.error}")
+                        status = status or 1
+                    elif copy.held:
+                        notes.append("its output may be incomplete: a process it left, which was not found, holds it open")
+                ended[n] = (status, seconds, notes)
+                del closing[n]
             bad = min((n for n in ended if ended[n][0] != 0), default=None)
             if bad is not None:     # what comes after a failure cannot change the verdict
                 waiting = [n for n in waiting if n < bad]
                 for n in [n for n in running if n > bad]:
                     _end(running.pop(n)[0])
+                closing = {n: how for n, how in closing.items() if n < bad}
             while waiting and len(running) < jobs and not alone & set(running):
                 n = waiting[0]
                 if len([k for k in running if k in longest]) < jobs - 1:
@@ -951,29 +1008,29 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
                     if sys.platform != "win32":
                         own = {**env, "TMPDIR": str(tmp)}
                     pipe, end = os.pipe()
-                    copies[n] = threading.Thread(target=_copy, args=(pipe, scratch / f"{n}.out"), daemon=True)
-                    copies[n].start()
+                    copies[n] = _Copy(pipe, scratch / f"{n}.out")
                     streams = {"stdout": end, "stderr": subprocess.STDOUT}
                 waiting.remove(n)
                 try:
                     running[n] = _start(todo[n][1], cwd=REPO_ROOT, env=own, **streams), time.monotonic()
                 except OSError as e:
-                    ended[n] = (NOT_STARTED, 0.0, f"cannot be started: {e}")
+                    ended[n] = (NOT_STARTED, 0.0, [f"cannot be started: {e}"])
                     bad = n if bad is None else min(bad, n)
                     break
                 finally:
                     if streams:
                         os.close(end)
             while turn in ended and (bad is None or turn <= bad):
-                status, seconds, note = ended[turn]
+                status, seconds, notes = ended[turn]
                 if scratch is not None:
                     out(_line, f"== {_shown(todo[turn][0])} ==")
-                    out(_show, scratch / f"{turn}.out", copies[turn])
-                if note:
+                    if (scratch / f"{turn}.out").exists():
+                        out(_show, scratch / f"{turn}.out")
+                for note in notes:
                     out(_line, _shown(f"   {note}"))
                 out(_line, f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)")
                 turn += 1
-            if running:
+            if running or closing:
                 time.sleep(0.05)
     finally:
         checks = [proc for proc, _ in running.values()]
@@ -981,8 +1038,9 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tu
             _pass_on(stop, checks)
         for proc in checks:
             _end(proc)
-        for copy in copies.values():
-            copy.join(1)
+        end = time.monotonic() + 1
+        for copy in copies.values():        # Windows removes no open file
+            copy.join(max(0, end - time.monotonic()))
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
     return None if bad is None else (todo[bad][0], ended[bad][0])

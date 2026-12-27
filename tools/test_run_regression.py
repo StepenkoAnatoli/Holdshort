@@ -735,6 +735,64 @@ class SeveralAtATime(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn(b"== c ==\none\ntwo\nthree\n   PASS", out)
 
+    # What a check wrote is kept in a file; there each write takes this long (Codex on a71eb55a)
+    SLOW = ("import builtins, io, time\nreal = builtins.open\nclass Slow(io.FileIO):\n"
+            "    def write(self, data): time.sleep({0}); return super().write(data)\n"
+            "rr.open = lambda path, mode='r', *a, **k: (Slow(path, mode) if str(path).endswith('.out') and 'w' in mode\n"
+            "                                           else real(path, mode, *a, **k))\nsys.exit(")
+
+    @unittest.skipIf(sys.platform == "win32", "resource limits")
+    def test_output_that_cannot_be_kept_fails_the_check_by_name(self):
+        import resource
+        checks = [("big", "sys.stdout.write('x' * 300_000); sys.stdout.flush(); (T / 'whole').touch()"), ("ok", "pass")]
+        done = subprocess.run(self.command(checks, "--jobs", "2"), env=self.env(), capture_output=True, timeout=60,
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024)))
+        self.assertEqual((done.returncode, done.stderr), (1, b""), done.stdout)
+        self.assertIn(b"x" * 1024 + b"\n   the output of big could not be kept: [Errno", done.stdout)
+        self.assertIn(b"1 failure(s): [('big', 1)]", done.stdout)
+        self.assertTrue((self.tmp / "whole").exists(), "its pipe was read to the end")
+
+    def test_output_that_is_kept_slowly_is_shown_whole(self):
+        cmd = self.command([("big", "sys.stdout.write('x' * 5000)"), ("ok", "pass")], "--jobs", "2")
+        cmd[2] = cmd[2].replace("sys.exit(", self.SLOW.format(2))
+        done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, b""), done.stdout)
+        self.assertIn(b"x" * 5000, done.stdout)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_signal_ends_the_gate_while_output_is_still_being_kept(self):
+        cmd = self.command([("big", "print('x'); sys.stdout.flush(); (T / 'on').touch()")], "--jobs", "2")
+        cmd[2] = cmd[2].replace("sys.exit(", self.SLOW.format(600))
+        p = subprocess.Popen(cmd, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        end = time.monotonic() + 60
+        while not (self.tmp / "on").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(1.5)
+        self.assertIsNone(p.poll(), "it waits for the output")
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, err), (143, b""), out)
+        self.assertNotIn(b"PASS", out)
+        self.assertEqual(list((self.tmp / "tmp").iterdir()), [])
+
+    @unittest.skipIf(sys.platform == "win32", "sessions")
+    def test_a_process_not_found_that_holds_the_output_is_told_and_not_waited_for(self):
+        for does in ("time.sleep(30)", "[os.write(1, b'y' * 9000) for _ in range(3000) if not time.sleep(0.01)]"):
+            with self.subTest(does=does):
+                leaves = ("print('one', flush=True)\nif not os.fork():\n    os.setsid()\n    if not os.fork():\n"
+                          f"        (T / 'pid').write_text(str(os.getpid()))\n        {does}\n    os._exit(0)\n"
+                          "os.wait()\nwait('pid')")
+                since = time.monotonic()
+                code, out = self.run_gate([("leaves", leaves), ("ok", "pass")], "--jobs", "2")
+                took = time.monotonic() - since
+                with contextlib.suppress(OSError):      # one that writes ended with the gate
+                    os.kill(int((self.tmp / "pid").read_text()), signal.SIGKILL)
+                (self.tmp / "pid").unlink()
+                self.assertEqual(code, 0, out[-300:])
+                self.assertIn(b"one\n", out)
+                self.assertIn(b"   its output may be incomplete: a process it left, which was not found", out)
+                self.assertLess(took, 20)
+
     def test_a_check_that_cannot_be_started_fails_by_name(self):
         for jobs in ("1", "2"):
             cmd = self.command([("a", "pass"), ("gone", "pass"), ("after", "pass")], "--jobs", jobs)
