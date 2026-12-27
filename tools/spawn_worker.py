@@ -448,10 +448,6 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
     if added.returncode != 0:
         raise rolled_back(f"worktree add {chosen} failed (exit {added.returncode}): "
                           f"{added.stderr.decode(**ti.GIT_PATH_TEXT).strip()}")
-    try:
-        (path / BRIEF_FILENAME).write_bytes(raw)
-    except OSError as e:
-        raise rolled_back(f"brief injection failed ({e})") from e
     # The worktree's own git directory, its identity from birth: `git worktree move` keeps it and `git worktree
     # remove` deletes it, so cleanup can tell a worktree moved elsewhere from one removed.
     try:
@@ -460,6 +456,18 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raise rolled_back(f"worktree git directory unreadable ({e})") from e
     if found.returncode != 0:
         raise rolled_back(f"worktree git directory unreadable (exit {found.returncode})")
+    # Registered before the Brief is written: a worktree with a Brief, at the path of an entry that names no git
+    # directory, is not that entry's. The base commit is registered last: an entry without one did not finish.
+    record["gitdir"] = ti.git_path(found.stdout)
+    try:
+        save_registry(registry_path, reg)
+    except (OSError, TypeError, ValueError) as e:
+        temporary = [f"the temporary registry file {e.left} is still there"] if isinstance(e, TemporaryLeft) else []
+        raise rolled_back(f"registry write failed ({e})", temporary) from e
+    try:
+        (path / BRIEF_FILENAME).write_bytes(raw)
+    except OSError as e:
+        raise rolled_back(f"brief injection failed ({e})") from e
     # Where the branch starts, read from the branch: main can move after the add.
     try:
         base_commit = _branch_tip(repo, branch, env)
@@ -467,7 +475,7 @@ def _spawn(repo: Path, wt_root: Path, slug: str, brief: dict, profile: str, regi
         raise rolled_back(f"the new branch could not be read ({e})") from e
     if not base_commit:
         raise rolled_back(f"the new branch {branch} is not there")
-    reg["workers"][chosen] = {**record, "gitdir": ti.git_path(found.stdout), "base_commit": base_commit}
+    reg["workers"][chosen] = {**record, "base_commit": base_commit}
     try:
         save_registry(registry_path, reg)
     except (OSError, TypeError, ValueError) as e:
@@ -731,6 +739,10 @@ def _cleanup(repo: Path, registry_path: Path, task_id: str, *, base: str, allow_
         if isinstance(spawned, str) and spawned and not _same_path(spawned, gitdir):
             raise FailClosed(f"worktree {path} is not the one spawned there (git directory {gitdir}, spawned with "
                              f"{spawned}) — reconcile by hand; nothing removed")
+        if spawned == "" and _path_kind(path / BRIEF_FILENAME, follow=False) != "absent":
+            raise FailClosed(f"worktree {path} holds a Brief, but the spawn this entry is of stopped before it wrote one: "
+                             f"another registry has spawned a worker there since — its own cleanup removes it, then "
+                             f"finish this entry with --confirm-removed; nothing removed")
         if _branch_tip(repo, branch, env) != tip:
             raise FailClosed(f"{branch} moved during cleanup's checks — refusing cleanup, nothing removed; run it "
                              f"again")

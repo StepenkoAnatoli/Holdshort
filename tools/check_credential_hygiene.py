@@ -2129,8 +2129,9 @@ def _say(text: str = "", **kw) -> None:
     (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
     so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
     unchanged; one it cannot is written with backslash escapes for what it cannot hold. Every line this check prints
-    goes through here, and through printed()."""
-    text = printed(text)
+    goes through here, and through printed(). A control character or a line break, which a path may hold, is written
+    escaped too: it would forge a line of the report."""
+    text = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], printed(text))
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List
@@ -27,7 +28,14 @@ import pilot_report as pr  # noqa: E402
 
 def state_view(state_dir: Path, *, problems=None) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
-    if not state_dir.is_dir():
+    try:
+        os.listdir(state_dir)    # glob() finds nothing, without a word, in a folder it cannot list
+    except (FileNotFoundError, NotADirectoryError):
+        return out
+    except OSError as e:
+        if problems is not None:
+            problems.append({"task_id": None, "kind": "invalid-task-mirror",
+                             "detail": f"optional task mirrors cannot be listed ({e.strerror or e})"})
         return out
     for p in sorted(state_dir.glob("*.json")):
         if p.name == ".dispatch-budget-owner.json":

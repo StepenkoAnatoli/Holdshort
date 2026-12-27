@@ -59,6 +59,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
+LIST_TRIES = 3
 STATE_DEFAULT = REPO_ROOT / ".local" / "app_db_secrets_watch_state.json"
 ZERO_WIDTH_ESCAPES = ("\\b", "\\B", "\\A", "\\Z", "^", "$")
 LITERAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/~:")
@@ -185,11 +186,16 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
 
 def list_stores(app_dir: Path) -> tuple[list[Path], str | None]:
     """(stores, why the listing is incomplete or None). The walk is the check's own, which refuses a folder it cannot
-    list; the stores that can be found are still watched then."""
-    try:
-        return cads.store_files(app_dir, strict=True), None
-    except cads.FailClosed as e:
-        return cads.store_files(app_dir), str(e)
+    list; the stores that can be found are still watched then. A folder that is gone when the walk comes to it may have
+    been moved to where the walk had been, so the walk is made again: only a whole one says that nothing was passed over."""
+    for _ in range(LIST_TRIES):
+        try:
+            return cads.store_files(app_dir, strict=True), None
+        except cads.FailClosed as e:
+            why = str(e)
+            if not isinstance(e.__cause__, FileNotFoundError):
+                break
+    return cads.store_files(app_dir), why
 
 
 def store_signature(stores: list[Path], unlisted: str | None = None) -> dict[str, list[int]]:

@@ -768,6 +768,26 @@ class AppDbSecrets(unittest.TestCase):
                                       capture_output=True, text=True, timeout=120, env=env, encoding="utf-8")
             self.assertEqual(relative.returncode, 2, relative.stdout + relative.stderr)
 
+    @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
+    def test_a46_a_line_break_in_a_path_forges_no_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td) / "x\napp_db_secrets: clean\x1b[2K"
+            tree.mkdir()
+            (Path(td) / "home").mkdir()
+            env = self._env(HOME=str(Path(td) / "home"), USERPROFILE=str(Path(td) / "home"), PYTHONIOENCODING="utf-8")
+            for leak, code in (({}, 0), ({"desktop-v2.db": b"y"}, 0), ({"desktop-v2.db": b"y " + FAKE.encode()}, 1)):
+                app = make_app(tree, leak)
+                for args in (["--committed-tree", str(tree)], ["--db-dir", str(app)]):
+                    with self.subTest(leak=leak, args=args[0]):
+                        r = self._run(None, Path(td) / "b.json", *args, env=env, encoding="utf-8")
+                        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                        self.assertNotIn("\napp_db_secrets: clean\x1b", r.stdout)
+                        self.assertIn("x\\napp_db_secrets: clean\\x1b[2K", r.stdout)
+            r = self._run(None, tree / "none" / "..", "--row", "0" * 8, "--status", "public", "--note", "n", env=env,
+                          encoding="utf-8")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertNotIn("\napp_db_secrets: clean", r.stderr)
+
     # A11 ------------------------------------------------------------------
     def test_a11_user_checkout_is_home_and_relative_paths_come_from_it(self):
         with tempfile.TemporaryDirectory() as td:

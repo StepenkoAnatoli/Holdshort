@@ -340,14 +340,14 @@ class GuardLaunch(unittest.TestCase):
         self.assertTrue((self.tmp / "wts" / task).is_dir(), "precondition: the worktree is there")
         r = guard()
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn(f"the spawn of {task} did not finish", r.stderr)
+        self.assertIn(f"the spawn of {task} did not finish, or is still running", r.stderr)
         self.assertIn("spawn_worker.py cleanup", r.stderr)
         sw.cleanup(self.repo, reg, task, env=self.env)      # as it says
         spawn()
         r = guard()
         self.assertEqual(r.returncode, 0, r.stderr)
         doc = json.loads(reg.read_text(encoding="utf-8"))
-        del doc["workers"][task]["gitdir"]
+        del doc["workers"][task]["gitdir"], doc["workers"][task]["base_commit"]     # a record of before they were kept
         reg.write_text(json.dumps(doc), encoding="utf-8")
         r = guard()
         self.assertEqual(r.returncode, 0, r.stderr)

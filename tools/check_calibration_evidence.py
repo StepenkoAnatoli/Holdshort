@@ -587,6 +587,9 @@ def kit_relayed(r: Report) -> None:
 
 def no_secrets_or_bodies(r: Report) -> None:
     rule = "no-secrets-or-bodies"
+    for _ in os.walk(r.folder, onerror=lambda e: r.fail(
+            rule, f"{label(Path(e.filename))} cannot be listed ({e.strerror}): what it holds was not scanned")):
+        pass    # rglob() passes over such a folder without a word
     for f in sorted(r.folder.rglob("*")):
         if not f.is_file():
             continue
@@ -1228,7 +1231,19 @@ def run_key(folder: Path):
 def discover(root: Path = ROOT) -> list[Path]:
     ev = root / "docs" / "evidence"
     found = {p for pat in ("*/claude-code-calibration*", "*/*-calibration-*") for p in ev.glob(pat) if p.is_dir()}
+    for day in (ev, *ev.glob("*")):    # one that cannot be listed is given as it is, and fails: glob() finds nothing in it
+        try:
+            os.listdir(day)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            found.add(day)
     return sorted(found, key=run_key)
+
+
+def _say(text: str) -> None:
+    """print() of one line: a control character or a line break in a path is shown escaped, and forges no other line."""
+    print(re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], text))
 
 
 def main(argv=None) -> int:
@@ -1255,10 +1270,10 @@ def main(argv=None) -> int:
     n_fail = n_limit = 0
     for r in reports:
         for rule, text in r.limits:
-            print(f"LIMIT {label(r.folder)} {rule}: {text}")
+            _say(f"LIMIT {label(r.folder)} {rule}: {text}")
             n_limit += 1
         for rule, text in r.failures:
-            print(f"FAIL {label(r.folder)} {rule}: {text}")
+            _say(f"FAIL {label(r.folder)} {rule}: {text}")
             n_fail += 1
     print(f"check_calibration_evidence: {len(reports)} folder(s), {n_fail} failure(s), {n_limit} limitation(s)")
     return 1 if n_fail else 0

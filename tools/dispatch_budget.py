@@ -46,6 +46,17 @@ def decode(payload):
     return doc
 
 
+def json_files(folder):
+    """The *.json files in the folder, none where it does not exist. glob() finds none in one it cannot list either."""
+    try:
+        os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise BudgetStateError(f"the folder {folder.name} cannot be listed ({exc.strerror or exc}); preserved") from exc
+    return sorted(folder.glob("*.json"))
+
+
 def money(value):
     try:
         result = Decimal(str(value))
@@ -249,7 +260,7 @@ class BudgetStore:
     def _recover(self, doc, settling=None):
         changed = False
         consumed = []
-        for path in sorted(self.recovery_dir.glob("*.json")):
+        for path in json_files(self.recovery_dir):
             if path.stem == settling:
                 continue  # The live owner applies its receipt in the yielded transaction.
             receipt = decode(path.read_text(encoding="utf-8"))
@@ -325,7 +336,7 @@ class BudgetStore:
         if self.ledger.exists() and self.ledger.stat().st_size:
             raise BudgetStateError("legacy ledger has no budget authority; reconcile before dispatch")
         if self.task_store is not None:
-            for path in self.task_store.glob("*.json"):
+            for path in json_files(self.task_store):
                 if path.name == OWNER_FILE:
                     continue  # no task; _bind_store() judges it
                 state = json.loads(path.read_text(encoding="utf-8"))

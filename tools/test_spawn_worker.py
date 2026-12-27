@@ -65,6 +65,7 @@
   S46. the record names the commit the branch was cut from
   S48. an interrupted spawn leaves a registered worker, which cleanup removes
   S49. a rollback that cannot take the registry entry out says so
+  S50. an interrupted entry's cleanup does not remove the worker another registry spawned there since
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -1443,6 +1444,41 @@ class SpawnWorker(unittest.TestCase):
             self._spawn(task_id="a3f9c1d2")
         self.assertIn("NOT fully rolled back (the registry still holds a3f9c1d2 (disk full))", str(refused.exception))
         self.assertFalse((self.wts / "a3f9c1d2").exists())
+
+    # S50 ---------------------------------------------------------------------
+    # Break test of #353: registry A's spawn was killed before git ran, registry B spawned the same id in the same place, and
+    # A's cleanup removed B's worktree and branch, the Brief being the same.
+    def test_s50_an_interrupted_entry_does_not_remove_another_registrys_worker(self):
+        real, other = sw._git, self.reg.with_name("other.json")
+
+        def interrupted(cwd, *args, env=None):
+            if args[:2] == ("worktree", "add"):
+                raise KeyboardInterrupt
+            return real(cwd, *args, env=env)
+        with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+            self._spawn(task_id="a3f9c1d2")
+        ours, self.reg = self.reg, other
+        self._spawn(task_id="a3f9c1d2")
+        with self.assertRaisesRegex(sw.FailClosed, "another registry has spawned a worker there"):
+            sw.cleanup(self.repo, ours, "a3f9c1d2", env=self.env)
+        self.assertTrue((self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME).is_file())
+        sw.cleanup(self.repo, other, "a3f9c1d2", env=self.env)      # as it says
+        sw.cleanup(self.repo, ours, "a3f9c1d2", confirm_removed=True, env=self.env)
+        self.assertEqual(json.loads(ours.read_text())["workers"], {})
+
+    def test_s50_a_spawn_killed_after_its_brief_is_still_cleaned_up(self):
+        real, saves = sw.save_registry, []
+
+        def killed_at_the_last(path, doc):
+            saves.append(path)
+            if len(saves) == 3:
+                raise KeyboardInterrupt
+            real(path, doc)
+        with mock.patch.object(sw, "save_registry", killed_at_the_last), self.assertRaises(KeyboardInterrupt):
+            self._spawn(task_id="a3f9c1d2")
+        self.assertTrue((self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME).is_file())
+        sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self._nothing_spawned("a3f9c1d2")
 
 
 if __name__ == "__main__":

@@ -253,6 +253,27 @@ class DispatchBudget(unittest.TestCase):
                         child.terminate()
                     child.join(timeout=MP_REAP)
 
+    def test_a_folder_that_cannot_be_listed_is_not_an_empty_one(self):
+        """glob() finds nothing in it, without a word: old counters in the task store, or a receipt, went unread."""
+        for name in ("tasks", "receipts"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                send, calls = transport(100_000)
+                d = dispatcher(folder, send)
+                shut = d.budget.task_store if name == "tasks" else d.budget.recovery_dir
+                shut.mkdir(parents=True, exist_ok=True)
+
+                def refused(real):
+                    def listing(path="."):
+                        if os.fspath(path) == str(shut):
+                            raise PermissionError(13, "Permission denied", str(path))
+                        return real(path)
+                    return listing
+                with patch.object(os, "listdir", refused(os.listdir)), patch.object(os, "scandir", refused(os.scandir)):
+                    result = d.attempt("task", "p", "initial", work_bound=.1, review_bound=0)
+                self.assertNotEqual(result.decision, "dispatched")
+                self.assertIn("cannot be listed", result.reason)
+                self.assertEqual(calls, [])
+
     def test_an_empty_owner_file_refuses_and_never_crashes(self):
         with tempfile.TemporaryDirectory() as folder:
             store = Path(folder) / "tasks"

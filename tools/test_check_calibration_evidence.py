@@ -322,6 +322,39 @@ class KitRuns(unittest.TestCase):
         self.assertIn("notes.md", fails[0])
         self.assertNotIn(key, "\n".join(fails))  # the hit names the file and the pattern, never the value
 
+    def test_a_folder_that_cannot_be_listed_fails(self):
+        # it was passed over: what it holds was neither scanned nor, below docs/evidence, found
+        check = load_check()
+        folder, root = self.copy_pass(), self.root / "all"
+        (folder / "shut").mkdir()
+        day = root / "docs" / "evidence" / "2026-01-01"
+        (day / "claude-code-calibration-4").mkdir(parents=True)
+
+        def refused(real):
+            def listing(path="."):
+                if os.fspath(path) in (str(folder / "shut"), str(day)):
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real(path)
+            return listing
+        with mock.patch.object(os, "scandir", refused(os.scandir)), mock.patch.object(os, "listdir", refused(os.listdir)):
+            fails = check.check_folder(folder).failures
+            found = check.discover(root)
+            unread = check.check_folder(day).failures
+        self.assertEqual([rule for rule, _ in fails], ["no-secrets-or-bodies"], fails)
+        self.assertRegex(fails[0][1], "shut cannot be listed .Permission denied.: what it holds was not scanned")
+        self.assertIn(day, found)
+        self.assertTrue(any("cannot be listed" in text for _, text in unread), unread)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
+    def test_a_line_break_in_a_path_forges_no_line(self):
+        check, out = load_check(), io.StringIO()
+        folder = self.root / "x\nFAIL forged\x1b[2K" / FOLDER
+        folder.mkdir(parents=True)
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check.main([str(folder)]), 1)
+        self.assertNotIn("\nFAIL forged", out.getvalue())
+        self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
+
     def test_a_binary_file_is_not_scanned_as_text(self):
         # an image's bytes are not UTF-8: scanned as text it would fail closed as unscannable
         folder = self.copy_pass()

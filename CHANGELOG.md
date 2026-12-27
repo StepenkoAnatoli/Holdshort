@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **More checks say what they could not read** (follow-ups of #353).
+  - *A folder that cannot be listed is not an empty one.* `dispatch_budget.py` refuses to send where it cannot list the task store or the receipts (it started a new budget over old counters), `task_crosscheck.py` reports the mirrors as a finding, and the calibration evidence check fails.
+  - *Watcher.* A folder deleted during the walk of `watch_app_db_secrets.py` no longer makes the pass incomplete: the walk is made again, up to three times.
+  - *Spawn.* The `cleanup` of an interrupted entry no longer removes the worker that another registry spawned in the same place since.
+  - *Message store.* With SQLite before 3.38, `open_store()` made a store named through a link and `..` in the wrong folder.
+  - *Reports.* A control character or a line break in a path is shown escaped by the two credential checks and the calibration evidence check, so it cannot forge a line.
+
 - **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).
   - *Not readable is not "nothing found".* The app-store watcher exits 2 and names a folder it cannot list (`--once` exited 0). The secrets scan fails on a tracked file it cannot look up, the live-fill gate on a sheet that is there but is no file, and the custody check on a root that is no directory.
   - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.
