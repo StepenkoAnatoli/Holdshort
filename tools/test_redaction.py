@@ -581,6 +581,20 @@ class NothingIsLeft(unittest.TestCase):
             began = time.monotonic()
             redaction.redact_text(text)
             self.assertLess(time.monotonic() - began, 3)
+        # review of b24d3e09: many runs in a line, each refused for one reason and only the last a key's; 2.6 s for 1,000 names
+        name, path, key = "bbxotKcblttaik73!", "abc/dtoUyqnViy33!", MIXED * 3
+        for label, first, second, third in (
+                ("names", name, name, "X" + name), ("names to the end", name, name, name), ("paths", path, path, "X" + path[1:]), ("paths to the end", path, path, path),
+                ("values", "id=" + key + "!", "id=" + key + "!", "id=" + key + "!"), ("no random run", "ABCDEFGHIJKLMNOP!", "ABCDEFGHIJKLMNOP!", "ABCDEFGHIJKLMNOP!"),
+                ("too short", "Ab1Cd2E!", "Ab1Cd2E!", "Ab1Cd2E!"), ("alone", key + "!", "?" * len(key) + "!", key + "!")):
+            for more in (1, 8):
+                n = 60_000 // (1 + more) // len(first)      # the last line begins within _KEY_MAX
+                lines = [first * n, *[second * n] * more, third * n]
+                lines = [x + "?" * (len(lines[0]) - len(x)) + "??" + key for x in lines]
+                with self.subTest(label, lines=len(lines)):
+                    began = time.monotonic()
+                    redaction.redact_text(head + "".join("log | " + x + "\n" for x in lines))
+                    self.assertLess(time.monotonic() - began, 3)
         for unit in (head, head + "+" * 200, "token='" + "a" * 12 + " ", "ghp_" + "a" * 36 + "+", "a_secret=" + "a" * 30, "token: str | ", "--api-key ",
                      "--a-b-c-d-", "token_1", 'token=b"', "8Q~", "aB18Q~", "1:AA", "12345678:AA", "SG.", "-----BEGIN%20", "A%20", "%25", "\\"):
             text = unit * (400_000 // len(unit))

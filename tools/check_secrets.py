@@ -253,13 +253,6 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
     What a log writes can look so too: values (`id=...`, `id:...`) are no key, unless the header stands behind that too,
     nor are paths that begin alike, nor names (`loadKeyFromFile2`) in each line. Other lines go, though no more than a key
     holds."""
-    def runs(line):     # (place, size, what follows it, whether it looks random)
-        line = _without_break(line)     # the last line has no line break after it
-        return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
-                for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
-    def shorter(line, start, size, tail):       # the last one; it can stand at the end of a string of JSON
-        return [r for r in runs(line) if abs(r[0] - start) <= 2 and r[1] < size and (
-                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(line, r[0] + r[1]))]
     column = len(before)
     skip = 0
     for n, (_, line) in enumerate(lines):       # past the fields, and the two lines after one that may be empty but for a wrapper
@@ -273,34 +266,43 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
         return None
     body = lines[n:]
     first = body[0][1]
-    # a line of 16 characters often lacks a digit: one of the first eight that looks random is enough
-    near = [{(at, size): mixed for at, size, _, mixed in runs(line) if size >= 16} for _, line in body[:8]]
-    short = {at: (size, tail) for at, size, tail, _ in runs(body[1][1]) if size >= 8 and not _NAME.fullmatch(body[1][1], at, at + size)
-             } if len(body) > 1 else {}
-    for start, size, tail, mixed in runs(first):
+    # the runs of each line by their place, read once: (size, what follows it, whether it looks random)
+    runs = []
+    for _, line in body:
+        line = _without_break(line)     # the last line has no line break after it
+        runs.append({m.start(): (len(m[0]), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
+                     for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)})
+
+    def under(n, start):        # those of a line that stand at `start`, or nearly
+        return [(at, *runs[n][at]) for at in range(start - 2, start + 3) if at in runs[n]]
+
+    def shorter(n, start, size, tail):      # the last one; it can stand at the end of a string of JSON
+        return [r for r in under(n, start) if r[1] < size and (
+                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(body[n][1], r[0] + r[1]))]
+    for start, (size, tail, mixed) in runs[0].items():
         named = _KEY_NAMED.search(first, max(0, start - 40), start)
         if size < 16 or named and not before.endswith(named[0]):
             continue
-        same = [[line[at, size] for at in range(start - 2, start + 3) if (at, size) in line] for line in near]
-        ended = any(at in short and short[at][0] < size and short[at][1] == tail for at in range(start - 2, start + 3))
-        if not (mixed and (ended or abs(start - column) <= 2) or len(same) > 1 and same[1] and any(map(any, same))):
+        # a line of 16 characters often lacks a digit: one of the first eight that looks random is enough
+        same = [[r for r in under(n, start) if r[1] == size] for n in range(len(body[:8]))]
+        ended = len(body) > 1 and any(8 <= r[1] < size and r[2] == tail and not _NAME.fullmatch(body[1][1], r[0], r[0] + r[1])
+                                      for r in under(1, start))
+        if not (mixed and (ended or abs(start - column) <= 2) or len(same) > 1 and same[1] and any(r[3] for x in same for r in x)):
             continue
-        under = [next((line[at:at + size] for at in range(start - 2, start + 3) if (at, size) in found), "")
-                 for (_, line), found in zip(body, near)]
-        under = under[:under.index("")] if "" in under else under
-        for _, line in body[len(under):len(under) + 1]:     # the last line can tell that the others are no names
-            under += [line[at:at + length] for at, length, *_ in shorter(line, start, size, tail)]
-        if len(under) > 1 and (re.match(r"(?=.{4})[^/]*/", os.path.commonprefix(under)) or all(map(_NAME.fullmatch, under))):
+        count = same.index([]) if [] in same else len(same)
+        words = [body[n][1][same[n][0][0]:same[n][0][0] + size] for n in range(count)]
+        if count < len(body):       # the last line can tell that the others are no names
+            words += [body[count][1][at:at + length] for at, length, *_ in shorter(count, start, size, tail)]
+        if len(words) > 1 and (re.match(r"(?=.{4})[^/]*/", os.path.commonprefix(words)) or all(map(_NAME.fullmatch, words))):
             continue
         left = _SHORT_KEY_MAX
         end = body[0][0] + start + size
-        for at, line in body[1:]:
+        for n in range(1, len(body)):
             left -= size
-            here = max([r for r in runs(line) if abs(r[0] - start) <= 2 and r[1] == size] + shorter(line, start, size, tail),
-                       key=lambda r: r[1], default=None)
+            here = max([r for r in under(n, start) if r[1] == size] + shorter(n, start, size, tail), key=lambda r: r[1], default=None)
             if not here or left <= 0:
                 break
-            end = at + here[0] + here[1]
+            end = body[n][0] + here[0] + here[1]
             if here[1] < size:
                 break
             start = here[0]
