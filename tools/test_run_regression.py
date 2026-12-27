@@ -520,7 +520,8 @@ class SeveralAtATime(unittest.TestCase):
             self.assert_gone("pid")
 
     def test_a_hanging_check_is_killed_with_what_it_started_and_fails_the_gate(self):
-        hangs = ("p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); "
+        hangs = ("sleeps = [sys.executable, '-c', 'import time; time.sleep(600)']; p = subprocess.Popen(sleeps); "
+                 "own = subprocess.Popen(sleeps, start_new_session=True); (T / 'own').write_text(str(own.pid)); "
                  "(T / 'pid').write_text(str(p.pid)); print('so far', flush=True); time.sleep(600)")
         for jobs in ("1", "2"):
             with self.subTest(jobs=jobs):
@@ -531,6 +532,7 @@ class SeveralAtATime(unittest.TestCase):
                 self.assertIn(b"1 failure(s): [('hangs', 124)]", out)
                 if sys.platform != "win32":
                     self.assert_gone("pid")
+                    self.assert_gone("own")     # in a session, so a process group, of its own
 
     @unittest.skipIf(sys.platform == "win32", "POSIX signals")
     def test_a_check_killed_by_a_signal_fails_the_gate(self):
@@ -545,7 +547,7 @@ class SeveralAtATime(unittest.TestCase):
     def test_a_signal_to_the_gate_ends_it_and_its_checks(self):
         runs = "(T / 'part{0}').write_text(str(os.getpid())); (T / 'part{0}').rename(T / 'pid{0}'); time.sleep(600)"
         for jobs in ("1", "2"):
-            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
                 with self.subTest(jobs=jobs, signal=number):
                     pids = [f"pid{n}" for n in range(int(jobs))]
                     p = subprocess.Popen(self.command([(f"c{n}", runs.format(n)) for n in range(2)], "--jobs", jobs),

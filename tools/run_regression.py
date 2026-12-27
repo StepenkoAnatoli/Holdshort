@@ -257,14 +257,14 @@ CHECKS = [
 ]
 
 # The checks that run with nothing beside them: they judge processes, pids and seconds, and one of them skips a test
-# (B3) while other processes keep starting.
+# (B3) while other processes keep starting. test_grok_review_fixes holds its deadlines to within a second.
 ALONE = ("test_host_watchdog", "test_watchdog_locale", "test_watchdog_report", "test_watchdog_containment",
-         "test_host_execution_failures", "test_watchdog_crash")
+         "test_host_execution_failures", "test_watchdog_crash", "test_grok_review_fixes")
 # Started before the others, longest first, so that none of them is left running at the end; but one job is kept for
 # the rest in their order, so that the cheap checks answer first. Only the start: what is printed follows CHECKS.
 LONGEST = ("test_fault_mutants", "test_grok_host", "test_claude_anthropic", "test_pre_commit_hook",
            "test_calibration_kit", "test_check_calibration_evidence", "test_fixture_key_hygiene",
-           "test_grok_review_fixes", "test_model_comparison", "test_grading_sandbox")
+           "test_model_comparison", "test_grading_sandbox")
 MAX_JOBS = 8
 JOBS_VARIABLE = "HOLDSHORT_GATE_JOBS"
 CHECK_TIMEOUT = 1800    # seconds; the longest check took 251 s in CI on 2026-12-26
@@ -706,16 +706,50 @@ def _start(cmd: list, **kw) -> subprocess.Popen:
     return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
 
 
+def _below(pid: int) -> list:
+    """The pids of every process below `pid`, whatever session it is in: from /proc, else from ps."""
+    rows = []
+    try:
+        if os.path.isdir("/proc/self"):
+            for entry in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        rows.append((int(entry), int(f.read().rpartition(b")")[2].split()[1])))
+                except OSError:
+                    continue    # ended meanwhile
+        else:
+            listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=30).stdout
+            rows = [tuple(map(int, line.split())) for line in listed.splitlines()]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    found, todo = [], [pid]
+    while todo:
+        parent = todo.pop()
+        below = [p for p, above in rows if above == parent]
+        found += below
+        todo += below
+    return found
+
+
 def _kill(proc) -> None:
-    """End a check that still runs, with its process group (on Windows its process tree)."""
+    """End a check that still runs, with its process group and every process below it (on Windows its process tree).
+    One that has left both, its parent gone and in a session of its own, is not found and runs on."""
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
         proc.kill()
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)     # not waited for yet, so the pid is still its own
+            os.killpg(proc.pid, signal.SIGSTOP)     # not waited for yet, so the pid is still its own
+            below = _below(proc.pid)                # stopped, it starts no more
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
+            below = []
+        for pid in below:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     proc.wait()
 
 
@@ -740,7 +774,7 @@ class Stopped(Exception):
 def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
     """Run (name, command) pairs, at most `jobs` at a time, and print each in the order given.
     Returns (name, status) of the first in that order that failed, or None. A signal number in
-    `stop` ends it with Stopped. No check is left running, however it ends."""
+    `stop` ends it with Stopped. No check is left running, however it ends (see _kill())."""
     alone = {n for n, (name, _) in enumerate(todo) if jobs > 1 and name in ALONE}
     longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
     waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
@@ -835,7 +869,7 @@ def main(argv=()) -> int:
     stop: list = []
     before = {}
     if threading.current_thread() is threading.main_thread():
-        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
             number = getattr(signal, name, None)
             if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
                 before[number] = signal.signal(number, lambda signum, _frame: stop.append(signum))
