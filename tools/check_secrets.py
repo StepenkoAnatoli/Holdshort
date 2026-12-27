@@ -148,9 +148,13 @@ _KEY_GAP = r"""(?:\s|\\[nrt]|["'`,>|#*])*"""
 _KEY_LINE = r"[A-Za-z0-9+/]{16,}=*(?![A-Za-z0-9_.\-])"
 _KEY_LINES = re.compile(rf"(?:{_KEY_GAP}(?:{_KEY_LINE}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\n\\]*))+")
 _KEY_LAST_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]+=*")
-_KEY_LAST_PREFIXED = re.compile(r"(?:\n|\\n)[^\n\\]{0,80}[^A-Za-z0-9+/=\n\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
+_KEY_LAST_PREFIXED = re.compile(r"(?:(?:\r|\\r)?(?:\n|\\n)|\r|\\r)[^\n\r\\]{0,80}[^A-Za-z0-9+/=\n\r\\][A-Za-z0-9+/]+=*(?=\s|\\|\Z)")
+_KEY_LAST_WORD = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]+=*(?=[\s\\\"',%]|\Z)")
+_KEY_NAMED = re.compile(r"(?:=|(?<!\w)[A-Za-z_]\w*:)\Z")        # not a line's number, as grep writes it
+_SHORT_KEY_MAX = 1 << 14        # characters of base64 in the largest key in use (RSA of 16,384 bits) and some more
 _KEY_ONLY_LINE = re.compile(rf"{_KEY_GAP}[A-Za-z0-9+/]{{8,}}=*")
-_KEY_BREAK = re.compile(r"\n|\\n")
+_KEY_BREAK = re.compile(r"\n|\\n|\r(?!\n)|\\r(?!\\n)")
+_KEY_BREAKS = re.compile(r"(?:\r|\\r)?(?:\n|\\n)|\r|\\r")
 _KEY_RUN = re.compile(r"[A-Za-z0-9+/]{40,}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
 # a commit id or a digest, and a letter on either side of it: an SQLite record writes the length of a column right before it
@@ -182,13 +186,34 @@ class _KeyMarks:
         self.ends = [m.span() for m in _KEY_END.finditer(text)]
 
 
+def _line_begin(text: str, begin: int, end: int, breaks=("\n", "\\n", "\r", "\\r")) -> int:
+    """Where the line of `text` that holds `end` begins, not before `begin`."""
+    found = [(text.rfind(brk, begin, end), len(brk)) for brk in breaks]
+    return max([begin, *(at + size for at, size in found if at >= 0)])
+
+
 def _key_last_line(text: str, begin: int, cut: int, stop: int) -> int:
     """Where the short last line ends that stands behind the lines of key text from `begin` to `cut`, or `cut`."""
     if text[cut - 1] == "=":        # the padding ends the body
         return cut
-    begun = max(text.rfind("\n", begin, cut) + 1, text.rfind("\\n", begin, cut) + 2, begin)
+    brk = _KEY_BREAKS.match(text, cut, stop)
+    # an escaped break inside a line that a real one ends is a part of it (a record of a log)
+    kinds = ("\n", "\r") if brk and brk[0][-1] in "\r\n" else ("\n", "\\n", "\r", "\\r")
+    begun = _line_begin(text, begin, cut - (2 if text.endswith("\\r", begin, cut) else text[cut - 1] == "\r"), kinds)
     plain = _KEY_BARE.fullmatch(text, begun, cut) or re.compile(_KEY_FIELD).match(text, begun, cut)
-    last = (_KEY_LAST_LINE if plain else _KEY_LAST_PREFIXED).match(text, cut, stop)
+    if plain:
+        last = _KEY_LAST_LINE.match(text, cut, stop)
+        return last.end() if last else cut
+    # the word that stands under the run of the line before it, or else the last one
+    under = max(re.finditer(r"[A-Za-z0-9+/]+", text[begun:cut]), key=lambda m: len(m[0]), default=None)
+    if under and brk:
+        at = brk.end() + under.start()
+        words = [_KEY_LAST_WORD.match(text, near, stop) for near in range(max(brk.end(), at - 2), min(at + 3, stop))
+                 if not _KEY_BREAK.search(text, brk.end(), near + 1)]
+        last = max(filter(None, words), key=lambda m: len(m[0]), default=None)
+        if last:
+            return last.end()
+    last = _KEY_LAST_PREFIXED.match(text, cut, stop)
     return last.end() if last else cut
 
 
@@ -212,14 +237,34 @@ def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
     return "".join(out) + text[pos:], ends, raw_ends
 
 
-def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
-    """Where the key text ends in `lines` (each with its place), the lines behind a header that stands at `column` of its
-    own, when it is wrapped shorter than _KEY_RUN and stands behind a log's prefix. One line of it is told by its place
-    under the header, two by theirs under each other and their one length: a name or an id in a log has neither."""
+def _shared_prefix(line: str, before: str) -> int:
+    """How far `line` begins as `before` does, where any number stands for any other: a log's prefix counts and tells the
+    time."""
+    at = other = 0
+    while at < len(line) and other < len(before):
+        if line[at].isdigit() and before[other].isdigit():
+            while at < len(line) and line[at].isdigit():
+                at += 1
+            while other < len(before) and before[other].isdigit():
+                other += 1
+        elif line[at] == before[other]:
+            at, other = at + 1, other + 1
+        else:
+            break
+    return at
+
+
+def _short_lines_end(lines: list[tuple[int, str]], before: str, after: str) -> int | None:
+    """Where the key text ends in `lines` (each with its place) when it is wrapped shorter than _KEY_RUN and stands behind
+    a log's prefix. The lines follow a header that stands between `before` and `after` in its own. One line of it is told
+    by its place under the header, two by theirs under each other and their one length. A path, an id or a class name in
+    a log can look so too, so more than two are taken only where the header closes its line as they do, and they are
+    random and no more than a key holds. A value (`id=...`, `id:...`) is none, unless the header stands behind that too."""
     def runs(line):     # (place, size, what follows it, whether it looks random)
         line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line)     # the last line has no line break after it
         return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
                 for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
+    column = len(before)
     skip = 0
     for n, (_, line) in enumerate(lines):       # past the fields, and the two lines after one that may be empty but for a wrapper
         if re.search(_KEY_FIELD, line):
@@ -231,21 +276,32 @@ def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
     else:
         return None
     body = lines[n:]
+    first, shared = body[0][1], _shared_prefix(body[0][1], before)
     # a line of 16 characters often lacks a digit: one of the first eight that looks random is enough
     near = [{(at, size): mixed for at, size, _, mixed in runs(line) if size >= 16} for _, line in body[:8]]
-    for start, size, tail, mixed in runs(body[0][1]):
-        same = [[line[at, size] for at in range(start - 2, start + 3) if (at, size) in line] for line in near]
-        if size < 16 or not (mixed and abs(start - column) <= 2 or len(same) > 1 and same[1] and any(map(any, same))):
+    after = re.sub(r"[\s\\]+(?:r[\s\\]*)?\Z", "", after)[:2]
+    for start, size, tail, mixed in runs(first):
+        if size < 16 or start > shared and _KEY_NAMED.search(first, max(0, start - 40), start):
             continue
-        end = body[0][0] + len(body[0][1])
+        same = [[(at, line[at, size]) for at in range(start - 2, start + 3) if (at, size) in line] for line in near]
+        if not (mixed and abs(start - column) <= 2 or len(same) > 1 and same[1] and any(m for x in same for _, m in x)):
+            continue
+        # in random base64 four of ten letters are small ones, in names and paths seven or more
+        text = "".join(line[at:at + size] for (_, line), x in zip(body, same) for at, _ in x[:1])
+        left = _SHORT_KEY_MAX if after in ("", tail) and sum(map(str.islower, text)) < 0.65 * len(text) else 2 * size
+        end = body[0][0] + start + size
         for at, line in body[1:]:
-            here = [r for r in runs(line) if abs(r[0] - start) <= 2 and (r[1] == size or r[1] < size and r[2] == tail)]
-            if not here:
+            left -= size
+            # the last one is shorter; it can stand at the end of a string of JSON
+            here = max((r for r in runs(line) if abs(r[0] - start) <= 2 and (r[1] == size or r[1] < size and (
+                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(line, r[0] + r[1])))),
+                       key=lambda r: r[1], default=None)
+            if not here or left <= 0:
                 break
-            end = at + len(line)
-            if here[0][1] < size:       # the last one
+            end = at + here[0] + here[1]
+            if here[1] < size:
                 break
-            start = here[0][0]
+            start = here[0]
         return end
     return None
 
@@ -260,22 +316,23 @@ def _key_end(text: str, end: int, marks: _KeyMarks) -> int:
     stop = marks.begins[at] if at < len(marks.begins) else len(text)
     at = bisect.bisect_left(marks.ends, (end, 0))
     closing = marks.ends[at] if at < len(marks.ends) and marks.ends[at][0] <= min(stop, end + _KEY_MAX) else None
-    # where its line begins, as far back as a prefix is long
-    begun = max(text.rfind("\n", max(0, end - 400), end) + 1, text.rfind("\\n", max(0, end - 400), end) + 2)
-    column = text.find("-----BEGIN", begun, end) - begun
+    # what stands before it in its line, no further back than the header before it
+    at = bisect.bisect_left(marks.begins, end) - 1
+    before = _unescaped(text[marks.begins[at - 1] if at else 0:marks.begins[at]])[0]
+    before = before[_line_begin(before, 0, len(before)):]
     plain, ends, raw_ends = _unescaped(text[end:stop])
     if not ends:
-        return _plain_key_end(text, end, stop, closing, column)
+        return _plain_key_end(text, end, stop, closing, before)
     if closing:
         closing = tuple(len(_unescaped(text[end:at])[0]) for at in closing)
-    cut = _plain_key_end(plain, 0, len(plain), closing, column)
+    cut = _plain_key_end(plain, 0, len(plain), closing, before)
     at = bisect.bisect_right(ends, cut)
     return end + (raw_ends[at - 1] + cut - ends[at - 1] if at else cut)
 
 
-def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | None, column: int) -> int:
-    """_key_end() in a text whose escapes are read: the key's END line is at `closing`, and its header line stands at
-    `column` of its own."""
+def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | None, before: str) -> int:
+    """_key_end() in a text whose escapes are read: the key's END line is at `closing`, and its header stands behind
+    `before` in its line."""
     if closing:
         others, found, bare = 0, False, True
         for line in _KEY_BREAK.split(text[end:closing[0]]):
@@ -294,7 +351,7 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
     # the same for lines that _KEY_LINES does not know: two others before each, five after a field. A key on one line
     # (JSON) is broken by "\\n"; elsewhere that belongs to the line it stands in
     line_end = text.find("\n", end, stop)
-    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n")
+    breaks = _KEY_BREAK if line_end < 0 or _holds_key_text(text[end:line_end]) else re.compile(r"\n|\r(?!\n)")
     pos, others, most = end, 0, 2
     while pos < stop and others <= most:
         brk = breaks.search(text, pos, stop)
@@ -302,7 +359,7 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
         if _holds_key_text(line):
             # what stands behind it in its line goes too: more of the key can be there. A record with more lines in it,
             # a string of JSON, goes only to the end of that one
-            inner = [m.start() for m in _KEY_BREAK.finditer(line, _last_key_run(line))]
+            inner = [m.start() for m in _KEY_BREAK.finditer(line.removesuffix("\r"), _last_key_run(line))]
             cut, others, most = max(cut, pos + (inner[0] if len(inner) > 1 else len(line))), 0, 2
         else:
             others += pos > end
@@ -316,7 +373,7 @@ def _plain_key_end(text: str, end: int, stop: int, closing: tuple[int, int] | No
             brk = breaks.search(text, at, stop)
             near.append((at, text[at:brk.start() if brk else stop]))
             at = brk.end() if brk else stop
-        short = _short_lines_end(near, column)
+        short = _short_lines_end(near, before, text[end:rest.start()] if rest else "")
         if short:
             return short
         last = _KEY_ONLY_LINE.match(text, end, stop)

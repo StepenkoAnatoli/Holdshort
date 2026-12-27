@@ -103,11 +103,18 @@ def init_schema(conn: sqlite3.Connection) -> None:
     there = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"))
     want = {TRIGGER_BI: _trigger_sql(TRIGGER_BI, "INSERT"), TRIGGER_BU: _trigger_sql(TRIGGER_BU, "UPDATE")}
     if any(there.get(name) != sql for name, sql in want.items()):
-        with conn:      # in one transaction: the store is never without the triggers it had
-            conn.execute("BEGIN IMMEDIATE")
-            for name, sql in want.items():
-                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-                conn.execute(sql)
+        try:
+            with conn:      # in one transaction: the store is never without the triggers it had
+                conn.execute("BEGIN IMMEDIATE")
+                for name, sql in want.items():
+                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    conn.execute(sql)
+        except sqlite3.OperationalError:
+            # read-only, or locked by another connection: it opens with the triggers it has, and gets these the next time.
+            # One that has none is not opened without
+            conn.rollback()
+            if not want.keys() <= there.keys():
+                raise
 
 
 def open_store(path: Path) -> sqlite3.Connection:

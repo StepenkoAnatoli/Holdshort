@@ -105,9 +105,8 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
 
     NUL-containing ambiguous data is refused rather than passed through. This
     is a text filter, not a sanitizer for compressed or encrypted content.
-    Other bytes are read as UTF-8, and one that is none passes as it was: read
-    as latin-1, a character could be cut in two (the second byte of an a with a
-    grave accent is white space there).
+    Other bytes are read as UTF-8 and as latin-1 (_redact_utf8()), and no
+    character of UTF-8 is cut in two.
     """
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"redact_bytes expects bytes, got {type(data).__name__}")
@@ -124,8 +123,54 @@ def redact_bytes(data: bytes) -> Tuple[bytes, List[dict]]:
         if len(data) % 2 or even == odd:
             raise ValueError("ambiguous NUL-containing text is unsupported")
         encoding, errors = "utf-16-le" if odd > even else "utf-16-be", "strict"
+    if encoding == "utf-8":
+        return _redact_utf8(data)
     redacted, findings = redact_text(body.decode(encoding, errors), errors)
     return prefix + redacted.encode(encoding, errors), findings
+
+
+def _whole_characters(data: bytes, start: int, end: int) -> Tuple[int, int]:
+    """`start` and `end` moved apart to where no UTF-8 character of `data` is cut."""
+    def around(at: int) -> Tuple[int, int]:
+        for lead in range(at - 1, max(at - 4, -1), -1):
+            if data[lead] >= 0xC0:
+                size = 2 + (data[lead] >= 0xE0) + (data[lead] >= 0xF0)
+                try:
+                    data[lead:lead + size].decode("utf-8")
+                except UnicodeDecodeError:
+                    break
+                return (lead, lead + size) if lead + size > at else (at, at)
+        return at, at
+    return around(start)[0], around(end)[1]
+
+
+def _redact_utf8(data: bytes) -> Tuple[bytes, List[dict]]:
+    """redact_bytes() for text that is UTF-8, latin-1 or both: what either reading takes for a credential goes. The two
+    bytes that are white space in latin-1 alone (0x85, 0xA0) end a value in both, where they are no part of a character."""
+    errors = "surrogateescape"
+    text, spans, at, pos = data.decode("utf-8", errors), [], 0, 0
+    for start, end, name, what in cs.credential_spans(text.replace("\udc85", "\x85").replace("\udca0", "\xa0")):
+        begin = at + len(text[pos:start].encode("utf-8", errors))
+        at, pos = begin + len(text[start:end].encode("utf-8", errors)), end
+        spans.append((begin, at, name, what.encode("utf-8", errors)))
+    if not data.isascii():
+        spans += [(*_whole_characters(data, start, end), name, what.encode("latin-1"))
+                  for start, end, name, what in cs.credential_spans(data.decode("latin-1"))]
+    if not spans:
+        return data, []
+    stored = {} if data.isascii() else _stored_digests(text, {name for _, _, name, _ in spans}, errors)
+    out: List[bytes] = []
+    findings: List[dict] = []
+    pos = 0
+    for start, end, name, what in sorted(spans, key=lambda s: s[0]):    # stable: of two that begin together, the text's
+        if start < pos:
+            pos = max(pos, end)
+            continue
+        digest = stored.get((name, start)) or hashlib.sha256(what).hexdigest()
+        out += [data[pos:start], MARKER.format(cls=name, digest=digest[:16]).encode()]
+        findings.append({"class": name, "digest": digest})
+        pos = end
+    return b"".join(out) + data[pos:], findings
 
 
 _PROBE = "A1b2C3d4E5F6g7H8i9J0"      # a value that every name of a credential makes one

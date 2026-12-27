@@ -125,6 +125,31 @@ class Coverage(unittest.TestCase):
         raw = bytes(range(1, 256))      # any byte passes as it was
         self.assertEqual(redaction.redact_bytes(raw), (raw, []))
 
+    def test_white_space_of_latin_1_hides_no_value_in_bytes(self):
+        """Break test of c081a1c0, B1: 0xA0 and 0x85 are no characters in UTF-8, so a name and its value were not one."""
+        value = MIXED * 5       # 40 characters
+        spaces = [bytes([b]) for b in range(256) if chr(b).isspace()]
+        self.assertTrue({b"\x85", b"\xa0"} <= set(spaces))
+        for form in (b"aws_secret_access_key =%b", b"CLIENT_SECRET=%b", b"pass" + b"word:%b", b"Authorization: Bearer%b"):
+            for space in spaces:
+                for before, after in ((b"caf\xe9\n", b"\nd\xe9j\xe0 vu"), (b"", b""), ("caf\u00e9 \u00e0\n".encode(), b"\ncaf\xe9"),
+                                      (b"\xe9 ", b"\x85plain text"), ("\u00e9 ".encode(), b"\xa0plain text"),
+                                      (b"caf\xe9 \xc3\n", "\n\u00e0 \u2019 \U0001f511".encode())):
+                    with self.subTest(form=form[:9], space=space, before=before):
+                        out, findings = redaction.redact_bytes(before + form % space + value.encode() + after)
+                        self.assertFalse(MIXED.encode() in out, "the value is left")
+                        self.assertEqual(len(findings), 1)
+                        self.assertTrue(out.startswith(before) and out.endswith(after), "a byte outside the value changed")
+
+    def test_no_character_is_cut_where_latin_1_reads_white_space(self):
+        # the second byte of U+00E0 is 0xA0, that of U+2005 is 0x80 and its third 0x85
+        for char in "\u00e0\u0105\u2005\u2020\U0001f4a0":
+            for text in (f"pass" f"word={MIXED * 3}{char} {char}", f"{char} CLIENT_SECRET={MIXED * 3}{char}x end {char}"):
+                with self.subTest(char=ascii(char)):
+                    out, _ = redaction.redact_bytes(text.encode())
+                    self.assertFalse(MIXED in out.decode(), "the value is left")     # decode(): no part of a character
+                    self.assertTrue(out.endswith(char.encode()))
+
     def test_a_digest_is_the_store_check_s_whatever_characters_stand_in_and_around_a_key(self):
         """GPT review of 57752452: a no-break space is white space in the text, and two other characters in the store."""
         rng = random.Random(350)
@@ -296,6 +321,10 @@ class NothingIsLeft(unittest.TestCase):
                 with self.subTest(label, end=len(end)):
                     out, _ = redaction.redact_text(newline.join(map(wrap.format, [*lines[:3], end])))
                     self.assertFalse(end in out or MIXED in out, "a line of the key is left")
+        for newline in ("\n", "\r\n"):         # a record of a log for each line
+            out, _ = redaction.redact_text(newline.join('app 1 | {"log":"' + x + '\\n","s":1}' for x in [*lines, "after 1", "after 2"]))
+            self.assertFalse(last in out or MIXED in out, "a line of the key is left")
+            self.assertIn("after 2", out)
         for label, text in (("URL", "%0A".join(lines).replace("/", "%2F").replace("+", "%2B")),
                             ("JSON", json.dumps("\n".join(lines)).replace("/", "\\/")),
                             ("fields in a table", "\n\n".join(f"| {x} |" for x in [head, "Version: 1", "", *lines[1:]]))):
@@ -321,6 +350,34 @@ class NothingIsLeft(unittest.TestCase):
                                 out, _ = redaction.redact_text(text)
                                 self.assertFalse(any(x in out for x in (*body, tail)), "a line of the key is left")
                                 self.assertIn("before", out)
+
+    def test_the_last_line_of_a_cut_off_key_goes_at_the_end_of_a_json_string(self):
+        """Break test of c081a1c0, B2: it stayed behind a prefix where a break was `\\u000a` or a slash `\\/`; so did the lines
+        of a key wrapped short whose breaks are bare CR."""
+        head, rng = private_key("RSA ").split("\n")[0], random.Random(2)
+        for width in (20, 32, 64, 70):
+            for size in (3, 9, width - 1):
+                key = base64.b64encode(rng.randbytes(4 * width)).decode()[:3 * width + size]
+                lines = [key[n:n + width] for n in range(0, len(key), width)]
+                for prefix in ("log | ", "2026-12-27T10:00:00Z app: ", "> ", ""):
+                    text = json.dumps("\n".join(prefix + x for x in [head, *lines]))
+                    for how, value in (("n", text), ("u000a", text.replace("\\n", "\\u000a")), ("slash", text.replace("/", "\\/")),
+                                       ("CR", text.replace("\\n", "\\r")), ("u000d", text.replace("\\n", "\\u000d")), ("twice", json.dumps(text))):
+                        with self.subTest(width=width, size=size, prefix=prefix, how=how):
+                            out, _ = redaction.redact_text('{"k":' + value + ',"n":"after"}')
+                            left = [x for x in lines if prefix + x.replace("/", "\\/" if how == "slash" else "/") in out or len(x) > 9 and x in out]
+                            self.assertEqual(len(left), 0)
+                            if size < 10:       # a longer one takes the next word too, as before
+                                self.assertTrue(out.endswith('"n":"after"}'))
+        # the place under the last line is the "n" of a break: "nthe" is no last line
+        for size in (8, 9, 10):
+            text = json.dumps("\n".join([*("app[12]: " + x for x in (head, MIXED * 6, MIXED * 6)), "-" * size, "the end"]))
+            self.assertTrue(redaction.redact_text(text)[0].endswith('the end"'), size)
+        body = [MIXED * 3 + x for x in ("Aa1b", "Bb2c", "Cc3d", "Dd4e")]
+        for prefix in ("", "log | "):
+            out, _ = redaction.redact_text("\r".join(prefix + x for x in [head, *body, "after 1", "after 2"]))
+            self.assertFalse(MIXED in out, "a line of the key is left")
+            self.assertIn("after 2", out)
 
     def test_a_header_that_stands_before_the_lines_of_its_key_does_not_hide_them(self):
         key = base64.b64encode(random.Random(1).randbytes(96)).decode()
@@ -361,6 +418,24 @@ class NothingIsLeft(unittest.TestCase):
             text = "\n".join([f'WARN the pattern looks for "{header}" here', *log])
             with self.subTest(log=log[0][:12]):
                 self.assertEqual([x for x in log if x not in redaction.redact_text(text)[0]], [])
+
+    def test_a_quoted_header_takes_two_lines_of_a_log_at_most_where_all_hold_a_value_a_path_or_a_name(self):
+        """Break test of c081a1c0, F1: hundreds of them went where they had one length."""
+        header, rng = private_key("RSA ").split("\n")[0], random.Random(3)
+        def b64(size): return base64.b64encode(rng.randbytes(size)).decode()[:size]
+        def word(size): return "".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=size))
+        shapes = {"value": (0, lambda n: f"INFO {n % 60:02} session={b64(24)}"), "value, text": (0, lambda n: f"INFO session={b64(24)} served"),
+                  "named": (0, lambda n: f"INFO id:{b64(24)}"), "under it": (0, lambda n: f"log | session={b64(24)}"),
+                  "path": (2, lambda n: f"INFO open /srv/app{n % 10}/src/{word(6).title()}/{word(8)}/x{n % 10}"),
+                  "class": (2, lambda n: f"  at {word(4)}{word(7).title()}{word(6).title()}{n % 10}")}
+        for name, (most, line) in shapes.items():
+            for before in (f'WARN looks for "{header}" here', f"INFO pattern {header}", f"log | {header}", f"WARN header {header} seen"):
+                for count in (2, 10, 300):
+                    log = [line(n) for n in range(count)]
+                    out = redaction.redact_text("\n".join([before, *log, "end of log"]))[0].split("\n")
+                    with self.subTest(name, count=count):
+                        self.assertLessEqual(sum(x not in out for x in log), most)
+                        self.assertEqual(out[-1], "end of log")
 
     def test_an_escaped_key_ends_where_it_ends(self):
         key = private_key("RSA ")
@@ -455,7 +530,10 @@ class NothingIsLeft(unittest.TestCase):
         run, end = "AbCdEfGhIjKlMnOp!", "\nlog | "
         for text in (head + end + run * 20_000, (head + end + run * 4_000 + "\n") * 5, head + end + run * 3_000 + end + run * 20_000, head + (end + run * 2_500) * 8, head + end + "Ab1!" * 80_000,
                      ("log | " + head + (end + run * 4) * 8 + "\n") * 600, (head + end + run * 30 + "\n") * 600,
-                     head + (("\\\\n") + "log | " + run * 2_500) * 8):
+                     head + (("\\\\n") + "log | " + run * 2_500) * 8,
+                     # break test of c081a1c0: what stands before a header, and lines that break at CR
+                     "1" * 200_000 + head + "1" * 200_000 + "\n" + run, ("9" * 50 + head[:-1]) * 4_000, (head + "log | " + MIXED * 3 + "\r") * 4_000,
+                     "=" * 100_000 + head + "=" * 100_000 + run, head + ("log | " + MIXED * 8 + "\r") * 5_000):
             began = time.monotonic()
             redaction.redact_text(text)
             self.assertLess(time.monotonic() - began, 3)        # 0.1 s; 4 s for the first at 8,000 runs, once

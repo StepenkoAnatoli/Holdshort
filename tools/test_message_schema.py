@@ -34,6 +34,8 @@ Invariants:
   T15. (follow-up of #348) the triggers refuse every class that is told by its own shape, not the nine of before, and
       let ordinary text through, which they refused where 24 characters stood behind the "sk-" of "task-".
   T16. (same) open_store() gives a store that has the triggers of before those of today.
+  T17. (break test of c081a1c0) a store with the triggers of before that cannot be written (read-only, or locked by another
+      connection) opens with them and gets those of today the next time; one that has none does not open.
 Run as part of the regression gate (folded into tools/run_regression.py).
 """
 from __future__ import annotations
@@ -75,6 +77,15 @@ def windows_link_refused(e: OSError) -> bool:
     1314): the one failure the tests that need a link skip on. Any other failure, and any failure elsewhere, is
     raised by the caller (GPT review of 4c257ce, R42-F2: a skip on any OSError hid other failures)."""
     return sys.platform == "win32" and getattr(e, "winerror", None) == 1314
+
+
+def old_triggers(path: Path) -> None:
+    """Give the store at `path` triggers that are not those of today."""
+    with closing(sqlite3.connect(path)) as conn:
+        for name, when in ((ms.TRIGGER_BI, "INSERT"), (ms.TRIGGER_BU, "UPDATE")):
+            conn.execute(f"DROP TRIGGER {name}")
+            conn.execute(f"CREATE TRIGGER {name} BEFORE {when} ON messages BEGIN SELECT RAISE(ABORT, 'x') WHERE NEW.body GLOB '*gone*'; END")
+        conn.commit()
 
 
 def fresh_db(td: Path) -> Path:
@@ -148,17 +159,49 @@ class MessageSchema(unittest.TestCase):
     def test_t16_a_store_with_the_triggers_of_before_gets_those_of_today(self):
         with tempfile.TemporaryDirectory() as td:
             p = fresh_db(Path(td))
-            old = "SELECT RAISE(ABORT, 'x') WHERE NEW.body GLOB '*gone*'"
-            with closing(sqlite3.connect(p)) as conn:
-                for name, when in ((ms.TRIGGER_BI, "INSERT"), (ms.TRIGGER_BU, "UPDATE")):
-                    conn.execute(f"DROP TRIGGER {name}")
-                    conn.execute(f"CREATE TRIGGER {name} BEFORE {when} ON messages BEGIN {old}; END")
-                conn.commit()
+            old_triggers(p)
             with closing(ms.open_store(p)) as conn, self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("INSERT INTO messages (ts, body, digest) VALUES (0, ?, 'd')", (SAMPLES["xai-key"],))
             before = p.read_bytes()
             ms.open_store(p).close()
             self.assertEqual(p.read_bytes(), before, "a store that has them is left as it was")
+
+    def test_t17_a_store_that_cannot_be_written_opens_with_the_triggers_it_has(self):
+        def triggers(conn):
+            return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"))
+        def connect(path):      # as open_store() does, without its wait of 5 s
+            return closing(sqlite3.connect(path, timeout=0.05))
+        with tempfile.TemporaryDirectory() as td:
+            p = fresh_db(Path(td))
+            with connect(p) as conn:
+                today = triggers(conn)
+            old_triggers(p)
+            with connect(p) as conn:
+                old = triggers(conn)
+            self.assertNotEqual(old, today)
+            with connect(p) as conn:
+                conn.execute("PRAGMA query_only = ON")
+                ms.init_schema(conn)
+                self.assertEqual(triggers(conn), old)
+            for lock in ("BEGIN IMMEDIATE", "BEGIN; SELECT * FROM messages"):     # a writer; a reader, which stops the commit
+                with self.subTest(lock), connect(p) as other, connect(p) as conn:
+                    ms.add_message(other, "one") if lock.startswith("BEGIN;") else None
+                    for step in lock.split("; "):
+                        rows = other.execute(step)
+                    rows.fetchone()
+                    ms.init_schema(conn)
+                    self.assertFalse(conn.in_transaction)
+                    other.rollback()
+                    self.assertEqual(triggers(conn), old)
+            ms.open_store(p).close()
+            with connect(p) as conn:
+                self.assertEqual(triggers(conn), today)
+                for name in today:
+                    conn.execute(f"DROP TRIGGER {name}")
+                conn.commit()
+                conn.execute("PRAGMA query_only = ON")
+                with self.assertRaises(sqlite3.OperationalError):
+                    ms.init_schema(conn)
 
     def test_t3_add_message_redacts_before_insert(self):
         with tempfile.TemporaryDirectory() as td:
