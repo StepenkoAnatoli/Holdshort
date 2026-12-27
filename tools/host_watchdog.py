@@ -630,22 +630,26 @@ def _same_place(a: Path, b: Path) -> bool:
     """Whether a and b name the same file, or would: one file (a hard link, a link, another spelling), or one name in
     one directory, of which either may not exist yet. Yes, too, when the system cannot look one of them up. While a
     directory is absent, the two are one where the names below their nearest common directory are the same: realpath
-    alone tells apart two paths of one directory that no link joins (a bind mount, macOS's /System/Volumes/Data)."""
-    def one(x, y) -> bool:
+    alone tells apart two paths of one directory that no link joins (a bind mount, macOS's /System/Volumes/Data). Two
+    directories that are both there decide it: nothing above them is asked (Codex on 06ca1c49: another folder mounted
+    on one of them)."""
+    def one(x, y) -> bool | None:  # None: one of them is absent
         try:
             return os.path.samefile(x, y)
         except OSError as e:
-            return not _absent(e)
+            return None if _absent(e) else True
     if one(a, b):
         return True
     if _folded(a.name) != _folded(b.name):
         return False
     a, b = (Path(os.path.realpath(p.parent)) for p in (a, b))
-    while not (one(a, b) or _folded(a) == _folded(b)):
+    if _folded(a) == _folded(b):
+        return True
+    while (same := one(a, b)) is None:
         if _folded(a.name) != _folded(b.name) or a == a.parent or b == b.parent:
             return False
         a, b = a.parent, b.parent
-    return True
+    return same
 
 
 def _replacing_problem(path: Path, what: str, *, durable: bool, folder: bool = False) -> str | None:

@@ -464,6 +464,12 @@ class EscalationOut(unittest.TestCase):
                 for out in (b / "new" / "r.json", b / "else" / "s.json", b / "s.json", other / "new" / "s.json"):
                     with self.subTest(out=str(out.relative_to(Path(td).resolve()))):  # controls: other files
                         self.assertIsNone(wd.report_write_problem(out, a / "new" / "s.json"))
+                # "new" is there on both paths, and two folders (another one mounted on b/new): two files, at any depth
+                (a / "new").mkdir()
+                (b / "new").mkdir()
+                for name in ("s.json", "deep/s.json"):
+                    with self.subTest(existing=name):
+                        self.assertIsNone(wd.report_write_problem(b / "new" / name, a / "new" / name))
 
     def test_a_report_beside_the_state_or_in_another_folder_under_its_name_is_written(self):
         with tempfile.TemporaryDirectory() as td:
