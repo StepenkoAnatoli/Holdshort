@@ -321,17 +321,14 @@ process or group id is signalled only while a pidfd or an unreaped process
 holds it, never one that may now be another task's
 ([ADR-0006](docs/adr/0006-cleanup-after-a-normal-exit.md)).
 
-Known limits on Windows (owner decision, 2026-12-08; a follow-up fixes both).
 The supervisor writes its state and its escalation report to a new file and
-renames it over the old one. On POSIX the new file is owner-only (`0600`) and
-never more open than the file it replaces. On Windows it takes the directory's
-inherited access-control list, so a report that had a narrower one can become as
-readable as the directory. The lock on `<state>.lock` refuses a symbolic link or
-reparse point. On POSIX the open itself never follows one (`O_NOFOLLOW`); on
-Windows the check is made before the open, so a link created between the two is
-still followed. The Grok mock host (`hosts/grok/dispatch.py`) is not exposed to
-either on Windows: its ledger lock needs `fcntl.flock` (`_flocked`), so it
-refuses before the supervisor runs.
+renames it over the old one. The new file is its user's alone: on POSIX
+owner-only (`0600`) and never more open than the file it replaces, on Windows
+with an access list that names that user only and inherits nothing from the
+directory (a file system without access lists, such as FAT, keeps none). The
+lock on `<state>.lock` refuses a symbolic link or reparse point, and the open
+itself never follows one. On Windows `foo` and `foo.` name one state, so they
+share one lock.
 
 | Exit code | Meaning |
 | --- | --- |

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **The watchdog signals only what is shown to be the command's, and its files on Windows are its user's alone.**
+  - *Linux, a sandbox that refuses signal 0 through a pidfd (EPERM).* That was taken for proof that the process was still there, so with a reused pid another task's process could be signalled. The kernel's own record of the pidfd decides now; where it cannot be read, nothing is signalled and the result names the process.
+  - *Windows.* A new or replaced state or escalation report gets an access list that names its user only, not the folder's: another account that read them through the folder's list no longer can. The lock's open no longer follows a link made after the check. The states `foo` and `foo.`, one file there, share one lock.
+  - *Grok mock host.* A ledger given by another path of a `--state-dir` that does not exist yet (a bind mount) could be the supervisor's own state file, and the decision was used up before the refusal. It is refused before.
+  - *Tests.* Where a sandbox refuses the Linux subreaper, the crash tests that need it skip with the reason, or fail with `HOLDSHORT_REQUIRE_SECCOMP=1`. B3's preflight has 60 s of its own, kept by its reaper.
+
 - **The regression gate runs several checks at a time, and four holes in it are closed.**
   - *Speed.* `run_regression.py` runs one check per CPU at a time (at most 8; `--jobs N` or `HOLDSHORT_GATE_JOBS`; `--jobs 1` runs them one by one). The six watchdog suites and `test_grok_review_fixes`, which judge processes, pids and seconds, still run with nothing beside them. Each check's output comes whole under its name in the list's order, with the time it took, and the failure reported is the first in that order, as before. A check still running after 30 minutes is killed and fails the gate, which waited for it without end before. A signal to the gate ends its checks too. What a check leaves running when it ends is ended, and named in the output; that alone fails nothing.
   - *Signals.* INT, TERM, HUP or QUIT to the gate goes to the running checks, which get 3 seconds to clean up; then whatever is left of them is killed and the gate exits 128+n, also where nobody reads its output (`| less`).

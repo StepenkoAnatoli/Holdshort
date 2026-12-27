@@ -653,7 +653,7 @@ def _flocked(*paths: Path, create: bool = True):
     except ImportError as exc:  # Windows: refused here, before the reservation and before the supervisor runs
         raise OSError("cross-process locking (fcntl.flock) is unavailable; refusing") from exc
     # So on Windows this dispatcher never reaches the supervisor's report or state writes; its preflight only takes
-    # and releases the supervisor's lock (README, "Known limits on Windows"; owner decision, 2026-12-08).
+    # and releases the supervisor's lock.
     # The lock is on the ledger file itself, not on a separate "<ledger>.lock" (break test of 46fa979): a lock file
     # holds no data, so removing a "stale" one while it is held let a second dispatch lock a new file and reserve
     # the same hash. After the locks each path must still name its locked file (it may have been rotated between
@@ -1452,10 +1452,21 @@ def _name_key(name: str) -> str:
 
 
 def _same_dir(a: Path, b: Path) -> bool:
+    """Whether a and b are one directory, or would be: while one is absent, they are where the names below their nearest
+    common directory are the same. realpath alone tells apart two paths of one directory that no link joins (a bind
+    mount, macOS's /System/Volumes/Data): a ledger under a --state-dir still to be made passed as elsewhere, and the
+    reservation then wrote it where the supervisor keeps its state."""
     try:
         return os.path.samefile(a, b)
     except OSError:  # one is absent: compare where they would be
-        return _name_key(os.path.realpath(a)) == _name_key(os.path.realpath(b))
+        a, b = Path(os.path.realpath(a)), Path(os.path.realpath(b))
+    if _name_key(str(a)) == _name_key(str(b)):
+        return True
+    while _name_key(a.name) == _name_key(b.name) and a != a.parent and b != b.parent:
+        a, b = a.parent, b.parent
+        with contextlib.suppress(OSError):  # still absent: one directory further up
+            return os.path.samefile(a, b)
+    return False
 
 
 def _one_place(a: Path, b: Path) -> bool:
