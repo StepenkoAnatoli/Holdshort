@@ -149,11 +149,10 @@ def _redact_utf8(data: bytes) -> Tuple[bytes, List[dict]]:
     bytes that are white space in latin-1 alone (0x85, 0xA0) end a value in both, where they are no part of a character."""
     errors = "surrogateescape"
     text, spans, at, pos = data.decode("utf-8", errors), [], 0, 0
-    # read as white space that the text does not hold itself, so that a digest is taken of the bytes there were
-    other = [c for c in "\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007" if c not in text] + ["\x85", "\xa0"]
-    spaces = {ord(other[0]): "\udc85", ord(other[1]): "\udca0"}
-    for start, end, name, what in cs.credential_spans(text.replace("\udc85", other[0]).replace("\udca0", other[1])):
-        what = what.translate(spaces)
+    read = text.replace("\udc85", "\x85").replace("\udca0", "\xa0")
+    for start, end, name, what in cs.credential_spans(read):
+        if read.startswith(what, start):        # a digest is taken of the bytes there were
+            what = text[start:start + len(what)]
         begin = at + len(text[pos:start].encode("utf-8", errors))
         at, pos = begin + len(text[start:end].encode("utf-8", errors)), end
         spans.append((begin, at, name, what.encode("utf-8", errors)))

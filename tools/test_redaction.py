@@ -148,6 +148,14 @@ class Coverage(unittest.TestCase):
             _, findings = redaction.redact_bytes(b"\xe9 " + value + b'" \xc2\x85\xc2\xa0')
             self.assertEqual([f["digest"] for f in findings], [hashlib.sha256(value).hexdigest()])
 
+    def test_white_space_a_text_holds_itself_is_not_taken_for_latin_1(self):
+        # review of 888a3fcc: with all of these in the text, a no-break space in the value was hashed as the byte 0xA0
+        spaces = "".join(c for c in map(chr, range(0x80, 0x3001)) if c.isspace())
+        value = "pass" + f'word="{MIXED * 2}\u00a0tail'
+        for other in (b"", b"\x85 \xa0 "):
+            _, findings = redaction.redact_bytes(other + f'{spaces} {value}"'.encode())
+            self.assertEqual([f["digest"] for f in findings], [hashlib.sha256(value.encode()).hexdigest()])
+
     def test_no_character_is_cut_where_latin_1_reads_white_space(self):
         # the second byte of U+00E0 is 0xA0, that of U+2005 is 0x80 and its third 0x85
         for char in "\u00e0\u0105\u2005\u2020\U0001f4a0":
@@ -453,6 +461,9 @@ class NothingIsLeft(unittest.TestCase):
                 ("small letters", "log | ", "log | ", "", small), ("a word before the last", "log | ", "log | ", "", [wide, wide, "key " + last]),
                 ("and nothing before the others", "", "", "", [wide, wide, "key " + last]), ("and more behind it", "> ", "> ", '",', [wide, wide, "key " + last]),
                 ("a tag", "", "", "<br>", [wide, wide, last]), ("another end of the header", 'x "', "log | ", " |", [*long, last]),
+                # review of 888a3fcc: two lines that look like names, and a last one that does not
+                ("names", "log | ", "log | ", "", ["bbxotKcb" + "lttaik73", "tEyXdtoU" + "yqnViy33", "Ab1Cd2Ef"]),
+                ("a path", "log | ", "log | ", "", ["abc/dtoU" + "yqnViy33", "abc/Kcbl" + "ttaik73A", "Ab1Cd2Ef"]),
                 ("a name before all", "line=", "line=", "", [*long, last]), ("one line and a short one", "", "app 1 | ", "", [long[0], long[1][:17]])):
             for newline in ("\n", "\r\n", "\r", "%0A", "\\u000a", "\\\\n"):
                 text = newline.join([before + head + (" here" if name.startswith("another") else after), *(prefix + x + after for x in lines)])

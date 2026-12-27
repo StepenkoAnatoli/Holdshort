@@ -257,6 +257,9 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
         line = _without_break(line)     # the last line has no line break after it
         return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
                 for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
+    def shorter(line, start, size, tail):       # the last one; it can stand at the end of a string of JSON
+        return [r for r in runs(line) if abs(r[0] - start) <= 2 and r[1] < size and (
+                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(line, r[0] + r[1]))]
     column = len(before)
     skip = 0
     for n, (_, line) in enumerate(lines):       # past the fields, and the two lines after one that may be empty but for a wrapper
@@ -285,15 +288,15 @@ def _short_lines_end(lines: list[tuple[int, str]], before: str) -> int | None:
         under = [next((line[at:at + size] for at in range(start - 2, start + 3) if (at, size) in found), "")
                  for (_, line), found in zip(body, near)]
         under = under[:under.index("")] if "" in under else under
+        for _, line in body[len(under):len(under) + 1]:     # the last line can tell that the others are no names
+            under += [line[at:at + length] for at, length, *_ in shorter(line, start, size, tail)]
         if len(under) > 1 and (re.match(r"(?=.{4})[^/]*/", os.path.commonprefix(under)) or all(map(_NAME.fullmatch, under))):
             continue
         left = _SHORT_KEY_MAX
         end = body[0][0] + start + size
         for at, line in body[1:]:
             left -= size
-            # the last one is shorter; it can stand at the end of a string of JSON
-            here = max((r for r in runs(line) if abs(r[0] - start) <= 2 and (r[1] == size or r[1] < size and (
-                r[2] == tail or not tail and re.compile(r"\\{0,16}[\"']").match(line, r[0] + r[1])))),
+            here = max([r for r in runs(line) if abs(r[0] - start) <= 2 and r[1] == size] + shorter(line, start, size, tail),
                        key=lambda r: r[1], default=None)
             if not here or left <= 0:
                 break
