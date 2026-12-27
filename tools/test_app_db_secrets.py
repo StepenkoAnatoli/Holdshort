@@ -93,6 +93,7 @@ Invariants under test (each one is a real failure mode, not decoration):
   A37. (GPT review of 3436ef8e) a row passes one private key or app token, not every one with the same header
   A38. (same) an expired row is named where there is no store to read too
   A35. (same) the tracked baseline is whole
+  A42. (follow-up of #348) two --update-baseline runs at the same time keep each other's rows
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -431,6 +432,37 @@ class AppDbSecrets(unittest.TestCase):
                 if not n:
                     self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "one")[0], 0)
                 self.assertEqual(self._on("2026-05-01", app, baseline)[0], 0, ident)
+
+    def test_a42_two_baseline_updates_at_the_same_time_keep_each_other_s_rows(self):
+        """Each reads the baseline, scans and writes it: the one that wrote last dropped the other's rows."""
+        values = ["ghp_" + f"{n:04}" * 9 for n in range(6)]
+        with tempfile.TemporaryDirectory() as td:
+            baseline, runs = Path(td) / "b.json", []
+            for n, value in enumerate(values):
+                app = make_app(Path(td) / str(n), {"desktop-v2.db": value.encode()})
+                runs.append(subprocess.Popen([sys.executable, str(TOOL), "--db-dir", str(app), "--baseline", str(baseline),
+                                              "--update-baseline", "--note", "one"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            for run in runs:
+                said = run.communicate(timeout=60)[0]
+                self.assertEqual(run.returncode, 0, said)
+            self.assertEqual(set(cads.load_baseline(baseline)), {hashlib.sha256(v.encode()).hexdigest() for v in values})
+            # and without a race: a row that another run wrote during this one's scan stays
+            app, late = make_app(Path(td) / "late", {"desktop-v2.db": FAKE.encode()}), hashlib.sha256(b"late").hexdigest()
+            real = cads.scan_store
+
+            def scan(store):
+                cads.save_baseline(baseline, {**cads.load_baseline(baseline), late: ROW})
+                return real(store)
+            with mock.patch.object(cads, "scan_store", scan):
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--note", "two")[0], 0)
+            self.assertLessEqual({late, hashlib.sha256(FAKE.encode()).hexdigest()}, set(cads.load_baseline(baseline)))
+            # a run that cannot have the baseline to itself says so, and writes nothing
+            before = baseline.read_bytes()
+            with cads._baseline_lock(baseline), mock.patch.object(cads, "LOCK_WAIT_S", 0.1), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", late[:8])[0], 2)
+            self.assertIn("still locked by another run", said.getvalue())
+            self.assertEqual(baseline.read_bytes(), before)
 
     def test_a40_a_quoted_header_and_a_quoted_end_line_are_no_key(self):
         """They stand in two records, and what is written between them is no part of a credential."""

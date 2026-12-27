@@ -198,6 +198,28 @@ class Watcher(unittest.TestCase):
             self.assertEqual(cads.scan_store(app / "projects" / "p1" / "desktop-v2.db"),
                              watch.scan_text(f"x {known} y", prefixes))
 
+    def test_w17_an_expired_and_an_unproven_row_are_named_as_the_check_names_them(self):
+        digest = hashlib.sha256(FAKE.encode()).hexdigest()
+        rows = {digest: {**cads.new_row("github-pat-fine-grained", "unproven", "t")},
+                "0" * 64: {"class": "x", "status": "revoked", "triaged": "2025-01-01", "expires": "2025-02-01", "note": "t"}}
+        expired = "WARN EXPIRED ROW 00000000 (x): recorded as revoked, not looked at since 2025-01-01, expired 2025-02-01"
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td), {"desktop-v2.db": b"x " + FAKE.encode()})
+            baseline, log = Path(td) / "b.json", Path(td) / "w.log"
+            baseline.write_text(json.dumps({"digests": rows}))
+            args = ("--baseline", str(baseline), "--state", str(Path(td) / "s.json"), "--log", str(log))
+            for extra in (("--once",), ("--max-scans", "3", "--poll", "0.01", "--debounce", "0", "--heartbeat", "0.01")):
+                Path(td, "s.json").unlink(missing_ok=True)
+                log.write_text("")
+                r = self._run(app, *extra, *args)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                for said in (r.stdout, log.read_text(encoding="utf-8")):    # each once, however many passes
+                    self.assertEqual((said.count(expired), said.count("WARN 1 baselined string(s) in these stores may be valid")), (1, 1), said)
+            # with no store to read, the expired one
+            (app / "projects" / "p1" / "desktop-v2.db").unlink()
+            r = self._run(app, "--once", *args)
+            self.assertEqual((r.returncode, r.stdout.count(expired), "may be valid" in r.stdout), (0, 1, False), r.stdout)
+
     # W5 -------------------------------------------------------------------
     def test_w5_store_change_triggers_the_scan(self):
         with tempfile.TemporaryDirectory() as td:

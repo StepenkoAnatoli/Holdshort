@@ -308,8 +308,18 @@ def main(argv: list[str] | None = None) -> int:
             log.write(line + "\n")
             log.flush()
 
+    warned: set[str] = set()
+
+    def warn(warnings: list[str]) -> None:
+        """Each once in a run of the watcher: a pass repeats what the one before it found."""
+        for w in warnings:
+            if w not in warned:
+                warned.add(w)
+                emit(f"{now_iso()} WARN {w}")
+
     try:
-        cads.load_baseline(args.baseline)      # a malformed baseline is fatal, not "clean"
+        # a malformed baseline is fatal, not "clean"; an expired row is named with a store to read or none, as the check does
+        warn(cads.expired_warnings(cads.load_baseline(args.baseline)))
     except cads.FailClosed as e:
         print(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
@@ -327,7 +337,6 @@ def main(argv: list[str] | None = None) -> int:
     alerted: dict[str, dict] = state.get("alerted", {})
     scans = int(state.get("scans", 0))
     alerts = int(state.get("alerts", 0))
-    warned: set[str] = set()
     first_sig: dict[str, list[int]] | None = None
     last_scan: float | None = None
     quiet_since: float | None = None
@@ -339,16 +348,14 @@ def main(argv: list[str] | None = None) -> int:
         started = time.perf_counter()
         hits, warnings, incomplete = scan_stores(stores, args.max_bytes)
         cost = time.perf_counter() - started
-        for w in warnings:
-            if w not in warned:
-                warned.add(w)
-                emit(f"{now_iso()} WARN {w}")
+        warn(warnings)
         try:
             baseline = cads.load_baseline(args.baseline)   # re-read: triage can change it
         except cads.FailClosed as e:
             emit(f"{now_iso()} FAIL-CLOSED {e}")
             verdict = 2
             return 0, True
+        warn(cads.expired_warnings(baseline) + cads.unproven_warnings(baseline, {d for *_, d in hits}))
         fresh = [(s, n, o, d) for (s, n, o, d) in hits if d not in baseline]
         new_alerts = [h for h in fresh if h[3] not in alerted]
         for store, name, offset, digest in sorted(new_alerts, key=lambda h: (str(h[0]), h[2])):
