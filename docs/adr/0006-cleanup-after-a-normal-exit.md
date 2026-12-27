@@ -78,8 +78,9 @@ The paths:
   after that read. Each pid read in between therefore named the process its pidfd holds. Start times are not used.
   Signal 0 through the pidfd shows it. An `EPERM` alone does not: a seccomp filter answers it for a reaped process too.
   Then the kernel's record of the pidfd decides (`Pid:` in `/proc/self/fdinfo/<pidfd>`, -1 once reaped, read where
-  `NSpid:` is there too, Linux 5.5). Where that cannot be read, neither the process nor anything below it is signalled,
-  and the cleanup's detail names it (follow-up of 2026-12-27; `EPERM` counted as unreaped before). A
+  `NSpid:` is there too, Linux 5.5). Where that cannot be read, only the keeper's own children are signalled, by
+  pid, as without pidfds (next path), and a deeper process once it has become one. Any other is not, nor is anything
+  below it, and a failed cleanup's detail names it (follow-up of 2026-12-27; `EPERM` counted as unreaped before). A
   process whose entry no longer fits is left for the next sweep, which reaches it as the keeper's child once its parent
   ends. The sweep repeats until the kernel says the keeper has no child, also when the supervisor dies (within 5 s
   there), and an empty scan does not end it: the scan is not atomic (GPT's third review). This replaces ADR-0004's

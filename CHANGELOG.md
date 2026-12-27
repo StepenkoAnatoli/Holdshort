@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Watchdog follow-ups of #354.** `--escalation-out` given by another path of the state's folder, which does not exist yet (a bind mount), is refused before the command runs; the report was lost after it. On Linux, where a sandbox refuses signal 0 through a pidfd and its `/proc` record cannot be read either, a timeout ends the command's tree again, through the keeper's own children, whose pids cannot be reused. The containment and failure-path tests skip where the subreaper is refused, or fail with `HOLDSHORT_REQUIRE_SECCOMP=1`, as CI sets it; the crash tests also run under a non-ASCII `TMPDIR` in the C locale and on file systems with short names.
+
 - **The watchdog signals only what is shown to be the command's, and its files on Windows are its user's alone.**
   - *Linux, a sandbox that refuses signal 0 through a pidfd (EPERM).* That was taken for proof that the process was still there, so with a reused pid another task's process could be signalled. The kernel's own record of the pidfd decides now; where it cannot be read, nothing is signalled and the result names the process.
   - *Windows.* A new or replaced state or escalation report gets an access list that names its user only, not the folder's: another account that read them through the folder's list no longer can. The lock's open no longer follows a link made after the check. The states `foo` and `foo.`, one file there, share one lock.

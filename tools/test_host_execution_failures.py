@@ -50,7 +50,7 @@ Added with the follow-up of 2026-12-27:
   F14. Linux: a sandbox answers signal 0 through another process's pidfd with EPERM, whether that process is there or
        not (its probe on the caller's own pidfd passes). EPERM was taken for "unreaped", so a reaped parent whose pid
        another process had taken vouched for that process's child, which was signalled. The kernel's record of the
-       pidfd decides now; where it cannot be read, nothing is signalled and the result says so.
+       pidfd decides now; where it cannot be read, only the keeper's own children are signalled, by pid.
 """
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ TOOLS = ROOT / "tools"
 WINDOWS = os.name == "nt"
 LINUX = sys.platform.startswith("linux")
 sys.path.insert(0, str(TOOLS))
-from test_watchdog_containment import TREE, alive, gone_within, kill_quietly, pidfd_kill_reach  # noqa: E402
+from test_watchdog_containment import TREE, alive, gone_within, kill_quietly, pidfd_kill_reach, subreaper_needed  # noqa: E402
 
 # runs in a child process: host_execution with the injection the case names, then prints the result as JSON
 HARNESS = r'''
@@ -278,6 +278,7 @@ class Failures(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the /proc sweep and the subreaper are Linux")
     def test_f1_a_descendant_the_scan_misses_is_never_reported_verified(self):
+        subreaper_needed()
         r = self.harness("hidden")
         self.assertIsNotNone(r, "the run did not return")
         pid = self.grandchild()
@@ -289,6 +290,7 @@ class Failures(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_f5_a_supervisor_with_another_child_still_verifies_and_leaves_that_child_alone(self):
+        subreaper_needed()
         r = self.harness("busy")
         self.assertIsNotNone(r, "the run did not return")
         pid = self.grandchild()
@@ -457,9 +459,10 @@ import host_execution as he
 case, real, me = sys.argv[2], signal.pidfd_send_signal, os.getpid()
 own = lambda fd: f"Pid:\t{me}\n" in open(f"/proc/self/fdinfo/{fd}").read()
 def refused(fd, sig, *args):  # as a selective seccomp filter: signal 0 to any process but this one, there or not
-    if sig == 0 and not own(fd):
+    if (sig == 0 or stays) and not own(fd):
         raise PermissionError(1, "Operation not permitted (a stand-in)")
     return real(fd, sig, *args)
+stays = case == "unproven-below"  # there every signal: the command is shown to be the keeper's, and stays
 signal.pidfd_send_signal = refused
 sleeper = lambda: he._Child(["sleep", "60"], start_new_session=True)
 out = {}
@@ -493,15 +496,27 @@ elif case == "reused":  # PID was a child of this process, is reaped, and names 
         os.kill(child, signal.SIGKILL)
     stranger.kill()
     stranger.wait()
-elif case == "unproven":  # nothing shows whether the command is reaped: the kernel's record cannot be read either
+elif case.startswith("unproven"):  # nothing shows whether a process is reaped: the record is unreadable too
     if not he._become_subreaper():
         out["unusable"] = he._why_no_subreaper()
     else:
         he._pidfd_shows_unreaped = lambda fd: None
-        p = sleeper()
-        out["cleanup"], out["detail"] = he._terminate_posix(p, 0.5)
-        out["pid"], out["alive"] = p.pid, p.poll() is None
-        p.kill()
+        p = he._Child(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE, start_new_session=True)
+        out["pid"], out["below"] = p.pid, int(p.stdout.readline())
+        kill, out["killed"] = os.kill, []
+        if stays:
+            he._pidfd_shows_unreaped = lambda fd: True if f"Pid:\t{p.pid}\n" in open(f"/proc/self/fdinfo/{fd}").read() else None
+        def recorded(pid, sig):  # "unproven-kept": the kernel refuses the signal, so the command stays
+            out["killed"].append(pid)
+            if case == "unproven-kept":
+                raise PermissionError(1, "Operation not permitted (a stand-in)")
+            kill(pid, sig)
+        os.kill = recorded
+        out["cleanup"], out["detail"] = he._terminate_posix(p, 1.0)
+        os.kill = kill
+        out["alive"] = [pid for pid in (p.pid, out["below"]) if (he._proc_stat(pid) or "Z")[0] != "Z"]
+        for pid in out["alive"]:
+            os.kill(pid, signal.SIGKILL)
         p.wait()
 print(json.dumps(out))
 '''
@@ -536,14 +551,27 @@ print(json.dumps(out))
         self.need_pidfd_record()
         self.assertTrue(self.pidfd_case("reused")["child_alive"], "another task's process was signalled")
 
-    @unittest.skipUnless(LINUX, "pidfds are Linux")
-    def test_f14_what_cannot_be_shown_ours_is_not_signalled_and_the_result_says_so(self):
+    def unproven(self, case: str) -> dict:
         self.need_pidfd_record()
-        r = self.pidfd_case("unproven")
-        if "unusable" in r:
-            self.skipTest(f"no subreaper here: {r['unusable']}")
-        self.assertEqual((r["cleanup"], r["alive"]), ("failed", True), r)
-        self.assertIn(f"nothing was signalled to {r['pid']} or below", r["detail"])
+        subreaper_needed()
+        r = self.pidfd_case(case)
+        self.assertNotIn("unusable", r)
+        return r
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_f14_without_any_proof_the_keepers_own_children_are_still_ended(self):
+        r = self.unproven("unproven")
+        self.assertEqual((r["cleanup"], r["alive"]), ("verified", []), r)
+        self.assertEqual(r["killed"][0], r["pid"], r)  # the process below it only once it was the keeper's child
+
+    @unittest.skipUnless(LINUX, "pidfds are Linux")
+    def test_f14_only_the_keepers_own_children_are_signalled_without_proof(self):
+        r = self.unproven("unproven-kept")
+        self.assertEqual((r["cleanup"], r["alive"]), ("failed", [r["pid"], r["below"]]), r)
+        self.assertEqual(set(r["killed"]), {r["pid"]}, r)
+        r = self.unproven("unproven-below")
+        self.assertEqual((r["cleanup"], r["alive"], r["killed"]), ("failed", [r["pid"], r["below"]], []), r)
+        self.assertIn(f"nothing was signalled to {r['below']} or below", r["detail"])
 
 
 if __name__ == "__main__":
