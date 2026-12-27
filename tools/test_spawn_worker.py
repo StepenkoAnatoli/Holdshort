@@ -63,6 +63,8 @@
   S47. a lock can be taken by everyone who may write its directory, whatever the umask of the one who made it
   S45. a registry given through a symlink is the file it names, and stays so, `link/..` included
   S46. the record names the commit the branch was cut from
+  S48. an interrupted spawn leaves a registered worker, which cleanup removes
+  S49. a rollback that cannot take the registry entry out says so
 Run as part of the regression gate (tools/run_regression.py). Throwaway repos,
 isolated git config, no network.
 """
@@ -1404,6 +1406,43 @@ class SpawnWorker(unittest.TestCase):
         _git(self.repo, "commit", "--allow-empty", "-qm", "main moves on", env=self.env)
         self.assertEqual(rec["base_commit"], start)
         self.assertEqual(json.loads(self.reg.read_text())["workers"]["a3f9c1d2"]["base_commit"], start)
+
+    # S48 ---------------------------------------------------------------------
+    # An interrupted spawn left a worktree and a branch no registry named: cleanup refused them, and so did a spawn of the
+    # same id. The worker is registered first now, so cleanup takes what an interruption leaves, wherever it falls.
+    def test_s48_an_interrupted_spawn_leaves_a_registered_worker_that_cleanup_removes(self):
+        real = sw._git
+        for task_id, at, after in (("a3f9c1d2", ("worktree", "add"), False), ("b4e0d2e3", ("worktree", "add"), True),
+                                   ("c5f1e3a4", ("rev-parse", "--absolute-git-dir"), False)):
+            def interrupted(cwd, *args, env=None):
+                if args[:2] == at:
+                    if after:
+                        real(cwd, *args, env=env)
+                    raise KeyboardInterrupt
+                return real(cwd, *args, env=env)
+            with self.subTest(at=at, after=after):
+                with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+                    self._spawn(task_id=task_id)
+                self.assertTrue(self._registered(task_id))
+                there = (self.wts / task_id).exists()
+                self.assertEqual(there, after or at[0] == "rev-parse")
+                sw.cleanup(self.repo, self.reg, task_id, confirm_removed=not there, env=self.env)
+                self._nothing_spawned(task_id)
+                self._spawn(task_id=task_id)
+
+    # S49 ---------------------------------------------------------------------
+    def test_s49_a_rollback_that_cannot_take_the_entry_out_says_so(self):
+        real_save, saves = sw.save_registry, []
+
+        def first_only(path, doc):
+            saves.append(path)
+            if len(saves) > 1:
+                raise OSError("disk full")
+            real_save(path, doc)
+        with mock.patch.object(sw, "save_registry", first_only), self.assertRaises(sw.FailClosed) as refused:
+            self._spawn(task_id="a3f9c1d2")
+        self.assertIn("NOT fully rolled back (the registry still holds a3f9c1d2 (disk full))", str(refused.exception))
+        self.assertFalse((self.wts / "a3f9c1d2").exists())
 
 
 if __name__ == "__main__":

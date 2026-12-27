@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).
+  - *Not readable is not "nothing found".* The app-store watcher exits 2 and names a folder it cannot list (`--once` exited 0). The secrets scan fails on a tracked file it cannot look up, the live-fill gate on a sheet that is there but is no file, and the custody check on a root that is no directory.
+  - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.
+  - *Credential baseline.* Two `--update-baseline` runs of `check_credential_hygiene.py` at the same time keep each other's rows (the lock and the retry of the transcript-store check, whose lock is now open to everyone who may write the baseline's folder), and a baseline that cannot be looked up is no longer read as empty.
+  - *Gate.* A check whose kept output is deleted or cut before it is printed fails by name. A green gate stays green under `python -bb`.
+  - *Spawn.* `spawn_worker.py` registers a worker before it creates the worktree, so an interrupted spawn can be removed with `cleanup` (with `--confirm-removed` where no worktree was made). `guard_launch.py --require-shared-plan` refuses the entry of a spawn that did not finish.
+  - *Windows.* `review_evidence.py` ends its report in `\n` everywhere.
+
 - **The watchdog signals only what is shown to be the command's, and its files on Windows are its user's alone.**
   - *Linux, a sandbox that refuses signal 0 through a pidfd (EPERM).* That was taken for proof that the process was still there, so with a reused pid another task's process could be signalled. The kernel's own record of the pidfd decides now; where it cannot be read, nothing is signalled and the result names the process.
   - *Windows.* A new or replaced state or escalation report gets an access list that names its user only, not the folder's: another account that read them through the folder's list no longer can. The lock's open no longer follows a link made after the check. The states `foo` and `foo.`, one file there, share one lock.

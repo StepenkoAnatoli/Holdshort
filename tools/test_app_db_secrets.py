@@ -97,6 +97,7 @@ Invariants under test (each one is a real failure mode, not decoration):
   A42. (same) two --update-baseline runs at the same time keep each other's rows
   A44. (review of 13880340) a baseline that cannot be looked up fails CLOSED, and an update loses none of its rows
   A43. (Windows CI on a4fcd551) a baseline that Windows refuses for a moment is tried again, then fails CLOSED
+  A45. (Codex on a1dcdc69) the lock of the baseline is open to everyone who may write beside it
   A29. (break test of 43b032e, H2) --committed-tree's help names the refusal of a link the commit holds, where it
        still said links were followed "wherever they lead"
 
@@ -476,6 +477,39 @@ class AppDbSecrets(unittest.TestCase):
                 self.assertEqual(self._on("2026-05-01", app, baseline, "--update-baseline", "--row", late[:8])[0], 2)
             self.assertIn("still locked by another run", said.getvalue())
             self.assertEqual(baseline.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_a45_the_baseline_s_lock_is_open_to_all_who_may_write_beside_it(self):
+        """Codex on a1dcdc69: it was made 0644 and opened to write, so after one run by root nobody else could update."""
+        with tempfile.TemporaryDirectory() as td:
+            umask = os.umask(0o022)
+            try:
+                for mode, want in ((0o2775, 0o664), (0o755, 0o644)):
+                    folder = Path(td) / f"{mode:o}"
+                    folder.mkdir()
+                    folder.chmod(mode)
+                    with cads._baseline_lock(folder / "b.json"):
+                        pass
+                    self.assertEqual((folder / ".b.json.lock").stat().st_mode & 0o777, want)
+            finally:
+                os.umask(umask)
+            real, baseline = os.open, folder / "b.json"
+
+            def read_only(path, flags, *a, **kw):   # as root's lock is to another account
+                if flags & os.O_RDWR and not flags & os.O_CREAT:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real(path, flags, *a, **kw)
+            with mock.patch.object(os, "open", read_only), mock.patch.object(cads, "LOCK_WAIT_S", 0.1), \
+                    cads._baseline_lock(baseline), self.assertRaisesRegex(cads.FailClosed, "still locked"):
+                with cads._baseline_lock(baseline):
+                    pass
+            lock = folder / ".b.json.lock"
+            for make in (lambda: lock.symlink_to(folder / "elsewhere"), lambda: os.mkfifo(lock)):
+                lock.unlink()
+                make()
+                with self.assertRaisesRegex(cads.FailClosed, "cannot be opened"), cads._baseline_lock(baseline):
+                    pass
+            self.assertFalse((folder / "elsewhere").exists())
 
     def test_a43_a_baseline_that_windows_holds_for_a_moment_is_tried_again(self):
         """Windows CI on a4fcd551: os.replace() is refused while another run reads the baseline, which takes no lock, and

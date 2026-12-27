@@ -267,6 +267,21 @@ class DecodePolicy(unittest.TestCase):
     def test_h1_plain_utf8_still_caught(self):
         self.assertTrue(self._hit_in_leak_bytes(self.KEY.encode("utf-8")))
 
+    def test_h3_a_tracked_file_that_cannot_be_looked_up_fails_closed(self):
+        """Path.is_file() says no to one (a link loop; from Python 3.14 on, any error), and it was passed over."""
+        real = Path.stat
+
+        def refused(path, **kw):
+            if path.name == "shut.txt":
+                raise OSError(40, "Too many levels of symbolic links")
+            return real(path, **kw)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cs, "ROOT", Path(td)), \
+                mock.patch.object(cs, "tracked_files", lambda: ["gone.txt", "shut.txt"]), \
+                mock.patch.object(Path, "stat", refused), \
+                mock.patch.object(os.path, "isfile", lambda p: False):      # what is_file() asks in newer versions
+            with self.assertRaisesRegex(cs.UnscannableError, "shut.txt cannot be looked up"):
+                cs.scan()
+
     def test_h2_undecodable_fails_closed(self):
         # bytes invalid in utf-8, utf-16-le, utf-16-be, and utf-16 alike:
         # odd-length AND no BOM kills every candidate in one shot.

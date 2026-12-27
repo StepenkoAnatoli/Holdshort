@@ -315,6 +315,17 @@ def tally_summary(sheet: dict, prices=None) -> dict:
     }
 
 
+def nothing_at(path: Path) -> bool:
+    """Whether nothing is at `path`: not so for a directory, a link that leads nowhere, or a name that cannot be looked up."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def summarize_sheet(sheet_path: Path) -> tuple:
     """Load a sheet: (summary, None) on success, (None, 2) if missing/corrupt."""
     if not sheet_path.is_file():
@@ -631,9 +642,12 @@ def main(argv=None) -> int:
 
     p = Path(args.sheet)
     if not p.is_file():
-        if getattr(args, "mode", "full") == "gate":
+        if getattr(args, "mode", "full") == "gate" and nothing_at(p):
             _say("live_fill_tally(gate): no sheet present — no live session state to audit; PASS")
             return 0
+        if not nothing_at(p):
+            print(f"live_fill_tally: {p} is there but is not a file, so it cannot be read", file=__import__("sys").stderr)
+            return 2
         print(f"live_fill_tally: sheet missing at {p} — run gen_live_fill_sheet.py", file=__import__("sys").stderr)
         return 2
     try:

@@ -36,6 +36,7 @@ from __future__ import annotations
 import bisect
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -619,8 +620,13 @@ def scan() -> list[str]:
         suffix = p.suffix.lower()
         if suffix in _SKIP_EXTENSIONS:
             continue
-        if not p.is_file():
+        try:
+            if not stat.S_ISREG(p.stat().st_mode):
+                continue
+        except (FileNotFoundError, NotADirectoryError):     # deleted in the working tree
             continue
+        except OSError as e:        # Path.is_file() says no for some of these, and the file went unscanned
+            raise UnscannableError(f"{rel} cannot be looked up ({e.strerror})") from e
         # Genuine media cannot be decoded as text. Keep text disguised with
         # a .mp4 suffix in the scan corpus rather than adding a blanket skip.
         if suffix == '.mp4' and is_mp4_container(p):

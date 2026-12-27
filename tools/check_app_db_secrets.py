@@ -100,6 +100,7 @@ TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import check_secrets as cs  # noqa: E402  (reuse the audited pattern definitions)
+import spawn_worker  # noqa: E402  (_open_lock())
 import user_checkout  # noqa: E402
 
 APP_DIR_ENV = "FREEBUFF_APP_DB_DIR"
@@ -189,7 +190,8 @@ def store_files(app_dir: Path, strict: bool = False) -> list[Path]:
     (user_checkout.name_matches(), as the commit's walk does: case folded on Windows). A directory that is one
     above it in the walk (user_checkout.cycle(): a junction back up) fails closed the first time it is met; the
     walk went round it until the system refused a lookup through too many links (GPT review of ec2a8f0, R22-F2).
-    The watcher (tools/watch_app_db_secrets.py) calls it without."""
+    The watcher (tools/watch_app_db_secrets.py) calls it without only once this has failed, for the stores it can
+    still find."""
     if not strict:
         return sorted(app_dir.rglob(STORE_GLOB))
     found: list[Path] = []
@@ -383,8 +385,13 @@ def save_baseline(path: Path, digests: dict[str, dict[str, str]]) -> None:
         _check_row(digest, row)
     # written beside the baseline and moved over it once complete: a failed write leaves the triage record as it was
     text = json.dumps(doc, indent=2) + "\n"
+    _replace_shared(path, lambda: _replace_atomically(path, lambda fh: fh.write(text)))
+
+
+def _replace_shared(path: Path, replace) -> None:
+    """replace(), which replaces the baseline at `path`, tried again as _while_shared() does."""
     try:
-        _while_shared(lambda: _replace_atomically(path, lambda fh: fh.write(text)), REPLACE_WAIT_S)
+        _while_shared(replace, REPLACE_WAIT_S)
     except PermissionError as e:
         if not _WINDOWS:
             raise
@@ -424,10 +431,11 @@ def _baseline_lock(path: Path):
     target = Path(os.path.realpath(path))
     lock = target.parent / f".{target.name}.lock"
     try:
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        held = spawn_worker._open_lock(lock, getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
         raise FailClosed(f"the lock of the baseline {lock} cannot be opened ({e}); nothing was written") from e
-    try:
+    with held:      # its end lets the lock go
+        fd = held.fileno()
         deadline = time.monotonic() + LOCK_WAIT_S
         while True:
             try:
@@ -446,8 +454,6 @@ def _baseline_lock(path: Path):
                                      "nothing was written") from e
             time.sleep(0.05)
         yield
-    finally:
-        os.close(fd)        # lets the lock go
 
 
 def _replace_atomically(path: Path, write, *, newline: str | None = None) -> None:
