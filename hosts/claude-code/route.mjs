@@ -135,15 +135,23 @@ function entriesBeforeHole(list) {
   return entries;
 }
 const nestedMore = (limit) => `nests objects and arrays more than ${limit} deep`;
+// nestsDeeper for a request, whose previousResult is an Outcome with a bound of its own: it is counted from its own top,
+// not from the request's. Counted from the request's, an Outcome that outcome stored, 64 deep, made the task's next
+// request 65 deep, and decide refused it (twenty-first break test of #193: H8)
+function requestDeeper(r, limit) {
+  if (r === null || typeof r !== 'object' || !Object.hasOwn(r, 'previousResult')) return nestsDeeper(r, limit);
+  const { previousResult, ...rest } = r;
+  return nestsDeeper(rest, limit) || nestsDeeper(previousResult, limit);
+}
 // what the lead gives route.mjs is refused first, named, as invalid input (exit 2): a list with a hole, then its depth,
 // before any other walk. The hole check stops at a list's first missing index, where the depth walk and the credential
 // scan read up to its nominal length: the credential scan alone walked new Array(2 ** 32 - 1) for more than a minute
 // before the policy's hole was named (GPT review of #193, round 53: R53-F2). `invalidAs` begins the hole's reason, as
 // the input's own checks begin theirs
-function checkInputDepth(value, what, invalidAs) {
+function checkInputDepth(value, what, invalidAs, deeper = nestsDeeper) {
   const hole = holeIn(value);
   if (hole !== null) throw invalid(`${invalidAs}${holeText(hole)}`);
-  if (nestsDeeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
+  if (deeper(value, MAX_JSON_DEPTH)) throw invalid(`${what} ${nestedMore(MAX_JSON_DEPTH)}, so nothing is read from it or written`);
 }
 // the first hole in a value, an index of a list with no entry, as its path ('profiles[1]', 'readings[0]'), else null.
 // JSON has no holes, so nothing route.mjs parses holds one, but a list built in code can (new Array(1), [, x], delete
@@ -674,11 +682,20 @@ function inside(dir, path) {
 // is named with route.mjs's own message, or with the error's code, not Node's message, which repeats the path (ninth
 // break test of #193: H3; a decisions/ that is a file gave the policy's reason Node's "ENOTDIR: not a directory,
 // scandir ...")
+// with what a reference looks up, found once and not by reading the ledger for each reference
+function indexed(records, catMap) {
+  const at = (r) => `${r['task-id']}#${r.seq}`;
+  return {
+    records, catMap, byTask: decisionsByTask(records), dispatches: dispatchIndex(records),
+    outcomes: new Map(records.filter((r) => r.kind === 'outcome').map((r) => [at(r), r])),
+    latest: new Map(latestOutcomes(records).map((r) => [outcomeKey(r), r]))
+  };
+}
 function storeOf(stores, dir) {
   if (!stores.has(dir)) {
     try {
       const records = readLedger(dir);
-      stores.set(dir, { records, catMap: categoryMap(dir, records) });
+      stores.set(dir, indexed(records, categoryMap(dir, records)));
     } catch (e) {
       stores.set(dir, { error: e instanceof RouterError ? e.message : e?.code ?? 'error' });
     }
@@ -720,19 +737,19 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   const dir = dirname(dirname(file));
   const store = storeOf(stores, dir);
   if (store.error) return `the outcome store ${dir} is unreadable (${store.error})`;
-  const rec = store.records.find((r) => r.kind === 'outcome' && r['task-id'] === ref.task && r.seq === ref.seq);
+  const rec = store.outcomes.get(`${ref.task}#${ref.seq}`);
   const named = `its outcome record ${ref.task} seq ${ref.seq}`;
   if (!rec) return `${ref.path} has no outcome record ${ref.task} seq ${ref.seq} in ${ledgerPath(dir)}: a reference names an Outcome the host recorded`;
   // one outcome per dispatch (spec-v2 §10.5, decision-trace.md §4), the rule rate counts by (latestOutcomes): a later
   // outcome record for the same dispatch supersedes this one, whatever its value (F2)
-  const last = latestOutcomes(store.records).find((r) => outcomeKey(r) === outcomeKey(rec));
+  const last = store.latest.get(outcomeKey(rec));
   if (last && last !== rec) return `${ref.path} is superseded by outcome record ${ref.task} seq ${last.seq} (${outcomeValue(last) ?? last.detail}) for the same dispatch (seq ${rec['dispatch-seq']})`;
   // the record holds what outcome derived from the file it wrote: its result, its owner's tuple, its fingerprint when it
   // was one, and the dispatch it answers (R47-3)
   if (outcomeValue(rec) !== o.outcome) return `${ref.path} records outcome ${o.outcome}, but ${named} records ${outcomeValue(rec) ?? 'none'}`;
   if (tupleId(rec.profile) !== owner) return `${ref.path} is an outcome of ${owner}, but ${named} is of ${tupleId(rec.profile) ?? 'no profile'}`;
   if ((FINGERPRINT.test(o['original-brief-fingerprint']) ? o['original-brief-fingerprint'] : null) !== rec['brief-fingerprint']) return `${ref.path} names another original-brief-fingerprint than ${named} records`;
-  const disp = store.records.find((r) => r.kind === 'dispatch' && r['task-id'] === ref.task && r.seq === rec['dispatch-seq']);
+  const disp = store.dispatches.get(`${ref.task}#${rec['dispatch-seq']}`);
   if (!disp || tupleId(disp.profile) !== owner) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${rec['dispatch-seq'] ?? 'none'}, which is not a dispatch of ${owner} in ${ledgerPath(dir)}`;
   // an Outcome answers a unit already handed out: the dispatch it names was recorded before its record, as outcome records
   // it. One recorded after it was found, and its Brief and decision checked, so an Outcome predating its dispatch qualified
@@ -740,13 +757,13 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   if (!(disp.seq < rec.seq)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} answers dispatch seq ${disp.seq}, recorded after it: an Outcome answers a dispatch recorded before it`;
   // the Brief the record names is the dispatch's own: a record that agrees with its Outcome on another decision's Brief
   // is not evidence of this dispatch (R48-1)
-  if (rec['brief-fingerprint'] !== dispatchBrief(store.records, disp)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} names another Brief than dispatch seq ${disp.seq}, the dispatch it answers`;
+  if (rec['brief-fingerprint'] !== dispatchBrief(store.records, disp, store.byTask)) return `${ref.path}'s outcome record ${ref.task} seq ${ref.seq} names another Brief than dispatch seq ${disp.seq}, the dispatch it answers`;
   // the decision the dispatch names is one of the task's, earlier than the dispatch, and the Brief the dispatch carries
   // (when it carries one) is that decision's: a decision-seq naming no decision fell back to the task's latest decision
   // for the tier, and a dispatch edited to another Brief with its record and Outcome loaded (GPT review of #193, round
   // 48: R48-2). A dispatch written before decision-seq was made under the task's latest decision before it
   const bySeq = Object.hasOwn(disp, 'decision-seq');
-  const { dec, why } = dispatchLink(store.records, disp, ` in ${ledgerPath(dir)}`);
+  const { dec, why } = dispatchLink(store.records, disp, ` in ${ledgerPath(dir)}`, store.byTask);
   if (why) return `${ref.path}'s dispatch seq ${disp.seq}${why}`;
   if (o.ts != null && isoMs(o.ts) === null) return `${ref.path} has a ts that is not ${ISO_TIME}`;
   const ts = o.ts ?? rec.ts;
@@ -761,14 +778,14 @@ function resolveReference(ref, pr, baseDir, stores, isProfileId) {
   // it). The task's latest file stood for every such dispatch, so an outcome of a first decision at T2 was cited at a
   // later decision's T3 (GPT review of #193, round 49: R49-3)
   // learn reads the same file (decisionFileOf), so an outcome is counted at the decision a reference to it names, and as
-  // unknown where no file tells that decision (F9). The checks around it are the reference's alone: an outcome whose
-  // dispatch's link to its decision is wrong, or whose seqs are out of order, neither of which a trace route.mjs wrote
-  // holds, is counted by learn and refused here (fourteenth break test of #193: H10; this said an outcome is counted only
-  // where it can be cited). A decision file naming another Brief than its ledger decision is no longer one of them: learn
+  // unknown where no file tells that decision (F9). Two of the checks above are the reference's alone: an outcome whose
+  // dispatch carries another Brief than its decision, or is recorded after it, neither of which a trace route.mjs wrote
+  // holds, is counted by learn and refused here (fourteenth break test of #193: H10). A dispatch that names no earlier
+  // decision, or is another profile's, leaves the outcome unknown to learn too. A decision file naming another Brief than its ledger decision is no longer one of them: learn
   // counts that outcome as unknown (the class of R56-F1; GPT review of #193, round 57: R57-F1)
   const changed = editedFile(m, dec.seq);
   if (changed) return `decision file ${changed.file} in ${join(dir, 'decisions')} was changed after it was decided: ${changed.why}; restore it`;
-  const decFile = decisionFileOf(store.records, m, disp);
+  const decFile = decisionFileOf(store.records, m, disp, store.byTask);
   if (!decFile && bySeq) return `no decision file for ${ref.task} seq ${dec.seq} in ${join(dir, 'decisions')}`;
   if (!decFile) {
     const made = `${ref.path}'s dispatch seq ${disp.seq}, written without decision-seq, was made under decision seq ${dec.seq}, which has no decision file in ${join(dir, 'decisions')}`;
@@ -804,7 +821,9 @@ function gradeProblem([, n, category, tier, grade, count], pr, baseDir, stores) 
     let read;
     try {
       read = !existsSync(path) ? { error: `${at} does not exist (resolved against the policy file's directory ${baseDir}): a grade entry names a run the trace holds` }
-        : !inside(baseDir, path) ? { error: `${at} leaves the policy file's directory ${baseDir}` } : { obs: readObservations(path, at, 'it supports no grade entry').obs };
+        : !inside(baseDir, path) ? { error: `${at} leaves the policy file's directory ${baseDir}` } : readObservations(path, at, 'it supports no grade entry');
+      const bad = read.obs && Object.entries(read.obs).flatMap(([key, o]) => CALIBRATION_TASKS.map((task) => malformedTask(task, key, o))).find(Boolean);
+      if (bad) read = { error: `${at}: ${bad}; it supports no grade entry` };
     } catch (e) { read = { error: e instanceof RouterError ? e.message : `${at} cannot be read (${e?.code ?? 'error'})` }; }
     stores.set(path, read);
   }
@@ -1240,6 +1259,47 @@ function validateLedgerRecord(r) {
   return null;
 }
 
+// the ledger records and the category map computeDecision is given, checked once, as their readers check them (decide's come
+// from ledgerAt and categoryMap, which did). Unchecked, each key they were read by was guarded alone (R56-F2, R58-F1,
+// R59-F1, R59-F2)
+function checkRecords(records) {
+  const fail = (m) => { throw invalid(`invalid ledger records: ${m}`); };
+  if (!Array.isArray(records)) fail('expected a list of ledger records, as ledger.jsonl holds');
+  const gap = holeIn(records, 'records');
+  if (gap !== null) fail(holeText(gap));
+  const walked = new Map();
+  const lastSeq = new Map();
+  for (const [i, r] of records.entries()) {
+    if (deeperThan(r, MAX_TRACE_JSON_DEPTH, walked)) fail(`record ${i} ${nestedMore(MAX_TRACE_JSON_DEPTH)}`);
+    const why = validateLedgerRecord(r);
+    if (why) fail(`record ${i} is not a §10.5 LedgerRecord (${why})`);
+    const prev = lastSeq.get(r['task-id']) ?? 0;
+    if (r.seq !== prev + 1) fail(`record ${i}: seq ${r.seq} for ${r['task-id']} does not follow ${prev}`);
+    lastSeq.set(r['task-id'], r.seq);
+  }
+}
+// per task a bare category, or the entry categoryMap makes
+function checkCategoryMap(map) {
+  const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const fail = (m) => { throw invalid(`invalid category map: ${m}`); };
+  if (!isObj(map)) fail('expected an object, a category or a decision files\' entry per task id');
+  const tells = (f) => isStr(f.category) && TIERS.includes(f.tier) && (f.declared === null || TIERS.includes(f.declared))
+    && (f.brief === null || (isStr(f.brief) && FINGERPRINT.test(f.brief)));
+  for (const [task, m] of Object.entries(map)) {
+    const at = `task ${redactText(JSON.stringify(task))}`;
+    if (isStr(m)) continue;
+    if (!isObj(m)) fail(`${at} is neither a category nor a decision files' entry`);
+    const tables = ['categories', 'tiers', 'declared', 'briefs'];
+    for (const k of tables) if (!isObj(m[k])) fail(`${at}: ${k} is not an object, by ledger seq`);
+    for (const seq of new Set(tables.flatMap((k) => Object.keys(m[k])))) {
+      const [category, tier, declared, brief] = tables.map((k) => ownValue(m[k], seq));
+      if (!/^[1-9]\d*$/.test(seq) || !tells({ category, tier, declared, brief })) fail(`${at}: ledger seq ${redactText(seq)} is not a decision file's category, tier, declared tier (or null) and Brief fingerprint (or null)`);
+    }
+    if (m.hand != null && !(isObj(m.hand) && tells({ ...m.hand, brief: m.hand.brief ?? null }))) fail(`${at}: hand is not a hand-walked file's category, tier, declared tier (or null) and Brief fingerprint (or null)`);
+    if (m.edited != null && !(isObj(m.edited) && Object.values(m.edited).every((l) => Array.isArray(l) && l.length && l.every(isObj)))) fail(`${at}: edited is not a list of files by ledger seq`);
+  }
+}
+
 function validateRequest(r, policy, depth) {
   const fail = (m) => { throw invalid(`invalid request: ${m}`); };
   // a list with a hole, which no request file holds, before any check reads one: the checks below pass a hole over
@@ -1250,7 +1310,7 @@ function validateRequest(r, policy, depth) {
   // then its depth, as decide reads a request (checkInputDepth), before Gate 1's scan and the fingerprints walk it by
   // recursion: computeDecision decided a request nested 65 deep that decide refuses, and one nested 100000 deep, or one
   // that holds itself, threw "RangeError: Maximum call stack size exceeded" (GPT review of #193, round 53: R53-F1)
-  if (nestsDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
+  if (requestDeeper(r, depth)) throw invalid(`the request ${nestedMore(depth)}, so nothing is read from it or written`);
   // and only then its shape, as decide checks a request (checkInputDepth, then this): a request that is a list was "not an
   // object" here and its hole or its depth to decide (fourteenth break test of #193: H6)
   if (!r || typeof r !== 'object' || Array.isArray(r)) fail('not an object');
@@ -2887,8 +2947,8 @@ function decisionsByTask(records) {
   }
   return byTask;
 }
-function dispatchLink(records, disp, where = '') {
-  const dec = decisionOf(records, disp);
+function dispatchLink(records, disp, where = '', byTask = null) {
+  const dec = decisionOf(records, disp, byTask);
   const task = disp['task-id'];
   if (Object.hasOwn(disp, 'decision-seq') && !dec) return { dec, why: ` names decision seq ${disp['decision-seq']}, which is not an earlier decision of ${task}${where}` };
   if (!dec) return { dec, why: `, written without decision-seq, follows no decision of ${task}${where}: a dispatch is made under an earlier decision of its task` };
@@ -2898,7 +2958,7 @@ function dispatchLink(records, disp, where = '') {
 // the Brief a dispatch was handed, the one its Outcome names: its own fingerprint, or, for a dispatch that carries none
 // (one the lead recorded by hand), its decision's; none for a decision without a Brief (GPT review of #193, round 48:
 // R48-1)
-const dispatchBrief = (records, disp) => disp['brief-fingerprint'] ?? decisionOf(records, disp)?.['brief-fingerprint'] ?? null;
+const dispatchBrief = (records, disp, byTask = null) => disp['brief-fingerprint'] ?? decisionOf(records, disp, byTask)?.['brief-fingerprint'] ?? null;
 
 // the decision file that tells the category and tier of the decision a dispatch was made under, from its task's
 // categoryMap entry, or null when none does: the file at that decision's ledger seq; for a dispatch written before
@@ -3020,13 +3080,21 @@ function assertClock(st, now, taskId) {
   if (st.latestMs !== null && isoMs(now) < st.latestMs) throw invalid(`now ${now} precedes the latest ledger event for ${taskId} (${st.latestTs}); the task clock is monotonic`);
 }
 
+// a policy lowered below what a task has used leaves the limit at what was used, since a ledger record holds no more used
+// than allowed: outcome and decide were refused, so nothing recorded how the task ended (twenty-first break test of
+// #193: H2). Gate 4 reads the policy's own limits
 function counters(st, calls = st.callsUsed, repairs = st.repairsUsed) {
-  return { 'calls-used': calls, 'calls-limit': st.callsLimit, 'cash-spent': null, 'cash-cap': null, 'repairs-used': repairs, 'repairs-allowed': st.repairsAllowed };
+  return { 'calls-used': calls, 'calls-limit': Math.max(st.callsLimit, calls), 'cash-spent': null, 'cash-cap': null, 'repairs-used': repairs, 'repairs-allowed': Math.max(st.repairsAllowed, repairs) };
 }
 
 // per task: the category and the difficulty tier from its decision files (D7), and the category and tier of each decision
 // by its ledger seq, so an outcome counts in the category and at the tier of the decision its dispatch was made under. A
 // decision without a tier (every one before host-policy-5, or under an untiered policy) counts at T1
+// the names in a folder of the trace; one that cannot be read (no permission, a file of that name) was an unexpected error,
+// exit 1 with a stack trace
+function folderNames(dir, what) {
+  try { return readdirSync(dir); } catch (e) { throw new RouterError(4, `the ${what} cannot be read (${e?.code ?? 'error'})`); }
+}
 function categoryMap(traceDir, records) {
   const dir = join(traceDir, 'decisions');
   // a task id is a key of its own: the map has no prototype, so an id named like a member of Object.prototype
@@ -3041,7 +3109,7 @@ function categoryMap(traceDir, records) {
   const first = new Map();
   const ledger = new Map(records.filter((r) => r.kind === 'decision').map((r) => [`${r.seq} ${r['task-id']}`, r]));
   if (!existsSync(dir)) return map;
-  for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+  for (const f of folderNames(dir, 'decisions folder of the trace').filter((x) => x.endsWith('.json')).sort()) {
     let bytes;
     try { bytes = readRegular(join(dir, f)).bytes; } catch (e) { throw new RouterError(4, `decision file ${f} cannot be read (${e?.code ?? 'error'})`); }
     let j;
@@ -3056,13 +3124,14 @@ function categoryMap(traceDir, records) {
     // file. It refused every command on the trace, decide of any other task included. A file without a ledger seq is
     // hand-walked, unless it holds the digest only decide writes: then its seq was taken out
     const rec = ledger.get(key);
-    const edited = seq || Object.hasOwn(j, 'inputs-sha256') ? editOf(j, rec) ?? (rec ? null : strayOf(j, records)) : null;
+    const changed = seq || Object.hasOwn(j, 'inputs-sha256') ? editOf(j, rec) : null;
+    const edited = changed ?? (rec || !(seq || Object.hasOwn(j, 'inputs-sha256')) ? null : strayOf(j, records));
     if (!edited && !isStr(j.request.category)) continue;
     const t = j.decision?.['difficulty-tier'];
     if (!edited && t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `decision file ${f}: difficulty-tier ${JSON.stringify(t)} is not T1, T2 or T3`);
     const tier = t ?? 'T1';
     const entry = (map[j.request.taskId] ??= { tiers: {}, declared: {}, briefs: {}, categories: {}, latestSeq: -1, hand: null, edited: {} });
-    if (edited) { (entry.edited[seq] ??= []).push({ file: f, why: edited, seq, task: j.request.taskId, filed: Boolean(rec) }); continue; }
+    if (edited) { (entry.edited[seq] ??= []).push({ file: f, why: edited, seq, task: j.request.taskId, filed: Boolean(rec), stray: !changed }); continue; }
     // the task's latest decision is the one with the highest ledger seq, not the file whose name sorts last
     // ("<task>-10.json" sorts before "<task>-9.json"); a hand-walked file, which has none, predates every decision
     // route.mjs writes (twelfth break test of #193: H1; before, a task decided again at its tenth record or later was read
@@ -3119,22 +3188,26 @@ function outcomeValue(r) {
 // (spec-v2 §10.5, decision-trace.md §4), so streams count dispatches, not records
 // the dispatch an outcome record answers (a record without dispatch-seq stands alone)
 const outcomeKey = (r) => `${r['task-id']}#${isInt(r['dispatch-seq'], 1) ? r['dispatch-seq'] : `record-${r.seq}`}`;
-function latestOutcomes(records) {
+// a correction keeps its dispatch's place, that of the dispatch's first outcome (`first`): put at its own place, a second
+// accepted outcome of Y in X failed, Y accepted, Z failed left X and Z consecutive, and proposed a demotion (H3).
+// `told` is the record since which the outcome has had its value
+function outcomesOf(records) {
   const latest = new Map();
   for (const r of records) {
     if (r.kind !== 'outcome') continue;
     // and one whose task id is not a string, which the ledger reader refuses, stands alone too: its key is made from the
-    // id as text, so in records computeDecision is given an outcome of task ["r562"] superseded task r562's own outcome
-    // of that dispatch (fifteenth break test of #193: H2, the class of R56-F2). So does one whose dispatch-seq is not a
-    // positive integer: its key was made from its seq as text, `<task>#record-<seq>`, so in records computeDecision is
-    // given an outcome of task r562 whose seq was "x#2" had the key of task "r562#record-x"'s outcome of dispatch 2 and
-    // superseded it (GPT review of #193, round 59: R59-F1)
+    // id as text, so an outcome of task ["r562"] superseded task r562's own outcome of that dispatch (fifteenth break test
+    // of #193: H2, the class of R56-F2). So does one whose dispatch-seq is not a positive integer (GPT review of #193,
+    // round 59: R59-F1). computeDecision refuses both at its entry (checkRecords)
     const key = typeof r['task-id'] === 'string' && isInt(r['dispatch-seq'], 1) ? outcomeKey(r) : r;
-    latest.delete(key); // re-inserted at the superseding record's place in ledger order
-    latest.set(key, r);
+    const was = latest.get(key);
+    latest.set(key, { last: r, first: was?.first ?? r, told: was && outcomeValue(was.last) === outcomeValue(r) ? was.told : r });
   }
   return [...latest.values()];
 }
+const latestOutcomes = (records) => outcomesOf(records).map((o) => o.last);
+// a ledger's dispatches by task and seq, as an outcome's key names the one it answers
+const dispatchIndex = (records) => new Map(records.filter((r) => r.kind === 'dispatch' && typeof r['task-id'] === 'string' && isInt(r.seq, 1)).map((r) => [`${r['task-id']}#${r.seq}`, r]));
 
 // the entry of a map whose keys are read from input (a request's category, which may be any string, or a profile id), made
 // an own member: `map[key] ??= value` reads an inherited member for a key named like one of Object.prototype's
@@ -3173,10 +3246,10 @@ function learn(policy, records, catMap, reference = () => null) {
   // as the ledger reader requires, the dispatch's and the outcome's dispatch-seq alike: an outcome whose dispatch-seq was
   // [2] or "2", which the outcome key reads as answering no dispatch, so it superseded no outcome, counted at dispatch 2,
   // and so did any outcome of a dispatch whose seq was "2" (GPT review of #193, round 58: R58-F1)
-  const dispatchBySeq = new Map(records.filter((r) => r.kind === 'dispatch' && typeof r['task-id'] === 'string' && isInt(r.seq, 1)).map((r) => [`${r['task-id']}#${r.seq}`, r]));
+  const dispatchBySeq = dispatchIndex(records);
   // each task's decisions, read once (H7)
   const byTask = decisionsByTask(records);
-  for (const r of latestOutcomes(records)) {
+  for (const [place, { last: r, told }] of outcomesOf(records).entries()) {
     const value = outcomeValue(r);
     const pid = tupleId(r.profile);
     if (!value || !pid) continue;
@@ -3184,7 +3257,10 @@ function learn(policy, records, catMap, reference = () => null) {
     // members are no task's (H1)
     const own = typeof r['task-id'] === 'string';
     const m = own && Object.hasOwn(catMap, r['task-id']) ? catMap[r['task-id']] : undefined;
-    const d = own && isInt(r['dispatch-seq'], 1) ? dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`) : undefined;
+    const named = own && isInt(r['dispatch-seq'], 1) ? dispatchBySeq.get(`${r['task-id']}#${r['dispatch-seq']}`) : undefined;
+    // another profile's dispatch is not this outcome's: it is unknown, as the reference check refuses it (twentieth break
+    // test of #193: H7; before, two such failures proposed demoting a profile that ran neither)
+    const d = named && tupleId(named.profile) === pid ? named : undefined;
     // the decision the dispatch was made under (the one its decision-seq names, or, for a dispatch recorded without
     // decision-seq, the task's decision before it, not the task's latest: GPT review of #193, round 49: R49-3), read from
     // its file: its category (the task's latest category counted a fix's outcome as a review when the task was decided
@@ -3211,7 +3287,7 @@ function learn(policy, records, catMap, reference = () => null) {
     const s = ownEntry(ownEntry(stats, pid, () => ({})), label, () => ({ ...Object.fromEntries(OUTCOMES.map((o) => [o, 0])), deviations: 0 }));
     s[value] += 1;
     if (d && isDeviation(d)) s.deviations += 1;
-    ownEntry(ownEntry(streams, pid, () => ({})), label, () => ({ cat, tier, list: [] })).list.push({ value, task: r['task-id'], ms: isoMs(r.ts), seq: r.seq, declared });
+    ownEntry(ownEntry(streams, pid, () => ({})), label, () => ({ cat, tier, list: [] })).list.push({ value, task: r['task-id'], ms: isoMs(r.ts), told: isoMs(told.ts), seq: r.seq, declared, place });
   }
   const proposals = [];
   for (const pid of Object.keys(streams).sort()) {
@@ -3222,22 +3298,30 @@ function learn(policy, records, catMap, reference = () => null) {
       if (cat === 'unknown') continue;
       const qualified = tiered ? heldTier(pr, cat) >= tierRank(tier) : heldTier(pr, cat) > 0;
       const since = dayMs(pr['qualified-at']);
-      const list = streams[pid][label].list.filter((o) => since === null || o.ms >= since);
+      const counts = (o) => since === null || o?.told >= since;
+      const all = streams[pid][label].list;
+      const list = all.filter(counts);
+      // a stream's outcomes without those from before the qualification that themselves demote: such a one does not stand
+      // between two failures that count (three failures in a row proposed nothing), and any other still does
+      const run = (l) => l.filter((o) => counts(o) || !['verification-failed', 'cost-overrun'].includes(o.value));
+      // the second of two consecutive failures of a run that count
+      const failedTwice = (l, i) => [l[i - 1], l[i]].every((o) => o?.value === 'verification-failed' && counts(o));
       if (qualified) {
-        let run = [];
-        let hit = null;
-        for (const o of list) {
-          run = o.value === 'verification-failed' ? [...run, o.task] : [];
-          if (run.length >= 2 && !hit) hit = run.slice(-2);
-        }
+        const inRun = run(all);
+        const second = inRun.findIndex((_, i) => failedTwice(inRun, i));
+        const hit = second < 0 ? null : [inRun[second - 1].task, inRun[second].task];
         const overrun = list.filter((o) => o.value === 'cost-overrun').map((o) => o.task);
         if (hit) proposals.push({ kind: 'demote', profile: pid, category: label, reason: `2 consecutive verification-failed (${hit.join(', ')})` });
         else if (overrun.length) proposals.push({ kind: 'demote', profile: pid, category: label, reason: `cost-overrun (${overrun.join(', ')})` });
-      } else {
-        const accepted = list.filter((o) => o.value === 'accepted');
+      } else if (Object.hasOwn(policy.categories, cat)) {   // qualified-for names no category the policy lacks (H2b)
+        // since the last outcomes that demote, at this tier or a lower one (a fail there is a fail here): the runs before an
+        // applied demotion proposed to undo it (twenty-first break test of #193: H3)
+        const demoted = Math.max(-1, ...Object.values(streams[pid]).filter((x) => x.cat === cat && tierRank(x.tier) <= tierRank(tier))
+          .map((x) => run(x.list).findLast((o, i, l) => counts(o) && (o.value === 'cost-overrun' || failedTwice(l, i)))?.place ?? -1));
+        const accepted = list.filter((o) => o.value === 'accepted' && o.place > demoted);
         const acc = accepted.map((o) => o.task);
         // E7: the typed references the lead would paste, one per accepted outcome behind the proposal
-        const references = accepted.map((o) => reference(o, cat)).filter(Boolean);
+        const references = accepted.map((o) => reference(o, cat, pr, label)).filter(Boolean);
         if (acc.length >= 3) proposals.push({ kind: 'qualify', profile: pid, category: label, reason: `${acc.length} accepted while unqualified (host deviations: ${acc.join(', ')})`, ...(references.length ? { references } : {}) });
       }
     }
@@ -3255,9 +3339,13 @@ function learn(policy, records, catMap, reference = () => null) {
 const headroomTarget = (tokens) => Math.min(Math.ceil(tokens / 1000) * 1000, Number.MAX_SAFE_INTEGER);
 function headroomProposals(policy, records) {
   const best = new Map();
+  const dispatched = dispatchIndex(records);
   for (const r of latestOutcomes(records)) {
     if (outcomeValue(r) !== 'accepted' || !isInt(r.tokens)) continue;
     const pr = policy.profiles.find((p) => p.id === tupleId(r.profile));
+    // nor from an outcome of another profile's dispatch (H7)
+    const disp = dispatched.get(outcomeKey(r));
+    if (disp && tupleId(disp.profile) !== pr?.id) continue;
     if (!pr || !isInt(pr['headroom-tested']) || !(r.tokens > pr['headroom-tested'])) continue;
     const prev = best.get(pr.id);
     if (!prev || r.tokens > prev.tokens) best.set(pr.id, { profile: pr.id, from: pr['headroom-tested'], to: headroomTarget(r.tokens), tokens: r.tokens, task: r['task-id'] });
@@ -3339,7 +3427,8 @@ function literal(word) {
 // at most
 const globs = new Map();   // the answers, by what is left of a name: few, since any other character than .git's ends it
 // a ']' that begins a class is in it ('[]g]') or closes an empty one: read both ways
-const nameMatches = (name, text) => [/\[[!^]?\]?(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g, /\[(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g].some((c) => globMatches(name.replace(c, '?'), text));
+const CLASSES = [/\[[!^]?\]?(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g, /\[(?:\[[:=.][^\]]*[:=.]\]|[^\]])*\]/g];
+const classForms = (name) => (name.includes(']') ? [...new Set(CLASSES.map((c) => name.replace(c, '?')))] : [name]);
 function globMatches(name, text) {
   let x = name;
   for (let was = ''; was !== x;) { was = x; x = x.replace(/[?*+@!]\([^()]*\)/g, '*'); }
@@ -3369,8 +3458,9 @@ function nameProblem(raw) {
   const pattern = raw.replace(/^[(<[{!]+/, '');
   if (!pattern.startsWith('.') || !/[*?[(]/.test(pattern)) return null;
   if (pattern.length > 64) return GIT_DIR;
-  const read = [pattern, closed(pattern)];   // as it stands, and without the brackets of the text around it
-  return read.some((x) => nameMatches(x, '.git')) ? GIT_DIR : read.some((x) => nameMatches(x, '..')) ? OUTSIDE : null;
+  // as it stands, and without the brackets of the text around it
+  const read = [...new Set([pattern, closed(pattern)])].flatMap(classForms);
+  return read.some((x) => globMatches(x, '.git')) ? GIT_DIR : read.some((x) => globMatches(x, '..')) ? OUTSIDE : null;
 }
 // an amount, as in '~5', '~1,000', '~5/6': it begins with a digit, and only a number stands after a slash
 const AMOUNT = /^[0-9][^\\/]*(?:\/[0-9][^\\/A-Za-z_]*)*$/;
@@ -3578,6 +3668,8 @@ function isRepair(ctx, pr) {
 function gate4(ctx, pr, id, kind, out) {
   const st = ctx.st;
   if (!(st.callsUsed + 1 <= st.callsLimit)) return `call slots exhausted: ${st.callsUsed} used + 1 > ${st.callsLimit} calls-per-task`;
+  // no route at all for a task over the limit, a fresh profile's included: none was decided for it before (H2)
+  if (st.repairsUsed > st.repairsAllowed) return `same-profile repairs exhausted: ${st.repairsUsed} used > ${st.repairsAllowed} allowed (R01-R03)`;
   if (isRepair(ctx, pr) && !(st.repairsUsed + 1 <= st.repairsAllowed)) return `same-profile repairs exhausted: ${st.repairsUsed} used + 1 > ${st.repairsAllowed} allowed (R01-R03); a different profile needs a fresh decision`;
   if (!(ctx.nowMs < ctx.deadlineMs)) return `deadline expired: now ${ctx.req.now} not strictly before ${ctx.deadlineIso}`;
   const b = bounds(ctx, pr, kind);
@@ -3690,9 +3782,11 @@ function reviewerFor(ctx, ids, leadId) {
 // test of #193: F12: a reading utilization of Infinity threw "TypeError: object null is not iterable"), or decided where
 // they refuse it (GPT review of #193, round 53: R53-F1: a reading nested 129 deep, or one that holds itself, was decided)
 export function computeDecision(req, policy, records = [], catMap = {}, opts = {}) {
+  checkRecords(records);
+  checkCategoryMap(catMap);
   return decision(req, policy, records, catMap, opts, MAX_JSON_DEPTH);
 }
-// the decision, with the request nested at most `requestDepth` deep: MAX_JSON_DEPTH for computeDecision and decide; the
+// the decision, with the request nested at most `requestDepth` deep (requestDeeper): MAX_JSON_DEPTH for computeDecision and decide; the
 // recheck re-walks the request a decision file stored, which that file's read bounds at MAX_TRACE_JSON_DEPTH - 1, with
 // the project-stop state (at most MAX_JSON_DEPTH) in it
 function decision(req, policy, records, catMap, { probe = null, readings = [] } = {}, requestDepth) {
@@ -3762,6 +3856,7 @@ function decision(req, policy, records, catMap, { probe = null, readings = [] } 
   // sums their cash (SW-1); a set that does not fit is not routed speculative
   let specUsage = null;
   let specMiss = null;
+  let specRepairs = 0;
   // no eligible candidate => blocked (SKILL.md decision flow step 3, 'No empty-set resurrection'; fixture E01).
   // A profile outside the candidates that would pass is named in Uncertainty as a hint, never routed to.
   let outside = [];
@@ -3774,7 +3869,13 @@ function decision(req, policy, records, catMap, { probe = null, readings = [] } 
     const slots = st.callsLimit - st.callsUsed;
     const speculate = optIns.speculative && req.uncertainty === 'high' && delegates.length >= 2 && slots >= 2;
     const set = delegates.slice(0, 2);
-    if (speculate && ctx.usage) {
+    // each member that would be a repair is one, and so is a second of one identity: the set must fit the repairs left,
+    // and its Brief's attempts leave out as many (twenty-first break test of #193: H5)
+    const members = set.map((r) => policy.profiles.find((p) => p.id === r.id));
+    const keys = members.map((p) => sameKey(profileTuple(policy, p)));
+    if (speculate) specRepairs = members.filter((p, i) => isRepair(ctx, p) || keys.indexOf(keys[i]) < i).length;
+    if (st.repairsUsed + specRepairs > st.repairsAllowed) specMiss = `the set's same-profile repairs do not fit: ${st.repairsUsed} used + ${specRepairs} > ${st.repairsAllowed} allowed`;
+    if (speculate && !specMiss && ctx.usage) {
       // each member's tokens are a count, their sum need not be (R46-4): past 2^53 - 1 the reason names the members
       const sum = countSum(set.map((r) => [r.id, r._usage.tokens]));
       const u = usageWalk(ctx.usage.cfg, ctx.usage.reading, nowMs, sum, deadlineMs, ctx.usage.since);
@@ -3819,7 +3920,7 @@ function decision(req, policy, records, catMap, { probe = null, readings = [] } 
   let brief = null;
   let fingerprint = null;
   if (route === 'delegate' || route === 'speculative') {
-    const repair = isRepair(ctx, pr) ? 1 : 0;
+    const repair = route === 'speculative' ? specRepairs : isRepair(ctx, pr) ? 1 : 0;
     const nonGoals = [...req.nonGoals];
     if (!nonGoals.some((g) => /nest|recursive/i.test(g))) nonGoals.push('no recursive delegation (nested-allowed: false)');
     brief = {
@@ -3906,14 +4007,14 @@ export function decide(req, opts = {}) {
   return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
 }
 function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
-  checkInputDepth(req, 'the request', 'invalid request: ');
+  checkInputDepth(req, 'the request', 'invalid request: ', requestDeeper);
   const policy = loadPolicy(policyPath);
   const { records, read } = ledgerAt(traceDir, true);
   const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
-  const d = computeDecision(req, policy, records, categoryMap(traceDir, records), { readings });
+  const d = decision(req, policy, records, categoryMap(traceDir, records), { readings }, MAX_JSON_DEPTH);
   const st = taskState(records, req.taskId, policy);
   const seq = st.lastSeq + 1;
-  const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decision } = d;
+  const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decided } = d;
   // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
   // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
   // and as the file will hold it: a library caller's request can hold what JSON writes as something else (a Date, any
@@ -3924,7 +4025,7 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
     'inputs-sha256': sha256(canonicalJson(stored)),
     bindings: policyBindings(policy),
     'ledger-before': { 'last-seq': st.lastSeq, ...ctr },
-    decision,
+    decision: decided,
     estimates: { basis: 'estimate-only', 'cost-bound-rule': policy.accounting['cost-bound-rule'] ?? null, 'all-in-bound-usd': d['all-in-bound-usd'] },
     accounting: { mode: policy.accounting.mode, 'cash-spent': null, 'cash-cap': null, note: 'no per-call USD accounting in this host; spend is unknown, never zero' },
     brief,
@@ -4191,8 +4292,9 @@ function recordOutcomeLocked(o, { policyPath = DEFAULT_POLICY, traceDir = DEFAUL
   const stored = basis === supplied ? o : { ...o, evidence: basis === undefined ? unbased : { ...unbased, 'actual-spend-basis': basis } };
   const dir = join(traceDir, 'outcomes');
   const outcomeText = `${JSON.stringify(stored, null, 1)}\n`;
+  // the tuple dispatched, not the policy's of now, whose model may have changed since (twenty-first break test of #193: H7)
   const { marked, line } = ledgerLine(policy, {
-    'task-id': o['task-id'], seq, kind: 'outcome', ts: now, profile: profileTuple(policy, pr), counters: counters(st),
+    'task-id': o['task-id'], seq, kind: 'outcome', ts: now, profile: disp.profile, counters: counters(st),
     deadline: st.lastDecision?.deadline ?? null, 'brief-fingerprint': FINGERPRINT.test(fp) ? fp : null,
     detail: `outcome ${o.outcome} (dispatch seq ${disp.seq})`, 'outcome-ref': o['task-id'], 'dispatch-seq': disp.seq,
     tokens: isInt(o.evidence['actual-tokens']) ? o.evidence['actual-tokens'] : null,
@@ -4235,14 +4337,40 @@ function statusLocked(taskId, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_
 const proposable = (ratio) => ratioRounded(ratio, 12, true);
 // a coefficient validatePolicy accepts (R44-1): above 0, its headroom 1 / c finite at 4 decimals, at most 1e6
 const coefficientValid = (c) => c > 0 && Number.isFinite(round4(1 / c)) && c <= 1e6;
+// how many of the times, in rising order, are at or before `ms`
+function countUpTo(times, ms) {
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (times[mid] <= ms) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
 function usageLearning(cfg, readings, records) {
-  const outs = latestOutcomes(records).map((r) => ({ ms: isoMs(r.ts), tokens: isInt(r.tokens) ? r.tokens : null }));
+  // a unit's tokens, as its latest outcome gives them, at the time of its first: a correction written after the next
+  // reading moved them to that reading's pair, where nothing was spent (twenty-first break test of #193: H4)
+  const outs = outcomesOf(records).map(({ last, first }) => ({ ms: isoMs(first.ts), tokens: isInt(last.tokens) ? last.tokens : null })).sort((a, b) => a.ms - b.ms);
+  // the outcomes up to each: how many have unknown tokens, and the sum of the rest
+  const upTo = [{ unknown: 0, tokens: 0n }];
+  for (const o of outs) {
+    const { unknown, tokens } = upTo.at(-1);
+    upTo.push(o.tokens === null ? { unknown: unknown + 1, tokens } : { unknown, tokens: tokens + BigInt(o.tokens) });
+  }
   // a unit's tokens are recorded whole at its outcome, so a pair of readings says what they cost only when
   // no unit was in flight at either reading: a dispatch at or before the reading whose first outcome is
   // absent or later than it (SW-8); such pairs are skipped and counted
-  const dispatches = records.filter((r) => r.kind === 'dispatch');
-  const firstOutcome = (d) => records.find((o) => o.kind === 'outcome' && o['task-id'] === d['task-id'] && o.seq > d.seq && o['dispatch-seq'] === d.seq);
-  const inFlightAt = (ms) => dispatches.some((d) => isoMs(d.ts) <= ms && (() => { const o = firstOutcome(d); return !o || isoMs(o.ts) > ms; })());
+  const dispatches = dispatchIndex(records);
+  const closed = new Map();
+  for (const o of records) {
+    const key = outcomeKey(o);
+    if (o.kind === 'outcome' && o.seq > dispatches.get(key)?.seq && !closed.has(key)) closed.set(key, isoMs(o.ts));
+  }
+  const started = [...dispatches.values()].map((d) => isoMs(d.ts)).sort((a, b) => a - b);
+  // a unit whose outcome is dated before its dispatch was never in flight
+  const ended = [...closed].map(([key, ms]) => Math.max(ms, isoMs(dispatches.get(key).ts))).sort((a, b) => a - b);
+  const inFlightAt = (ms) => countUpTo(started, ms) > countUpTo(ended, ms);
+  const outTimes = outs.map((o) => o.ms);
   const usage = {};
   const proposals = [];
   for (const [name, w] of Object.entries(cfg.windows)) {
@@ -4258,9 +4386,11 @@ function usageLearning(cfg, readings, records) {
       // '2026-10-18T00:00:00+01:00' were skipped as a reset (GPT review of #193, round 46: R46-3)
       if (!ra || !rb || isoMs(ra['resets-at']) !== isoMs(rb['resets-at']) || isoMs(ra['resets-at']) <= isoMs(b.ts)) { skipped.reset += 1; continue; }
       if (inFlightAt(isoMs(a.ts)) || inFlightAt(isoMs(b.ts))) { skipped.spanning += 1; continue; }
-      const inside = outs.filter((o) => o.ms > isoMs(a.ts) && o.ms <= isoMs(b.ts));
-      if (inside.some((o) => o.tokens === null)) { skipped['unknown-tokens'] += 1; continue; }
-      const tokens = inside.reduce((sum, o) => sum + o.tokens, 0);
+      // readings out of time order, which only a hand edit or a merge leaves, hold nothing between them
+      const to = upTo[countUpTo(outTimes, isoMs(b.ts))];
+      const from = isoMs(a.ts) < isoMs(b.ts) ? upTo[countUpTo(outTimes, isoMs(a.ts))] : to;
+      if (to.unknown > from.unknown) { skipped['unknown-tokens'] += 1; continue; }
+      const tokens = Number(to.tokens - from.tokens);
       // each count is a safe integer, their sum need not be (R44-3): a total past 2^53 - 1 is not held exactly, so the pair
       // is skipped and counted, never learnt from
       if (!Number.isSafeInteger(tokens)) { skipped['inexact-tokens'] += 1; continue; }
@@ -4353,17 +4483,19 @@ const CALIBRATION_TASKS = [
   { name: 'gate', key: 'gate', scored: true, fixed: null, grade: (o) => scoreGrade(o?.gate), tier: (o) => o?.gate?.tier, category: taskCat('gate') }
 ];
 const CALIBRATION_SUFFIXES = ['', '@T2', '@T3'];
-// the category a graded task counts under: its task object's, else the fixed mapping; a refusal names the observation
-// and the key
-function taskCategory(policy, task, o, where) {
-  const { key, value: c } = task.category(o);
-  if (c === undefined) {
-    if (task.fixed === null) throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${task.key}.category is absent: a gate task object names its category (no positional mapping); refusing to rate (${where.path})`);
-    return task.fixed;
-  }
-  if (typeof c !== 'string') throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${key}.category ${JSON.stringify(c)} is not a string; refusing to rate (${where.path})`);
-  if (!Object.hasOwn(policy.categories, c)) throw new RouterError(4, `${where.run}/observations.json: observation ${JSON.stringify(where.key)} ${key}.category ${JSON.stringify(c)} is not a category of the policy; refusing to rate (${where.path})`);
-  return c;
+// what is malformed in an observation's task, or null: rate refuses the run, and the policy check a grade entry citing it,
+// whichever task the entry names (that check passed the others over)
+function malformedTask(task, key, o) {
+  const at = `observation ${JSON.stringify(key)}`;
+  const v = o[task.key];
+  if (task.scored && v !== undefined && v !== null && !isObject(v)) return `${at} ${task.key} ${JSON.stringify(v)} is not a task object (an object, or null when the task was not run)`;
+  if (task.grade(o) === null) return null; // the task was not run for this profile
+  const t = task.tier(o);
+  if (t !== undefined && !TIERS.includes(t)) return `${at} ${task.name} tier ${JSON.stringify(t)} is not T1, T2 or T3`;
+  const { key: from, value: c } = task.category(o);
+  if (c === undefined && task.fixed === null) return `${at} ${task.key}.category is absent: a gate task object names its category (no positional mapping)`;
+  if (c !== undefined && typeof c !== 'string') return `${at} ${from}.category ${JSON.stringify(c)} is not a string`;
+  return null;
 }
 
 // a calibration run's observations, an object of them, with the bytes they were read from. A read error (a directory, no
@@ -4389,7 +4521,7 @@ function observed(key, o) {
 
 function calibrationEvidence(policy, traceDir) {
   if (!existsSync(traceDir)) return null;
-  const dirs = readdirSync(traceDir).map((d) => [d, /^calibration-([1-9]\d*)$/.exec(d)]).filter(([d, m]) => m && existsSync(join(traceDir, d, 'observations.json')))
+  const dirs = folderNames(traceDir, 'trace folder').map((d) => [d, /^calibration-([1-9]\d*)$/.exec(d)]).filter(([d, m]) => m && existsSync(join(traceDir, d, 'observations.json')))
     .sort((a, b) => Number(a[1][1]) - Number(b[1][1])).map(([d]) => d);
   if (!dirs.length) return null;
   const runs = [];
@@ -4404,13 +4536,15 @@ function calibrationEvidence(policy, traceDir) {
       const pr = policy.profiles.find((p) => p.model === model && p.effort === effort);
       const label = pr ? pr.id : `${name} (no policy profile)`;
       for (const task of CALIBRATION_TASKS) {
-        const v = o[task.key];
-        if (task.scored && v !== undefined && v !== null && !isObject(v)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${task.key} ${JSON.stringify(v)} is not a task object (an object, or null when the task was not run); refusing to rate (${path})`);
+        const why = malformedTask(task, key, o);
+        if (why) throw new RouterError(4, `${run}/observations.json: ${why}; refusing to rate (${path})`);
         const g = task.grade(o);
         if (g === null) continue; // the task was not run for this profile: nothing to count
         const t = task.tier(o);
-        if (t !== undefined && !TIERS.includes(t)) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${task.name} tier ${JSON.stringify(t)} is not T1, T2 or T3; refusing to rate (${path})`);
-        const cat = taskCategory(policy, task, o, { run, key, path });
+        // the category its task object names, else the fixed mapping
+        const { key: from, value: named } = task.category(o);
+        const cat = named ?? task.fixed;
+        if (!Object.hasOwn(policy.categories, cat) && named !== undefined) throw new RouterError(4, `${run}/observations.json: observation ${JSON.stringify(key)} ${from}.category ${JSON.stringify(cat)} is not a category of the policy; refusing to rate (${path})`);
         const k = t === undefined || t === 'T1' ? cat : `${cat}@${t}`;
         // the policy names the profile and the category, and may name them like members of Object.prototype: each is an
         // entry of its own (GPT review of #193, round 40: R40-1; before, a profile so named counted its grades on the
@@ -4455,12 +4589,23 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   const policyDir = policyRoot(policyPath);
   // F1: an outcome store outside the policy file's directory cannot be referenced, so nothing is offered to paste
   const storeInside = inside(policyDir, traceDir);
-  const reference = (o, category) => {
+  const catMap = categoryMap(traceDir, records);
+  // only a line loadPolicy would take is offered, so each is read by loadPolicy's own checks; why one is not, by proposal.
+  // A folder named 'trace (2)' made lines no policy loads (sixteenth break test of #193: H2a)
+  const stores = new Map([[resolve(traceDir), indexed(records, catMap)]]);
+  const withheld = new Map();
+  const reference = (o, category, pr, label) => {
     if (!storeInside || !isInt(o.seq, 1) || o.ms === null) return null;
     const path = relative(policyDir, join(resolve(traceDir), 'outcomes', `${o.task}-${o.seq}.json`)).split(sep).join('/');
-    return `outcome: ${o.task} ${category}${o.declared ? `@${o.declared}` : ''} accepted ${isoOf(o.ms).slice(0, 10)} (${path})`;
+    const line = `outcome: ${o.task} ${category}${o.declared ? `@${o.declared}` : ''} accepted ${isoOf(o.ms).slice(0, 10)} (${path})`;
+    const form = referenceForm(line, policy.categories);
+    const why = form.why ? `'${line}' ${form.why}` : secretClassesOf(line).length ? `'${line}' is shaped like a credential`
+      : resolveReference(form.ref, pr, policyDir, stores, (id) => policy.profiles.some((x) => x.id === id));
+    if (!why) return line;
+    const key = `${pr.id} ${label}`;
+    withheld.set(key, [...(withheld.get(key) ?? []), why]);
+    return null;
   };
-  const catMap = categoryMap(traceDir, records);
   const { stats, proposals } = learn(policy, records, catMap, reference);
   const learned = usage ? usageLearning(policy['usage-windows'], usage.readings, records) : null;
   const usageProposals = learned ? learned.proposals : [];
@@ -4487,7 +4632,9 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   const lines = [`${statsPath} regenerated (${doc['outcomes-counted']} outcomes)`];
   if (calibration) lines.push(...calibration.lines);
   const paste = (p) => {
-    if (p.references) return `; typed evidence to paste: ${p.references.map((x) => JSON.stringify(x)).join(', ')}`;
+    const not = p.kind === 'qualify' ? withheld.get(`${p.profile} ${p.category}`) : undefined;
+    const left = not ? `; no typed evidence to paste for ${not.length} of them: ${not[0]}` : '';
+    if (p.references || not) return `${p.references ? `; typed evidence to paste: ${p.references.map((x) => JSON.stringify(x)).join(', ')}` : ''}${left}`;
     return p.kind === 'qualify' && !storeInside ? `; no typed evidence to paste: the outcome store ${resolve(traceDir)} is outside the policy file's directory ${policyDir}, and a reference cannot leave it (E1)` : '';
   };
   for (const p of proposals) lines.push(`PROPOSAL ${proposalText(p)}; not applied — the lead ratifies by editing host-policy.json${paste(p)}`);
@@ -4495,7 +4642,8 @@ function rateLocked({ policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE, now
   for (const p of usageProposals) lines.push(`PROPOSAL usage-windows.windows.${p.window}.utilization-per-mtok: ${p.from} -> ${p.to} (${p.reason}); not applied — the lead ratifies by editing host-policy.json`);
   for (const f of flags) lines.push(`FLAG ${f.profile}: ${f.reason}`);
   const altered = Object.values(catMap).flatMap((m) => Object.entries(m.edited).flatMap(([seq, files]) => files.map((x) => ({ ...x, alone: editedFile(m, seq) !== null }))));
-  for (const x of altered) lines.push(`FLAG decision file ${x.file} was changed after it was decided: ${x.why}; ${!x.filed ? 'it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown' : x.alone ? 'the outcomes of that decision count as unknown until the file is restored' : `another file holds ${x.task}'s decision seq ${x.seq} as decided, and the outcomes of that decision count by it`}`);
+  // a decide stopped before its ledger record leaves such a file, which nobody changed
+  for (const x of altered) lines.push(`FLAG decision file ${x.file} ${x.stray ? 'is no recorded decision (decide was stopped before its ledger record, or the file was changed)' : 'was changed after it was decided'}: ${x.why}; ${!x.filed ? 'it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown' : x.alone ? 'the outcomes of that decision count as unknown until the file is restored' : `another file holds ${x.task}'s decision seq ${x.seq} as decided, and the outcomes of that decision count by it`}`);
   if (!altered.length && !proposals.length && !headroom.length && !usageProposals.length && !flags.length) lines.push('no proposals');
   return { stats: doc, proposals, headroomProposals: headroom, usageProposals, flags, statsPath, text: `${lines.join('\n')}\n` };
 }
@@ -4541,6 +4689,8 @@ export function main(argv = process.argv.slice(2)) {
     const { pos, opt } = parseArgs(argv);
     const unknown = Object.keys(opt).filter((k) => !['trace', 'policy', 'now', 'deviation', 'project-stop'].includes(k));
     if (unknown.length) throw invalid(`unknown option --${unknown[0]}`);
+    // an empty path took the default trace or policy, silently (seventeenth break test of #193: H5)
+    for (const k of ['trace', 'policy']) if (opt[k] === '') throw invalid(`--${k} is empty: it needs a path`);
     const base = { traceDir: opt.trace ? resolve(opt.trace) : DEFAULT_TRACE, policyPath: opt.policy ? resolve(opt.policy) : DEFAULT_POLICY };
     const now = opt.now ?? new Date().toISOString();
     const [cmd, a, b] = pos;
