@@ -1154,6 +1154,11 @@ class RequiredCheck(unittest.TestCase):
         self.assertIn("    name: regression-gate\n", job)
         return text, job
 
+    @staticmethod
+    def conditions(job):
+        """Every `if:` of the job and of its steps: a step that is skipped leaves its job green."""
+        return re.findall(r"""(?m)^ +(?:- +)?["']?if["']? *: *(.*)$""", job)
+
     def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
         text, job = self.job()
         # skipped, as it would be where a job it needs failed, a required check counts as passed
@@ -1162,15 +1167,16 @@ class RequiredCheck(unittest.TestCase):
                      "SANDBOX: ${{ needs.grader-sandbox.result }}", "EVENT: ${{ github.event_name }}"):
             self.assertIn(f"          {line}\n", job)
         self.assertNotIn("continue-on-error", job)
-        for name, runs in (("gate-checks", "run: python tools/run_regression.py\n"),
-                           ("onboarding-proof", "bash tools/setup_machine.sh"),
-                           ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n")):
+        self.assertEqual(self.conditions(job), ["always()"])
+        # what may be skipped: the proof on a push; the sandbox's later suites once the run is cancelled, which is red
+        for name, runs, conditions in (
+                ("gate-checks", "run: python tools/run_regression.py\n", []),
+                ("onboarding-proof", "bash tools/setup_machine.sh", ["github.event_name != 'push'"]),
+                ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 3)):
             (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
-            # skipped on a push only: the proof
-            self.assertEqual(re.findall(r"(?m)^    if: .*", needed),
-                             ["    if: github.event_name != 'push'"] if name == "onboarding-proof" else [])
+            self.assertEqual(self.conditions(needed), conditions, name)
 
     @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
     def test_it_is_green_only_when_all_succeeded(self):
