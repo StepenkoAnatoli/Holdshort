@@ -148,8 +148,8 @@ class CheckEnv(unittest.TestCase):
         for name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1",
                      "GIT_CONFIG_VALUE_1"):
             self.assertNotIn(name, env)
-        # in place of the caller's command-line config, the gate's one setting (FileSystemMonitor)
-        self.assertEqual(env["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='")
+        # in place of the caller's command-line config, the gate's own (FileSystemMonitor, Maintenance)
+        self.assertEqual(env["GIT_CONFIG_PARAMETERS"], _git_env.GATE_CONFIG)
         for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME", "PATH", "HOME"):
             self.assertEqual(env[name], parent[name])
         self.assertIn("GIT_CONFIG_PARAMETERS", parent, "the caller's mapping must not be changed")
@@ -230,6 +230,35 @@ class FileSystemMonitor(unittest.TestCase):
                     self.assertEqual(runs(where, gate.check_env(env)), 0, "a check's git runs it")
                     if source != "personal config":  # a test reads no personal config (GIT_CONFIG_GLOBAL)
                         self.assertEqual(runs(where, env, test=True), 0, "a test's git runs it")
+
+
+class Maintenance(unittest.TestCase):
+    """No git of a check or a test starts automatic maintenance, which newer Git leaves running in the background: its
+    lock file came and went in a repository whose files test_check_provenance compares."""
+
+    def test_no_commit_of_a_check_or_a_test_starts_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            repo, trace, empty = tmp / "repo", tmp / "trace", tmp / "empty-config"
+            empty.write_text("", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty), GIT_TRACE2_EVENT=str(trace))
+            subprocess.run(["git", "init", "-q", str(repo)], env=base, check=True)
+            with mock.patch.dict(os.environ, base, clear=True):
+                _git_env.isolate_git_config()
+                a_test = dict(os.environ)
+
+            def starts(env: dict) -> bool:
+                trace.unlink(missing_ok=True)
+                # in the foreground, where it runs at all: nothing outlives this test
+                subprocess.run(["git", "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                                "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+                                "-m", "c"], cwd=repo, env=env, check=True, capture_output=True)
+                return '"maintenance","run","--auto"' in trace.read_text(encoding="utf-8")
+
+            self.assertTrue(starts(base), "precondition: git starts it")
+            self.assertFalse(starts(gate.check_env(base)), "a check's git starts it")
+            self.assertFalse(starts(a_test), "a test's git starts it")
 
 
 class RepositoryVariables(unittest.TestCase):
@@ -403,8 +432,8 @@ class MainUsesCheckEnv(unittest.TestCase):
         self.assertEqual(len(calls), 2 * len(checks))
         for kwargs in calls:
             self.assertIn("env", kwargs)
-            # the caller's command-line config is gone; in its place, the gate's one setting
-            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='")
+            # the caller's command-line config is gone; in its place, the gate's own
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], _git_env.GATE_CONFIG)
             for name in set(INJECTED) - {"GIT_CONFIG_PARAMETERS"}:
                 self.assertNotIn(name, kwargs["env"])
             # set in a container, it hides what a buffered stdout does wrong, which CI then shows
@@ -2043,7 +2072,7 @@ class LocalState(unittest.TestCase):
             # arguments name what a home check audits
             self.assertEqual((kwargs["cwd"], kwargs["env"]), (gate.REPO_ROOT, expected_env))
             self.assertEqual(kwargs["env"]["HOME"], "/caller-home")
-            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='",
+            self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], _git_env.GATE_CONFIG,
                              "every check runs with check_env()")
             for name in set(INJECTED) - {"GIT_CONFIG_PARAMETERS"}:
                 self.assertNotIn(name, kwargs["env"], "every check runs with check_env()")
@@ -2134,12 +2163,12 @@ class HomeChecks(unittest.TestCase):
                 self.skipTest(why)
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
-        empty = self.tmp / "empty-config"
-        empty.write_text("", encoding="utf-8")
+        config = self.tmp / "config"
+        config.write_text(_git_env.NO_MAINTENANCE, encoding="utf-8")
         drop = ("USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "GH_CONFIG_DIR", "FREEBUFF_APP_DB_DIR",
                 "PYTHONPATH", "PYTHONPYCACHEPREFIX")
         base = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in drop}
-        base.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty),
+        base.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_SYSTEM=str(config),
                     HOME=str(self.tmp / "caller-home"), PYTHONDONTWRITEBYTECODE="1")
         (self.tmp / "caller-home").mkdir()
         self.user, self.worktree = self.tmp / "user", self.tmp / "gate-worktree"

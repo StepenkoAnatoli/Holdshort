@@ -455,15 +455,15 @@ class Scratch:
         self.control = root / "gate-control"
         for d in (self.repo, self.tmpdir, root / "home"):
             d.mkdir()
-        empty = root / "empty-gitconfig"
-        empty.write_text("", encoding="utf-8")
+        config = root / "gitconfig"
+        config.write_text(_git_env.NO_MAINTENANCE, encoding="utf-8")
         # No git variable of the caller reaches the scratch's git: under the gate this test
         # itself runs below a hook, and git's own hook variables would redirect it.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # The hook sets HOME to the gate's checkout, and macOS's own python3 (Xcode's) writes
         # bytecode under ~/Library/Caches/com.apple.python: the stub gate would find its own
         # .pyc files in the checkout it is checking. The stub writes no bytecode.
-        self.env.update(GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1",
+        self.env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1",
                         GIT_EDITOR="true", HOME=str(root / "home"), TMPDIR=str(self.tmpdir),
                         PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q", "-b", "main")

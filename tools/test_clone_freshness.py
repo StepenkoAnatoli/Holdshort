@@ -20,7 +20,7 @@ decidable, and every way of *not* being exact must surface as a finding:
     and discloses that the remote tip was NOT verified.
 
 Every fixture is a temp bare "origin" plus clones under a temp dir, with
-GIT_CONFIG_GLOBAL/SYSTEM pointed at an empty file so the developer's real git
+GIT_CONFIG_GLOBAL/SYSTEM pointed at a file of its own so the developer's real git
 config cannot leak in; the module under test takes roots as parameters, so no
 repo state of the developer machine is touched.
 """
@@ -58,12 +58,12 @@ spec.loader.exec_module(ccf)
 
 
 def _isolated_env(tmp: Path) -> dict:
-    """os.environ with both git config scopes pointed at one empty file."""
-    empty = tmp / "empty-gitconfig"
-    empty.write_text("", encoding="utf-8")
+    """os.environ with both git config scopes pointed at one file of the test's."""
+    config = tmp / "gitconfig"
+    config.write_text(_git_env.NO_MAINTENANCE, encoding="utf-8")  # a push's receiving git gets no command-line config
     env = dict(os.environ)
-    env["GIT_CONFIG_GLOBAL"] = str(empty)
-    env["GIT_CONFIG_SYSTEM"] = str(empty)
+    env["GIT_CONFIG_GLOBAL"] = str(config)
+    env["GIT_CONFIG_SYSTEM"] = str(config)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 

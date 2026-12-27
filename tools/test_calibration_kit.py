@@ -65,7 +65,7 @@ def git_env(home: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     cfg = home / "gitconfig"
     if not cfg.exists():
-        cfg.write_text("[user]\n\tname = t\n\temail = t@localhost\n[init]\n\tdefaultBranch = main\n")
+        cfg.write_text("[user]\n\tname = t\n\temail = t@localhost\n[init]\n\tdefaultBranch = main\n" + _git_env.NO_MAINTENANCE)
     env.update(GIT_CONFIG_GLOBAL=str(cfg), GIT_CONFIG_NOSYSTEM="1")
     # the bytecode cache stays ON, as in a host's shell: grade.sh must grade correctly with it (review finding F1)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -153,7 +153,8 @@ def probe_attr_source(git: str = "git") -> tuple[bool | None, str]:
     an old git: a test that grades fails on it rather than skip (GPT review of 920ec69, F1)."""
     with tempfile.TemporaryDirectory() as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C", LANGUAGE="")  # untranslated errors
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C", LANGUAGE="",  # untranslated
+                   GIT_CONFIG_PARAMETERS=_git_env.GATE_CONFIG)
 
         def run(*args: str) -> subprocess.CompletedProcess:
             return subprocess.run([git, "-C", tmp, *args], env=env, capture_output=True, text=True, errors="replace",

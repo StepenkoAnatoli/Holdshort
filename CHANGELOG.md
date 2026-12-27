@@ -7,6 +7,7 @@
   - *The required CI check.* The full gate and the onboarding proof ran one after the other in the `regression-gate` job; they are now the jobs `gate-checks` and `onboarding-proof`, side by side. `regression-gate` keeps its name and is green only when both succeeded.
   - *Test files that nothing ran.* `test_package_install.py` runs in a new CI job, `package-install` (it needs pip, setuptools and wheel, which the gate's Python lacks); `test_redact_text` ran twice and runs once. A test fails when a test file is in neither the gate nor its list of exceptions, or in the gate twice.
   - *Merges.* A merge git completes on its own runs the gate too, through the new `pre-merge-commit` hook. A clone that is already wired gets it with this change; `install_hooks.py` and the wiring check look at both hooks.
+  - *Background git.* The checks' and tests' git starts no automatic maintenance. Newer Git leaves it running after a commit, and its lock file came and went in repositories whose files two suites compare.
   - *Buffered output.* The checks run without `PYTHONUNBUFFERED`, which some containers set and which hid what a buffered stdout does wrong.
   - *Strict canary.* The CI job starts the probe with `exec`, so that a cancelled job's signal reaches it, and then sweeps what its own run left behind.
 - **Money records say what happened, and checks no longer pass on nothing** (independent review of main f926e30e).
