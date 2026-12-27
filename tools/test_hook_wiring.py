@@ -53,19 +53,20 @@ def _init_git_repo(root: Path) -> None:
 
 
 def _write_hook_exec(root: Path) -> None:
-    hook = root / ".githooks" / "pre-commit"
-    hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_text("#!/bin/sh\necho gate\n", encoding="utf-8")
-    st = hook.stat()
-    os.chmod(hook, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    for name in chw.HOOKS:
+        hook = root / ".githooks" / name
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\necho gate\n", encoding="utf-8")
+        st = hook.stat()
+        os.chmod(hook, st.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _wire(root: Path) -> None:
     subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=root, check=True)
 
 
-def _stage_hook(root: Path, mode: str = "100755") -> None:
-    """Stage the hook with the requested tracked mode.
+def _stage_hook(root: Path, mode: str = "100755", names=chw.HOOKS) -> None:
+    """Stage the hooks with the requested tracked mode.
 
     Windows adds record 100644 even when the file has an X bit, so the
     desired tracked mode is forced explicitly with update-index --chmod
@@ -74,10 +75,10 @@ def _stage_hook(root: Path, mode: str = "100755") -> None:
     """
     subprocess.run(["git", "config", "core.fileMode", "false"], cwd=root, check=True)
     subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=root, check=True)
-    subprocess.run(["git", "add", ".githooks/pre-commit"], cwd=root, check=True)
     chmod_flag = "+x" if mode == "100755" else "-x"
-    subprocess.run(["git", "update-index", f"--chmod={chmod_flag}",
-                    ".githooks/pre-commit"], cwd=root, check=True)
+    for name in names:
+        subprocess.run(["git", "add", f".githooks/{name}"], cwd=root, check=True)
+        subprocess.run(["git", "update-index", f"--chmod={chmod_flag}", f".githooks/{name}"], cwd=root, check=True)
 
 
 # An ASCII locale with Python's UTF-8 fallbacks off, for a child process.
@@ -197,6 +198,35 @@ class HookWiring(unittest.TestCase):
         _stage_hook(self.root, mode="100644")
         probs = chw.wiring_problems_for(self.root, ci=False)
         self.assertTrue(any("expected 100755" in p for p in probs), probs)
+
+    def test_the_merge_hook_is_looked_at_as_pre_commit_is(self):
+        # git runs pre-merge-commit, not pre-commit, for a merge it completes on its own
+        merge = ".githooks/pre-merge-commit"
+        _wire(self.root)
+        self.assertEqual(chw.wiring_problems_for(self.root, ci=False), [])
+        _stage_hook(self.root, mode="100644", names=["pre-merge-commit"])
+        for ci in (False, True):
+            probs = chw.wiring_problems_for(self.root, ci=ci)
+            self.assertTrue(any(f"{merge} is tracked as mode 100644" in p for p in probs), probs)
+        if sys.platform != "win32":
+            os.chmod(self.root / merge, 0o644)
+            probs = chw.wiring_problems_for(self.root, ci=False)
+            self.assertTrue(any("pre-merge-commit exists but is not executable" in p for p in probs), probs)
+        (self.root / merge).unlink()
+        probs = chw.wiring_problems_for(self.root, ci=False)
+        self.assertTrue(any("pre-merge-commit missing from the worktree" in p for p in probs), probs)
+        subprocess.run(["git", "update-index", "--force-remove", merge], cwd=self.root, check=True)
+        probs = chw.wiring_problems_for(self.root, ci=True)
+        self.assertTrue(any(f"{merge} is not tracked" in p for p in probs), probs)
+
+    def test_every_hook_is_checked_out_with_lf(self):
+        # bash reads a CR as part of the command: a core.autocrlf=true checkout (Windows) must not write one
+        repo = TOOLS.parent
+        hooks = sorted(f".githooks/{p.name}" for p in (repo / ".githooks").iterdir())
+        self.assertEqual(hooks, sorted(f".githooks/{name}" for name in chw.HOOKS))
+        said = subprocess.run(["git", "check-attr", "eol", "--", *hooks], cwd=repo, capture_output=True, text=True,
+                              check=True).stdout.splitlines()
+        self.assertEqual(said, [f"{hook}: eol: lf" for hook in hooks])
 
     # --- the check must be parameterizable over roots ---------------------
 

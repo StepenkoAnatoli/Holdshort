@@ -92,7 +92,7 @@ python tools/pr_overlap.py --base origin/main my-branch origin/other-branch
   `HOLDSHORT_REQUIRE_OLD_GIT=1`, so that fallback check fails there rather
   than skip if the job ever gets a newer git. Only an old git's own answer
   (`fatal: unknown rev --write-tree`) counts as old: any other failure of the
-  test's probe fails the tests, and the `regression-gate` job sets
+  test's probe fails the tests, and the `gate-checks` job sets
   `HOLDSHORT_REQUIRE_MERGE_TREE=1`, so the real-merge tests cannot skip there.
 - It is not part of the regression gate: whether open branches clash is a fact
   about the remote at one moment, not about the commit being tested.

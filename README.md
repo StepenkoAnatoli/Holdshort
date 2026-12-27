@@ -136,9 +136,15 @@ python tools/run_regression.py
 
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
 `git commit` runs the gate against the content being committed and refuses on failure.
-Git runs no pre-commit hook for a merge it completes on its own, a cherry-pick, revert
-or rebase step that applies cleanly, or the step `git rebase --continue` resumes, so
-those are gated by CI only. The exceptions are an interactive rebase's `reword` step that
+A merge git completes on its own (`git merge` or `git pull` without a conflict) runs it too,
+through the `pre-merge-commit` hook; a refusal leaves that merge in progress, uncommitted.
+After a Ctrl-C there, undo the merge with `git reset --merge` and merge again: git has not
+recorded it as a merge yet, and a `git commit` would lose its second parent.
+Checks run several at a time, one per CPU and at most 8; `--jobs 1`, or
+`HOLDSHORT_GATE_JOBS=1` for a commit, runs them one by one.
+Git runs neither hook for a cherry-pick, revert or rebase step that applies cleanly, or
+for the step `git rebase --continue` resumes, so those are gated by CI only.
+The exceptions are an interactive rebase's `reword` step that
 applies cleanly and, with `--rebase-merges`, a `merge` step without `-C`: git runs the hook
 for them, as an amend of the commit the step has already made. A `squash` or `fixup -c`
 step writes a new message too, but runs no hook.

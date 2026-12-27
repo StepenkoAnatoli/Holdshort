@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command regression gate — run every repo check in order, stop on first failure.
+"""One-command regression gate — run every repo check, report the first failure in order.
 
 Checks (in order):
   0. tools/check_hook_wiring.py          — pre-commit gate is wired (Layer-1 self-check)
@@ -80,6 +80,22 @@ failure). Exit 0 only when ALL pass; nonzero reports which check failed first.
 Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
+Several checks run at a time (--jobs N, or HOLDSHORT_GATE_JOBS; by default one per CPU, at
+most MAX_JOBS), but those in ALONE each run with nothing beside them. What is printed and the
+verdict follow the order of CHECKS all the same: each check's output comes whole under its
+name, and the failure reported is the first in that order, as a serial run reports it. Once a
+check fails, those before it still finish; those after it are stopped or not started. A check
+still running after CHECK_TIMEOUT seconds is killed and has failed. Each check gets a
+temporary directory of its own (TMPDIR, not on Windows), removed at the end. `--jobs 1` runs
+them one by one in the caller's TMPDIR, their output shown as they write it.
+
+A signal (INT, TERM, HUP, QUIT) goes to the running checks too. They get STOP_GRACE seconds to
+clean up, or until a second signal; then all that is left of them is killed and the gate exits
+128+n, also where nobody reads its output any more.
+
+A test file no check runs is named in tools/test_run_regression.py (EveryTestFileRuns), with
+where CI runs it.
+
 Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
 content being committed, with HOME set to that worktree, and passes the user's checkout with
 --local-state-root. The option must name the top of a checkout of the same repository as the
@@ -128,10 +144,17 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import os
 import re
+import select
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -187,7 +210,6 @@ CHECKS = [
     ("custody_acl", [sys.executable, "tools/check_custody_acl.py"]),
     ("test_app_db_secrets", [sys.executable, "tools/test_app_db_secrets.py"]),
     ("app_db_secrets", [sys.executable, "tools/check_app_db_secrets.py"]),
-    ("test_redact_text", [sys.executable, "tools/test_redact_text.py"]),
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
     ("test_watchdog_locale", [sys.executable, "tools/test_watchdog_locale.py"]),
     ("test_watchdog_report", [sys.executable, "tools/test_watchdog_report.py"]),
@@ -239,6 +261,23 @@ CHECKS = [
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
     ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
+
+# The checks that run with nothing beside them: they judge processes, pids and seconds, and one of them skips a test
+# (B3) while other processes keep starting. test_grok_review_fixes holds its deadlines to within a second.
+ALONE = ("test_host_watchdog", "test_watchdog_locale", "test_watchdog_report", "test_watchdog_containment",
+         "test_host_execution_failures", "test_watchdog_crash", "test_grok_review_fixes")
+# Started before the others, longest first, so that none of them is left running at the end; but one job is kept for
+# the rest in their order, so that the cheap checks answer first. Only the start: what is printed follows CHECKS.
+LONGEST = ("test_fault_mutants", "test_grok_host", "test_claude_anthropic", "test_pre_commit_hook",
+           "test_calibration_kit", "test_check_calibration_evidence", "test_fixture_key_hygiene",
+           "test_model_comparison", "test_grading_sandbox")
+MAX_JOBS = 8
+JOBS_VARIABLE = "HOLDSHORT_GATE_JOBS"
+CHECK_TIMEOUT = 1800    # seconds; the longest check took 251 s in CI on 2026-12-26
+TIMED_OUT = 124         # the status told for a check killed at CHECK_TIMEOUT, as timeout(1) gives it
+NOT_STARTED = 127       # and for one whose program cannot be started, as a shell gives it
+STOP_GRACE = 3          # seconds the running checks get to clean up after a signal, and
+LAST_WORD = 1           # seconds the gate waits then to say that it was stopped
 
 
 # The checks that audit local state git does not track, and the arguments that point a copy
@@ -649,8 +688,453 @@ def _say(text: str = "", **kw) -> None:
 def check_env(environ=None) -> dict:
     """The environment each check runs in: the caller's, minus its command-line git config (in
     its place, core.fsmonitor off), the variables that point git at a repository and an
-    attribute source (see tools/git_env.py)."""
-    return git_env.isolated_env(environ)
+    attribute source (see tools/git_env.py), and PYTHONUNBUFFERED, which hides what a buffered
+    stdout does wrong (a container may set it; CI does not)."""
+    env = git_env.isolated_env(environ)
+    env.pop("PYTHONUNBUFFERED", None)
+    return env
+
+
+def default_jobs() -> str:
+    """HOLDSHORT_GATE_JOBS, or one job per CPU this process may use, at most MAX_JOBS."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):       # not on macOS or Windows
+        cpus = os.cpu_count() or 1
+    return os.environ.get(JOBS_VARIABLE) or str(min(cpus, MAX_JOBS))
+
+
+def _jobs(value: str) -> int:
+    if not re.fullmatch("[0-9]+", value) or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number of jobs (1 or more)")
+    return int(value)
+
+
+def _start(cmd: list, **kw) -> subprocess.Popen:
+    """A check, started in a session of its own, so that _end() reaches what it started."""
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
+
+
+def _processes() -> list:
+    """(pid, parent, process group, session, state, name) of every process, from /proc, else from ps, which gives no
+    session on macOS: the kernel is asked for it."""
+    rows = []
+    try:
+        if os.path.isdir("/proc/self"):
+            for entry in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        head, _, rest = f.read().rpartition(b")")
+                except OSError:
+                    continue    # ended meanwhile
+                state, *ids = rest.split()[:4]
+                rows.append((int(entry), *map(int, ids), state.decode(), os.fsdecode(head.partition(b"(")[2])))
+        else:
+            listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], capture_output=True,
+                                    start_new_session=True, timeout=30)     # no Ctrl-C of the terminal's reaches it
+            for line in os.fsdecode(listed.stdout).splitlines():
+                pid, parent, group, state, *name = line.split(None, 4)
+                try:
+                    session = os.getsid(int(pid))
+                except OSError:
+                    session = int(group)    # ended meanwhile
+                rows.append((int(pid), int(parent), int(group), session, state, "".join(name)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return rows
+
+
+def _has_ended(proc) -> bool:
+    """Whether a check has ended, without waiting for it: until _end() has, its pid, which is its group's and its
+    session's too, is no other process's. (On Windows its handle keeps it.)"""
+    if sys.platform == "win32":
+        return proc.poll() is not None
+    if hasattr(os, "waitid"):       # not on macOS before Python 3.13
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True,
+                           start_new_session=True).stdout.strip()
+    return state.startswith(b"Z")
+
+
+def _end(proc) -> list:
+    """End a check, running or ended, with what is left of its session and every process below those (on Windows the
+    process tree of one that runs), then wait for it. Returns the names of the others that ran. A process that has left
+    them all, its parent gone and in a session of its own, is not found and runs on; so can one or two that a child in
+    a session of its own starts at this very moment."""
+    if sys.platform == "win32":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+            proc.kill()
+        proc.wait()
+        return []
+
+    def send(kill, pid: int, number: int) -> None:
+        try:
+            kill(pid, number)
+        except OSError:
+            pass
+
+    send(os.killpg, proc.pid, signal.SIGSTOP)       # stopped, it starts no more while the rest is looked for
+    rows = _processes()
+    found = {row[0] for row in rows if proc.pid in (row[0], row[2], row[3])}
+    todo = list(found)
+    while todo:
+        parent = todo.pop()
+        below = {row[0] for row in rows if row[1] == parent} - found
+        found |= below
+        todo += below
+    send(os.killpg, proc.pid, signal.SIGKILL)
+    left = [row for row in rows if row[0] in found and row[0] != proc.pid and row[4][:1] not in ("Z", "X")]
+    for row in left:
+        send(os.kill, row[0], signal.SIGKILL)
+    proc.wait()
+    return sorted(row[5] for row in left)
+
+
+class _Copy(threading.Thread):
+    """Keeps in `output` what a check writes. It gets a pipe, not the file: opened again (`> /dev/stdout`), a file is
+    emptied, and the check's earlier output was lost. The pipe is read to its end even where the output cannot be kept
+    (`error`), so that the check does not end for that."""
+
+    def __init__(self, pipe: int, output: Path):
+        super().__init__(daemon=True)
+        self.pipe, self.output, self.error, self.held, self.size = pipe, output, None, False, 0
+        # times: the check's end, as over() is told of it; since when a read waits; when all the check wrote was kept
+        self.ended = self.waits = self.whole = self.silent = None
+        self.start()
+
+    def run(self) -> None:
+        try:
+            self._keep()
+        except BaseException as e:      # no memory, say: told as any other, not only by a thread that is gone
+            self.error = self.error or e
+
+    def _keep(self) -> None:
+        kept = None
+        with open(self.pipe, "rb", 0) as source:
+            try:
+                kept = open(self.output, "wb", 0)
+            except OSError as e:
+                self.error = e
+            while True:
+                last = self.ended is not None   # then this read gets all that is still in the pipe (1 MiB at most)
+                self.waits = time.monotonic()
+                try:
+                    data = memoryview(source.read(1 << 20))
+                except OSError as e:
+                    self.error = self.error or e
+                    break
+                self.waits = None
+                if not data:
+                    break
+                if self.whole and time.monotonic() - self.whole > 1:
+                    self.held = True
+                try:
+                    while data and not self.error and not self.held:
+                        taken = kept.write(data)        # a full disk takes a part first
+                        self.size += taken
+                        data = data[taken:]
+                except OSError as e:
+                    self.error = e
+                if last and not self.whole:
+                    self.whole = time.monotonic()
+        try:
+            if kept is not None:
+                kept.close()
+        except OSError as e:
+            self.error = self.error or e
+
+    def over(self) -> bool:
+        """Whether all is kept that the check wrote, asked once it has ended. Then only a process _end() did not find
+        can still hold the pipe (`held`): it writes a second after all of the check's own was kept, or is silent for
+        one."""
+        if not self.is_alive() or self.held:
+            return True
+        now, waits = time.monotonic(), self.waits
+        self.ended = self.ended or now
+        if waits is not None and now - max(waits, self.ended) > 1:
+            try:        # not where the pipe has its end or more to read, and only the thread has had no turn yet
+                silent = sys.platform == "win32" or not select.select([self.pipe], [], [], 0)[0]
+            except ValueError:
+                silent = True       # select() takes no descriptor from 1024 on
+            except OSError:
+                silent = False      # closed: the thread is about to end
+            # seen so twice: at the first look a read can just have emptied the pipe, its thread not yet on again
+            if silent and self.silent == waits:
+                self.held = True
+            self.silent = waits if silent else None
+        return self.held
+
+    def lost(self) -> str | None:
+        """Why not all is there that was to be kept, or None."""
+        if self.error:
+            return str(self.error) or type(self.error).__name__
+        try:
+            there = self.output.stat().st_size
+        except OSError as e:
+            return str(e)
+        return f"{there} of {self.size} bytes are left" if there < self.size else None
+
+
+class _Whole(io.RawIOBase):
+    """Writes all it is given to `raw`, or raises. A raw stream may take a part: when a signal, or a stop and a continue,
+    interrupts it, or where another program has set O_NONBLOCK on the pipe or terminal; there it takes nothing while that
+    is full, and Python's buffer raises. The rest was lost, and the gate passed (break test of 2f7753b6)."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:     # so that a text stream writes a byte order mark where sys.stdout would
+        return self.raw.seekable()
+
+    def tell(self) -> int:
+        return self.raw.tell()
+
+    def seek(self, *to) -> int:
+        return self.raw.seek(*to)
+
+    def write(self, data) -> int:
+        left, pause = memoryview(data).cast("B"), 0.001
+        size = len(left)
+        while left:
+            taken = self.raw.write(left)
+            if taken:
+                left, pause = left[taken:], 0.001
+            elif taken == 0:    # not full, but it will not have this: a Windows console and a part of a character
+                raise OSError(f"stdout takes no more of {bytes(left[:9])!r}")
+            else:       # full: asked again a little later, which every kind of descriptor allows
+                time.sleep(pause)
+                pause = min(2 * pause, 0.05)
+        return size
+
+
+CONSOLE = getattr(io, "_WindowsConsoleIO", ())      # it takes whole UTF-8 characters only
+
+
+def _stdout():
+    """sys.stdout as the gate writes to it, each write whole (_Whole); itself where it has no bytes below it, None where
+    the caller closed it (`>&-`)."""
+    stream = sys.stdout
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None or not getattr(stream, "encoding", None):
+        return stream
+    stream.flush()
+    return io.TextIOWrapper(_Whole(getattr(buffer, "raw", buffer)), encoding=stream.encoding, errors=stream.errors,
+                            write_through=True)
+
+
+def _show(stream, output: Path) -> None:
+    """Write the output a check wrote to `stream`, byte for byte, ending in a newline. A Windows console, and a stream
+    without bytes, gets the characters those bytes are in UTF-8."""
+    if stream is None:
+        return
+    raw = getattr(stream, "buffer", None)
+    text = raw is None or isinstance(getattr(raw, "raw", None), CONSOLE)
+    # in pieces: a process that writes on until it is seen to hold the pipe can leave a great deal
+    piece = "\n"
+    with open(output, encoding="utf-8", errors="replace", newline="") if text else open(output, "rb") as kept:
+        while more := kept.read(1 << 16):
+            piece = more
+            if raw is None:
+                stream.write(piece)
+            else:
+                raw.write(piece.encode() if text else piece)
+    if piece[-1:] not in ("\n", b"\n"):
+        (stream.write if raw is None else raw.write)("\n" if raw is None else b"\n")
+
+
+class _Writer:
+    """Makes the gate's writes in their order, on a thread of its own: where the reader stops reading (`| less`) a
+    write blocks, and Python goes back to it after a signal, so the gate ended for no signal and no time limit until
+    the reader read on (break test of 37c24730, B2)."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.todo, self.now, self.error = [], None, None
+        self.change = threading.Condition()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            with self.change:
+                self.change.wait_for(lambda: self.todo)
+                self.now = self.todo.pop(0)
+            try:
+                if self.now is None:    # close()
+                    return
+                write, args = self.now
+                write(self.stream, *args)
+            except BaseException as e:      # raised where the gate waits
+                self.error = e
+            with self.change:
+                self.now = None
+                self.change.notify_all()
+
+    def __call__(self, write, *args) -> None:
+        with self.change:
+            self.todo.append((write, args))
+            self.change.notify_all()
+
+    def wait(self, seconds: float) -> bool:
+        """Whether all is written, waiting `seconds` for it at most. Raises what a write raised."""
+        with self.change:
+            done = self.change.wait_for(lambda: self.error or not (self.todo or self.now), seconds)
+        if self.error:
+            raise self.error
+        return bool(done)
+
+    def last(self, write, *args) -> bool:
+        """Whether this write, in place of those not begun, was made within LAST_WORD seconds."""
+        with self.change:
+            self.todo[:] = [(write, args)]
+            self.change.notify_all()
+        try:
+            return self.wait(LAST_WORD)
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        with self.change:
+            self.todo[:] = [None]
+            self.change.notify_all()
+
+
+def _line(stream, text: str) -> None:
+    _say(text, file=stream, flush=True)
+
+
+class Stopped(Exception):
+    """A signal asked the gate to stop."""
+
+
+def _pass_on(stop: list, checks: list) -> None:
+    """Give the checks the signal the gate got, as a terminal gives it to all it runs, and wait for them to clean up
+    and end: STOP_GRACE seconds at most, and not after a second signal."""
+    for proc in checks:
+        try:
+            if sys.platform != "win32":     # there the console has given them its Ctrl-C
+                os.killpg(proc.pid, stop[0])
+        except OSError:
+            pass
+    end = time.monotonic() + STOP_GRACE
+    while len(stop) == 1 and time.monotonic() < end and not all(map(_has_ended, checks)):
+        time.sleep(0.02)
+
+
+def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tuple | None:
+    """Run (name, command) pairs, at most `jobs` at a time, and print each in the order given.
+    Returns (name, status) of the first in that order that failed, or None. A signal number in
+    `stop` ends it with Stopped, once the checks have had it too (_pass_on()). No check is left
+    running, however it ends (see _end()): nor what a check that ended by itself had left
+    running, which is told."""
+    alone = {n for n, (name, _) in enumerate(todo) if jobs > 1 and name in ALONE}
+    longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
+    waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
+    running: dict = {}      # number of the check: (process, when it started)
+    copies: dict = {}       # number of the check: what keeps its output
+    closing: dict = {}      # as `ended`, of those whose output is not all kept yet
+    ended: dict = {}        # number of the check: (status, seconds, lines on how it ended)
+    bad = None              # the first in order that failed, of those ended
+    scratch = Path(tempfile.mkdtemp(prefix="holdshort-gate-")) if jobs > 1 else None
+    if scratch is not None:
+        scratch.chmod(0o711)
+    turn = 0                # the next check to print
+    named = None            # the last check a serial run has named
+    try:
+        while waiting or running or closing or not out.wait(0.05):
+            if stop:
+                names = ", ".join(_shown(todo[n][0]) for n in sorted(running))
+                raise Stopped(f"stopped by {signal.Signals(stop[0]).name} while running: {names or 'nothing'}")
+            out.wait(0)     # raises what a write raised
+            for n, (proc, since) in list(running.items()):
+                over, seconds = _has_ended(proc), time.monotonic() - since
+                if not over and seconds <= CHECK_TIMEOUT:
+                    continue
+                left = _end(proc)
+                del running[n]
+                notes = []
+                if not over:
+                    notes = [f"still running after {CHECK_TIMEOUT} s: killed"]
+                elif left:
+                    notes = [f"left running when it ended, now ended: {len(left)} process(es) ({', '.join(left)})"]
+                closing[n] = (proc.returncode if over else TIMED_OUT, seconds, notes)
+            for n, (status, seconds, notes) in list(closing.items()):
+                copy = copies.get(n)
+                if copy is not None:
+                    if not copy.over():
+                        continue
+                    if lost := copy.lost():
+                        notes.append(f"the output of {todo[n][0]} could not be kept: {lost}")
+                        status = status or 1
+                    elif copy.held:
+                        notes.append("its output may be incomplete: a process it left, which was not found, holds it open")
+                ended[n] = (status, seconds, notes)
+                del closing[n]
+            bad = min((n for n in ended if ended[n][0] != 0), default=None)
+            if bad is not None:     # what comes after a failure cannot change the verdict
+                waiting = [n for n in waiting if n < bad]
+                for n in [n for n in running if n > bad]:
+                    _end(running.pop(n)[0])
+                closing = {n: how for n, how in closing.items() if n < bad}
+            while waiting and len(running) < jobs and not alone & set(running):
+                n = waiting[0]
+                if len([k for k in running if k in longest]) < jobs - 1:
+                    n = next((k for k in longest if k in waiting), n)
+                if n in alone and running or scratch is None and turn in ended:     # serial: first how that one ended
+                    break
+                own, streams = env, {}
+                if scratch is None:
+                    if named != n:
+                        named = n
+                        out(_line, f"== {_shown(todo[n][0])} ==")
+                    if not out.wait(0.05):      # the check writes to the same place: its name comes first
+                        break
+                else:
+                    tmp = scratch / str(n)
+                    tmp.mkdir()
+                    tmp.chmod(0o1777)       # as /tmp: a test may write there as another user
+                    if sys.platform != "win32":
+                        own = {**env, "TMPDIR": str(tmp)}
+                    pipe, end = os.pipe()
+                    copies[n] = _Copy(pipe, scratch / f"{n}.out")
+                    streams = {"stdout": end, "stderr": subprocess.STDOUT}
+                waiting.remove(n)
+                try:
+                    running[n] = _start(todo[n][1], cwd=REPO_ROOT, env=own, **streams), time.monotonic()
+                except OSError as e:
+                    ended[n] = (NOT_STARTED, 0.0, [f"cannot be started: {e}"])
+                    bad = n if bad is None else min(bad, n)
+                    break
+                finally:
+                    if streams:
+                        os.close(end)
+            while turn in ended and (bad is None or turn <= bad):
+                status, seconds, notes = ended[turn]
+                if scratch is not None:
+                    out(_line, f"== {_shown(todo[turn][0])} ==")
+                    if (scratch / f"{turn}.out").exists():
+                        out(_show, scratch / f"{turn}.out")
+                for note in notes:
+                    out(_line, _shown(f"   {note}"))
+                out(_line, f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)")
+                turn += 1
+            if running or closing:
+                time.sleep(0.05)
+    finally:
+        checks = [proc for proc, _ in running.values()]
+        if stop and checks:
+            _pass_on(stop, checks)
+        for proc in checks:
+            _end(proc)
+        end = time.monotonic() + 1
+        for copy in copies.values():        # Windows removes no open file
+            copy.join(max(0, end - time.monotonic()))
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+    return None if bad is None else (todo[bad][0], ended[bad][0])
 
 
 def main(argv=()) -> int:
@@ -658,33 +1142,59 @@ def main(argv=()) -> int:
     parser.add_argument(LOCAL_STATE_OPTION, dest="local_state_root", metavar="CHECKOUT",
                         help="also audit the local state git does not track in this checkout "
                              "(passed by .githooks/pre-commit)")
+    parser.add_argument("--jobs", type=_jobs, default=default_jobs(), metavar="N",
+                        help=f"checks to run at a time; 1 runs them one by one (default: {JOBS_VARIABLE}, "
+                             f"or one per CPU, at most {MAX_JOBS})")
     args = parser.parse_args(list(argv))
-    failures = []
     env = check_env()
     root = None
     if args.local_state_root is not None:
         try:
             root = local_state_root(args.local_state_root)
         except ValueError as e:
-            _say(_shown(f"REGRESSION GATE: {e} — no check run"))
+            _line(_stdout(), _shown(f"REGRESSION GATE: {e} — no check run"))
             return 1
-        _say(_shown(f"(local state also audited in {root})"))
-    for name, cmd in commands(root):
-        _say(f"== {_shown(name)} ==")
-        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
-        if proc.returncode == 0:
-            _say(f"   PASS (exit 0)")
+    todo = commands(root)
+    stop: list = []
+    before = {}
+    if threading.current_thread() is threading.main_thread():
+        # where the caller ignores SIGCHLD the kernel keeps no status of a check, and a failure would read as exit 0
+        child = getattr(signal, "SIGCHLD", None)
+        if child is not None and signal.getsignal(child) is signal.SIG_IGN:
+            before[child] = signal.signal(child, signal.SIG_DFL)
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+                before[number] = signal.signal(number, lambda signum, _frame: stop.append(signum))
+    out = _Writer(_stdout())
+    try:
+        if root is not None:
+            out(_line, _shown(f"(local state also audited in {root})"))
+        if args.jobs > 1:
+            out(_line, f"({len(todo)} checks, up to {args.jobs} at a time; each one's output is printed in the list's "
+                       f"order, once those before it have ended)")
+        failure = run_checks(todo, args.jobs, env, stop, out)
+        if failure is None:
+            out(_line, "\nREGRESSION GATE: all checks PASS")
         else:
-            _say(f"   FAIL (exit {proc.returncode})")
-            failures.append((name, proc.returncode))
-            break  # fail-fast: report the first failure, don't cascade noise
-
-    if failures:
-        listed = ", ".join(f"({_named(name)}, {code})" for name, code in failures)     # as the list's repr()
-        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): [{listed}]")
-        return 1
-    _say("\nREGRESSION GATE: all checks PASS")
-    return 0
+            name, code = failure
+            out(_line, f"\nREGRESSION GATE: 1 failure(s): [({_named(name)}, {code})]")     # as the list's repr()
+        while not out.wait(0.05) and not stop:
+            pass
+        if stop:
+            raise Stopped(f"stopped by {signal.Signals(stop[0]).name}")
+        return 0 if failure is None else 1
+    except (Stopped, OSError) as e:
+        if not stop:
+            raise
+        why = e if isinstance(e, Stopped) else f"stopped by {signal.Signals(stop[0]).name}"
+        if not out.last(_line, f"\nREGRESSION GATE: {why}"):
+            os._exit(128 + stop[0])     # nobody reads: Python's own end would wait for the write too
+        return 128 + stop[0]
+    finally:
+        out.close()
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 if __name__ == "__main__":

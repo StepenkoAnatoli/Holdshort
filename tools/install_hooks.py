@@ -6,15 +6,16 @@ Every fresh clone must run this once (done automatically by
 
 What it does:
   1. Sets the REPO-LOCAL core.hooksPath to `.githooks` (the tracked, canonical
-     hook: runs the full gate on HEAD+index in a temporary worktree,
-     fail-closed). No global git config is touched.
+     hooks: pre-commit runs the full gate on HEAD+index in a temporary worktree,
+     fail-closed, and pre-merge-commit runs pre-commit for a merge git completes
+     on its own). No global git config is touched.
   2. Verifies a conflicting GLOBAL core.hooksPath does not silently win —
      repo-local config always overrides global, but we still warn explicitly
      so the operator knows another toolchain's hooks exist.
      A linked worktree (of a clone, or of a bare repository) wires the config it
      shares with the others: git reads the relative `.githooks` in the checkout
      each commit is made in, so every worktree of the repository is then gated.
-  3. Syntax-checks the hook script and confirms `bash` exists to run it.
+  3. Syntax-checks the hook scripts and confirms `bash` exists to run it.
 
 Fail-closed: any verification failure exits non-zero and leaves the config as
 it was, never half-wired.
@@ -28,6 +29,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / ".githooks" / "pre-commit"
+MERGE_HOOK = "pre-merge-commit"  # beside it: git runs it, not pre-commit, for a merge it completes on its own
 # git (a core.hooksPath value) and bash (a syntax error naming the hook) write paths as raw bytes. Decoding them
 # with the locale codec and strict errors (text=True) raised UnicodeDecodeError for a path that is not ASCII under
 # an ASCII locale (LC_ALL=C with PYTHONUTF8=0), or not UTF-8 under any locale. The filesystem encoding with
@@ -89,10 +91,12 @@ def main() -> int:
              + (f" ({top.stderr.decode(**PATH_TEXT).strip()})" if top.returncode != 0 else
                 " (this directory is not the top of a git checkout)"), file=sys.stderr)
         return 2
-    if not HOOK.is_file():
-        print("install_hooks: .githooks/pre-commit missing — aborting (it is the tracked, "
-              "fail-closed gate; refusing to install a weaker substitute)", file=sys.stderr)
-        return 1
+    hooks = (HOOK, HOOK.with_name(MERGE_HOOK))
+    for hook in hooks:
+        if not hook.is_file():
+            _say(f"install_hooks: .githooks/{hook.name} missing — aborting (it is the tracked, "
+                 "fail-closed gate; refusing to install a weaker substitute)", file=sys.stderr)
+            return 1
 
     # Everything that can refuse is looked at before the config is written.
     # The variables that point git at a repository (a GIT_DIR left in the environment) must point at this one: git
@@ -106,17 +110,18 @@ def main() -> int:
               "nothing was wired", file=sys.stderr)
         return 1
 
-    # 1) Hook must be bash-parseable and bash must exist.
-    try:
-        probe = subprocess.run(["bash", "-n", str(HOOK)], capture_output=True, **PATH_TEXT)
-    except FileNotFoundError:
-        print("install_hooks: `bash` not found on PATH — the tracked pre-commit gate is a "
-              "bash script, so it cannot be verified or run here; install bash (e.g. Git for "
-              "Windows) and re-run from a shell where `bash` resolves.", file=sys.stderr)
-        return 1
-    if probe.returncode != 0:
-        print(f"install_hooks: hook script syntax check failed:\n{probe.stderr}", file=sys.stderr)
-        return 1
+    # 1) The hooks must be bash-parseable and bash must exist.
+    for hook in hooks:
+        try:
+            probe = subprocess.run(["bash", "-n", str(hook)], capture_output=True, **PATH_TEXT)
+        except FileNotFoundError:
+            print("install_hooks: `bash` not found on PATH — the tracked pre-commit gate is a "
+                  "bash script, so it cannot be verified or run here; install bash (e.g. Git for "
+                  "Windows) and re-run from a shell where `bash` resolves.", file=sys.stderr)
+            return 1
+        if probe.returncode != 0:
+            print(f"install_hooks: hook script syntax check failed:\n{probe.stderr}", file=sys.stderr)
+            return 1
 
     # 2) A value that overrides the repo-local one (this worktree's own, or git's command line) would leave the hook
     #    not running in this checkout.
@@ -153,8 +158,8 @@ def main() -> int:
              "this repo now overrides it with .githooks (repo-local wins).")
 
     _say("install_hooks: pre-commit gate wired (repo-local core.hooksPath=.githooks). "
-         "Every `git commit` now runs the full regression gate on this clone. A merge git "
-         "completes on its own, a cherry-pick, revert or rebase step that applies cleanly, and "
+         "Every `git commit`, and every merge git completes on its own, now runs the full "
+         "regression gate on this clone. A cherry-pick, revert or rebase step that applies cleanly, and "
          "the step `git rebase --continue` resumes run no pre-commit hook; CI gates those. The "
          "exceptions: an interactive rebase's `reword` step that applies cleanly and, with "
          "--rebase-merges, a `merge` step without -C run it (a `squash` or `fixup -c` step, "
