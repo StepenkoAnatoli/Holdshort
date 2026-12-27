@@ -7810,6 +7810,58 @@ class S97_TheZoneOfADate(unittest.TestCase):
         x = ns["Codec"]("runner").dec({"~": "dt", "v": "2026-01-02T00:00:00+01:00", "z": ["k", "Europe/Paris"]})
         self.assertIs(x.tzinfo, zoneinfo.ZoneInfo("Europe/Paris"))
 
+    def test_no_file_among_the_zones_stops_the_start(self):
+        # GPT review of 30b778f4: a file cut short raises struct.error, and the grader did not start. And ZoneInfo asks the
+        # package tzdata for a name whose file is not there, such as the link localtime without an /etc/localtime
+        code = ("import json, resource, sys, time, zoneinfo\nasked = []\nclass F:\n    @staticmethod\n    def find_spec(name, path=None, target=None):\n"
+                "        if name.split('.')[0] == 'tzdata': asked.append(name)\nsys.meta_path.insert(0, F)\nzoneinfo.reset_tzpath(to=[sys.argv[1], sys.argv[2]])\n"
+                "source, ns, start = sys.stdin.read(), {}, time.perf_counter()\nexec(source, ns)\nprint(json.dumps([sorted(k for k, z in ns['_ZONES'].items() if z), asked, time.perf_counter() - start]))\n")
+        good = Path("/usr/share/zoneinfo/Europe/Paris").read_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            one, two = Path(td, "one"), Path(td, "two")
+            for d in (one / "Europe", one / "posix", one / "closed", one / "many", two / "Europe"):
+                d.mkdir(parents=True)
+            for name, data in {"Europe/Paris": good, "posix/Again": good, "closed/In": good, "Short": b"TZif2" + bytes(15), "Head": b"TZif", "Empty": b"", "tab": b"# text",
+                               "Counts": b"TZif2" + bytes(15) + b"\xff" * 24, "Unread": good, "bad name\\x": b"x"}.items():
+                (one / name).write_bytes(data)
+            (two / "Europe/Paris").write_bytes(b"TZif2")   # the first folder's counts
+            for name in ("Europe/Rome", "Huge", "Short", "localtime"):   # Huge and Short: the first folder's; the link leads nowhere
+                (two / name).write_bytes(good)
+            with open(one / "Huge", "wb") as f:
+                f.write(good)
+                f.truncate(1 << 33)
+            os.mkfifo(one / "Fifo")
+            os.symlink("/nowhere/localtime", one / "localtime")
+            os.symlink("/dev/zero", one / "Device")
+            os.symlink("..", one / "Europe" / "Loop")
+            os.symlink("Me", one / "Me")
+            os.chmod(one / "Unread", 0)
+            os.chmod(one / "closed", 0)
+            try:
+                p = subprocess.run([sys.executable, "-c", code, str(one), str(two)], input=SG.CODEC, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr[-600:])
+                names, asked, seconds = json.loads(p.stdout)
+                self.assertEqual([n for n in names if n not in ("Unread", "closed/In")], ["Europe/Paris", "Europe/Rome", "localtime"])   # root reads those two
+                self.assertEqual(asked, [])
+                self.assertLess(seconds, 2)
+                for i in range(30000):
+                    os.symlink("/nowhere", one / "many" / str(i))
+                p = subprocess.run([sys.executable, "-c", code, str(one), str(two)], input=SG.CODEC, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stderr[-600:])
+                self.assertEqual(json.loads(p.stdout)[1], [])
+                self.assertLess(json.loads(p.stdout)[2], 2)
+            finally:
+                os.chmod(one / "closed", 0o700)
+
+    def test_a_package_tzdata_of_the_candidates_is_not_run_at_the_start(self):
+        for bad in ("open('/work/ran', 'a').write('x')", "print('out')", "raise SystemExit(3)"):
+            with self.subTest(bad), mock.patch.dict(os.environ, PYTHONTZPATH="/work/zones"):
+                r = SG.grade({"solution.py": "import os, zoneinfo\ndef f(): return os.path.exists('/work/ran'), list(zoneinfo.TZPATH).count('/work/zones')\n",
+                              "tzdata/__init__.py": bad + "\n", "tzdata/zoneinfo/__init__.py": ""}, [("test_hidden.py",
+                    "import contextlib, io, unittest, zoneinfo\nimport solution\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(solution.f(), (False, 0))\n"
+                    "        self.assertNotIn('/work/zones', zoneinfo.TZPATH)\n")])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
     def test_a_system_without_zone_files(self):
         import datetime, zoneinfo
         ns = {}

@@ -159,6 +159,7 @@ if hasattr(_sys, "set_int_max_str_digits"):
 MAX_STR = 4 << 20
 MAX_EXPANDED = 1 << 24   # nodes one decoded value may expand to through {"~": "a"} references: above any 16 MB reply without them
 MAX_DECIMAL = 10000   # characters of one Decimal's text: read in linear time (200 refused an honest 300-digit result)
+MAX_ZONE_FILES, MAX_ZONE_BYTES = 5000, 1 << 20   # of the system's time zones, read at the start: it has some 600
 MAX_CLASS_NAME, MAX_CLASS_BASES = 80, 8   # of an exception class described to the runner
 MAX_ENV = 512   # environment variables one message may carry
 MAX_KEY_NODES = 1 << 20   # parts of one container's keys, counted as often as they are met: hashing a tuple meets them all
@@ -383,20 +384,35 @@ def _own_zone(x):
 
 
 def _read_zones():
-    """name -> ZoneInfo, for each zone that the system has a file of. Read once, at the start: later a test can have replaced
-    os.stat or open, which ZoneInfo calls (break test of ab84dfb7, F1), and for a name without a file ZoneInfo imports the
-    package tzdata, which the candidate can have a file of."""
-    out = {}
+    """name -> ZoneInfo, or None when its file is no use, for each zone that the system has a file of. Read once, at the
+    start: later a test can have replaced os.stat or open, which ZoneInfo calls (break test of ab84dfb7, F1). Only regular
+    files that are there are tried: for any other name ZoneInfo imports the package tzdata, which the candidate can have a
+    file of. Whatever one file raises, that name alone is left out (GPT review of 30b778f4), and MAX_ZONE_FILES bounds the
+    time."""
+    out, left = {}, MAX_ZONE_FILES
     for top in _zi.TZPATH:
-        for folder, folders, files in _os.walk(top):
-            if folder == top:
-                folders[:] = [f for f in folders if f not in ("posix", "right")]   # each zone again
-            for name in files:
-                key = _os.path.relpath(_os.path.join(folder, name), top)
-                try:
-                    out[key] = out.get(key) or _zi.ZoneInfo(key)
-                except (ValueError, OSError, LookupError):   # not a time zone's file (zone.tab)
-                    pass
+        todo = [""]
+        while todo:
+            folder = todo.pop()
+            try:
+                with _os.scandir(top + "/" + folder) as entries:
+                    for e in entries:
+                        left -= 1
+                        if left < 0:
+                            return out
+                        name = folder + e.name
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                if name not in ("posix", "right"):   # each zone again
+                                    todo.append(name + "/")
+                            elif name not in out and e.is_file():
+                                out[name] = None   # the first folder's file counts, usable or not, as for ZoneInfo
+                                if e.stat().st_size <= MAX_ZONE_BYTES:
+                                    out[name] = _zi.ZoneInfo(name)
+                        except Exception:   # not a time zone's file (zone.tab), cut short, not readable
+                            pass
+            except OSError:   # no such folder, or not readable
+                pass
     return out
 
 
