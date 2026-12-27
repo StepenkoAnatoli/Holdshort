@@ -1235,17 +1235,23 @@ class MergeGitCompletes(HookCase):
         # Codex on #352: git ends of a signal to the group whatever pre-commit does with it. pre-commit here ignores
         # it and passes; or the hook alone meets it, as it starts, before pre-commit, or after it has passed
         s = self.scratch()
-        hook, ran = s.repo / ".githooks" / "pre-merge-commit", s.root / "ran"
+        hook, ran, sent = s.repo / ".githooks" / "pre-merge-commit", s.root / "ran", s.root / "sent"
         s.write(".githooks/pre-commit", "#!/usr/bin/env bash\ntrap '' HUP INT QUIT TERM\n"
-                f"touch {shlex.quote(str(ran))}\n[ -z \"$TO\" ] || kill -s \"$TO\" $PPID\nexit 0\n")
-        shim = s.root / "shim"      # before the command that begins with $AT, the signal $SIG to the hook, once
-        shim.write_text("case \"$0\" in */pre-merge-commit) trap 'case \"$BASH_COMMAND\" in \"$AT\"*) "
-                        "trap - DEBUG; kill -s \"$SIG\" $$ ;; esac' DEBUG ;; esac\n", encoding="utf-8")
+                f"touch {shlex.quote(str(ran))}\n[ -z \"$TO\" ] || {{ kill -s \"$TO\" $PPID && : > \"$SENT\"; }}\nexit 0\n")
+        # Before the command that begins with $AT, which only the hook has, the signal $SIG to it, once. It does not
+        # ask for the hook by $0: while bash before 5.2 reads BASH_ENV, that is still "bash", and no signal was sent (CI
+        # on f4e4304b, bash 5.1 and 3.2). $SENT says that one was.
+        shim = s.root / "shim"
+        shim.write_text("trap '[ \"${BASH_COMMAND#\"$AT\"}\" = \"$BASH_COMMAND\" ] || "
+                        "{ trap - DEBUG; : > \"$SENT\"; kill -s \"$SIG\" $$; }' DEBUG\n", encoding="utf-8")
 
         def run(**env):
             ran.unlink(missing_ok=True)
-            return subprocess.run([str(hook)], cwd=s.repo, env={**s.env, "TO": "", **env}, capture_output=True,
-                                  text=True, encoding="utf-8", timeout=60)
+            sent.unlink(missing_ok=True)
+            done = subprocess.run([str(hook)], cwd=s.repo, env={**s.env, "TO": "", "SENT": str(sent), **env},
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(sent.exists(), bool(env), "the test's own signal was not sent: this says nothing of the hook")
+            return done
 
         done = run()
         self.assertEqual((done.returncode, done.stderr), (0, ""), "precondition: with no signal the merge is allowed")
