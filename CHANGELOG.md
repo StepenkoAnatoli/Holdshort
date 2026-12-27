@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The app-store watcher misses no change that lands during a scan, and more report lines cannot be forged** (follow-ups of #359).
+  - *Watcher.* A store written while `watch_app_db_secrets.py` was scanning counted as seen until the next heartbeat (never with `--heartbeat 0`). It is scanned again now.
+  - *Reports.* The watcher (its log too) and the qualification table show a control character or a line break in a path escaped, as the other checks do, also where the locale cannot decode it. The calibration evidence check no longer stops at a file name that stdout cannot hold.
+  - *Spawn.* Where `cleanup` refuses a worktree for its Brief, it also says what to do if the Brief was put there by hand.
+
 - **More checks say what they could not read** (follow-ups of #353).
   - *A folder that cannot be listed is not an empty one.* `dispatch_budget.py` refuses to send where it cannot list the task store or the receipts (it started a new budget over old counters), `task_crosscheck.py` reports the mirrors as a finding, and the calibration evidence check fails.
   - *Watcher.* A folder deleted during the walk of `watch_app_db_secrets.py` no longer makes the pass incomplete: the walk is made again, up to three times.

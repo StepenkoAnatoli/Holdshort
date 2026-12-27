@@ -648,6 +648,73 @@ class Watcher(unittest.TestCase):
         # one that is refused while the watch runs is a change: a pass is due, with a heartbeat or without
         self.assertNotEqual(watch.store_signature([]), watch.store_signature([], "p2 cannot be listed"))
 
+    # W21 ------------------------------------------------------------------
+    def _watch_for(self, td: str, app: Path, polls: int, during=lambda scan: None) -> tuple[int, str, int]:
+        """(exit code, output, scans) of a watch without a heartbeat, stopped after `polls` polls; `during(n)` runs at
+        the end of the nth scan, when the stores have been read."""
+        real, scans, slept = watch.scan_stores, [], []
+
+        def scan(*a):
+            done = real(*a)
+            scans.append(a)
+            during(len(scans))
+            return done
+
+        def sleep(_seconds):
+            slept.append(1)
+            if len(slept) >= polls:
+                raise KeyboardInterrupt
+        with mock.patch.object(watch, "scan_stores", scan), mock.patch.object(watch.time, "sleep", sleep), \
+                mock.patch.dict(os.environ), redirect_stdout(io.StringIO()) as said:
+            code = watch.main(["--db-dir", str(app), "--baseline", str(self.empty_baseline), "--heartbeat", "0",
+                               "--state", str(Path(td) / "s.json"), "--poll", "0", "--debounce", "0"])
+        return code, said.getvalue(), len(scans)
+
+    def test_w21_a_change_during_a_pass_makes_another_one(self):
+        """The state to compare with was read after the pass, so what landed between the reading of a store and that
+        counted as seen, until the next heartbeat (W5 timed out in CI on it)."""
+        for case in ("written", "new", "gone"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as td:
+                app = make_app(Path(td), {"desktop-v2.db": b"clean", "desktop-v2.old": b"clean"})
+                project = app / "projects" / "p1"
+
+                def during(scan):
+                    if scan == 1:
+                        if case == "gone":
+                            (project / "desktop-v2.old").unlink()
+                        else:
+                            name = "desktop-v2.db" if case == "written" else "desktop-v2.new"
+                            (project / name).write_bytes(b"pasted " + FAKE.encode())
+                code, said, scans = self._watch_for(td, app, 6, during)
+                self.assertEqual((code, scans), (0 if case == "gone" else 1, 2), said)
+
+    def test_w21_nothing_changed_makes_no_other_pass(self):
+        for shut in (False, True):
+            with self.subTest(shut=shut), tempfile.TemporaryDirectory() as td:
+                app = make_app(Path(td), {"desktop-v2.db": b"clean"})
+                real = watch.cads.store_files
+
+                def listed(at, strict=False):
+                    if shut and strict:
+                        raise watch.cads.FailClosed("p2 below the app root cannot be listed")
+                    return real(at, strict)
+                with mock.patch.object(watch.cads, "store_files", listed):
+                    code, said, scans = self._watch_for(td, app, 6)
+                self.assertEqual((code, scans), (2 if shut else 0, 1), said)
+
+    # W22 ------------------------------------------------------------------
+    @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
+    def test_w22_a_line_break_in_a_path_forges_no_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = make_app(Path(td) / "x\nforged\x1b[2K", {"desktop-v2.db": FAKE.encode()})
+            log = Path(td) / "w.log"
+            with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(watch.main(["--once", "--db-dir", str(app), "--baseline", str(self.empty_baseline),
+                                             "--state", str(Path(td) / "s.json"), "--log", str(log)]), 1)
+            for text in (said.getvalue(), log.read_text(encoding="utf-8")):
+                self.assertNotIn("\nforged", text)
+                self.assertIn("x\\nforged\\x1b[2K", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

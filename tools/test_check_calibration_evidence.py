@@ -406,6 +406,32 @@ class KitRuns(unittest.TestCase):
             self.assertEqual(check.main([str(folder)]), 1)
         self.assertNotIn("\nFAIL forged", out.getvalue())
         self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(load_table().main([str(folder)]), 1)
+        self.assertNotIn("\nFAIL forged", out.getvalue())
+        self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "names of any bytes, and an ASCII C locale")
+    def test_a_name_the_locale_cannot_decode_loses_no_line_and_forges_none(self):
+        """A strict stdout raised UnicodeEncodeError; under LC_ALL=C the bytes of U+2028 and U+0085 went out as they are.
+        The bytes of any other character still do."""
+        folder = self.copy_pass()
+        key = "sk-" + "ant-" + "a1B2c3D4" * 4
+        for name in (b"a\xe9.md", "b\u2028FAIL.md".encode(), "c\x85FAIL.md".encode(), b"d\x85FAIL.md", "e\u00e9.md".encode()):
+            (Path(os.fsdecode(os.fsencode(folder) + b"/" + name))).write_text(key, encoding="utf-8")
+        ascii_locale = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+        for extra in ({"PYTHONIOENCODING": "utf-8:strict"}, ascii_locale, {**ascii_locale, "PYTHONIOENCODING": "utf-8:strict"}):
+            for tool in (CHECK, CHECK.with_name("qualification_table.py")):
+                with self.subTest(tool=tool.name, **extra):
+                    env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+                    p = subprocess.run([sys.executable, str(tool), str(folder)], capture_output=True, env={**env, **extra}, timeout=120)
+                    self.assertEqual(p.returncode, 1, p.stderr)
+                    self.assertEqual(p.stderr, b"")
+                    self.assertEqual(sum(ln.startswith(b"FAIL ") for ln in p.stdout.split(b"\n")), 5, p.stdout)
+                    for raw in (b"\xe2\x80\xa8", b"\xc2\x85", b"d\x85"):
+                        self.assertNotIn(raw, p.stdout)
+                    if extra is ascii_locale:
+                        self.assertIn("e\u00e9.md".encode(), p.stdout)
 
     def test_a_binary_file_is_not_scanned_as_text(self):
         # an image's bytes are not UTF-8: scanned as text it would fail closed as unscannable

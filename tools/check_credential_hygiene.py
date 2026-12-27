@@ -2118,7 +2118,7 @@ def run_committed(args) -> int:
         return 0
     # a file name the commit chose (one its .gitconfig includes) may hold a line end, which put a line of its own in
     # this report: control characters are shown escaped
-    names = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], ", ".join(read))
+    names = user_checkout.one_line(", ".join(read))
     _say(f"credential_hygiene: committed tree {tree} clean (0 findings; "
           f"read: {names or 'nothing the commit holds where this check reads'})")
     return 0
@@ -2131,7 +2131,7 @@ def _say(text: str = "", **kw) -> None:
     unchanged; one it cannot is written with backslash escapes for what it cannot hold. Every line this check prints
     goes through here, and through printed(). A control character or a line break, which a path may hold, is written
     escaped too: it would forge a line of the report."""
-    text = re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: ascii(c[0])[1:-1], printed(text))
+    text = user_checkout.one_line(printed(text))
     stream = kw.get("file") or sys.stdout
     encoding = getattr(stream, "encoding", None)
     if encoding:
