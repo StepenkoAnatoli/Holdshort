@@ -68,6 +68,8 @@ name: regression-gate
 # runner's /usr/bin/git is the image's current Git (2.56.1 on 2026-12-09).
 # Not a required context.
 #
+# package-install builds, installs and runs the wheel; see the job's comment. Not a required context.
+#
 # grader-sandbox runs the Grok grader's and run_checks.py's suites in a real
 # bubblewrap sandbox, where a missing sandbox is a failure. In the two gate jobs
 # those tests skip. It is not a required status context.
@@ -256,6 +258,22 @@ jobs:
           python-version: "3.12"
       - name: Watcher --once against a synthetic store (dirty alerts, clean silent)
         run: python tools/ci_watcher_once_proof.py
+
+  # tools/test_package_install.py builds the wheel, installs it and runs its commands. It needs pip, setuptools and
+  # wheel, which the gate's Python does not have (standard library only), so it runs here. Not a required context.
+  package-install:
+    name: package-install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install setuptools and wheel
+        run: python -m pip install setuptools==84.2.1 wheel==0.48.0
+      - name: The wheel builds, installs and runs
+        run: python tools/test_package_install.py
 
   adapter-tests:
     name: claude-code-adapter-tests

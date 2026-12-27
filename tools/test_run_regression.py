@@ -96,11 +96,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path, PurePath
 from unittest import mock
@@ -378,31 +380,266 @@ class RepositoryVariables(unittest.TestCase):
                         (user / ".git" / "config").write_bytes(config)
 
 
+class Ended:
+    """Stands in for the process of a check that passed."""
+    pid, returncode = 0, 0
+
+    def poll(self):
+        return 0
+
+
 class MainUsesCheckEnv(unittest.TestCase):
     def test_every_check_gets_the_scrubbed_environment(self):
         calls = []
 
-        def fake_run(cmd, **kwargs):
+        def start(cmd, **kwargs):
             calls.append(kwargs)
-            return subprocess.CompletedProcess(cmd, 0)
+            return Ended()
 
         checks = [("a", ["true"]), ("b", ["true"])]
-        with mock.patch.dict(os.environ, INJECTED), \
+        with mock.patch.dict(os.environ, {**INJECTED, "PYTHONUNBUFFERED": "1"}), \
                 mock.patch.object(gate, "CHECKS", checks), \
-                mock.patch.object(gate.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(gate, "_start", side_effect=start), \
                 mock.patch("builtins.print"):
-            self.assertEqual(gate.main([]), 0)
-        self.assertEqual(len(calls), len(checks))
+            self.assertEqual(gate.main(["--jobs", "1"]), 0)
+            self.assertEqual(gate.main(["--jobs", "2"]), 0)
+        self.assertEqual(len(calls), 2 * len(checks))
         for kwargs in calls:
             self.assertIn("env", kwargs)
             # the caller's command-line config is gone; in its place, the gate's one setting
             self.assertEqual(kwargs["env"]["GIT_CONFIG_PARAMETERS"], "'core.fsmonitor='")
             for name in set(INJECTED) - {"GIT_CONFIG_PARAMETERS"}:
                 self.assertNotIn(name, kwargs["env"])
+            # set in a container, it hides what a buffered stdout does wrong, which CI then shows
+            self.assertNotIn("PYTHONUNBUFFERED", kwargs["env"])
 
 
 def _git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=60)
+
+
+# Loads the gate given as argv[1], gives it the checks and settings of argv[2] (JSON), and runs it on the rest.
+DRIVE = """import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('rr', sys.argv[1])
+rr = importlib.util.module_from_spec(spec); spec.loader.exec_module(rr)
+given = json.loads(sys.argv[2])
+rr.CHECKS = [(name, [sys.executable, '-c', code]) for name, code in given.pop('CHECKS')]
+for name, value in given.items(): setattr(rr, name, value)
+sys.exit(rr.main(sys.argv[3:]))
+"""
+
+
+class SeveralAtATime(unittest.TestCase):
+    """The gate with several checks at a time says what a serial gate says: every check's output in the list's order,
+    the first failure in that order, a nonzero exit for a check that fails, is killed or hangs; and it leaves nothing
+    running. The checks are small programs; the gate runs as a process."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "tmp").mkdir()
+
+    def command(self, checks, *args, **settings):
+        head = f"import os, pathlib, signal, subprocess, sys, time\nT = pathlib.Path({str(self.tmp)!r})\n"
+        wait = ("def wait(name):\n"
+                "    end = time.monotonic() + 60\n"
+                "    while not (T / name).exists():\n"
+                "        if time.monotonic() > end: sys.exit(f'no {name}')\n"
+                "        time.sleep(0.01)\n")
+        given = {"CHECKS": [(name, head + wait + code) for name, code in checks], **settings}
+        return [sys.executable, "-c", DRIVE, str(TOOLS / "run_regression.py"), json.dumps(given), *args]
+
+    def env(self, **more):
+        env = {k: v for k, v in os.environ.items() if k != gate.JOBS_VARIABLE}
+        return {**env, "TMPDIR": str(self.tmp / "tmp"), **more}
+
+    def run_gate(self, checks, *args, env=None, **settings):
+        done = subprocess.run(self.command(checks, *args, **settings), env=env or self.env(), capture_output=True,
+                              timeout=120)
+        self.assertNotIn(b"Traceback", done.stderr, done.stderr)
+        return done.returncode, done.stdout
+
+    def assert_gone(self, name):
+        """The process whose pid the file `name` holds has ended (a zombie nobody waits for has too)."""
+        pid = int((self.tmp / name).read_text())
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+            if not state.strip() or state.strip().startswith("Z"):
+                return
+            time.sleep(0.05)
+        self.fail(f"process {pid} ({name}) still runs")
+
+    def test_checks_overlap_and_print_whole_in_the_list_s_order(self):
+        # `first` ends only once `second` has: serial, it would fail
+        checks = [("first", "print('one'); print('err', file=sys.stderr); wait('second')"),
+                  ("second", "sys.stdout.buffer.write(b'raw \\xff'); sys.stdout.flush(); (T / 'second').touch()"),
+                  ("third", "print('three')")]
+        code, out = self.run_gate(checks, "--jobs", "2")
+        out = out.replace(b"\r\n", b"\n")
+        self.assertEqual(code, 0, out)
+        out = re.sub(rb"\d+\.\d s", b"N s", out)
+        blocks = out[out.index(b"== first"):]
+        self.assertIn(blocks[:blocks.index(b"== second")],     # stdout is buffered: its line can come after stderr's
+                      [b"== first ==\n%s   PASS (exit 0, N s)\n" % x for x in (b"one\nerr\n", b"err\none\n")])
+        self.assertEqual(blocks[blocks.index(b"== second"):],
+                         b"== second ==\nraw \xff\n   PASS (exit 0, N s)\n== third ==\nthree\n   PASS (exit 0, N s)\n"
+                         b"\nREGRESSION GATE: all checks PASS\n")
+
+    def test_a_failing_check_fails_the_gate_wherever_it_stands(self):
+        for jobs in ("1", "3"):
+            for at in range(4):
+                with self.subTest(jobs=jobs, at=at):
+                    checks = [(f"c{n}", f"print('ran {n}'); sys.exit({5 if n == at else 0})") for n in range(4)]
+                    code, out = self.run_gate(checks, "--jobs", jobs)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn(b"   FAIL (exit 5, ", out)
+                    self.assertIn(f"REGRESSION GATE: 1 failure(s): [('c{at}', 5)]".encode(), out)
+                    self.assertNotIn(b"all checks PASS", out)
+                    self.assertEqual(re.findall(rb"== (\w+) ==", out), [f"c{n}".encode() for n in range(at + 1)])
+
+    def test_the_failure_told_is_the_first_in_order_not_in_time(self):
+        checks = [("slow", "wait('failed'); time.sleep(0.5); sys.exit(3)"),
+                  ("quick", "(T / 'failed').touch(); sys.exit(4)"),
+                  ("later", "(T / 'later').touch()")]
+        code, out = self.run_gate(checks, "--jobs", "2")
+        self.assertEqual(code, 1, out)
+        self.assertIn(b"1 failure(s): [('slow', 3)]", out)
+        self.assertNotIn(b"quick", out)
+        self.assertFalse((self.tmp / "later").exists(), "nothing starts after a failure before it")
+
+    def test_a_failure_stops_the_checks_after_it(self):
+        checks = [("fails", "wait('pid'); sys.exit(2)"),
+                  ("endless", "(T / 'part').write_text(str(os.getpid())); (T / 'part').rename(T / 'pid'); time.sleep(600)")]
+        began = time.monotonic()
+        code, out = self.run_gate(checks, "--jobs", "2")
+        self.assertEqual(code, 1, out)
+        self.assertIn(b"1 failure(s): [('fails', 2)]", out)
+        self.assertLess(time.monotonic() - began, 60)
+        if sys.platform != "win32":
+            self.assert_gone("pid")
+
+    def test_a_hanging_check_is_killed_with_what_it_started_and_fails_the_gate(self):
+        hangs = ("p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); "
+                 "(T / 'pid').write_text(str(p.pid)); print('so far', flush=True); time.sleep(600)")
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                code, out = self.run_gate([("ok", "pass"), ("hangs", hangs)], "--jobs", jobs, CHECK_TIMEOUT=5)
+                self.assertEqual(code, 1, out)
+                self.assertIn(b"so far", out)
+                self.assertIn(b"still running after 5 s: killed", out)
+                self.assertIn(b"1 failure(s): [('hangs', 124)]", out)
+                if sys.platform != "win32":
+                    self.assert_gone("pid")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_check_killed_by_a_signal_fails_the_gate(self):
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                code, out = self.run_gate([("killed", "os.kill(os.getpid(), signal.SIGKILL)"), ("ok", "pass")],
+                                          "--jobs", jobs)
+                self.assertEqual(code, 1, out)
+                self.assertIn(b"1 failure(s): [('killed', -9)]", out)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_signal_to_the_gate_ends_it_and_its_checks(self):
+        runs = "(T / 'part{0}').write_text(str(os.getpid())); (T / 'part{0}').rename(T / 'pid{0}'); time.sleep(600)"
+        for jobs in ("1", "2"):
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(jobs=jobs, signal=number):
+                    pids = [f"pid{n}" for n in range(int(jobs))]
+                    p = subprocess.Popen(self.command([(f"c{n}", runs.format(n)) for n in range(2)], "--jobs", jobs),
+                                         env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    end = time.monotonic() + 60
+                    while not all((self.tmp / name).exists() for name in pids) and time.monotonic() < end:
+                        time.sleep(0.02)
+                    p.send_signal(number)
+                    out, err = p.communicate(timeout=60)
+                    self.assertEqual(p.returncode, 128 + number, out + err)
+                    self.assertIn(b"REGRESSION GATE: stopped by " + signal.Signals(number).name.encode() +
+                                  b" while running: c0", out)
+                    self.assertNotIn(b"PASS", out)
+                    for name in pids:
+                        self.assert_gone(name)
+                        (self.tmp / name).unlink()
+                    self.assertEqual(list((self.tmp / "tmp").iterdir()), [], "the gate's scratch directory is removed")
+
+    def test_a_check_in_alone_runs_with_nothing_beside_it(self):
+        code = "t = time.monotonic(); time.sleep(0.3); (T / {0!r}).write_text(f'{{t}} {{time.monotonic()}}')"
+        names = ["a", "alone1", "b", "alone2", "c"]
+        done, out = self.run_gate([(n, code.format(n)) for n in names], "--jobs", "4", ALONE=["alone1", "alone2"])
+        self.assertEqual(done, 0, out)
+        spans = {n: tuple(map(float, (self.tmp / n).read_text().split())) for n in names}
+        for one in ("alone1", "alone2"):
+            for other in set(names) - {one}:
+                self.assertTrue(spans[one][1] <= spans[other][0] or spans[other][1] <= spans[one][0], (one, other, spans))
+        self.assertEqual(re.findall(rb"== (\w+) ==", out), [n.encode() for n in names])
+
+    def test_the_longest_start_first_but_leave_a_job_to_the_others(self):
+        code = "f = open(T / 'starts', 'a'); f.write({0!r} + ' '); f.close(); "
+        checks = [("cheap", ""), ("other", "(T / 'other').touch()"), ("long1", "wait('other')"), ("long2", "")]
+        done, out = self.run_gate([(n, code.format(n) + c) for n, c in checks], "--jobs", "2",
+                                  LONGEST=["long1", "long2"])
+        self.assertEqual(done, 0, out)
+        starts = (self.tmp / "starts").read_text().split()
+        self.assertEqual(set(starts[:2]), {"long1", "cheap"}, starts)
+        self.assertEqual(sorted(starts[2:]), ["long2", "other"])
+
+    def test_one_job_runs_them_one_by_one_in_the_caller_s_temporary_directory(self):
+        code = ("print('tmp', os.environ['TMPDIR']); t = time.monotonic(); time.sleep(0.1); "
+                "(T / {0!r}).write_text(f'{{t}} {{time.monotonic()}}')")
+        checks = [(n, code.format(n)) for n in ("a", "b", "c")]
+        for args, env in ((("--jobs", "1"), self.env()), ((), self.env(**{gate.JOBS_VARIABLE: "1"}))):
+            with self.subTest(args=args):
+                done, out = self.run_gate(checks, *args, env=env, LONGEST=["c"])
+                self.assertEqual(done, 0, out)
+                self.assertEqual(out.count(b"tmp " + os.fsencode(self.tmp / "tmp")), 3)
+                spans = [tuple(map(float, (self.tmp / n).read_text().split())) for n in "abc"]
+                self.assertTrue(spans[0][1] <= spans[1][0] and spans[1][1] <= spans[2][0], spans)
+
+    @unittest.skipIf(sys.platform == "win32", "TMPDIR is left as it is on Windows")
+    def test_several_jobs_give_each_check_a_temporary_directory_of_its_own_and_remove_it(self):
+        # open to another user as /tmp is: tools/test_grading_sandbox.py makes files there as an ordinary user
+        code = ("import tempfile; t = pathlib.Path(tempfile.gettempdir()); tempfile.mkdtemp(); "
+                "print('tmp', len(os.listdir(t)), t); print(oct(t.stat().st_mode), oct(t.parent.stat().st_mode))")
+        done, out = self.run_gate([(n, code) for n in "abc"], "--jobs", "3")
+        self.assertEqual(done, 0, out)
+        seen = re.findall(rb"tmp (\d+) (.*)", out)
+        self.assertEqual([n for n, _ in seen], [b"1"] * 3)
+        self.assertEqual(len({d for _, d in seen}), 3)
+        self.assertEqual(out.count(b"0o41777 0o40711"), 3, out)
+        self.assertEqual(list((self.tmp / "tmp").iterdir()), [])
+
+    def test_a_number_of_jobs_that_is_none_is_refused_before_any_check(self):
+        for args, env in ((("--jobs", "0"), self.env()), (("--jobs", "x"), self.env()),
+                          ((), self.env(**{gate.JOBS_VARIABLE: "-2"}))):
+            with self.subTest(args=args):
+                done, out = self.run_gate([("a", "print('ran')")], *args, env=env)
+                self.assertEqual((done, out), (2, b""))
+
+
+class EveryTestFileRuns(unittest.TestCase):
+    """No test file is left out of the gate, or run in it twice, without anyone noticing."""
+    # The test files the gate does not run, and why; the workflow runs each.
+    NOT_IN_THE_GATE = {"tools/test_package_install.py": "needs pip, setuptools and wheel; the gate's Python has none"}
+
+    def test_every_test_file_is_a_check_once_or_named_here_and_run_by_ci(self):
+        run = [arg for _, cmd in gate.CHECKS for arg in cmd if Path(arg).name.startswith("test_")]
+        self.assertEqual(sorted(run), sorted(set(run)), "a test file the gate runs twice")
+        there = {f"tools/{p.name}" for p in TOOLS.glob("test_*.py")}
+        self.assertEqual(there, set(run) | set(self.NOT_IN_THE_GATE))
+        self.assertEqual(set(run) & set(self.NOT_IN_THE_GATE), set())
+        workflow = (gate.REPO_ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
+        for name in self.NOT_IN_THE_GATE:
+            self.assertRegex(workflow, rf"(?m)^ +(- )?run: python {re.escape(name)}$")
+
+    def test_every_check_has_a_name_of_its_own_and_the_schedule_names_checks(self):
+        names = [name for name, _ in gate.CHECKS]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(gate.ALONE) - set(names), set())
+        self.assertEqual(set(gate.LONGEST) - set(names), set())
+        # one of its tests (B3) skips while other processes keep starting
+        self.assertIn("test_watchdog_crash", gate.ALONE)
 
 
 class CaseFolded(type(Path())):
@@ -1670,7 +1907,6 @@ class LocalState(unittest.TestCase):
             self.assertEqual(given[0], expected)        # the rest is check_env()'s
 
     def test_a_refused_checkout_fails_the_gate_before_any_check(self):
-        real_run = subprocess.run
         with tempfile.TemporaryDirectory() as tmp:
             unrelated = Path(tmp).resolve() / "unrelated"
             unrelated.mkdir()
@@ -1679,13 +1915,11 @@ class LocalState(unittest.TestCase):
                 with self.subTest(value=value):
                     checks = []
 
-                    def run(cmd, **kwargs):
-                        if cmd[:1] == ["git"]:
-                            return real_run(cmd, **kwargs)  # the gate's own check of the value
+                    def start(cmd, **kwargs):
                         checks.append(cmd)
-                        return subprocess.CompletedProcess(cmd, 0)
+                        return Ended()
 
-                    with mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                    with mock.patch.object(gate, "_start", side_effect=start), \
                             mock.patch("builtins.print") as printed:
                         self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, value]), 1)
                     self.assertEqual(checks, [], "no check may run")
@@ -1694,19 +1928,16 @@ class LocalState(unittest.TestCase):
     def test_the_gate_runs_both_copies_for_its_own_checkout(self):
         calls = []
 
-        def run(cmd, **kwargs):
-            if cmd[:1] == ["git"]:
-                return real_run(cmd, **kwargs)
+        def start(cmd, **kwargs):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0)
+            return Ended()
 
-        real_run = subprocess.run
         checks = [("live_fill_sheet_integrity", ["sheet-check"]), ("other", ["other-check"])]
         root = gate.REPO_ROOT.resolve()
         with mock.patch.object(gate, "CHECKS", checks), \
-                mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                mock.patch.object(gate, "_start", side_effect=start), \
                 mock.patch("builtins.print"):
-            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root)]), 0)
+            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root), "--jobs", "1"]), 0)
         self.assertEqual(calls, [["sheet-check"],
                                  ["sheet-check", "--sheet", str(root / "tools" / "live_fill_sheet.json")],
                                  ["other-check"]])
@@ -1714,22 +1945,19 @@ class LocalState(unittest.TestCase):
     def test_the_gate_runs_every_check_where_it_runs_with_its_environment(self):
         calls = []
 
-        def run(cmd, **kwargs):
-            if cmd[:1] == ["git"]:
-                return real_run(cmd, **kwargs)
+        def start(cmd, **kwargs):
             calls.append((cmd, kwargs))
-            return subprocess.CompletedProcess(cmd, 0)
+            return Ended()
 
-        real_run = subprocess.run
         checks = [("credential_hygiene", ["python", "tools/check_credential_hygiene.py"]),
                   ("check_calibration_evidence", ["python", "tools/check_calibration_evidence.py"]),
                   ("other", ["other-check"])]
         root = gate.REPO_ROOT.resolve()
         with mock.patch.dict(os.environ, {"HOME": "/caller-home", **INJECTED}), \
                 mock.patch.object(gate, "CHECKS", checks), \
-                mock.patch.object(gate.subprocess, "run", side_effect=run), \
+                mock.patch.object(gate, "_start", side_effect=start), \
                 mock.patch("builtins.print"):
-            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root)]), 0)
+            self.assertEqual(gate.main([gate.LOCAL_STATE_OPTION, str(root), "--jobs", "1"]), 0)
             expected_env = gate.check_env()
         self.assertEqual([cmd for cmd, _ in calls],
                          [["python", "tools/check_credential_hygiene.py", "--user-checkout", str(root),

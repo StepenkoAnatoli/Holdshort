@@ -136,6 +136,8 @@ python tools/run_regression.py
 
 The installer sets this clone's `core.hooksPath` to `.githooks`. Each subsequent
 `git commit` runs the gate against the content being committed and refuses on failure.
+Checks run several at a time, one per CPU and at most 8; `--jobs 1`, or
+`HOLDSHORT_GATE_JOBS=1` for a commit, runs them one by one.
 Git runs no pre-commit hook for a merge it completes on its own, a cherry-pick, revert
 or rebase step that applies cleanly, or the step `git rebase --continue` resumes, so
 those are gated by CI only. The exceptions are an interactive rebase's `reword` step that

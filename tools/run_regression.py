@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command regression gate — run every repo check in order, stop on first failure.
+"""One-command regression gate — run every repo check, report the first failure in order.
 
 Checks (in order):
   0. tools/check_hook_wiring.py          — pre-commit gate is wired (Layer-1 self-check)
@@ -80,6 +80,18 @@ failure). Exit 0 only when ALL pass; nonzero reports which check failed first.
 Extra checks can be added to CHECKS; keep order cheap→expensive for fast
 feedback.
 
+Several checks run at a time (--jobs N, or HOLDSHORT_GATE_JOBS; by default one per CPU, at
+most MAX_JOBS), but those in ALONE each run with nothing beside them. What is printed and the
+verdict follow the order of CHECKS all the same: each check's output comes whole under its
+name, and the failure reported is the first in that order, as a serial run reports it. Once a
+check fails, those before it still finish; those after it are stopped or not started. A check
+still running after CHECK_TIMEOUT seconds is killed and has failed. Each check gets a
+temporary directory of its own (TMPDIR, not on Windows), removed at the end. `--jobs 1` runs
+them one by one in the caller's TMPDIR, their output shown as they write it.
+
+A test file no check runs is named in tools/test_run_regression.py (EveryTestFileRuns), with
+where CI runs it.
+
 Local state: the pre-commit hook runs the gate in a temporary worktree checked out from the
 content being committed, with HOME set to that worktree, and passes the user's checkout with
 --local-state-root. The option must name the top of a checkout of the same repository as the
@@ -130,8 +142,13 @@ import argparse
 import importlib.util
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -187,7 +204,6 @@ CHECKS = [
     ("custody_acl", [sys.executable, "tools/check_custody_acl.py"]),
     ("test_app_db_secrets", [sys.executable, "tools/test_app_db_secrets.py"]),
     ("app_db_secrets", [sys.executable, "tools/check_app_db_secrets.py"]),
-    ("test_redact_text", [sys.executable, "tools/test_redact_text.py"]),
     ("test_host_watchdog", [sys.executable, "tools/test_host_watchdog.py"]),
     ("test_watchdog_locale", [sys.executable, "tools/test_watchdog_locale.py"]),
     ("test_watchdog_report", [sys.executable, "tools/test_watchdog_report.py"]),
@@ -239,6 +255,20 @@ CHECKS = [
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
     ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
+
+# The checks that run with nothing beside them: they judge processes, pids and seconds, and one of them skips a test
+# (B3) while other processes keep starting.
+ALONE = ("test_host_watchdog", "test_watchdog_locale", "test_watchdog_report", "test_watchdog_containment",
+         "test_host_execution_failures", "test_watchdog_crash")
+# Started before the others, longest first, so that none of them is left running at the end; but one job is kept for
+# the rest in their order, so that the cheap checks answer first. Only the start: what is printed follows CHECKS.
+LONGEST = ("test_fault_mutants", "test_grok_host", "test_claude_anthropic", "test_pre_commit_hook",
+           "test_calibration_kit", "test_check_calibration_evidence", "test_fixture_key_hygiene",
+           "test_grok_review_fixes", "test_model_comparison", "test_grading_sandbox")
+MAX_JOBS = 8
+JOBS_VARIABLE = "HOLDSHORT_GATE_JOBS"
+CHECK_TIMEOUT = 1800    # seconds; the longest check took 251 s in CI on 2026-12-26
+TIMED_OUT = 124         # the status told for a check killed at CHECK_TIMEOUT, as timeout(1) gives it
 
 
 # The checks that audit local state git does not track, and the arguments that point a copy
@@ -649,8 +679,135 @@ def _say(text: str = "", **kw) -> None:
 def check_env(environ=None) -> dict:
     """The environment each check runs in: the caller's, minus its command-line git config (in
     its place, core.fsmonitor off), the variables that point git at a repository and an
-    attribute source (see tools/git_env.py)."""
-    return git_env.isolated_env(environ)
+    attribute source (see tools/git_env.py), and PYTHONUNBUFFERED, which hides what a buffered
+    stdout does wrong (a container may set it; CI does not)."""
+    env = git_env.isolated_env(environ)
+    env.pop("PYTHONUNBUFFERED", None)
+    return env
+
+
+def default_jobs() -> str:
+    """HOLDSHORT_GATE_JOBS, or one job per CPU this process may use, at most MAX_JOBS."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):       # not on macOS or Windows
+        cpus = os.cpu_count() or 1
+    return os.environ.get(JOBS_VARIABLE) or str(min(cpus, MAX_JOBS))
+
+
+def _jobs(value: str) -> int:
+    if not re.fullmatch("[0-9]+", value) or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number of jobs (1 or more)")
+    return int(value)
+
+
+def _start(cmd: list, **kw) -> subprocess.Popen:
+    """A check, started in a session of its own, so that _kill() reaches what it started."""
+    return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
+
+
+def _kill(proc) -> None:
+    """End a check that still runs, with its process group (on Windows its process tree)."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)     # not waited for yet, so the pid is still its own
+        except OSError:
+            proc.kill()
+    proc.wait()
+
+
+def _show(output: Path) -> None:
+    """The output a check wrote, byte for byte, ending in a newline."""
+    data = output.read_bytes()
+    if data and not data.endswith(b"\n"):
+        data += b"\n"
+    raw = getattr(sys.stdout, "buffer", None)
+    if raw is None:
+        sys.stdout.write(data.decode("utf-8", "replace"))
+        return
+    sys.stdout.flush()
+    raw.write(data)
+    raw.flush()
+
+
+class Stopped(Exception):
+    """A signal asked the gate to stop."""
+
+
+def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
+    """Run (name, command) pairs, at most `jobs` at a time, and print each in the order given.
+    Returns (name, status) of the first in that order that failed, or None. A signal number in
+    `stop` ends it with Stopped. No check is left running, however it ends."""
+    alone = {n for n, (name, _) in enumerate(todo) if jobs > 1 and name in ALONE}
+    longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
+    waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
+    running: dict = {}      # number of the check: (process, when it started)
+    ended: dict = {}        # number of the check: (status, seconds)
+    bad = None              # the first in order that failed, of those ended
+    scratch = Path(tempfile.mkdtemp(prefix="holdshort-gate-")) if jobs > 1 else None
+    if scratch is not None:
+        scratch.chmod(0o711)
+    turn = 0                # the next check to print
+    try:
+        while waiting or running:
+            if stop:
+                names = ", ".join(_shown(todo[n][0]) for n in sorted(running))
+                raise Stopped(f"stopped by {signal.Signals(stop[0]).name} while running: {names or 'nothing'}")
+            for n, (proc, since) in list(running.items()):
+                status, seconds = proc.poll(), time.monotonic() - since
+                if status is None and seconds > CHECK_TIMEOUT:
+                    _kill(proc)
+                    status = TIMED_OUT
+                if status is None:
+                    continue
+                del running[n]
+                ended[n] = (status, seconds)
+                if status != 0 and (bad is None or n < bad):
+                    bad = n
+            if bad is not None:     # what comes after a failure cannot change the verdict
+                waiting = [n for n in waiting if n < bad]
+                for n in [n for n in running if n > bad]:
+                    _kill(running.pop(n)[0])
+            while waiting and len(running) < jobs and not alone & set(running):
+                n = waiting[0]
+                if len([k for k in running if k in longest]) < jobs - 1:
+                    n = next((k for k in longest if k in waiting), n)
+                if n in alone and running:
+                    break
+                waiting.remove(n)
+                if scratch is None:
+                    _say(f"== {_shown(todo[n][0])} ==", flush=True)
+                    running[n] = _start(todo[n][1], cwd=REPO_ROOT, env=env), time.monotonic()
+                    continue
+                tmp = scratch / str(n)
+                tmp.mkdir()
+                tmp.chmod(0o1777)       # as /tmp: a test may write there as another user
+                own = env if sys.platform == "win32" else {**env, "TMPDIR": str(tmp)}
+                with open(scratch / f"{n}.out", "wb") as out:
+                    running[n] = (_start(todo[n][1], cwd=REPO_ROOT, env=own, stdout=out, stderr=subprocess.STDOUT),
+                                  time.monotonic())
+            while turn in ended and (bad is None or turn <= bad):
+                status, seconds = ended[turn]
+                if scratch is not None:
+                    _say(f"== {_shown(todo[turn][0])} ==")
+                    _show(scratch / f"{turn}.out")
+                if status == TIMED_OUT and seconds > CHECK_TIMEOUT:
+                    _say(f"   still running after {CHECK_TIMEOUT} s: killed")
+                _say(f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)", flush=True)
+                turn += 1
+            if running:
+                time.sleep(0.05)
+    finally:
+        for proc, _ in running.values():
+            _kill(proc)
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+    if stop:
+        raise Stopped(f"stopped by {signal.Signals(stop[0]).name}")
+    return None if bad is None else (todo[bad][0], ended[bad][0])
 
 
 def main(argv=()) -> int:
@@ -658,8 +815,10 @@ def main(argv=()) -> int:
     parser.add_argument(LOCAL_STATE_OPTION, dest="local_state_root", metavar="CHECKOUT",
                         help="also audit the local state git does not track in this checkout "
                              "(passed by .githooks/pre-commit)")
+    parser.add_argument("--jobs", type=_jobs, default=default_jobs(), metavar="N",
+                        help=f"checks to run at a time; 1 runs them one by one (default: {JOBS_VARIABLE}, "
+                             f"or one per CPU, at most {MAX_JOBS})")
     args = parser.parse_args(list(argv))
-    failures = []
     env = check_env()
     root = None
     if args.local_state_root is not None:
@@ -669,19 +828,29 @@ def main(argv=()) -> int:
             _say(_shown(f"REGRESSION GATE: {e} — no check run"))
             return 1
         _say(_shown(f"(local state also audited in {root})"))
-    for name, cmd in commands(root):
-        _say(f"== {_shown(name)} ==")
-        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env)
-        if proc.returncode == 0:
-            _say(f"   PASS (exit 0)")
-        else:
-            _say(f"   FAIL (exit {proc.returncode})")
-            failures.append((name, proc.returncode))
-            break  # fail-fast: report the first failure, don't cascade noise
+    todo = commands(root)
+    if args.jobs > 1:
+        _say(f"({len(todo)} checks, up to {args.jobs} at a time; each one's output is printed in the list's order, "
+             f"once those before it have ended)", flush=True)
+    stop: list = []
+    before = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+                before[number] = signal.signal(number, lambda signum, _frame: stop.append(signum))
+    try:
+        failure = run_checks(todo, args.jobs, env, stop)
+    except Stopped as e:
+        _say(f"\nREGRESSION GATE: {e}")
+        return 128 + stop[0]
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
-    if failures:
-        listed = ", ".join(f"({_named(name)}, {code})" for name, code in failures)     # as the list's repr()
-        _say(f"\nREGRESSION GATE: {len(failures)} failure(s): [{listed}]")
+    if failure is not None:
+        name, code = failure
+        _say(f"\nREGRESSION GATE: 1 failure(s): [({_named(name)}, {code})]")     # as the list's repr()
         return 1
     _say("\nREGRESSION GATE: all checks PASS")
     return 0
