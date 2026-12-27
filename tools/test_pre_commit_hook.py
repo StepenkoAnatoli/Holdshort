@@ -473,6 +473,8 @@ class Scratch:
         (self.repo / ".githooks").mkdir()
         shutil.copy2(HOOK, self.repo / ".githooks" / "pre-commit")
         os.chmod(self.repo / ".githooks" / "pre-commit", 0o755)
+        shutil.copy2(HOOK.with_name("pre-merge-commit"), self.repo / ".githooks" / "pre-merge-commit")
+        os.chmod(self.repo / ".githooks" / "pre-merge-commit", 0o755)
         (self.repo / "tools").mkdir()
         self.write("tools/run_regression.py", STUB_GATE.format(
             record=str(self.record), control=str(self.control),
@@ -1152,6 +1154,90 @@ class OperationsInProgress(HookCase):
                                  "the step wrote a new message")
                 self.assert_dirt_untouched(s, "untracked")
                 self.assert_no_leftovers(s)
+
+
+class MergeGitCompletes(HookCase):
+    """A merge without a conflict: git runs pre-merge-commit for it, not pre-commit."""
+
+    def diverged(self, branches=("side",)):
+        s = self.scratch()
+        for name in branches:
+            s.git("checkout", "-q", "-b", name, "main")
+            s.write(f"{name}.txt", f"{name}\n")
+            s.git("add", "-A")
+            s.git("commit", "-qm", name, "--no-verify")
+        s.git("checkout", "-q", "main")
+        s.write("m.txt", "m\n")
+        s.git("add", "-A")
+        s.git("commit", "-qm", "main", "--no-verify")
+        s.add_dirt("untracked")
+        return s
+
+    def test_the_merged_content_is_gated(self):
+        for branches in (("side",), ("one", "two")):    # an octopus merge too
+            with self.subTest(branches=branches):
+                s = self.diverged(branches)
+                head = s.out("rev-parse", "HEAD")
+                done = s.through_hook("merge", "--no-edit", *branches)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(s.parents(), [head, *(s.out("rev-parse", b) for b in branches)])
+                self.assert_gate_saw(s, s.out("rev-parse", "HEAD^{tree}"), head, s.committed_contents())
+                self.assertEqual({f"{b}.txt" for b in branches} - set(s.committed_contents()), set())
+                self.assert_dirt_untouched(s, "untracked")
+                self.assert_no_leftovers(s)
+
+    def test_a_failing_gate_refuses_the_merge_and_git_commit_gates_it_again(self):
+        s = self.diverged()
+        head, side = s.out("rev-parse", "HEAD"), s.out("rev-parse", "side")
+        s.set_gate("fail")
+        done = s.through_hook("merge", "--no-edit", "side")
+        self.assertNotEqual(done.returncode, 0, "a failing gate must refuse the merge")
+        self.assertIn("regression gate FAILED", done.stderr)
+        self.assertEqual(s.out("rev-parse", "HEAD"), head, "no commit is made")
+        self.assertIn("MERGE_HEAD", s.state(), "the merge is left in progress")
+        self.assertNotEqual(s.through_hook("commit", "--no-edit").returncode, 0)
+        self.assertTrue(s.record.exists(), "git commit runs the gate for it again")
+        s.set_gate("pass")
+        done = s.through_hook("commit", "--no-edit")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(s.parents(), [head, side])
+        self.assert_dirt_untouched(s, "untracked")
+        self.assert_no_leftovers(s)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_an_interrupted_merge_says_how_to_undo_it(self):
+        # git writes MERGE_HEAD once the hook has refused: a Ctrl-C ends it before that, the merge staged
+        s = self.diverged()
+        s.write("tools/run_regression.py", "import pathlib, time\n"
+                f"pathlib.Path({str(s.root / 'started')!r}).touch()\ntime.sleep(60)\n")
+        s.git("commit", "-qam", "a gate that waits", "--no-verify")
+        tree = s.out("rev-parse", "HEAD^{tree}")
+        with open(s.root / "err", "wb") as err:
+            p = subprocess.Popen(["git", "merge", "--no-edit", "side"], cwd=s.repo, env=s.env, stderr=err,
+                                 stdout=subprocess.DEVNULL, start_new_session=True)
+            end = time.monotonic() + 60
+            while not (s.root / "started").exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            os.killpg(p.pid, signal.SIGINT)
+            self.assertNotEqual(p.wait(timeout=60), 0)
+        while "git reset --merge" not in (s.root / "err").read_text(encoding="utf-8"):
+            self.assertLess(time.monotonic(), end, (s.root / "err").read_text(encoding="utf-8"))
+            time.sleep(0.05)
+        self.assertNotIn("MERGE_HEAD", s.state(), "precondition: git has not recorded the merge")
+        self.assertIn("A  side.txt", s.status())
+        s.git("reset", "--merge")
+        self.assertEqual(s.out("write-tree"), tree)
+        self.assertFalse((s.repo / "side.txt").exists())
+        self.assert_dirt_untouched(s, "untracked")
+
+    def test_without_a_pre_commit_to_run_the_merge_is_refused(self):
+        s = self.diverged()
+        head = s.out("rev-parse", "HEAD")
+        (s.repo / ".githooks" / "pre-commit").unlink()
+        done = s.through_hook("merge", "--no-edit", "side")
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(s.record.exists())
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
 
 
 class FailingGate(HookCase):

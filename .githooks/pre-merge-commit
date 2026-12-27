@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+{ # to the last line: bash reads the whole hook before it runs any of it, as pre-commit is read
+# Git runs this hook, and not pre-commit, for a merge it completes on its own
+# (`git merge` or `git pull` without a conflict; a fast-forward makes no commit and
+# runs no hook). It runs the same gate on the merge being committed: pre-commit,
+# whose status decides. A refusal leaves the merge in progress, uncommitted:
+# `git commit` gates it again, `git merge --abort` drops it. Where pre-commit
+# cannot be run, bash gives a nonzero status here and the merge is refused.
+#
+# Git records that a merge is in progress (MERGE_HEAD) only once this hook has
+# refused. A Ctrl-C ends git too, before that: the merged content stays staged and
+# nothing says it is a merge, so `git commit` would record it with one parent. The
+# hook outlives the signal to say so.
+for SIG in HUP INT QUIT TERM; do trap : "$SIG"; done
+"${0%/*}/pre-commit"
+STATUS=$?
+if [ "$STATUS" -gt 128 ]; then
+  echo "pre-merge-commit: the merge was interrupted and may not be recorded as one: do not run" \
+       "\`git commit\`, which could lose its second parent. Undo it with \`git reset --merge\`," \
+       "then merge again" >&2
+fi
+exit "$STATUS"
+}
