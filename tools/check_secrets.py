@@ -156,7 +156,6 @@ _HEX = re.compile(r"[0-9a-fA-F]+")
 # a commit id or a digest, and a letter on either side of it: an SQLite record writes the length of a column right before it
 _HEX_ID = re.compile(r"[A-Za-z0-9+/]{0,2}(?:[0-9a-f]{40,}|[0-9A-F]{40,})[A-Za-z0-9+/]{0,2}")
 _KEY_BARE = re.compile(r"""[\s"'`,>|#*\\]*(?:[A-Za-z0-9+/]+=*[\s"'`,\\]*)?""")
-_PREFIXED = 512         # a line's prefix and a run of a key wrapped short, with room to spare
 _KEY_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): "
 
 
@@ -216,10 +215,9 @@ def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
 def _short_lines_end(lines: list[tuple[int, str]], column: int) -> int | None:
     """Where the key text ends in `lines` (each with its place), the lines behind a header that stands at `column` of its
     own, when it is wrapped shorter than _KEY_RUN and stands behind a log's prefix. One line of it is told by its place
-    under the header, two by theirs under each other and their one length: a name or an id in a log has neither. Of each
-    line only the first _PREFIXED characters are looked at, so the work for a line has a bound."""
+    under the header, two by theirs under each other and their one length: a name or an id in a log has neither."""
     def runs(line):     # (place, size, what follows it, whether it looks random)
-        line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line[:_PREFIXED])     # the last line has no line break after it
+        line = re.sub(r"(?:(?<![\s\\])[\s\\]+(?:r[\s\\]*)?)\Z", "", line)     # the last line has no line break after it
         return [(m.start(), m.end() - m.start(), line[m.end():m.end() + 2], bool(_short_key_runs(m[0])))
                 for m in re.finditer(r"[A-Za-z0-9+/]+=*", line)]
     skip = 0

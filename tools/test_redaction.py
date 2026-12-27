@@ -329,6 +329,16 @@ class NothingIsLeft(unittest.TestCase):
         self.assertFalse(any(key[n:n + 32] in out for n in range(0, 128, 32)), "a line of the key is left")
         self.assertIn("app[1]: done 1", out)
 
+    def test_a_key_wrapped_short_goes_behind_a_prefix_of_any_length(self):
+        # review of a4fcd551: a bound of 512 characters cut the run that crossed it
+        key = base64.b64encode(random.Random(2).randbytes(96)).decode()
+        body = [key[n:n + 32] for n in range(0, 128, 32)]
+        for size in (20, 380, 490, 500, 511, 2_000, 10_000):
+            with self.subTest(size=size):
+                out, _ = redaction.redact_text("\n".join([private_key().splitlines()[0], *("." * size + x for x in body), "end 1"]))
+                self.assertFalse(any(x in out for x in body), "a line of the key is left")
+                self.assertIn("end 1", out)
+
     def test_a_key_wrapped_at_16_goes_though_its_first_lines_hold_no_digit(self):
         body = ["AbCdEfGhIjKlMnOp", "QrStUvWxYzAbCdEf", "A1b2C3d4E5F6g7H8", "GhIjKlMnOpQrStUv"]
         out, _ = redaction.redact_text("\n".join("log | " + x for x in [private_key().splitlines()[0], *body, "end 1"]))
