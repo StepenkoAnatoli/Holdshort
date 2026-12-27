@@ -42,7 +42,7 @@ commits, so the stacking, diff and merge answers are git's own:
     gate-older-toolchain job, on Git 2.34) makes it fail there instead. Only an
     old git's own answer to the probe counts as old: a probe that fails any other
     way fails both kinds of test, and HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's
-    regression-gate job) fails the real-merge tests on an old git.
+    gate-checks job) fails the real-merge tests on an old git.
 """
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def merge_tree_verdict(found: bool | None, why: str, environ=None) -> str | None
 def needs_merge_tree(test):
     """Tests that check a real merge result need git 2.38+. On older git they are skipped, and the test that runs
     only there checks the UNKNOWN fallback instead. A failed probe, or HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's
-    regression-gate job) on an old git, fails them."""
+    gate-checks job) on an old git, fails them."""
     import functools
 
     @functools.wraps(test)
@@ -923,7 +923,7 @@ class PrOverlapTests(unittest.TestCase):
         the locale. Skips where it cannot be built, unless HOLDSHORT_REQUIRE_LATIN1=1 (CI's
         Linux gate jobs), where it fails instead. Like the tests it reruns, it needs git
         2.38+ (merge-tree): on older git it skips, even under HOLDSHORT_REQUIRE_LATIN1, unless
-        HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's regression-gate job) fails it, as a failed merge-tree
+        HOLDSHORT_REQUIRE_MERGE_TREE=1 (CI's gate-checks job) fails it, as a failed merge-tree
         probe does."""
         if not sys.platform.startswith("linux"):
             self.skipTest("file names follow the locale only on Linux here")

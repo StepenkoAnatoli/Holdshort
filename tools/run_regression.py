@@ -89,6 +89,10 @@ still running after CHECK_TIMEOUT seconds is killed and has failed. Each check g
 temporary directory of its own (TMPDIR, not on Windows), removed at the end. `--jobs 1` runs
 them one by one in the caller's TMPDIR, their output shown as they write it.
 
+A signal (INT, TERM, HUP, QUIT) goes to the running checks too. They get STOP_GRACE seconds to
+clean up, or until a second signal; then all that is left of them is killed and the gate exits
+128+n, also where nobody reads its output any more.
+
 A test file no check runs is named in tools/test_run_regression.py (EveryTestFileRuns), with
 where CI runs it.
 
@@ -269,6 +273,9 @@ MAX_JOBS = 8
 JOBS_VARIABLE = "HOLDSHORT_GATE_JOBS"
 CHECK_TIMEOUT = 1800    # seconds; the longest check took 251 s in CI on 2026-12-26
 TIMED_OUT = 124         # the status told for a check killed at CHECK_TIMEOUT, as timeout(1) gives it
+NOT_STARTED = 127       # and for one whose program cannot be started, as a shell gives it
+STOP_GRACE = 3          # seconds the running checks get to clean up after a signal, and
+LAST_WORD = 1           # seconds the gate waits then to say that it was stopped
 
 
 # The checks that audit local state git does not track, and the arguments that point a copy
@@ -721,7 +728,8 @@ def _processes() -> list:
                 state, *ids = rest.split()[:4]
                 rows.append((int(entry), *map(int, ids), state.decode(), os.fsdecode(head.partition(b"(")[2])))
         else:
-            listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], capture_output=True, timeout=30)
+            listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], capture_output=True,
+                                    start_new_session=True, timeout=30)     # no Ctrl-C of the terminal's reaches it
             for line in os.fsdecode(listed.stdout).splitlines():
                 pid, parent, group, state, *name = line.split(None, 4)
                 try:
@@ -741,14 +749,16 @@ def _has_ended(proc) -> bool:
         return proc.poll() is not None
     if hasattr(os, "waitid"):       # not on macOS before Python 3.13
         return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True).stdout.strip()
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True,
+                           start_new_session=True).stdout.strip()
     return state.startswith(b"Z")
 
 
 def _end(proc) -> list:
     """End a check, running or ended, with what is left of its session and every process below those (on Windows the
     process tree of one that runs), then wait for it. Returns the names of the others that ran. A process that has left
-    them all, its parent gone and in a session of its own, is not found and runs on."""
+    them all, its parent gone and in a session of its own, is not found and runs on; so can one or two that a child in
+    a session of its own starts at this very moment."""
     if sys.platform == "win32":
         if proc.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -779,8 +789,18 @@ def _end(proc) -> list:
     return sorted(row[5] for row in left)
 
 
-def _show(output: Path) -> None:
+def _copy(pipe: int, output: Path) -> None:
+    """Keep in `output` what a check writes. It gets a pipe, not the file: opened again (`> /dev/stdout`), a file is
+    emptied, and the check's earlier output was lost."""
+    with open(pipe, "rb", 0) as source, open(output, "wb", 0) as kept:
+        shutil.copyfileobj(source, kept)
+
+
+def _show(output: Path, copy: threading.Thread) -> None:
     """The output a check wrote, byte for byte, ending in a newline."""
+    copy.join(1)        # over once the check has ended, but for a process _end() did not find
+    if sys.stdout is None:      # closed by the caller (`>&-`): print() says nothing then either
+        return
     data = output.read_bytes()
     if data and not data.endswith(b"\n"):
         data += b"\n"
@@ -793,39 +813,120 @@ def _show(output: Path) -> None:
     raw.flush()
 
 
+class _Writer:
+    """Makes the gate's writes in their order, on a thread of its own: where the reader stops reading (`| less`) a
+    write blocks, and Python goes back to it after a signal, so the gate ended for no signal and no time limit until
+    the reader read on (break test of 37c24730, B2)."""
+
+    def __init__(self):
+        self.todo, self.now, self.error = [], None, None
+        self.change = threading.Condition()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            with self.change:
+                self.change.wait_for(lambda: self.todo)
+                self.now = self.todo.pop(0)
+            try:
+                if self.now is None:    # close()
+                    return
+                write, args = self.now
+                write(*args)
+            except BaseException as e:      # raised where the gate waits
+                self.error = e
+            with self.change:
+                self.now = None
+                self.change.notify_all()
+
+    def __call__(self, write, *args) -> None:
+        with self.change:
+            self.todo.append((write, args))
+            self.change.notify_all()
+
+    def wait(self, seconds: float) -> bool:
+        """Whether all is written, waiting `seconds` for it at most. Raises what a write raised."""
+        with self.change:
+            done = self.change.wait_for(lambda: self.error or not (self.todo or self.now), seconds)
+        if self.error:
+            raise self.error
+        return bool(done)
+
+    def last(self, write, *args) -> bool:
+        """Whether this write, in place of those not begun, was made within LAST_WORD seconds."""
+        with self.change:
+            self.todo[:] = [(write, args)]
+            self.change.notify_all()
+        try:
+            return self.wait(LAST_WORD)
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        with self.change:
+            self.todo[:] = [None]
+            self.change.notify_all()
+
+
+def _line(text: str) -> None:
+    _say(text, flush=True)
+
+
 class Stopped(Exception):
     """A signal asked the gate to stop."""
 
 
-def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
+def _pass_on(stop: list, checks: list) -> None:
+    """Give the checks the signal the gate got, as a terminal gives it to all it runs, and wait for them to clean up
+    and end: STOP_GRACE seconds at most, and not after a second signal."""
+    for proc in checks:
+        try:
+            if sys.platform != "win32":     # there the console has given them its Ctrl-C
+                os.killpg(proc.pid, stop[0])
+        except OSError:
+            pass
+    end = time.monotonic() + STOP_GRACE
+    while len(stop) == 1 and time.monotonic() < end and not all(map(_has_ended, checks)):
+        time.sleep(0.02)
+
+
+def run_checks(todo: list, jobs: int, env: dict, stop: list, out: _Writer) -> tuple | None:
     """Run (name, command) pairs, at most `jobs` at a time, and print each in the order given.
     Returns (name, status) of the first in that order that failed, or None. A signal number in
-    `stop` ends it with Stopped. No check is left running, however it ends (see _end()): nor what a check that ended by itself had left running, which is told."""
+    `stop` ends it with Stopped, once the checks have had it too (_pass_on()). No check is left
+    running, however it ends (see _end()): nor what a check that ended by itself had left
+    running, which is told."""
     alone = {n for n, (name, _) in enumerate(todo) if jobs > 1 and name in ALONE}
     longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
     waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
     running: dict = {}      # number of the check: (process, when it started)
-    ended: dict = {}        # number of the check: (status, seconds, the names of what it left running)
+    copies: dict = {}       # number of the check: the thread that keeps its output
+    ended: dict = {}        # number of the check: (status, seconds, a line on how it ended or None)
     bad = None              # the first in order that failed, of those ended
     scratch = Path(tempfile.mkdtemp(prefix="holdshort-gate-")) if jobs > 1 else None
     if scratch is not None:
         scratch.chmod(0o711)
     turn = 0                # the next check to print
+    named = None            # the last check a serial run has named
     try:
-        while waiting or running:
+        while waiting or running or not out.wait(0.05):
             if stop:
                 names = ", ".join(_shown(todo[n][0]) for n in sorted(running))
                 raise Stopped(f"stopped by {signal.Signals(stop[0]).name} while running: {names or 'nothing'}")
+            out.wait(0)     # raises what a write raised
             for n, (proc, since) in list(running.items()):
                 over, seconds = _has_ended(proc), time.monotonic() - since
                 if not over and seconds <= CHECK_TIMEOUT:
                     continue
                 left = _end(proc)
-                status = proc.returncode if over else TIMED_OUT
                 del running[n]
-                ended[n] = (status, seconds, left if over else [])
-                if status != 0 and (bad is None or n < bad):
-                    bad = n
+                note = None
+                if not over:
+                    note = f"still running after {CHECK_TIMEOUT} s: killed"
+                elif left:
+                    note = f"left running when it ended, now ended: {len(left)} process(es) ({', '.join(left)})"
+                ended[n] = (proc.returncode if over else TIMED_OUT, seconds, note)
+            bad = min((n for n in ended if ended[n][0] != 0), default=None)
             if bad is not None:     # what comes after a failure cannot change the verdict
                 waiting = [n for n in waiting if n < bad]
                 for n in [n for n in running if n > bad]:
@@ -836,39 +937,54 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
                     n = next((k for k in longest if k in waiting), n)
                 if n in alone and running:
                     break
-                waiting.remove(n)
+                own, streams = env, {}
                 if scratch is None:
-                    _say(f"== {_shown(todo[n][0])} ==", flush=True)
-                    running[n] = _start(todo[n][1], cwd=REPO_ROOT, env=env), time.monotonic()
-                    continue
-                tmp = scratch / str(n)
-                tmp.mkdir()
-                tmp.chmod(0o1777)       # as /tmp: a test may write there as another user
-                own = env if sys.platform == "win32" else {**env, "TMPDIR": str(tmp)}
-                with open(scratch / f"{n}.out", "wb") as out:
-                    running[n] = (_start(todo[n][1], cwd=REPO_ROOT, env=own, stdout=out, stderr=subprocess.STDOUT),
-                                  time.monotonic())
+                    if named != n:
+                        named = n
+                        out(_line, f"== {_shown(todo[n][0])} ==")
+                    if not out.wait(0.05):      # the check writes to the same place: its name comes first
+                        break
+                else:
+                    tmp = scratch / str(n)
+                    tmp.mkdir()
+                    tmp.chmod(0o1777)       # as /tmp: a test may write there as another user
+                    if sys.platform != "win32":
+                        own = {**env, "TMPDIR": str(tmp)}
+                    pipe, end = os.pipe()
+                    copies[n] = threading.Thread(target=_copy, args=(pipe, scratch / f"{n}.out"), daemon=True)
+                    copies[n].start()
+                    streams = {"stdout": end, "stderr": subprocess.STDOUT}
+                waiting.remove(n)
+                try:
+                    running[n] = _start(todo[n][1], cwd=REPO_ROOT, env=own, **streams), time.monotonic()
+                except OSError as e:
+                    ended[n] = (NOT_STARTED, 0.0, f"cannot be started: {e}")
+                    bad = n if bad is None else min(bad, n)
+                    break
+                finally:
+                    if streams:
+                        os.close(end)
             while turn in ended and (bad is None or turn <= bad):
-                status, seconds, left = ended[turn]
+                status, seconds, note = ended[turn]
                 if scratch is not None:
-                    _say(f"== {_shown(todo[turn][0])} ==")
-                    _show(scratch / f"{turn}.out")
-                if status == TIMED_OUT and seconds > CHECK_TIMEOUT:
-                    _say(f"   still running after {CHECK_TIMEOUT} s: killed")
-                if left:
-                    _say(_shown(f"   left running when it ended, now ended: {len(left)} process(es) "
-                                f"({', '.join(left)})"))
-                _say(f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)", flush=True)
+                    out(_line, f"== {_shown(todo[turn][0])} ==")
+                    out(_show, scratch / f"{turn}.out", copies[turn])
+                if note:
+                    out(_line, _shown(f"   {note}"))
+                out(_line, f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)")
                 turn += 1
             if running:
                 time.sleep(0.05)
     finally:
-        for proc, _ in running.values():
+        checks = [proc for proc, _ in running.values()]
+        if stop and checks:
+            _pass_on(stop, checks)
+        for proc in checks:
             _end(proc)
+        for copy in copies.values():
+            copy.join(1)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
-    if stop:
-        raise Stopped(f"stopped by {signal.Signals(stop[0]).name}")
     return None if bad is None else (todo[bad][0], ended[bad][0])
 
 
@@ -889,11 +1005,7 @@ def main(argv=()) -> int:
         except ValueError as e:
             _say(_shown(f"REGRESSION GATE: {e} — no check run"))
             return 1
-        _say(_shown(f"(local state also audited in {root})"))
     todo = commands(root)
-    if args.jobs > 1:
-        _say(f"({len(todo)} checks, up to {args.jobs} at a time; each one's output is printed in the list's order, "
-             f"once those before it have ended)", flush=True)
     stop: list = []
     before = {}
     if threading.current_thread() is threading.main_thread():
@@ -905,21 +1017,35 @@ def main(argv=()) -> int:
             number = getattr(signal, name, None)
             if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
                 before[number] = signal.signal(number, lambda signum, _frame: stop.append(signum))
+    out = _Writer()
     try:
-        failure = run_checks(todo, args.jobs, env, stop)
-    except Stopped as e:
-        _say(f"\nREGRESSION GATE: {e}")
+        if root is not None:
+            out(_line, _shown(f"(local state also audited in {root})"))
+        if args.jobs > 1:
+            out(_line, f"({len(todo)} checks, up to {args.jobs} at a time; each one's output is printed in the list's "
+                       f"order, once those before it have ended)")
+        failure = run_checks(todo, args.jobs, env, stop, out)
+        if failure is None:
+            out(_line, "\nREGRESSION GATE: all checks PASS")
+        else:
+            name, code = failure
+            out(_line, f"\nREGRESSION GATE: 1 failure(s): [({_named(name)}, {code})]")     # as the list's repr()
+        while not out.wait(0.05) and not stop:
+            pass
+        if stop:
+            raise Stopped(f"stopped by {signal.Signals(stop[0]).name}")
+        return 0 if failure is None else 1
+    except (Stopped, OSError) as e:
+        if not stop:
+            raise
+        why = e if isinstance(e, Stopped) else f"stopped by {signal.Signals(stop[0]).name}"
+        if not out.last(_line, f"\nREGRESSION GATE: {why}"):
+            os._exit(128 + stop[0])     # nobody reads: Python's own end would wait for the write too
         return 128 + stop[0]
     finally:
+        out.close()
         for number, handler in before.items():
             signal.signal(number, handler)
-
-    if failure is not None:
-        name, code = failure
-        _say(f"\nREGRESSION GATE: 1 failure(s): [({_named(name)}, {code})]")     # as the list's repr()
-        return 1
-    _say("\nREGRESSION GATE: all checks PASS")
-    return 0
 
 
 if __name__ == "__main__":

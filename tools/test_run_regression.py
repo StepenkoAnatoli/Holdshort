@@ -90,8 +90,10 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -643,6 +645,99 @@ class SeveralAtATime(unittest.TestCase):
                         self.assert_gone(name)
                         (self.tmp / name).unlink()
                     self.assertEqual(list((self.tmp / "tmp").iterdir()), [], "the gate's scratch directory is removed")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals and terminals")
+    def test_a_signal_ends_the_gate_though_nobody_reads_its_output(self):
+        # break test of 37c24730, B2: `| less` and a Ctrl-C; the gate went back to its blocked write
+        import fcntl
+        import pty
+        writes = ("(T / 'part').write_text(str(os.getpid())); (T / 'part').rename(T / 'pid'); "
+                  "sys.stdout.write('x' * 2_000_000); sys.stdout.flush(); ")
+        for jobs, opened, full, after in itertools.product(("1", "2"), (os.pipe, pty.openpty), (False, True),
+                                                           ("time.sleep(600)", "pass")):
+            if jobs == "1" and after == "pass":
+                continue    # the check itself waits for the reader
+            starts = not (jobs == "1" and full)     # its name comes first
+            number = signal.SIGINT if full else signal.SIGTERM
+            with self.subTest(jobs=jobs, to=opened.__name__, full=full, after=after):
+                reader, writer = opened()
+                try:
+                    if full:        # not even the first line can be written
+                        flags = fcntl.fcntl(writer, fcntl.F_GETFL)
+                        fcntl.fcntl(writer, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                        with contextlib.suppress(BlockingIOError):
+                            while os.write(writer, b"x" * 512):
+                                pass
+                        fcntl.fcntl(writer, fcntl.F_SETFL, flags)
+                    p = subprocess.Popen(self.command([("c", writes + after)], "--jobs", jobs), env=self.env(),
+                                         stdout=writer, stderr=subprocess.PIPE)
+                    end = time.monotonic() + 60
+                    while starts and not (self.tmp / "pid").exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                    time.sleep(0.5 if starts else 2)    # into the blocked write
+                    self.assertIsNone(p.poll())
+                    p.send_signal(number)
+                    _, err = p.communicate(timeout=30)
+                    self.assertEqual((p.returncode, err), (128 + number, b""))
+                    self.assertEqual((self.tmp / "pid").exists(), starts)
+                    if starts:
+                        self.assert_gone("pid")
+                        (self.tmp / "pid").unlink()
+                    self.assertEqual(list((self.tmp / "tmp").iterdir()), [])
+                finally:
+                    os.close(reader)
+                    os.close(writer)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_signal_goes_to_the_checks_which_may_clean_up(self):
+        cleans = ("import tempfile\nwith tempfile.TemporaryDirectory(dir=T) as d:\n    (T / 'on').touch()\n    "
+                  "try: time.sleep(600)\n    except KeyboardInterrupt: time.sleep(0.3)\n")
+        ignores = "signal.signal(signal.SIGINT, signal.SIG_IGN); (T / 'on').touch(); time.sleep(600)"
+        for jobs in ("1", "2"):
+            for code, signals in ((cleans, 1), (ignores, 2)):
+                with self.subTest(jobs=jobs, signals=signals):
+                    before = set(self.tmp.iterdir())
+                    p = subprocess.Popen(self.command([("c", code)], "--jobs", jobs, STOP_GRACE=600), env=self.env(),
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    end = time.monotonic() + 60
+                    while not (self.tmp / "on").exists() and time.monotonic() < end:
+                        time.sleep(0.02)
+                    for _ in range(signals):    # a second one ends the wait for a check that does not end
+                        p.send_signal(signal.SIGINT)
+                        time.sleep(0.5)
+                    out, _ = p.communicate(timeout=60)
+                    self.assertEqual(p.returncode, 130, out)
+                    (self.tmp / "on").unlink()
+                    self.assertEqual(set(self.tmp.iterdir()), before)
+
+    @unittest.skipIf(sys.platform == "win32", "sh")
+    def test_a_closed_stdout_changes_no_verdict(self):
+        for jobs, (code, status) in itertools.product(("1", "2"), (("(T / 'ran').touch()", 0), ("sys.exit(3)", 1))):
+            with self.subTest(jobs=jobs, status=status):
+                done = subprocess.run(["sh", "-c", 'exec "$@" >&-', "sh", *self.command([("c", code)], "--jobs", jobs)],
+                                      env=self.env(), stderr=subprocess.PIPE, timeout=60)
+                self.assertEqual((done.returncode, done.stderr), (status, b""))
+                self.assertTrue(status or (self.tmp / "ran").exists())
+                (self.tmp / "ran").unlink(missing_ok=True)
+
+    @unittest.skipIf(sys.platform == "win32", "/dev/stdout")
+    def test_a_check_that_opens_stdout_again_loses_nothing(self):
+        again = "print('one', flush=True); f = open('/dev/stdout', 'w'); print('two', file=f, flush=True); print('three')"
+        for jobs in ("1", "2"):
+            code, out = self.run_gate([("c", again)], "--jobs", jobs)
+            self.assertEqual(code, 0, out)
+            self.assertIn(b"== c ==\none\ntwo\nthree\n   PASS", out)
+
+    def test_a_check_that_cannot_be_started_fails_by_name(self):
+        for jobs in ("1", "2"):
+            cmd = self.command([("a", "pass"), ("gone", "pass"), ("after", "pass")], "--jobs", jobs)
+            cmd[2] = cmd[2].replace("sys.exit(", "rr.CHECKS[1] = ('gone', [sys.argv[1] + '.gone'])\nsys.exit(")
+            done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (1, b""), done.stdout)
+            self.assertIn(b"== gone ==", done.stdout)
+            self.assertIn(b"   cannot be started: ", done.stdout)
+            self.assertIn(b"1 failure(s): [('gone', 127)]", done.stdout)
+            self.assertNotIn(b"== after ==", done.stdout)
 
     def test_a_check_in_alone_runs_with_nothing_beside_it(self):
         code = "t = time.monotonic(); time.sleep(0.3); (T / {0!r}).write_text(f'{{t}} {{time.monotonic()}}')"
