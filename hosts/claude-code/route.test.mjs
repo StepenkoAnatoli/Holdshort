@@ -92,6 +92,12 @@ const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model},
 // (review of f926e30e: B15)
 const resealed = (j) => ({ ...j, 'inputs-sha256': createHash('sha256').update(route.canonicalJson(j.request)).digest('hex') });
 function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
+// records with the fields every ledger record has, where a fixture leaves them out
+const COUNTERS = { 'calls-used': 0, 'calls-limit': 6, 'cash-spent': null, 'cash-cap': null, 'repairs-used': 0, 'repairs-allowed': 1 };
+const whole = (records) => records.map((r) => ({ counters: COUNTERS, deadline: null, 'brief-fingerprint': null, 'outcome-ref': null, ...r }));
+// what a record the ledger reader refuses gets from computeDecision
+const refusedRecord = (f) => { try { return f(); } catch (e) { if (e.code !== 2) throw e; return `exit 2 ${e.message}`; } };
+const notRecord = (i, why) => `exit 2 invalid ledger records: record ${i} is not a §10.5 LedgerRecord (${why})`;
 // a copy of an archived revision (host-policy-1..9) is written where its frozen copy is, under <dir>/trace/policies/:
 // Gate 3 keeps the text rule those revisions were decided under only there (loadPolicy). Its typed references still
 // resolve against <dir> (policyRoot)
@@ -485,7 +491,7 @@ test('Gate 1: no line route.mjs prints or writes holds a credential-shaped comma
     // a trace folder the lock cannot make is exit 4 (second break test of #193: H5); a decisions that is a file is an
     // unexpected error, its message carrying the path
     [['decide', writeJson(req()), '--trace', 'afile/trace', '--policy', POLICY_PATH], 4, /^route\.mjs: cannot lock the trace: its folder cannot be made \(ENOTDIR\); nothing is read or written$/m],
-    [['decide', writeJson(req()), '--trace', 'filed', '--policy', POLICY_PATH], 1, /^route\.mjs: unexpected error: .*ENOTDIR.*\[redacted: anthropic-key\]/m],
+    [['decide', writeJson(req()), '--trace', 'filed', '--policy', POLICY_PATH], 4, /^route\.mjs: the decisions folder of the trace cannot be read \(ENOTDIR\)$/m],
     [['rate', '--trace', 'trace', '--now', NOW, '--policy', POLICY_PATH], 0, /\/\[redacted: anthropic-key\]\/trace\/qualification-stats\.json regenerated/],
     [['usage', '--trace', 'trace', '--now', NOW, '--policy', USAGE_POLICY_PATH], 0, /^no usage reading recorded in \/.*\/\[redacted: anthropic-key\]\/trace\/usage\.jsonl;/m]
   ]) {
@@ -10525,7 +10531,7 @@ test('ninth break test of #193 (H3): a decisions that is a file in the store the
     const out = `${r.stdout}${r.stderr}`;
     assert.equal(r.code, 2, `${args[0]}: ${out}`);
     assert.match(out, /^route\.mjs: invalid policy: /m, args[0]);
-    assert.ok(out.includes(`the outcome store ${trace} is unreadable (ENOTDIR)`), `${args[0]}: the store is named with the code: ${out}`);
+    assert.ok(out.includes(`the outcome store ${trace} is unreadable (the decisions folder of the trace cannot be read (ENOTDIR))`), `${args[0]}: the store is named with the code: ${out}`);
     assert.ok(!out.includes('scandir'), `${args[0]}: not Node's message`);
   }
 });
@@ -11171,8 +11177,8 @@ test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or d
   // a dispatch recorded without decision-seq (records written before it was added) still reads, at the task's tier
   assert.deepEqual(rate({ traceDir: edited('dispatch', 'decision-seq', undefined).t, policyPath: TIERED_PATH, now: LATE }).proposals.map(proposalLine), want);
   // records a caller gives computeDecision unread: a decision-seq named like an inherited member names no decision of the
-  // task, so the outcome is unknown, with the decision files' entry and a bare category alike, and no inherited member is
-  // read as its tier. A bare category counted such an outcome at T1, the task's tier, until the seventeenth break test of
+  // task, so the outcome was unknown, with the decision files' entry and a bare category alike; computeDecision refuses
+  // such a record, as the ledger reader does. A bare category counted such an outcome at T1, the task's tier, until the seventeenth break test of
   // #193 (H1, by the owner's ruling of 2026-12-20): a bare category now needs the decision the dispatch was made under, as
   // a file's entry does. Each entry, given the dispatches as recorded, demotes the route
   const pol = loadPolicy(TIERED_PATH);
@@ -11192,8 +11198,7 @@ test('GPT review of #193, round 41 (R41-1): a ledger record\'s decision-seq or d
     assert.deepEqual(pendingOf(ledger, catMap), [`pending proposal (not applied): ${want[0]}`], `${label}, as recorded`);
     for (const bad of ['__proto__', 'constructor', 'toString']) {
       const records = ledger.map((r) => (r.kind === 'dispatch' ? { ...r, 'decision-seq': bad } : r));
-      const pending = pendingOf(records, catMap);
-      assert.deepEqual(pending, [], `${label}, ${bad}: ${pending.join(' | ')}`);
+      assert.equal(refusedRecord(() => pendingOf(records, catMap)), notRecord(records.findIndex((r) => r.kind === 'dispatch'), 'decision-seq'), `${label}, ${bad}`);
     }
   }
 });
@@ -13839,7 +13844,7 @@ const h7Ledger = (shape, n, filed, category = 'fix') => {
     for (let i = 0; i < n; i += 1) dispatched('h7-legacy', null);
     for (let i = 0; i < n; i += 1) { decision('h7-legacy'); dispatched('h7-legacy', null); }
   }
-  return { records, catMap };
+  return { records: whole(records), catMap };
 };
 test('fourteenth break test of #193 (H7, R55-F2): computeDecision reads each ledger record, and each record\'s fields, a bounded number of times, however many outcomes the ledger or one task holds', () => {
   // the reads per record of the ledger's indices and of the records' fields, for an h7Ledger
@@ -13963,7 +13968,7 @@ test('GPT review of #193, round 58 (R58-F2): each dispatch of the H7 ledgers fin
 // through the index, though the scan finds none, so their failures proposed a demotion. A dispatch's decision is now
 // looked up only for a task id that is a string, by the index and the scan alike; one whose id is an object, which both
 // found by reference, has none either
-test('GPT review of #193, round 56 (R56-F2): a dispatch whose task id is not a string has no decision, through the decision index as through the ledger scan', () => {
+test('GPT review of #193, round 56 (R56-F2): records whose task id is not a string are refused', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposed = (label, task) => {
     // a decision, then two dispatches made under it (by decision-seq), each verification-failed, the decision filed as a fix
@@ -13975,13 +13980,13 @@ test('GPT review of #193, round 56 (R56-F2): a dispatch whose task id is not a s
       { 'task-id': task, seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
     ];
     const catMap = { [task]: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(records), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
   };
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
-  assert.deepEqual([proposed('task id NaN', NaN), proposed('task id an object', {}), proposed('task id a string', 'r562')], [
-    'task id NaN: cc-opus-high, no proposal',
-    'task id an object: cc-opus-high, no proposal',
+  assert.deepEqual([refusedRecord(() => proposed('task id NaN', NaN)), refusedRecord(() => proposed('task id an object', {})), proposed('task id a string', 'r562')], [
+    notRecord(0, 'task-id'),
+    notRecord(0, 'task-id'),
     // control: a string id, as the ledger reader requires
     'task id a string: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
   ]);
@@ -13995,7 +14000,7 @@ test('GPT review of #193, round 56 (R56-F2): a dispatch whose task id is not a s
 // string task's own failure of it, so the task's two failures proposed none. An outcome record now answers a dispatch,
 // and supersedes another outcome, only when its task id is a string, as the ledger reader requires; one whose id is not
 // is unknown and stands alone
-test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose task id is not a string answers no dispatch and supersedes no outcome', () => {
+test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose task id is not a string is refused', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   // a decision of task r562 filed as a fix, two dispatches made under it, each answered verification-failed by an outcome
@@ -14010,20 +14015,20 @@ test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose t
       ...extra
     ];
     const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(records), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
   };
   const accepted4 = (task) => [{ 'task-id': task, seq: 6, kind: 'outcome', ts: at(6), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 4)', 'dispatch-seq': 4 }];
   assert.deepEqual([
-    proposed('the failures of task ["r562"]', ['r562']),
-    proposed('the failures of a task whose id is an object whose text is r562', { toString: () => 'r562' }),
-    proposed('the failures of task r562, then task ["r562"] accepting dispatch 4', 'r562', accepted4(['r562'])),
+    refusedRecord(() => proposed('the failures of task ["r562"]', ['r562'])),
+    refusedRecord(() => proposed('the failures of a task whose id is an object whose text is r562', { toString: () => 'r562' })),
+    refusedRecord(() => proposed('the failures of task r562, then task ["r562"] accepting dispatch 4', 'r562', accepted4(['r562']))),
     proposed('the failures of task r562', 'r562'),
     proposed('the failures of task r562, then task r562 accepting dispatch 4', 'r562', accepted4('r562'))
   ], [
-    'the failures of task ["r562"]: cc-opus-high, no proposal',
-    'the failures of a task whose id is an object whose text is r562: cc-opus-high, no proposal',
-    'the failures of task r562, then task ["r562"] accepting dispatch 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
+    notRecord(2, 'task-id'),
+    notRecord(2, 'task-id'),
+    notRecord(5, 'task-id'),
     // controls: string ids, as the ledger reader requires
     'the failures of task r562: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'the failures of task r562, then task r562 accepting dispatch 4: cc-opus-high, no proposal'
@@ -14038,40 +14043,40 @@ test('fifteenth break test of #193 (H2, the class of R56-F2): an outcome whose t
 // found the same way. An outcome now answers a
 // dispatch only when its dispatch-seq is a positive integer, and only a dispatch whose seq is one, as the ledger reader
 // requires (GPT review of #193, round 58: R58-F1)
-test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is not a positive integer answers no dispatch', () => {
+test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is not a positive integer, and a dispatch whose seq is not one, are refused', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
   // the H2 fixture with string task ids: a decision of task r562 filed as a fix, dispatches `s2` and `s4` made under it,
   // each answered verification-failed by an outcome whose dispatch-seq is `o2` and `o4`, and the outcomes in `between`
   // recorded between the two failures
-  const proposed = (label, { s2 = 2, s4 = 4, o2 = 2, o4 = 4, between = [] } = {}) => {
+  const proposed = (label, { s2 = 2, between = [], s4 = 4 + between.length, o2 = 2, o4 = s4 } = {}) => {
     const records = [
       { 'task-id': 'r562', seq: 1, kind: 'decision', ts: at(1), profile: OPUS_TUPLE, detail: 'route delegate' },
       { 'task-id': 'r562', seq: s2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
       { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', 'dispatch-seq': o2 },
       ...between,
       { 'task-id': 'r562', seq: s4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', 'decision-seq': 1 },
-      { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: `outcome verification-failed (dispatch seq ${o4 === 4 ? 4 : 2})`, 'dispatch-seq': o4 }
+      { 'task-id': 'r562', seq: 5 + between.length, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: `outcome verification-failed (dispatch seq ${s4})`, 'dispatch-seq': o4 }
     ];
     const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(records), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
   };
-  const accepted2 = (seq) => [{ 'task-id': 'r562', seq: 6, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', 'dispatch-seq': seq }];
+  const accepted2 = (seq) => [{ 'task-id': 'r562', seq: 4, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', 'dispatch-seq': seq }];
   assert.deepEqual([
     // GPT's counterexample: both failures name dispatch 2 with dispatch-seq [2]
-    proposed('both failures with dispatch-seq [2]', { o2: [2], o4: [2] }),
-    proposed('both failures with dispatch-seq "2"', { o2: '2', o4: '2' }),
-    proposed('the failures of dispatches 2 and 4, with an acceptance with dispatch-seq [2] between them', { between: accepted2([2]) }),
-    proposed('the failures of dispatches whose seqs are "2" and "4"', { s2: '2', s4: '4' }),
+    refusedRecord(() => proposed('both failures with dispatch-seq [2]', { o2: [2], o4: [2] })),
+    refusedRecord(() => proposed('both failures with dispatch-seq "2"', { o2: '2', o4: '2' })),
+    refusedRecord(() => proposed('the failures of dispatches 2 and 4, with an acceptance with dispatch-seq [2] between them', { between: accepted2([2]) })),
+    refusedRecord(() => proposed('the failures of dispatches whose seqs are "2" and "4"', { s2: '2', s4: '4' })),
     // controls: positive integers, as the ledger reader requires
     proposed('the failures of dispatches 2 and 4'),
     proposed('the failures of dispatches 2 and 4, with an acceptance of dispatch 2 between them', { between: accepted2(2) })
   ], [
-    'both failures with dispatch-seq [2]: cc-opus-high, no proposal',
-    'both failures with dispatch-seq "2": cc-opus-high, no proposal',
-    'the failures of dispatches 2 and 4, with an acceptance with dispatch-seq [2] between them: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
-    'the failures of dispatches whose seqs are "2" and "4": cc-opus-high, no proposal',
+    notRecord(2, 'dispatch-seq'),
+    notRecord(2, 'dispatch-seq'),
+    notRecord(3, 'dispatch-seq'),
+    notRecord(1, 'seq'),
     'the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'the failures of dispatches 2 and 4, with an acceptance of dispatch 2 between them: cc-opus-high, no proposal'
   ]);
@@ -14085,11 +14090,11 @@ test('GPT review of #193, round 58 (R58-F1): an outcome whose dispatch-seq is no
 // dispatch-seq that is a number but no positive safe integer (0, -1, 1.5, NaN, 2**53) fail a guard that takes any number,
 // any integer, or 0: with [2] and none alone, each of those passed this test while the acceptance superseded the failure
 // again (seventeenth break test of #193: H2)
-test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is not a positive integer supersedes no other outcome', () => {
+test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is not a positive integer is refused, and one without supersedes no other', () => {
   const at = (m) => `2026-12-01T00:0${m}:00Z`;
   const proposalLine = (p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`;
-  const task = 'r562#record-x';
-  // R58-F1's fixture for task r562#record-x: its decision filed as a fix, dispatches 2 and 4 under it, each answered
+  const task = 'r562';
+  // R58-F1's fixture: its decision filed as a fix, dispatches 2 and 4 under it, each answered
   // verification-failed, and the outcomes in `between` recorded between the two failures
   const proposed = (label, between = []) => {
     const records = [
@@ -14101,26 +14106,26 @@ test('GPT review of #193, round 59 (R59-F1): an outcome whose dispatch-seq is no
       { 'task-id': task, seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
     ];
     const catMap = { [task]: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(records), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
   };
-  const accepted = (seq, ds) => [{ 'task-id': 'r562', seq, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', ...(ds === undefined ? {} : { 'dispatch-seq': ds }) }];
-  const demote = 'cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562#record-x, r562#record-x)';
+  // an acceptance of another task, whose only record it is
+  const accepted = (seq, over) => [{ 'task-id': 'other', seq, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome accepted (dispatch seq 2)', ...over }];
+  const demote = 'cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)';
+  const refused = (over, seq = 1) => refusedRecord(() => proposed('refused', accepted(seq, over)));
   assert.deepEqual([
-    // GPT's counterexample, and the same outcome with no dispatch-seq
-    proposed('an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between', accepted('x#2', [2])),
-    proposed('an acceptance of task r562 with seq "x#2" and no dispatch-seq between', accepted('x#2')),
+    // GPT's counterexample
+    refused({ 'task-id': 'r562', 'dispatch-seq': [2] }, 'x#2'),
     // a dispatch-seq that is a number but no positive safe integer (H2)
-    ...[0, -1, 1.5, NaN, 2 ** 53].map((ds) => proposed(`an acceptance of task r562 with seq "x#2" and dispatch-seq ${ds} between`, accepted('x#2', ds))),
-    // controls
+    ...[[2], '2', 0, -1, 1.5, NaN, 2 ** 53].map((ds) => refused({ 'dispatch-seq': ds })),
+    // controls: an outcome without a dispatch-seq, which a ledger can hold, supersedes none
     proposed('no acceptance between'),
-    proposed('an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between', accepted('y#2', [2]))
+    proposed('an acceptance with no dispatch-seq between', accepted(1))
   ], [
-    `an acceptance of task r562 with seq "x#2" and dispatch-seq [2] between: ${demote}`,
-    `an acceptance of task r562 with seq "x#2" and no dispatch-seq between: ${demote}`,
-    ...['0', '-1', '1.5', 'NaN', '9007199254740992'].map((ds) => `an acceptance of task r562 with seq "x#2" and dispatch-seq ${ds} between: ${demote}`),
+    notRecord(3, 'seq'),
+    ...Array(7).fill(notRecord(3, 'dispatch-seq')),
     `no acceptance between: ${demote}`,
-    `an acceptance of task r562 with seq "y#2" and dispatch-seq [2] between: ${demote}`
+    `an acceptance with no dispatch-seq between: ${demote}`
   ]);
 });
 
@@ -14177,7 +14182,8 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
   // records hold the decision, and `late` whether the task recorded it after the outcomes, at seq 6, and not before the
   // dispatches, at seq 1
   const NONE = Symbol('no decision-seq');
-  const proposed = (label, catMap, o2, o4, opts = {}) => {
+  const proposed = (...args) => refusedRecord(() => proposedBy(...args));
+  const proposedBy = (label, catMap, o2, o4, opts = {}) => {
     const { decision = true, late = false } = opts;
     const under = Object.hasOwn(opts, 'under') ? opts.under : 1;
     const ds = (v) => (v === undefined ? {} : { 'dispatch-seq': v });
@@ -14185,14 +14191,15 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     assert.equal(label.includes('without decision-seq'), !Object.hasOwn(made, 'decision-seq'), `${label}: ${Object.keys(made)}`);
     const dec = (seq) => (decision ? [{ 'task-id': 'r562', seq, kind: 'decision', ts: at(seq), profile: OPUS_TUPLE, detail: 'route delegate' }] : []);
     const records = [
-      ...(late ? [] : dec(1)),
+      // with no decision there, another record of the task, so its seqs run from 1
+      ...(late || !decision ? [{ 'task-id': 'r562', seq: 1, kind: 'spend', ts: at(1), profile: OPUS_TUPLE, detail: 'spend' }] : dec(1)),
       { 'task-id': 'r562', seq: 2, kind: 'dispatch', ts: at(2), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
       { 'task-id': 'r562', seq: 3, kind: 'outcome', ts: at(3), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 2)', ...ds(o2) },
       { 'task-id': 'r562', seq: 4, kind: 'dispatch', ts: at(4), profile: OPUS_TUPLE, detail: 'dispatch', ...made },
       { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', ...ds(o4) },
       ...(late ? dec(6) : [])
     ];
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), records, catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(records), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map(proposalLine).join('; ') || 'no proposal'}`;
   };
   assert.deepEqual([
@@ -14231,10 +14238,10 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     proposed('a hand-walked file only, dispatches 2 and 4 under decision-seq 1', handEntry, 2, 4),
     proposed('a hand-walked file only, decision 1, dispatches 2 and 4 without decision-seq', handEntry, 2, 4, { under: NONE })
   ], [
-    'a bare category, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
+    notRecord(2, 'dispatch-seq'),
     'a bare category, failures with dispatch-seq 6 and 7, which no dispatch has: cc-opus-high, no proposal',
     'a bare category, failures with no dispatch-seq: cc-opus-high, no proposal',
-    'the decision files\' entry, both failures with dispatch-seq [2]: cc-opus-high, no proposal',
+    notRecord(2, 'dispatch-seq'),
     'a bare category, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'the decision files\' entry, the failures of dispatches 2 and 4: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'a bare category, dispatches 2 and 4 under decision-seq 9, which names no decision: cc-opus-high, no proposal',
@@ -14245,12 +14252,10 @@ test('GPT review of #193, round 59 (R59-F2): a bare-category map entry counts on
     'the decision files\' entry, dispatches 2 and 4 under decision-seq 6, a later decision: cc-opus-high, no proposal',
     'a bare category, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
     'the decision files\' entry, only a later decision, dispatches 2 and 4 without decision-seq: cc-opus-high, no proposal',
-    ...ONE_FORMS.flatMap(([form]) => [
-      `a bare category, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`,
-      `the decision files' entry, dispatches 2 and 4 under decision-seq ${form}: cc-opus-high, no proposal`
-    ]),
-    'a bare category, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
-    'the decision files\' entry, dispatches 2 and 4 under decision-seq undefined: cc-opus-high, no proposal',
+    // refused at computeDecision's entry, as the ledger reader refuses them
+    ...ONE_FORMS.flatMap(() => [notRecord(1, 'decision-seq'), notRecord(1, 'decision-seq')]),
+    notRecord(1, 'decision-seq'),
+    notRecord(1, 'decision-seq'),
     'a bare category, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'the decision files\' entry, decision 1, dispatches 2 and 4 without decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'a hand-walked file only, dispatches 2 and 4 under decision-seq 1: cc-opus-high, no proposal',
@@ -14305,7 +14310,7 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
   const file = (c) => ({ t3: { categories: { 1: c }, tiers: { 1: 'T3' }, declared: { 1: 'T3' }, briefs: { 1: null }, hand: null } });
   // pending proposals are the routed profile's: a fix at T2 routes to cc-opus-high (tiers D4)
   const proposed = (catMap) => {
-    const d = computeDecision(reqFor(pol, 'fix', { taskId: 't3-new', difficultyTier: 'T2' }), pol, records, catMap);
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 't3-new', difficultyTier: 'T2' }), pol, whole(records), catMap);
     assert.equal(d.profile, 'cc-opus-high');
     return d['pending-proposals'].map(proposalLine);
   };
@@ -14344,8 +14349,8 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
     const map = {};
     seqs.forEach(([tier, value], i) => {
       const id = `t${i}`;
-      const b = 1 + 3 * i;
-      const ts = (n) => `2026-12-01T00:${String(n).padStart(2, '0')}:00Z`;
+      const b = 1;
+      const ts = (n) => `2026-12-01T00:${String(3 * i + n).padStart(2, '0')}:00Z`;
       recs.push(
         { 'task-id': id, seq: b, kind: 'decision', ts: ts(b), profile: OPUS_T, detail: 'route delegate', 'brief-fingerprint': null, 'difficulty-tier': tier },
         { 'task-id': id, seq: b + 1, kind: 'dispatch', ts: ts(b + 1), profile: OPUS_T, detail: 'dispatch', 'decision-seq': b },
@@ -14353,7 +14358,7 @@ test('GPT review of #193, round 63 (R63-F1): two failures under a T3 decision pr
       );
       map[id] = { categories: { [b]: 'fix' }, tiers: { [b]: tier }, declared: { [b]: tier }, briefs: { [b]: null }, hand: null };
     });
-    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'tz-new', difficultyTier: 'T2' }), pol, recs, map);
+    const d = computeDecision(reqFor(pol, 'fix', { taskId: 'tz-new', difficultyTier: 'T2' }), pol, whole(recs), map);
     assert.equal(d.profile, 'cc-opus-high');
     return d['pending-proposals'].map(proposalLine);
   };
@@ -14414,8 +14419,8 @@ test('twentieth break test of #193 (H6): under an untiered policy outcomes at di
     const map = {};
     seqs.forEach(([tier, value], i) => {
       const id = `t${i}`;
-      const b = 1 + 3 * i;
-      const ts = (n) => `2026-12-01T00:${String(n).padStart(2, '0')}:00Z`;
+      const b = 1;
+      const ts = (n) => `2026-12-01T00:${String(3 * i + n).padStart(2, '0')}:00Z`;
       recs.push(
         { 'task-id': id, seq: b, kind: 'decision', ts: ts(b), profile: OPUS_U, detail: 'route delegate', 'brief-fingerprint': null, 'difficulty-tier': tier },
         { 'task-id': id, seq: b + 1, kind: 'dispatch', ts: ts(b + 1), profile: OPUS_U, detail: 'dispatch', 'decision-seq': b },
@@ -14423,7 +14428,7 @@ test('twentieth break test of #193 (H6): under an untiered policy outcomes at di
       );
       map[id] = { categories: { [b]: 'fix' }, tiers: { [b]: tier }, declared: { [b]: tier }, briefs: { [b]: null }, hand: null };
     });
-    const d = computeDecision(req({ taskId: 'tz-new', category: 'fix' }), pol, recs, map);
+    const d = computeDecision(req({ taskId: 'tz-new', category: 'fix' }), pol, whole(recs), map);
     assert.equal(d.profile, 'cc-opus-high');
     return d['pending-proposals'].map(proposalLine);
   };
@@ -14474,11 +14479,11 @@ test('GPT review of #193, round 58 (the class of R58-F1): a decision whose seq i
       { 'task-id': 'r562', seq: 5, kind: 'outcome', ts: at(5), profile: OPUS_TUPLE, detail: 'outcome verification-failed (dispatch seq 4)', 'dispatch-seq': 4 }
     ];
   };
-  const proposed = (label, opts) => {
+  const proposed = (label, opts) => refusedRecord(() => {
     const catMap = { r562: { categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null } };
-    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), fixture(opts), catMap);
+    const d = computeDecision(req({ taskId: 'r562-new', category: 'fix' }), loadPolicy(POLICY_PATH), whole(fixture(opts)), catMap);
     return `${label}: ${d.profile}, ${d['pending-proposals'].map((p) => `${p.kind} ${p.profile} from ${p.category}: ${p.reason}`).join('; ') || 'no proposal'}`;
-  };
+  });
   assert.deepEqual([
     proposed('decision seq "1", decision-seq "1"', { ds: '1', dseq: '1' }),
     proposed('decision seq "1", dispatches written before decision-seq', { ds: '1', legacy: true }),
@@ -14487,9 +14492,9 @@ test('GPT review of #193, round 58 (the class of R58-F1): a decision whose seq i
     proposed('decision seq 1, decision-seq 1', {}),
     proposed('decision seq 1, dispatches written before decision-seq', { legacy: true })
   ], [
-    'decision seq "1", decision-seq "1": cc-opus-high, no proposal',
-    'decision seq "1", dispatches written before decision-seq: cc-opus-high, no proposal',
-    'decision seq [1], dispatches written before decision-seq: cc-opus-high, no proposal',
+    notRecord(0, 'seq'),
+    notRecord(0, 'seq'),
+    notRecord(0, 'seq'),
     'decision seq 1, decision-seq 1: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)',
     'decision seq 1, dispatches written before decision-seq: cc-opus-high, demote cc-opus-high from fix: 2 consecutive verification-failed (r562, r562)'
   ]);
@@ -14976,10 +14981,10 @@ test('review of f926e30e (B6-3): under typed evidence a grade entry is one its r
     const got = cite('cc-opus-high', 'calibration-98: fix PASS (n=1)');
     assert.ok(got.startsWith('exit 2 ') && got.includes(why), got);
   }
-  // a null category or tier is none, as rate reads it
-  for (const extra of [{ category: null }, { tier: null }]) {
+  // a null category or tier is malformed, as rate reads it
+  for (const [extra, why] of [[{ category: null }, /fix\.category null is not a string; it supports no grade entry$/], [{ tier: null }, /fix tier null is not T1, T2 or T3; it supports no grade entry$/]]) {
     calibrationRun(dir, 96, 'cc-opus-high', { fix: { score: true, ...extra } });
-    assert.match(cite('cc-opus-high', 'calibration-96: fix PASS (n=1)'), / 0 times, not 1$/);
+    assert.match(cite('cc-opus-high', 'calibration-96: fix PASS (n=1)'), why);
   }
   // a run linked in from outside the policy file's directory was never committed with it
   symlinkSync(join(HERE, 'trace', 'calibration-1'), join(dir, 'trace', 'calibration-97'), 'junction');
@@ -15073,7 +15078,7 @@ test('review of f926e30e (B15): a decision file whose request, tier or Brief was
   const loose = (why) => ({ ...said(why), rate: `FLAG decision file ed-1-1.json was changed after it was decided: ${why}; it names no decision of its task in the ledger, so it tells none, and an outcome whose decision has no other file counts as unknown` });
   const stray = "its difficulty-tier and brief-fingerprint are no ledger decision's of its task";
   for (const [edit, why] of [[(j) => { j.request.category = 'fix'; }, request], [(j) => { j.decision['difficulty-tier'] = 'T9'; }, 'its difficulty-tier is not T1, T2 or T3'], [(j) => { j.decision['difficulty-tier'] = 'T3'; }, stray], [(j) => { j['brief-fingerprint'] = 'c'.repeat(64); }, stray], [(j) => { j['brief-fingerprint'] = [1]; }, stray]]) {
-    for (const seq of [undefined, 99]) assert.deepEqual(at((j) => { edit(j); j['ledger-seq'] = seq; }), { ...loose(why), dispatch: 'exit 4 decision file ed-1-1.json does not match ledger decision seq 1' });
+    for (const seq of [undefined, 99]) assert.deepEqual(at((j) => { edit(j); j['ledger-seq'] = seq; }), { ...loose(why), ...(why === stray ? { rate: loose(why).rate.replace('was changed after it was decided', 'is no recorded decision (decide was stopped before its ledger record, or the file was changed)') } : {}), dispatch: 'exit 4 decision file ed-1-1.json does not match ledger decision seq 1' });
   }
   // a backup copy, as decided, beside the edited file: every task goes on, and rate says which file tells the decision
   const beside = tmp();
@@ -15253,4 +15258,347 @@ src/a.ts (new)|src/a.ts (read / write)|src/a.ts (~40 lines)|src/a.ts (~5/6 of it
   assert.deepEqual(read.map(([p]) => [p, route.effectProblem(p) ?? requestTier(req({ permittedEffects: [p] }), on).floor]), read);
   // together too, in one request
   assert.equal(gateOne({ permittedEffects: read.map(([p]) => p) }).eligible, true);
+});
+
+// ---------------------------------------------------------------------------------------------
+// the follow-ups of #193's and #345's break tests
+// ---------------------------------------------------------------------------------------------
+// one task decided, dispatched to cc-opus-high and answered under the feature-off fixture, two minutes from `m`
+const unitOf = (trace, id, m, value, { category = 'fix', tokens } = {}) => {
+  const time = (n) => ({ traceDir: trace, policyPath: POLICY_PATH, now: isoAt(NOW_MS + n * MIN) });
+  const d = run(req({ taskId: id, category, now: time(m).now }), { traceDir: trace });
+  dispatch(id, 'cc-opus-high', { projectStop: CLEAR, ...time(m) });
+  const record = (v, n, t = tokens) => recordOutcome(withTokens({ 'task-id': id, outcome: v, 'original-brief-fingerprint': d.briefFingerprint }, t), time(n));
+  if (value) record(value, m + 1);
+  return record;
+};
+const proposedBy = (trace, policyPath = POLICY_PATH) => rate({ traceDir: trace, policyPath, now: isoAt(NOW_MS + 600 * MIN) }).proposals.map((p) => `${p.kind} ${p.profile} ${p.category}: ${p.reason}`);
+const failedTwice = (a, b) => [`demote cc-opus-high fix: 2 consecutive verification-failed (${a}, ${b})`];
+
+test('follow-up (H3): a correction keeps its dispatch\'s place, so an accepted outcome recorded again leaves no two failures consecutive', () => {
+  const [F, A] = ['verification-failed', 'accepted'];
+  const after = (values, corrected, value) => {
+    const trace = tmp();
+    const records = values.map((v, i) => unitOf(trace, 'xyz'[i], 10 * i, v));
+    if (value) records[corrected](value, 50);
+    return proposedBy(trace);
+  };
+  assert.deepEqual(after([F, A, F]), []);
+  assert.deepEqual(after([F, A, F], 1, A), [], 'the same result again');
+  assert.deepEqual(after([F, A, F], 1, F), failedTwice('x', 'y'), 'a correction to a failure counts, at its place');
+  assert.deepEqual(after([F, F, A], 1, A), [], 'and one to a pass');
+  assert.deepEqual(after([F, F, A]), failedTwice('x', 'y'));
+});
+
+test('follow-up (H3): a failure from before a qualification, recorded again after it, does not count since it; one first told after it does', () => {
+  const after = (first) => {
+    const trace = tmp();
+    const x = unitOf(trace, 'x', 0, first);
+    unitOf(trace, 'z', 30, 'verification-failed');
+    x('verification-failed', 40);
+    return proposedBy(trace, policyWith((p) => { p.profiles.find((q) => q.id === 'cc-opus-high')['qualified-at'] = isoAt(NOW_MS + 20 * MIN); }));
+  };
+  assert.deepEqual(after('verification-failed'), []);
+  assert.deepEqual(after('accepted'), failedTwice('x', 'z'));
+});
+
+test('follow-up (H4): the tokens of an outcome corrected after the next usage reading stay between the readings they were spent in', () => {
+  const observed = (correct) => {
+    const trace = tmp();
+    readingAt(trace, at(0), 0.2, 0.05);
+    const record = unitOf(trace, 'a', 10, 'accepted', { tokens: 400000 });
+    readingAt(trace, at(60), 0.32, 0.08);
+    unitOf(trace, 'b', 70, 'accepted', { tokens: 100000 });
+    if (correct) record('accepted', 80, correct);
+    readingAt(trace, at(90), 0.35, 0.09);
+    return rateOn(trace).stats.usage.five_hour.observed.map((o) => [o.tokens, o.coefficient]);
+  };
+  assert.deepEqual(observed(), [[400000, 0.3], [100000, 0.3]]);
+  assert.deepEqual(observed(400000), [[400000, 0.3], [100000, 0.3]]);
+  assert.deepEqual(observed(300000), [[300000, 0.4], [100000, 0.3]], 'the corrected count, at the time it was spent');
+});
+
+test('follow-up (H7): an outcome that names another profile\'s dispatch counts for neither, in demotions and in headroom', () => {
+  const trace = tmp();
+  for (const [i, id] of ['a', 'b'].entries()) unitOf(trace, id, 10 * i, 'verification-failed');
+  unitOf(trace, 'c', 30, 'accepted', { tokens: 9000000 });
+  const headroom = () => rate({ traceDir: trace, policyPath: POLICY_PATH, now: LATE }).headroomProposals.map((h) => `${h.profile} ${h.task}`);
+  assert.deepEqual(headroom(), ['cc-opus-high c']);
+  const ledger = join(trace, 'ledger.jsonl');
+  const records = readLedger(trace).map((r) => (r.kind === 'dispatch' ? { ...r, profile: OPUS_TUPLE.replace('cc-opus-high', 'cc-other') } : r));
+  writeFileSync(ledger, records.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  assert.deepEqual(proposedBy(trace), []);
+  assert.deepEqual(headroom(), []);
+  assert.deepEqual(Object.keys(rate({ traceDir: trace, policyPath: POLICY_PATH, now: LATE }).stats.stats['cc-opus-high']), ['unknown']);
+});
+
+// a policy beside its store `name`, whose cc-opus-high holds no fix, and what rate offers for three accepted fixes there
+const offeredIn = (name, edit = () => {}, mutate = () => {}) => {
+  const root = tmp();
+  const trace = join(root, name);
+  for (const [i, id] of ['a', 'b', 'c'].entries()) unitOf(trace, id, 10 * i, 'accepted');
+  edit(trace);
+  const p = JSON.parse(POLICY_TEXT);
+  const pr = p.profiles.find((x) => x.id === 'cc-opus-high');
+  pr['qualified-for'] = pr['qualified-for'].filter((c) => c !== 'fix');
+  mutate(p);
+  const path = join(root, 'host-policy.json');
+  const save = () => writeFileSync(path, policyJson({ ...p, 'policy-revision': 'follow-up', holdshort: p.smartrouter, smartrouter: undefined }));
+  save();
+  const r = rate({ traceDir: trace, policyPath: path, now: LATE });
+  const [proposal] = r.proposals.filter((x) => x.kind === 'qualify');
+  const references = proposal?.references ?? [];
+  pr.evidence = [...(pr.evidence ?? []), ...references];
+  save();
+  loadPolicy(path);   // every line offered loads as pasted
+  return { proposal, references: references.length, line: /^PROPOSAL qualify .*$/m.exec(r.text)?.[0] ?? null };
+};
+test('follow-up (H2a): rate offers only references the policy check takes, and says why it offers none', () => {
+  assert.equal(offeredIn('trace').references, 3);
+  for (const name of ['trace (2)', 'trace(copy)', 'tr\\ace']) {
+    const { references, line } = offeredIn(name);
+    assert.equal(references, 0, name);
+    assert.match(line, /; no typed evidence to paste for 3 of them: 'outcome: a fix accepted 2026-10-17 \(.*\)' /, name);
+  }
+  const gone = offeredIn('trace', (t) => rmSync(join(t, 'outcomes', 'b-3.json')));
+  assert.equal(gone.references, 2);
+  assert.match(gone.line, /; typed evidence to paste: "outcome: a .*"; no typed evidence to paste for 1 of them: trace\/outcomes\/b-3\.json does not exist/);
+});
+test('follow-up (H2b): rate proposes no qualification for a category the policy does not define', () => {
+  const { proposal } = offeredIn('trace', () => {}, (p) => {
+    p.categories.build_core = p.categories.fix;
+    delete p.categories.fix;
+    for (const x of p.profiles) { x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'fix'); x.evidence = []; }
+  });
+  assert.equal(proposal, undefined);
+});
+
+test('follow-up: a decisions folder that cannot be read is refused in a line (exit 4), not with a stack trace', () => {
+  for (const command of [['decide', writeJson(req())], ['rate']]) {
+    const trace = tmp();
+    writeFileSync(join(trace, 'decisions'), 'x');
+    const r = cli([...command, '--trace', trace]);
+    assert.deepEqual([r.code, r.stderr], [4, 'route.mjs: the decisions folder of the trace cannot be read (ENOTDIR)\n'], command[0]);
+  }
+});
+
+test('follow-up: an empty --trace or --policy is refused, not taken for the default', () => {
+  for (const name of ['trace', 'policy']) {
+    const r = cli(['status', 't-1', ...(name === 'policy' ? [] : ['--policy', POLICY_PATH]), `--${name}`, '']);
+    assert.deepEqual([r.code, r.stderr], [2, `route.mjs: --${name} is empty: it needs a path\n`]);
+  }
+});
+
+test('follow-up: rate does not say that the file of a decide stopped before its ledger record was changed', () => {
+  const trace = tmp();
+  run(req({ taskId: 'k-1' }), { traceDir: trace });
+  run(req({ taskId: 'k-1', objective: 'another', deadline: isoAt(NOW_MS + 60 * MIN) }), { traceDir: trace });
+  const ledger = join(trace, 'ledger.jsonl');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').slice(0, 1).map((l) => `${l}\n`).join(''));
+  const [flag] = rate({ traceDir: trace, policyPath: POLICY_PATH, now: NOW }).text.match(/^FLAG .*$/mg);
+  assert.match(flag, /^FLAG decision file k-1-2\.json is no recorded decision \(decide was stopped before its ledger record, or the file was changed\): /);
+});
+
+test('follow-up: computeDecision refuses ledger records and a category map their readers never give it (exit 2), and takes what they do', () => {
+  const policy = loadPolicy(POLICY_PATH);
+  const given = (records, map) => refusedRecord(() => computeDecision(req({ taskId: 'new' }), policy, records, map).route);
+  const rec = (over = {}) => whole([{ 'task-id': 'a', seq: 1, kind: 'decision', ts: NOW, profile: null, detail: 'route blocked', ...over }])[0];
+  const loop = rec();
+  loop.self = loop;
+  const records = 'exit 2 invalid ledger records: ';
+  for (const [label, value, want] of [
+    ['null', null, `${records}expected a list of ledger records, as ledger.jsonl holds`],
+    ['a hole', [, rec()], `${records}records[0] is a hole, an index of a list with no entry, which JSON cannot hold`],
+    ['a null record', [null], notRecord(0, 'not an object')],
+    ['a kind', [rec({ kind: 'x' })], notRecord(0, 'kind')],
+    ['one that holds itself', [loop], `${records}record 0 nests objects and arrays more than 128 deep`],
+    ['a seq gap', [rec(), rec({ seq: 3 })], `${records}record 1: seq 3 for a does not follow 1`],
+    ['a repeated seq', [rec(), rec()], `${records}record 1: seq 1 for a does not follow 1`],
+    ['two tasks', [rec(), rec({ 'task-id': 'b' }), rec({ seq: 2 })], 'delegate']
+  ]) assert.equal(given(value), want, label);
+  const entry = (over = {}) => ({ categories: { 1: 'fix' }, tiers: { 1: 'T1' }, declared: { 1: null }, briefs: { 1: null }, hand: null, ...over });
+  const hand = { category: 'fix', tier: 'T1', declared: null };
+  const seqs = 'task "a": ledger seq 1 is not a decision file\'s category, tier, declared tier (or null) and Brief fingerprint (or null)';
+  const hands = 'task "a": hand is not a hand-walked file\'s category, tier, declared tier (or null) and Brief fingerprint (or null)';
+  for (const [label, value, want] of [
+    ['a list', [], 'expected an object, a category or a decision files\' entry per task id'],
+    ['a number', { a: 5 }, 'task "a" is neither a category nor a decision files\' entry'],
+    ['an empty category', { a: '' }, 'task "a" is neither a category nor a decision files\' entry'],
+    ['no tables', { a: {} }, 'task "a": categories is not an object, by ledger seq'],
+    ['a tier that is none', { a: entry({ tiers: { 1: 'T9' } }) }, seqs],
+    ['a category missing', { a: entry({ categories: {} }) }, seqs],
+    ['a Brief that is none', { a: entry({ briefs: { 1: 'x' } }) }, seqs],
+    ['a hand-walked file without a tier', { a: entry({ hand: { category: 'fix' } }) }, hands],
+    ['edited files', { a: entry({ edited: { 1: {} } }) }, 'task "a": edited is not a list of files by ledger seq'],
+    ['a bare category', { a: 'fix' }, null], ['a file\'s entry', { a: entry() }, null], ['a hand-walked one', { a: entry({ hand }) }, null]
+  ]) assert.equal(given([], value), want === null ? 'delegate' : `exit 2 invalid category map: ${want}`, label);
+});
+
+test('follow-up: usageLearning and a reference read each ledger record a bounded number of times, and a [class] in a name is read both ways', async () => {
+  // route.mjs with three functions no command reaches with records of the test's own exported
+  const copy = join(tmp(), 'route.mjs');
+  writeFileSync(copy, `${readFileSync(ROUTE, 'utf8')}\nexport { usageLearning, indexed, resolveReference };\n`);
+  const { usageLearning, indexed, resolveReference, effectProblem } = await import(copy);
+  const minute = (m) => isoAt(NOW_MS + m * MIN);
+  const reads = (n) => {
+    const { records, catMap } = h7Ledger('tasks', n, true);
+    let count = 0;
+    const watched = records.map((r, i) => new Proxy({ ...r, ts: minute(i), ...(r.kind === 'outcome' ? { tokens: 1 } : {}) }, { get(t, k, x) { count += 1; return Reflect.get(t, k, x); } }));
+    const window = { utilization: 0, 'resets-at': minute(3 * n + 9) };
+    const readings = Array.from({ length: n }, (_, i) => ({ ts: isoAt(NOW_MS + (3 * i + 2) * MIN + 1000), windows: { w: window } }));
+    const { usage } = usageLearning({ windows: { w: { 'utilization-per-mtok': 1 } } }, readings, watched);
+    assert.deepEqual(usage.w.observed.map((o) => o.tokens), Array(n - 1).fill(1));
+    const learned = count / records.length;
+    // references to outcomes of the store, the index made once
+    const root = tmp();
+    mkdirSync(join(root, 'trace', 'outcomes'), { recursive: true });
+    const stores = new Map([[join(root, 'trace'), indexed(watched, catMap)]]);
+    count = 0;
+    for (let i = 0; i < 20; i += 1) {
+      const task = `h7-${n - 1 - i}`;
+      writeFileSync(join(root, 'trace', 'outcomes', `${task}-3.json`), JSON.stringify(outcome({ 'task-id': task, outcome: 'accepted' })));
+      const date = watched[3 * (n - 1 - i) + 2].ts.slice(0, 10);
+      assert.equal(resolveReference({ task, category: 'fix', tier: null, date, path: `trace/outcomes/${task}-3.json`, note: '', seq: 3 }, OPUS, root, stores, () => true), null);
+    }
+    return { learned, cited: count / 20 };
+  };
+  const [small, large] = [reads(100), reads(400)];
+  assert.ok(large.learned < small.learned * 1.5, `usageLearning: ${small.learned} reads per record at 100 units, ${large.learned} at 400`);
+  assert.ok(large.cited < small.cited * 1.5, `a reference: ${small.cited} reads at 100 units, ${large.cited} at 400`);
+  // a class with a ']' in it or none is still read both ways
+  for (const name of ['.gi[t]', '.g[]i]t', '.g[[:alpha:]]t', '.[!a]it', '.g?t', '.g*']) assert.match(effectProblem(`${name}/x`), /git's own directory/, name);
+  for (const name of ['.gi[t', '.github', '.g[]i]thub']) assert.doesNotMatch(String(effectProblem(`${name}/x`)), /git's own directory/, name);
+});
+
+test('follow-up (H3, second form): an applied demotion is not followed by a proposal to qualify again from the runs before it; three later passes are', () => {
+  const trace = tmp();
+  ['accepted', 'accepted', 'accepted', 'verification-failed', 'verification-failed'].forEach((v, i) => unitOf(trace, `t${i}`, 10 * i, v));
+  const demoted = policyWith((p) => { const x = p.profiles.find((q) => q.id === 'cc-opus-high'); x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'fix'); });
+  assert.deepEqual(proposedBy(trace), failedTwice('t3', 't4'));
+  assert.deepEqual(proposedBy(trace, demoted), []);
+  for (const i of [5, 6]) unitOf(trace, `t${i}`, 10 * i, 'accepted');
+  assert.deepEqual(proposedBy(trace, demoted), []);
+  unitOf(trace, 't7', 70, 'accepted');
+  assert.deepEqual(proposedBy(trace, demoted), ['qualify cc-opus-high fix: 3 accepted while unqualified (host deviations: t5, t6, t7)']);
+});
+
+test('follow-up (H7, second form): outcome records the tuple that was dispatched, not the one the policy gives the profile since', () => {
+  const trace = tmp();
+  const record = unitOf(trace, 'a', 0, null);
+  const changed = policyWith((p) => { p.prices['another-model'] = p.prices[OPUS.model]; p.profiles.find((x) => x.id === 'cc-opus-high').model = 'another-model'; });
+  const fp = readLedger(trace)[0]['brief-fingerprint'];
+  const r = recordOutcome(outcome({ 'task-id': 'a', 'original-brief-fingerprint': fp }), { traceDir: trace, policyPath: changed, now: at(5) });
+  assert.equal(r.profile, OPUS_TUPLE);
+  assert.equal(typeof record, 'function');
+});
+
+test('follow-up (H2 of the twenty-first break test): limits lowered below what a task has used leave its outcome recordable, and decide blocked', () => {
+  for (const [key, why] of [['same-profile-repairs-per-task', /^same-profile repairs exhausted: 1 used > 0 allowed/], ['calls-per-task', /^call slots exhausted: 2 used \+ 1 > 1 calls-per-task$/]]) {
+    const trace = tmp();
+    unitOf(trace, 'a', 0, 'verification-failed');
+    unitOf(trace, 'a', 10, null);   // its one repair, in flight
+    const lowered = policyWith((p) => { p.accounting.strict[key] = key === 'calls-per-task' ? 1 : 0; });
+    const fp = readLedger(trace).at(-1)['brief-fingerprint'];
+    const o = outcome({ 'task-id': 'a', 'original-brief-fingerprint': fp });
+    const r = recordOutcome(o, { traceDir: trace, policyPath: lowered, now: at(20) });
+    assert.deepEqual([r.kind, r.counters['repairs-used'], r.counters['repairs-allowed'], r.counters['calls-used']], ['outcome', 1, 1, 2], key);
+    // every candidate, a fresh profile too: a lowered limit gives no attempt that was refused before
+    const d = run(req({ taskId: 'a', category: 'fix', previousResult: o, now: at(21) }), { traceDir: trace, policyPath: lowered });
+    assert.equal(d.route, 'blocked', key);
+    assert.match(d.decision.candidates['cc-opus-high'].reason, why);
+    for (const [id, c] of Object.entries(d.decision.candidates)) assert.equal(c.eligible, false, id);
+    assert.equal(readLedger(trace).length, 7);
+  }
+});
+
+test('follow-up (H5 of the twenty-first break test): a speculative set counts each member that would be a repair', () => {
+  const pair = { category: 'review', candidates: ['cc-opus-high', 'cc-fable-high'], uncertainty: 'high', hostOptIns: { speculative: true } };
+  // the profiles named have each run once and failed; then the pair is decided with `allowed` repairs
+  const after = (ran, allowed) => {
+    const trace = tmp();
+    const policyPath = policyWith((p) => { p.accounting.strict['same-profile-repairs-per-task'] = allowed; });
+    const opts = (m) => ({ traceDir: trace, policyPath, now: at(m) });
+    ran.forEach((id, i) => {
+      const d = decide(req({ taskId: 's', category: 'review', candidates: [id], now: at(10 * i) }), opts(10 * i));
+      dispatch('s', id, { projectStop: CLEAR, ...opts(10 * i) });
+      recordOutcome(outcome({ 'task-id': 's', 'owner-profile': id, 'original-brief-fingerprint': d.briefFingerprint }), opts(10 * i + 1));
+    });
+    const d = decide(req({ taskId: 's', ...pair, now: at(50) }), opts(50));
+    const sent = d.route === 'speculative' ? d.decision['speculative-set'].candidates.map((c) => dispatch('s', c.profile, { projectStop: CLEAR, ...opts(51) })) : [];
+    return [d.route, d.brief?.attempts, sent.map((r) => r.counters['repairs-used']).join(), d.decision.uncertainty.find((u) => u.startsWith('uncertainty high')) ?? null];
+  };
+  assert.deepEqual(after([], 1), ['speculative', 1, '0,0', null]);
+  for (const id of pair.candidates) assert.deepEqual([after([id], 1)[0], after([id], 1)[1]], ['speculative', 0], id);
+  assert.deepEqual(after(pair.candidates, 1), ['delegate', 0, '', 'uncertainty high; speculative not used (the set\'s same-profile repairs do not fit: 0 used + 2 > 1 allowed)']);
+  assert.deepEqual(after(pair.candidates, 2), ['speculative', 0, '1,2', null]);
+});
+
+test('follow-up: a typed policy citing a calibration run that holds a malformed task is refused, whichever task it cites; one naming a category it lacks loads', () => {
+  const cited = COMMITTED_POLICY.profiles.flatMap((p) => p.evidence ?? []).map((e) => /^calibration-(\d+): /.exec(e)?.[1]).find(Boolean);
+  const loads = (edit) => {
+    const d = tmp();
+    cpSync(join(HERE, 'trace'), join(d, 'trace'), { recursive: true });
+    const file = join(d, 'trace', `calibration-${cited}`, 'observations.json');
+    const obs = JSON.parse(readFileSync(file, 'utf8'));
+    // an observation of no policy profile, which no entry cites
+    obs.sibling = { profile: 'sibling-high', usage: {}, ...edit };
+    writeFileSync(file, JSON.stringify(obs));
+    writeFileSync(join(d, 'host-policy.json'), JSON.stringify(COMMITTED_POLICY));
+    try { loadPolicy(join(d, 'host-policy.json')); return 'loads'; } catch (e) { return `exit ${e.code} ${e.message}`; }
+  };
+  assert.equal(loads({}), 'loads');
+  assert.equal(loads({ fix: { score: true, category: 'no-such' } }), 'loads');
+  for (const [edit, why] of [
+    [{ pin: true }, 'pin true is not a task object (an object, or null when the task was not run)'],
+    [{ fix: { score: true, tier: 'T9' } }, 'fix tier "T9" is not T1, T2 or T3'],
+    [{ fix: { score: true, category: 7 } }, 'fix.category 7 is not a string'],
+    [{ gate: { score: true } }, 'gate.category is absent: a gate task object names its category (no positional mapping)']
+  ]) assert.ok(loads(edit).endsWith(` cannot be resolved: trace/calibration-${cited}/observations.json: observation "sibling" ${why}; it supports no grade entry`), loads(edit));
+});
+
+test('follow-up: usage readings out of time order hold no tokens between them, and rate ends', () => {
+  const trace = tmp();
+  readingAt(trace, at(0), 0.1, 0.05);
+  readingAt(trace, at(20), 0.3, 0.06);
+  unitOf(trace, 'a', 10, 'accepted', { tokens: 100000 });
+  const file = join(trace, 'usage.jsonl');
+  const [first, second] = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  // the later reading first
+  writeFileSync(file, [{ ...first, ts: second.ts }, { ...second, ts: first.ts }].map((r) => `${JSON.stringify(r)}\n`).join(''));
+  const r = spawnSync(process.execPath, [ROUTE, 'rate', '--trace', trace, '--policy', USAGE_POLICY_PATH, '--now', at(600)], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(r.status, 0, r.stderr);
+  const { observed, skipped } = JSON.parse(readFileSync(join(trace, 'qualification-stats.json'), 'utf8')).usage.five_hour;
+  assert.deepEqual([observed, skipped['zero-tokens']], [[], 1]);
+});
+
+test('follow-up (H3): a pass from before the qualification still stands between two failures, one told since', () => {
+  const trace = tmp();
+  const x = unitOf(trace, 'x', 0, 'accepted');
+  unitOf(trace, 'y', 10, 'accepted');
+  x('verification-failed', 30);
+  unitOf(trace, 'z', 40, 'verification-failed');
+  assert.deepEqual(proposedBy(trace, policyWith((p) => { p.profiles.find((q) => q.id === 'cc-opus-high')['qualified-at'] = isoAt(NOW_MS + 20 * MIN); })), []);
+});
+
+test('follow-up (H3, second form): failures at a lower tier cut the passes before them at a higher one, and not the reverse', () => {
+  const pol = loadPolicy(TIERED_PATH);
+  const x = pol.profiles.find((p) => p.id === 'cc-opus-high');
+  const tuple = `(${x.id}, ${pol.harness.id}, anthropic, ${x.model}, ${x.effort}, ${x.config})`;
+  const [F, A] = ['verification-failed', 'accepted'];
+  // cc-opus-high holds fix@T1 here, as after a demotion from T2 or T3
+  x['qualified-for'] = x['qualified-for'].map((c) => (c.startsWith('fix') ? 'fix@T1' : c));
+  const proposed = (runs) => {
+    const map = {};
+    const records = runs.flatMap(([tier, value], i) => {
+      map[`t${i}`] = { categories: { 1: 'fix' }, tiers: { 1: tier }, declared: { 1: tier }, briefs: { 1: null }, hand: null };
+      return ['decision', 'dispatch', 'outcome'].map((kind, k) => ({ 'task-id': `t${i}`, seq: k + 1, kind, ts: isoAt(Date.parse('2026-12-01T00:00:00Z') + (3 * i + k) * MIN), profile: tuple, detail: kind === 'outcome' ? `outcome ${value} (dispatch seq 2)` : kind, ...(kind === 'dispatch' ? { 'decision-seq': 1 } : {}), ...(kind === 'outcome' ? { 'dispatch-seq': 2 } : {}) }));
+    });
+    const d = computeDecision(reqFor(pol, 'review', { taskId: 'new', candidates: ['cc-opus-high'], difficultyTier: 'T1' }), pol, whole(records), map);
+    assert.equal(d.profile, 'cc-opus-high');
+    return d['pending-proposals'].map((p) => `${p.kind} ${p.category}`);
+  };
+  const three = (tier) => [[tier, A], [tier, A], [tier, A]];
+  assert.deepEqual(proposed(three('T3')), ['qualify fix@T3']);
+  assert.deepEqual(proposed([...three('T3'), ['T2', F], ['T2', F]]), []);
+  assert.deepEqual(proposed([...three('T2'), ['T3', F], ['T3', F]]), ['qualify fix@T2']);
 });
