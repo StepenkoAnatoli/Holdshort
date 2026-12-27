@@ -380,12 +380,9 @@ class RepositoryVariables(unittest.TestCase):
                         (user / ".git" / "config").write_bytes(config)
 
 
-class Ended:
-    """Stands in for the process of a check that passed."""
-    pid, returncode = 0, 0
-
-    def poll(self):
-        return 0
+def Ended():
+    """A process that passes, in place of a check's: a real one, as the gate ends the group of each check's pid."""
+    return subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
 
 
 class MainUsesCheckEnv(unittest.TestCase):
@@ -542,6 +539,41 @@ class SeveralAtATime(unittest.TestCase):
                                           "--jobs", jobs)
                 self.assertEqual(code, 1, out)
                 self.assertIn(b"1 failure(s): [('killed', -9)]", out)
+
+    @unittest.skipIf(sys.platform == "win32", "process groups")
+    def test_what_a_check_that_ended_left_running_is_ended_and_told(self):
+        # Codex on #352: such a child was in the check's own session, so neither the gate nor a Ctrl-C ended it
+        leaves = ("sleeps = [sys.executable, '-c', 'import time; time.sleep(600)']; "
+                  "p = subprocess.Popen(sleeps); (T / 'pid').write_text(str(p.pid)); "
+                  "q = subprocess.Popen(sleeps, process_group=0) if sys.version_info >= (3, 11) else p; "
+                  "(T / 'group').write_text(str(q.pid)); ")
+        ends = {"os.kill(os.getpid(), signal.SIGKILL)": -9, "os._exit(3)": 3, "os._exit(0)": 0}
+        for jobs in ("1", "2"):
+            for end, status in ends.items():
+                with self.subTest(jobs=jobs, end=end):
+                    code, out = self.run_gate([("leaves", leaves + end), ("after", "pass")], "--jobs", jobs)
+                    for name in ("pid", "group") if sys.platform == "linux" else ("pid",):
+                        self.assert_gone(name)
+                    self.assertRegex(out, rb"   left running when it ended, now ended: [12] process\(es\) \(")
+                    # told, but no failure of its own
+                    self.assertEqual(code, 1 if status else 0, out)
+                    self.assertIn(f"1 failure(s): [('leaves', {status})]".encode() if status else b"all checks PASS", out)
+
+    def test_a_check_that_leaves_nothing_is_not_said_to(self):
+        code, out = self.run_gate([("a", "subprocess.run([sys.executable, '-c', ''])"), ("b", "pass")], "--jobs", "2")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(b"left running", out)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_caller_that_ignores_sigchld_does_not_hide_a_failure(self):
+        # the kernel then keeps no status of an ended child, and subprocess takes a status it cannot read for 0
+        for jobs in ("1", "2"):
+            with self.subTest(jobs=jobs):
+                cmd = self.command([("fails", "sys.exit(3)"), ("ok", "pass")], "--jobs", jobs)
+                done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=120,
+                                      preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn(b"1 failure(s): [('fails', 3)]", done.stdout)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX signals")
     def test_a_signal_to_the_gate_ends_it_and_its_checks(self):

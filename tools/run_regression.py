@@ -702,55 +702,77 @@ def _jobs(value: str) -> int:
 
 
 def _start(cmd: list, **kw) -> subprocess.Popen:
-    """A check, started in a session of its own, so that _kill() reaches what it started."""
+    """A check, started in a session of its own, so that _end() reaches what it started."""
     return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, **kw)
 
 
-def _below(pid: int) -> list:
-    """The pids of every process below `pid`, whatever session it is in: from /proc, else from ps."""
+def _processes() -> list:
+    """(pid, parent, process group, session, state, name) of every process, from /proc, else from ps (which gives no
+    session on macOS: the group again)."""
     rows = []
     try:
         if os.path.isdir("/proc/self"):
             for entry in filter(str.isdigit, os.listdir("/proc")):
                 try:
                     with open(f"/proc/{entry}/stat", "rb") as f:
-                        rows.append((int(entry), int(f.read().rpartition(b")")[2].split()[1])))
+                        head, _, rest = f.read().rpartition(b")")
                 except OSError:
                     continue    # ended meanwhile
+                state, *ids = rest.split()[:4]
+                rows.append((int(entry), *map(int, ids), state.decode(), os.fsdecode(head.partition(b"(")[2])))
         else:
-            listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=30).stdout
-            rows = [tuple(map(int, line.split())) for line in listed.splitlines()]
+            listed = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="], capture_output=True, timeout=30)
+            for line in os.fsdecode(listed.stdout).splitlines():
+                pid, parent, group, state, *name = line.split(None, 4)
+                rows.append((int(pid), int(parent), int(group), int(group), state, "".join(name)))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    found, todo = [], [pid]
+    return rows
+
+
+def _has_ended(proc) -> bool:
+    """Whether a check has ended, without waiting for it: until _end() has, its pid, which is its group's and its
+    session's too, is no other process's. (On Windows its handle keeps it.)"""
+    if sys.platform == "win32":
+        return proc.poll() is not None
+    if hasattr(os, "waitid"):       # not on macOS before Python 3.13
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)], capture_output=True).stdout.strip()
+    return state.startswith(b"Z")
+
+
+def _end(proc) -> list:
+    """End a check, running or ended, with what is left of its session and every process below those (on Windows the
+    process tree of one that runs), then wait for it. Returns the names of the others that ran. A process that has left
+    them all, its parent gone and in a session of its own, is not found and runs on."""
+    if sys.platform == "win32":
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+            proc.kill()
+        proc.wait()
+        return []
+
+    def send(kill, pid: int, number: int) -> None:
+        try:
+            kill(pid, number)
+        except OSError:
+            pass
+
+    send(os.killpg, proc.pid, signal.SIGSTOP)       # stopped, it starts no more while the rest is looked for
+    rows = _processes()
+    found = {row[0] for row in rows if proc.pid in (row[0], row[2], row[3])}
+    todo = list(found)
     while todo:
         parent = todo.pop()
-        below = [p for p, above in rows if above == parent]
-        found += below
+        below = {row[0] for row in rows if row[1] == parent} - found
+        found |= below
         todo += below
-    return found
-
-
-def _kill(proc) -> None:
-    """End a check that still runs, with its process group and every process below it (on Windows its process tree).
-    One that has left both, its parent gone and in a session of its own, is not found and runs on."""
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        proc.kill()
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGSTOP)     # not waited for yet, so the pid is still its own
-            below = _below(proc.pid)                # stopped, it starts no more
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-            below = []
-        for pid in below:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    send(os.killpg, proc.pid, signal.SIGKILL)
+    left = [row for row in rows if row[0] in found and row[0] != proc.pid and row[4][:1] not in ("Z", "X")]
+    for row in left:
+        send(os.kill, row[0], signal.SIGKILL)
     proc.wait()
+    return sorted(row[5] for row in left)
 
 
 def _show(output: Path) -> None:
@@ -774,12 +796,12 @@ class Stopped(Exception):
 def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
     """Run (name, command) pairs, at most `jobs` at a time, and print each in the order given.
     Returns (name, status) of the first in that order that failed, or None. A signal number in
-    `stop` ends it with Stopped. No check is left running, however it ends (see _kill())."""
+    `stop` ends it with Stopped. No check is left running, however it ends (see _end()): nor what a check that ended by itself had left running, which is told."""
     alone = {n for n, (name, _) in enumerate(todo) if jobs > 1 and name in ALONE}
     longest = [n for name in LONGEST for n in range(len(todo)) if jobs > 1 and todo[n][0] == name]
     waiting = [n for n in range(len(todo)) if n not in alone] + sorted(alone)
     running: dict = {}      # number of the check: (process, when it started)
-    ended: dict = {}        # number of the check: (status, seconds)
+    ended: dict = {}        # number of the check: (status, seconds, the names of what it left running)
     bad = None              # the first in order that failed, of those ended
     scratch = Path(tempfile.mkdtemp(prefix="holdshort-gate-")) if jobs > 1 else None
     if scratch is not None:
@@ -791,20 +813,19 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
                 names = ", ".join(_shown(todo[n][0]) for n in sorted(running))
                 raise Stopped(f"stopped by {signal.Signals(stop[0]).name} while running: {names or 'nothing'}")
             for n, (proc, since) in list(running.items()):
-                status, seconds = proc.poll(), time.monotonic() - since
-                if status is None and seconds > CHECK_TIMEOUT:
-                    _kill(proc)
-                    status = TIMED_OUT
-                if status is None:
+                over, seconds = _has_ended(proc), time.monotonic() - since
+                if not over and seconds <= CHECK_TIMEOUT:
                     continue
+                left = _end(proc)
+                status = proc.returncode if over else TIMED_OUT
                 del running[n]
-                ended[n] = (status, seconds)
+                ended[n] = (status, seconds, left if over else [])
                 if status != 0 and (bad is None or n < bad):
                     bad = n
             if bad is not None:     # what comes after a failure cannot change the verdict
                 waiting = [n for n in waiting if n < bad]
                 for n in [n for n in running if n > bad]:
-                    _kill(running.pop(n)[0])
+                    _end(running.pop(n)[0])
             while waiting and len(running) < jobs and not alone & set(running):
                 n = waiting[0]
                 if len([k for k in running if k in longest]) < jobs - 1:
@@ -824,19 +845,22 @@ def run_checks(todo: list, jobs: int, env: dict, stop: list) -> tuple | None:
                     running[n] = (_start(todo[n][1], cwd=REPO_ROOT, env=own, stdout=out, stderr=subprocess.STDOUT),
                                   time.monotonic())
             while turn in ended and (bad is None or turn <= bad):
-                status, seconds = ended[turn]
+                status, seconds, left = ended[turn]
                 if scratch is not None:
                     _say(f"== {_shown(todo[turn][0])} ==")
                     _show(scratch / f"{turn}.out")
                 if status == TIMED_OUT and seconds > CHECK_TIMEOUT:
                     _say(f"   still running after {CHECK_TIMEOUT} s: killed")
+                if left:
+                    _say(_shown(f"   left running when it ended, now ended: {len(left)} process(es) "
+                                f"({', '.join(left)})"))
                 _say(f"   {'PASS' if status == 0 else 'FAIL'} (exit {status}, {seconds:.1f} s)", flush=True)
                 turn += 1
             if running:
                 time.sleep(0.05)
     finally:
         for proc, _ in running.values():
-            _kill(proc)
+            _end(proc)
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
     if stop:
@@ -869,6 +893,10 @@ def main(argv=()) -> int:
     stop: list = []
     before = {}
     if threading.current_thread() is threading.main_thread():
+        # where the caller ignores SIGCHLD the kernel keeps no status of a check, and a failure would read as exit 0
+        child = getattr(signal, "SIGCHLD", None)
+        if child is not None and signal.getsignal(child) is signal.SIG_IGN:
+            before[child] = signal.signal(child, signal.SIG_DFL)
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
             number = getattr(signal, name, None)
             if number is not None and signal.getsignal(number) is not signal.SIG_IGN:

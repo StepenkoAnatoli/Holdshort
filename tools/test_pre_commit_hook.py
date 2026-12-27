@@ -1230,6 +1230,35 @@ class MergeGitCompletes(HookCase):
         self.assertFalse((s.repo / "side.txt").exists())
         self.assert_dirt_untouched(s, "untracked")
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX signals")
+    def test_a_signal_the_gate_does_not_show_refuses_the_merge_too(self):
+        # Codex on #352: git ends of a signal to the group whatever pre-commit does with it. pre-commit here ignores
+        # it and passes; or the hook alone meets it, as it starts, before pre-commit, or after it has passed
+        s = self.scratch()
+        hook, ran = s.repo / ".githooks" / "pre-merge-commit", s.root / "ran"
+        s.write(".githooks/pre-commit", "#!/usr/bin/env bash\ntrap '' HUP INT QUIT TERM\n"
+                f"touch {shlex.quote(str(ran))}\n[ -z \"$TO\" ] || kill -s \"$TO\" $PPID\nexit 0\n")
+        shim = s.root / "shim"      # before the command that begins with $AT, the signal $SIG to the hook, once
+        shim.write_text("case \"$0\" in */pre-merge-commit) trap 'case \"$BASH_COMMAND\" in \"$AT\"*) "
+                        "trap - DEBUG; kill -s \"$SIG\" $$ ;; esac' DEBUG ;; esac\n", encoding="utf-8")
+
+        def run(**env):
+            ran.unlink(missing_ok=True)
+            return subprocess.run([str(hook)], cwd=s.repo, env={**s.env, "TO": "", **env}, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=60)
+
+        done = run()
+        self.assertEqual((done.returncode, done.stderr), (0, ""), "precondition: with no signal the merge is allowed")
+        for name in ("HUP", "INT", "QUIT", "TERM"):
+            for when, env, runs in (("during", {"TO": name}, True),
+                                    ("before", {"BASH_ENV": str(shim), "AT": "RUNNING=1", "SIG": name}, False),
+                                    ("after", {"BASH_ENV": str(shim), "AT": "exit \"$STATUS\"", "SIG": name}, True)):
+                with self.subTest(signal=name, when=when):
+                    done = run(**env)
+                    self.assertNotEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.stderr.count("git reset --merge"), 1, done.stderr)
+                    self.assertEqual(ran.exists(), runs)
+
     def test_without_a_pre_commit_to_run_the_merge_is_refused(self):
         s = self.diverged()
         head = s.out("rev-parse", "HEAD")
