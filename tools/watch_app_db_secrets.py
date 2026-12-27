@@ -183,9 +183,19 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
 
 # ---------------------------------------------------------------- loop policy (pure)
 
-def store_signature(stores: list[Path]) -> dict[str, list[int]]:
-    """(size, mtime_ns) per store; an unreadable store is a state (-1), not an exception."""
-    sig: dict[str, list[int]] = {}
+def list_stores(app_dir: Path) -> tuple[list[Path], str | None]:
+    """(stores, why the listing is incomplete or None). The walk is the check's own, which refuses a folder it cannot
+    list; the stores that can be found are still watched then."""
+    try:
+        return cads.store_files(app_dir, strict=True), None
+    except cads.FailClosed as e:
+        return cads.store_files(app_dir), str(e)
+
+
+def store_signature(stores: list[Path], unlisted: str | None = None) -> dict[str, list[int]]:
+    """(size, mtime_ns) per store; an unreadable store is a state (-1), not an exception, and so is a folder that cannot
+    be listed (`unlisted`, list_stores())."""
+    sig: dict[str, list[int]] = {} if unlisted is None else {unlisted: [-1, -1]}
     for store in stores:
         try:
             st = store.stat()
@@ -350,12 +360,15 @@ def main(argv: list[str] | None = None) -> int:
     quiet_since: float | None = None
     verdict = 0
 
-    def one_pass(stores: list[Path], reason: str) -> tuple[int, bool]:
+    def one_pass(stores: list[Path], unlisted: str | None, reason: str) -> tuple[int, bool]:
         """Scan, report what is new, record it. Returns (new_count, incomplete)."""
         nonlocal alerts, verdict
         started = time.perf_counter()
         hits, warnings, incomplete = scan_stores(stores, args.max_bytes)
         cost = time.perf_counter() - started
+        if unlisted is not None:
+            warnings.append(f"{unlisted} — this pass is incomplete")
+            incomplete = True
         warn(warnings)
         try:
             baseline = cads.load_baseline(args.baseline)   # re-read: triage can change it
@@ -381,12 +394,12 @@ def main(argv: list[str] | None = None) -> int:
         return len(fresh), incomplete
 
     if args.once:
-        stores = cads.store_files(app_dir)
-        if not stores:
+        stores, unlisted = list_stores(app_dir)
+        if not stores and unlisted is None:
             emit(f"watch_app_db_secrets: nothing to watch — {app_dir} has no "
                  f"{cads.STORE_GLOB} stores")
             return 0
-        one_pass(stores, "once")
+        one_pass(stores, unlisted, "once")
         state.update({"alerted": alerted, "scans": scans + 1, "alerts": alerts,
                       "last_scan": now_iso()})
         save_state(args.state, state)
@@ -397,9 +410,9 @@ def main(argv: list[str] | None = None) -> int:
          f"state {args.state}")
     try:
         while True:
-            stores = cads.store_files(app_dir)          # a new project dir appears at runtime
+            stores, unlisted = list_stores(app_dir)     # a new project dir appears at runtime
             now = time.monotonic()
-            sig = store_signature(stores)
+            sig = store_signature(stores, unlisted)
             if first_sig is None:
                 first_sig = sig
                 quiet_since = now
@@ -411,10 +424,10 @@ def main(argv: list[str] | None = None) -> int:
                                 quiet_for=quiet_for, debounce=args.debounce,
                                 heartbeat=args.heartbeat)
             if reason is not None:
-                one_pass(stores, reason)
+                one_pass(stores, unlisted, reason)
                 scans += 1
                 last_scan = time.monotonic()
-                first_sig = store_signature(cads.store_files(app_dir))
+                first_sig = store_signature(*list_stores(app_dir))
                 quiet_since = None
                 if args.max_scans and scans >= args.max_scans:
                     break

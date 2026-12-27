@@ -11,7 +11,8 @@ unread, where a read-only open makes the store's -wal and -shm files, as it fail
 with a -wal file beside it (SQLite may open a store in WAL mode where a -wal beside it holds
 data, whatever the store's header says, and then make or remove files beside it). Trigger stubs are
 not enough — each trigger's SQL must contain RAISE plus one shape marker per
-audited class, so a neutered trigger still fails.
+audited class, so a neutered trigger still fails; so does one that is not the
+trigger open_store() makes today (a store it has not opened since a class was added).
 
 Scope: repo-owned stores only (default `.local/messages.db`, plus `--store`
 repeats). Never points at the Freebuff app store.
@@ -114,7 +115,9 @@ def check_store(path: Path) -> list[str]:
         # Every byte of the path is escaped, `/` and `\` too: SQLite takes the bytes back, and nothing
         # after `file:` starts with `//`, which SQLite would read as an authority (a UNC path's server,
         # which it refuses, where Path.as_uri() would give one).
-        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(path), safe="") + "?mode=ro",
+        # The path without links: an older SQLite (3.37.2) drops `..` by its text, and behind a link
+        # it opened another file than the one looked at above.
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(os.path.realpath(path)), safe="") + "?mode=ro",
                                uri=True)
     except sqlite3.Error as e:
         return [f"{path}: unreadable ({e})"]
@@ -132,13 +135,16 @@ def check_store(path: Path) -> list[str]:
                 f"{path}: messages table without schema_version={ms.SCHEMA_VERSION}")
         trigs = {r[0]: (r[1] or "") for r in conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
-        for want in (ms.TRIGGER_BI, ms.TRIGGER_BU):
+        for want, when in ((ms.TRIGGER_BI, "INSERT"), (ms.TRIGGER_BU, "UPDATE")):
             sql = trigs.get(want)
             if sql is None:
                 findings.append(f"{path}: messages table missing trigger {want}")
             elif "RAISE" not in sql or any(m not in sql for m in MARKERS):
                 findings.append(
                     f"{path}: trigger {want} neutered (RAISE/shape markers incomplete)")
+            elif sql != ms._trigger_sql(want, when):    # as open_store() tells one to replace
+                findings.append(f"{path}: trigger {want} is not the one of today, so it may let newer key classes "
+                                "through; open the store once with tools/message_store.open_store(), which replaces it")
     except sqlite3.Error as e:
         findings.append(f"{path}: inspection failed ({e})")
     finally:
