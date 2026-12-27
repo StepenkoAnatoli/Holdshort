@@ -146,6 +146,7 @@ import argparse
 import importlib.util
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -797,7 +798,8 @@ class _Copy(threading.Thread):
     def __init__(self, pipe: int, output: Path):
         super().__init__(daemon=True)
         self.pipe, self.output, self.error, self.held = pipe, output, None, False
-        self.got, self.waits, self.ended = 0, None, None
+        # times: the check's end, as over() is told of it; since when a read waits; when all the check wrote was kept
+        self.ended = self.waits = self.whole = None
         self.start()
 
     def run(self) -> None:
@@ -808,21 +810,25 @@ class _Copy(threading.Thread):
             except OSError as e:
                 self.error = e
             while True:
+                last = self.ended is not None   # then this read gets all that is still in the pipe (1 MiB at most)
                 self.waits = time.monotonic()
                 try:
-                    data = memoryview(source.read(65536))
+                    data = memoryview(source.read(1 << 20))
                 except OSError as e:
                     self.error = self.error or e
                     break
                 self.waits = None
                 if not data:
                     break
-                self.got += len(data)
+                if self.whole and time.monotonic() - self.whole > 1:
+                    self.held = True
                 try:
                     while data and not self.error and not self.held:
                         data = data[kept.write(data):]      # a full disk takes a part first
                 except OSError as e:
                     self.error = e
+                if last and not self.whole:
+                    self.whole = time.monotonic()
         try:
             if kept is not None:
                 kept.close()
@@ -831,12 +837,17 @@ class _Copy(threading.Thread):
 
     def over(self) -> bool:
         """Whether all is kept that the check wrote, asked once it has ended. Then only a process _end() did not find
-        can still hold the pipe (`held`): it is silent for a second, or writes more than a pipe can hold."""
-        if not self.is_alive():
+        can still hold the pipe (`held`): it writes a second after all of the check's own was kept, or is silent for
+        one."""
+        if not self.is_alive() or self.held:
             return True
         now, waits = time.monotonic(), self.waits
-        self.ended = self.ended or (now, self.got)
-        self.held = (waits is not None and now - max(waits, self.ended[0]) > 1) or self.got - self.ended[1] > 1 << 20
+        self.ended = self.ended or now
+        if waits is not None and now - max(waits, self.ended) > 1:
+            try:        # not where the pipe has its end or more to read, and only the thread has had no turn yet
+                self.held = sys.platform == "win32" or not select.select([self.pipe], [], [], 0)[0]
+            except (OSError, ValueError):
+                pass    # closed: the thread is about to end
         return self.held
 
 

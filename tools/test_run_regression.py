@@ -777,21 +777,28 @@ class SeveralAtATime(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "sessions")
     def test_a_process_not_found_that_holds_the_output_is_told_and_not_waited_for(self):
-        for does in ("time.sleep(30)", "[os.write(1, b'y' * 9000) for _ in range(3000) if not time.sleep(0.01)]"):
-            with self.subTest(does=does):
+        silent, much, bit = ("time.sleep(40)", "[os.write(1, b'y' * 9000) for _ in range(4000) if not time.sleep(0.01)]",
+                             "[os.write(1, b'y') for _ in range(200) if not time.sleep(0.2)]")
+        # each write of a bit began the wait anew (Codex on cbc9b943); a slow disk leaves the pipe never empty
+        for does, disk, other in ((silent, 0, "pass"), (much, 0, "pass"), (bit, 0, "pass"), (bit, 1.5, "pass"),
+                                  (much, 1.5, "pass"), (bit, 0, "sys.exit(7)")):
+            with self.subTest(does=does, disk=disk, other=other):
                 leaves = ("print('one', flush=True)\nif not os.fork():\n    os.setsid()\n    if not os.fork():\n"
                           f"        (T / 'pid').write_text(str(os.getpid()))\n        {does}\n    os._exit(0)\n"
                           "os.wait()\nwait('pid')")
+                cmd = self.command([("leaves", leaves), ("other", other)], "--jobs", "2")
+                cmd[2] = cmd[2].replace("sys.exit(", self.SLOW.format(disk))
                 since = time.monotonic()
-                code, out = self.run_gate([("leaves", leaves), ("ok", "pass")], "--jobs", "2")
-                took = time.monotonic() - since
+                done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=120)
+                took, out = time.monotonic() - since, done.stdout
                 with contextlib.suppress(OSError):      # one that writes ended with the gate
                     os.kill(int((self.tmp / "pid").read_text()), signal.SIGKILL)
                 (self.tmp / "pid").unlink()
-                self.assertEqual(code, 0, out[-300:])
+                self.assertLess(took, 20)
                 self.assertIn(b"one\n", out)
                 self.assertIn(b"   its output may be incomplete: a process it left, which was not found", out)
-                self.assertLess(took, 20)
+                self.assertEqual((done.returncode, done.stderr), (0 if other == "pass" else 1, b""), out[-300:])
+                self.assertTrue(other == "pass" or b"1 failure(s): [('other', 7)]" in out, out[-300:])
 
     def test_a_check_that_cannot_be_started_fails_by_name(self):
         for jobs in ("1", "2"):
