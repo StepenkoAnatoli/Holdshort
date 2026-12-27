@@ -144,9 +144,10 @@ EXIT_NOTES = {91: "; the test changed a container in a way the grader cannot rep
                   "the run was ended"}
 CODEC = r'''
 import base64 as _b64, builtins as _bi, collections as _co, collections.abc as _abc, contextlib as _ctx
-import datetime as _dt, decimal as _dec, fractions as _fr, numbers as _num, os as _os
-import itertools as _it, json as _json, keyword as _kw, re as _re, sys as _sys, zoneinfo as _zi
+import datetime as _datetime, decimal as _dec, fractions as _fr, numbers as _num, os as _os
+import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as _zi
 _JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
+_dt = type(_sys.implementation)(**vars(_datetime))   # as it is now: a test can replace datetime.timezone
 
 MAX_MSG = 16 << 20
 MAX_DEPTH = 64
@@ -378,24 +379,28 @@ def _own_zone(x):
     """Whether a datetime or time (exact type) has a tzinfo that is not the standard library's: its methods run Python
     code, which can answer differently each time."""
     z = type(x.tzinfo)
-    return not (x.tzinfo is None or z is _dt.timezone or z is _zi.ZoneInfo)
+    return not (x.tzinfo is None or z is _dt.timezone or z is _ZONEINFO)
 
 
-_ZONEINFO, _ZONES, _ZONES_READ = _zi.ZoneInfo, tuple(_zi.TZPATH), {}
-_ZONE_KEY = _re.compile(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*")
+def _read_zones():
+    """name -> ZoneInfo, for each zone that the system has a file of. Read once, at the start: later a test can have replaced
+    os.stat or open, which ZoneInfo calls (break test of ab84dfb7, F1), and for a name without a file ZoneInfo imports the
+    package tzdata, which the candidate can have a file of."""
+    out = {}
+    for top in _zi.TZPATH:
+        for folder, folders, files in _os.walk(top):
+            if folder == top:
+                folders[:] = [f for f in folders if f not in ("posix", "right")]   # each zone again
+            for name in files:
+                key = _os.path.relpath(_os.path.join(folder, name), top)
+                try:
+                    out[key] = out.get(key) or _zi.ZoneInfo(key)
+                except (ValueError, OSError, LookupError):   # not a time zone's file (zone.tab)
+                    pass
+    return out
 
 
-def _named_zone(key):
-    """The time zone of this name, or None. Only one whose file the system has: for any other, ZoneInfo would import
-    the package tzdata, which the candidate can have a file of."""
-    if key in _ZONES_READ:
-        return _ZONES_READ[key]
-    if len(key) > 100 or not _ZONE_KEY.fullmatch(key) or not any(_os.path.isfile(d + "/" + key) for d in _ZONES):
-        return None
-    try:
-        return _ZONES_READ.setdefault(key, _ZONEINFO(key))
-    except (ValueError, OSError, LookupError):   # not a time zone's file (zone.tab)
-        return None
+_ZONEINFO, _ZONES = _zi.ZoneInfo, _read_zones()
 
 
 def _zone_of(x):
@@ -405,7 +410,7 @@ def _zone_of(x):
     z = x.tzinfo
     if z is None or z is _dt.timezone.utc:
         return None
-    if type(z) is _ZONEINFO and type(z.key) is str and _named_zone(z.key) is z:
+    if type(z) is _ZONEINFO and type(z.key) is str and _ZONES.get(z.key) is z:
         return ["k", z.key]
     if type(z) is _dt.timezone:
         name = _cut(z.tzname(None), None)
@@ -421,7 +426,7 @@ def _with_zone(x, zone, fold):
         if not (type(zone) is list and len(zone) == 2 and type(zone[1]) is str and len(zone[1]) <= MAX_STR
                 and (zone[0] == "k" or zone[0] == "n" and x.tzinfo is not None)):
             raise ProtocolError("bad time zone")
-        z = _named_zone(zone[1]) if zone[0] == "k" else _dt.timezone(x.tzinfo.utcoffset(None), zone[1])
+        z = _ZONES.get(zone[1]) if zone[0] == "k" else _dt.timezone(x.tzinfo.utcoffset(None), zone[1])
         x = x if z is None else x.replace(tzinfo=z)
     if type(fold) is not int or fold not in (0, 1):
         raise ProtocolError("bad fold")
@@ -1722,6 +1727,11 @@ class ExecCodec(Codec):
                 cache[h] = None
         return cache[h]
 
+    def _copy_of(self, m):
+        """The runner's copy of a datetime or time (exact type), or None when it has no text."""
+        text = self._text_of(m)
+        return None if text is None else _with_zone(type(m).fromisoformat(text), _zone_of(m), m.fold)
+
     def _wire_hash(self, m, ask, memo, d=0):
         """A hash that is equal for two members whenever the runner's copies of them hash equal, or None when the
         runner's copy is unhashable. No candidate code runs but the __hash__ of an object, and only with ask."""
@@ -1736,9 +1746,9 @@ class ExecCodec(Codec):
         if _sync_is_one_of(t, _SYNC_SHARED):
             return None
         if t is _dt.datetime or t is _dt.time:
-            text = self._text_of(m)
-            if text is not None:
-                return hash(_with_zone(t.fromisoformat(text), _zone_of(m), m.fold))
+            copy = self._copy_of(m)
+            if copy is not None:
+                return hash(copy)
         elif _sync_is_one_of(t, _SYNC_EXACT) or _sync_is_one_of(t, (float, complex)) or _sync_is_one_of(t, _SYNC_REPR):
             try:
                 return hash(m)
@@ -1804,8 +1814,14 @@ class ExecCodec(Codec):
             return False   # x = (x, x) twenty times over: every hash of it on the runner's side walks all of it
         if self._zoned(members):
             # datetimes that differ here can decode to one instant: a zone of the candidate's own, or the hour a clock
-            # change skips. The runner would hold fewer members, so equal hashes are refused
-            hashes = [self._wire_hash(m, ask, memo) for m in members if type(m) is not str and type(m) is not int]
+            # change skips. The runner would hold fewer members, so equal copies are refused; the hour skipped equals no
+            # time in another zone. Tuples of them are judged by hash
+            hashes = []
+            for m in members:
+                t = type(m)
+                if t is not str and t is not int:
+                    copy = self._copy_of(m) if t is _dt.datetime or t is _dt.time else None
+                    hashes.append(self._wire_hash(m, ask, memo) if copy is None else copy)
             if len(set(hashes)) < len(hashes):
                 return False
         for m in members:

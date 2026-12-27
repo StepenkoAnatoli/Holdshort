@@ -7768,17 +7768,56 @@ class S97_TheZoneOfADate(unittest.TestCase):
                         r = self.of("def f(x): x[0] = " + new + more + "\n", "x = " + made + "\nsolution.f(x)\nself.assertEqual(all_of(x[0]), all_of(at(P)))")
                         self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r)
 
+    MTIME = ("import datetime as dt, os, os.path\nfrom zoneinfo import ZoneInfo\n"
+             "def mtime(p): return dt.datetime.fromtimestamp(os.path.getmtime(p), ZoneInfo('Europe/Paris'))\n"
+             "def name(x): return x.tzname() + str(os.path.isfile('/nowhere'))\ndef same(x): return x\n")
+
+    def test_a_test_that_replaces_what_the_grader_could_call(self):
+        # a message is made and read with nothing that a test can replace (break test of ab84dfb7, F1)
+        get = "mock.patch('solution.os.path.getmtime', return_value=1000.0)"
+        want = "self.assertEqual(solution.mtime('a').isoformat(), '1970-01-01T01:16:40+01:00')"
+        paris = "Y"   # made before anything is replaced: in plain Python ZoneInfo itself reads the file then
+        for name, patch, body in (
+                ("isfile", "mock.patch('solution.os.path.isfile', return_value=True)", want), ("isfile, False", "mock.patch('solution.os.path.isfile', return_value=False)", want),
+                ("a lambda", "mock.patch('solution.os.path.isfile', lambda p: True)", want), ("stat", "mock.patch('solution.os.stat', return_value=None)", want),
+                ("patch.object", "mock.patch.object(os.path, 'isfile', return_value=True)", want), ("open", "mock.patch('builtins.open', mock.Mock(side_effect=OSError))", want),
+                ("an argument", "mock.patch('solution.os.path.isfile', return_value=True)", "self.assertEqual(solution.name(" + paris + "), 'CETTrue')"),
+                ("timezone", "mock.patch('solution.dt.timezone')", want), ("timedelta", "mock.patch('solution.dt.timedelta')", want),
+                ("timezone of an argument", "mock.patch('solution.dt.timezone')", "self.assertEqual(solution.name(X), 'NAMEDFalse')"),
+                ("timezone on the test's side", "mock.patch('datetime.timezone')", "self.assertEqual(solution.same(X).tzname(), 'NAMED')"),
+                ("the runner's calls", "mock.patch('os.path.isfile')", "p = os.path.isfile\n            solution.same(" + paris + ")\n            solution.same([X])\n            self.assertEqual(p.call_count, 0)")):
+            with self.subTest(name):
+                r = SG.grade({"solution.py": self.MTIME}, [("test_hidden.py",
+                    "import datetime as dt, os, os.path, unittest\nfrom unittest import mock\nfrom zoneinfo import ZoneInfo\nimport solution\n"
+                    "X, Y = (dt.datetime(2026, 1, 2, tzinfo=z) for z in (dt.timezone(dt.timedelta(hours=1), 'NAMED'), ZoneInfo('Europe/Paris')))\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                    "        with " + get + ", " + patch + ":\n            " + body + "\n")])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r)
+
+    def test_one_time_in_two_zones_in_a_set(self):
+        # the hour a clock change skips is equal to no time in another zone, so the test's side holds both too (F2)
+        self.passes("def f(x): x.add(dt.datetime(2026, 3, 29, 2, 0, tzinfo=Own()))\n",
+                    "x = {dt.datetime(2026, 3, 29, 2, 0, tzinfo=P, fold=1)}\nsolution.f(x)\nself.assertEqual(len(x), 2)")
+
     def test_a_zone_that_the_system_does_not_have_is_not_looked_for(self):
-        # ZoneInfo would import the package tzdata, and /work can have one
+        # ZoneInfo would import the package tzdata, and /work can have one: the zones are read once, at the start
         ns = {}
         exec(SG.CODEC, ns)
-        real = ns["_ZONEINFO"]
-        with mock.patch.dict(ns, _ZONEINFO=mock.Mock(side_effect=real)):
-            for key in ("No/Such", "../zoneinfo/UTC", "/etc/passwd", "Europe", "", "UTC\n", "UTC\0", "a" * 5000, "Europe//Paris", "\u0660"):
-                self.assertIsNone(ns["_named_zone"](key), key)
-            self.assertEqual(ns["_ZONEINFO"].call_count, 0)
-            self.assertIsNone(ns["_named_zone"]("tzdata.zi"))
-            self.assertIs(ns["_named_zone"]("Europe/Paris"), real("Europe/Paris"))
+        with mock.patch("zoneinfo.ZoneInfo", side_effect=AssertionError), mock.patch("os.stat", side_effect=AssertionError):
+            for key in ("No/Such", "../zoneinfo/UTC", "/etc/passwd", "Europe", "", "UTC\n", "UTC\0", "a" * 5000, "Europe//Paris", "\u0660", "tzdata.zi"):
+                x = ns["Codec"]("runner").dec({"~": "dt", "v": "2026-01-02T00:00:00+01:00", "z": ["k", key]})
+                self.assertEqual(type(x.tzinfo).__name__, "timezone", key)
+        import zoneinfo
+        x = ns["Codec"]("runner").dec({"~": "dt", "v": "2026-01-02T00:00:00+01:00", "z": ["k", "Europe/Paris"]})
+        self.assertIs(x.tzinfo, zoneinfo.ZoneInfo("Europe/Paris"))
+
+    def test_a_system_without_zone_files(self):
+        import datetime, zoneinfo
+        ns = {}
+        with mock.patch("zoneinfo.TZPATH", ("/nowhere",)):
+            exec(SG.CODEC, ns)
+        c = ns["Codec"]("executor")
+        x = datetime.datetime(2026, 7, 2, tzinfo=zoneinfo.ZoneInfo("Europe/Paris"))
+        self.assertEqual(c.enc(x), {"~": "dt", "v": "2026-07-02T00:00:00+02:00"})
 
     def test_a_forged_zone_is_a_violation_or_a_new_value(self):
         ns = {}
