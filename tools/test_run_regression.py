@@ -850,14 +850,15 @@ class SeveralAtATime(unittest.TestCase):
         self.assertEqual(re.findall(rb"== (\w+) ==", out), [n.encode() for n in names])
 
     def test_the_longest_start_first_but_leave_a_job_to_the_others(self):
-        code = "f = open(T / 'starts', 'a'); f.write({0!r} + ' '); f.close(); "
         checks = [("cheap", ""), ("other", "(T / 'other').touch()"), ("long1", "wait('other')"), ("long2", "")]
-        done, out = self.run_gate([(n, code.format(n) + c) for n, c in checks], "--jobs", "2",
-                                  LONGEST=["long1", "long2"])
-        self.assertEqual(done, 0, out)
-        starts = (self.tmp / "starts").read_text().split()
-        self.assertEqual(set(starts[:2]), {"long1", "cheap"}, starts)
-        self.assertEqual(sorted(starts[2:]), ["long2", "other"])
+        cmd = self.command([(n, f"{c}\n# {n}") for n, c in checks], "--jobs", "2", LONGEST=["long1", "long2"])
+        # told by the gate, in the order it starts them: the four checks wrote to one file, where on Windows one
+        # overwrote another's word (CI run 52076574415)
+        cmd[2] = cmd[2].replace("sys.exit(", "start = rr._start\nrr._start = lambda cmd, **kw: (print(cmd[-1].split("
+                                             "'# ')[-1], file=sys.stderr, flush=True), start(cmd, **kw))[1]\nsys.exit(")
+        done = subprocess.run(cmd, env=self.env(), capture_output=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.stderr.split(), [b"long1", b"cheap", b"other", b"long2"])
 
     def test_one_job_runs_them_one_by_one_in_the_caller_s_temporary_directory(self):
         code = ("print('tmp', os.environ['TMPDIR']); t = time.monotonic(); time.sleep(0.1); "
