@@ -89,9 +89,9 @@ def _shared_attested(registry: Path | None, task_id: str, branch: str, launch_di
         doc = _json.loads(registry.read_text(encoding="utf-8"))
         rec = doc.get("workers", {}).get(task_id, {})
         if not rec.get("gitdir", True):
-            raise Refused(f"the spawn of {task_id} did not finish (its registry entry names no git directory), so its "
-                          "worktree may be half made and without a Brief — remove it with `spawn_worker.py cleanup`, "
-                          "then spawn again")
+            raise Refused(f"the spawn of {task_id} did not finish, or is still running (its registry entry names "
+                          "no git directory), so its worktree may be half made and without a Brief — if it is not "
+                          "running, remove it with `spawn_worker.py cleanup`, then spawn again")
         shared = rec.get("shared")
         if (not branch or rec.get("branch") != branch
                 or Path(rec["path"]).resolve() != launch_dir

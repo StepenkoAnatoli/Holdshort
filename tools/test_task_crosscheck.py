@@ -7,10 +7,12 @@ must surface as an explicit finding at close, never as silent under-report.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
@@ -166,6 +168,19 @@ class Crosscheck(unittest.TestCase):
             self.assertFalse(r["consistent"])
             self.assertIn("invalid-task-mirror", {f["kind"] for f in r["findings"]})
             self.assertEqual((sd / "orphan.json").read_text(encoding="utf-8"), "{not json")
+
+    def test_a_mirror_folder_that_cannot_be_listed_is_a_finding(self):
+        # glob() finds nothing in it, without a word: consistent, whatever the mirrors held
+        def refused(path="."):
+            raise PermissionError(13, "Permission denied", str(path))
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td) / "state"
+            self.assertEqual(tc.check(sd, PRICES, [])["findings"], [])      # none at all is no finding
+            sd.mkdir()
+            with mock.patch.object(os, "listdir", refused), mock.patch.object(os, "scandir", refused):
+                found = tc.check(sd, PRICES, [])["findings"]
+        self.assertEqual([f["kind"] for f in found], ["invalid-task-mirror"])
+        self.assertIn("cannot be listed (Permission denied)", found[0]["detail"])
 
     def test_main_exit_codes(self):
         with tempfile.TemporaryDirectory() as td:

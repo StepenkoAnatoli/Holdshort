@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,13 @@ FAILING = {
 
 def load_check():
     spec = importlib.util.spec_from_file_location("check_calibration_evidence", CHECK)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_table():
+    spec = importlib.util.spec_from_file_location("qualification_table", CHECK.with_name("qualification_table.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -321,6 +329,83 @@ class KitRuns(unittest.TestCase):
         fails = self.assert_fails_only(folder, "no-secrets-or-bodies")
         self.assertIn("notes.md", fails[0])
         self.assertNotIn(key, "\n".join(fails))  # the hit names the file and the pattern, never the value
+
+    def test_a_folder_that_cannot_be_listed_fails(self):
+        # it was passed over: what it holds was neither scanned nor, below docs/evidence, found
+        check = load_check()
+        folder, root = self.copy_pass(), self.root / "all"
+        (folder / "shut").mkdir()
+        day = root / "docs" / "evidence" / "2026-01-01"
+        (day / "claude-code-calibration-4").mkdir(parents=True)
+
+        def refused(real):
+            def listing(path="."):
+                if os.fspath(path) in (str(folder / "shut"), str(day)):
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real(path)
+            return listing
+        with mock.patch.object(os, "scandir", refused(os.scandir)), mock.patch.object(os, "listdir", refused(os.listdir)):
+            fails = check.check_folder(folder).failures
+            found = check.discover(root)
+            unread = check.check_folder(day).failures
+        self.assertEqual([rule for rule, _ in fails], ["no-secrets-or-bodies"], fails)
+        self.assertRegex(fails[0][1], "shut cannot be listed .Permission denied.: what it holds was not scanned")
+        self.assertIn(day, found)
+        self.assertTrue(any("cannot be listed" in text for _, text in unread), unread)
+
+    def test_what_cannot_be_entered_fails_its_own_folder_and_no_other(self):
+        """Break test of 4928ed5b: is_file() raised PermissionError for a day of mode 000, and no folder's verdict was
+        printed. Each case beside a run with a real failure; the mock refuses to list, to enter and to open."""
+        check, table = load_check(), load_table()
+        for case in ("day", "folder", "inside", "loop"):
+            root = self.root / case
+            ev = root / "docs" / "evidence"
+            broken = ev / "2026-01-01" / "fixture-host-calibration-2"
+            broken.mkdir(parents=True)
+            shut = {"day": ev / "2026-01-02", "folder": ev / "2026-01-02" / FOLDER, "loop": ev / "2026-01-02",
+                    "inside": ev / "2026-01-02" / FOLDER / "shut"}[case]
+            if case == "loop":
+                try:
+                    shut.symlink_to(shut)
+                except OSError as e:    # Windows without the right to make one
+                    self.skipTest(f"no link can be made here: {e}")
+            else:
+                shutil.copytree(FIXTURES / "pass" / FOLDER, ev / "2026-01-02" / FOLDER)
+                shut.mkdir(exist_ok=True)
+                (shut / "note.md").write_text("x\n", encoding="utf-8")
+
+            def refused(real, itself):
+                def call(path=".", *a, **k):
+                    at = os.fspath(path) if not isinstance(path, int) else ""
+                    if at.startswith(str(shut) + os.sep) or (itself and at == str(shut)):
+                        raise PermissionError(13, "Permission denied", at)
+                    return real(path, *a, **k)
+                return call
+            out = io.StringIO()
+            with self.subTest(case), contextlib.ExitStack() as on:
+                if case != "loop":
+                    for name, itself in (("stat", False), ("lstat", False), ("open", True), ("scandir", True), ("listdir", True)):
+                        on.enter_context(mock.patch.object(os, name, refused(getattr(os, name), itself)))
+                on.enter_context(contextlib.redirect_stdout(out))
+                find = check.discover
+                on.enter_context(mock.patch.object(check, "discover", lambda: find(root)))
+                on.enter_context(mock.patch.object(table.CHECK, "discover", lambda: find(root)))
+                self.assertEqual(check.main([]), 1)
+                self.assertIn(f"FAIL {broken.as_posix()} protocol-frozen: protocol.json is missing", out.getvalue())
+                self.assertRegex(out.getvalue(), rf"FAIL [^\n]*{re.escape(shut.name)}[^\n]*cannot be ")
+                self.assertRegex(out.getvalue().splitlines()[-1], r"^check_calibration_evidence: \d folder.s., \d+ failure")
+                self.assertEqual(table.main(["--check"]), 1)
+                self.assertIn("qualification_table: refused: the evidence check fails", out.getvalue())
+
+    @unittest.skipIf(sys.platform == "win32", "Windows allows no such name")
+    def test_a_line_break_in_a_path_forges_no_line(self):
+        check, out = load_check(), io.StringIO()
+        folder = self.root / "x\nFAIL forged\x1b[2K" / FOLDER
+        folder.mkdir(parents=True)
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check.main([str(folder)]), 1)
+        self.assertNotIn("\nFAIL forged", out.getvalue())
+        self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
 
     def test_a_binary_file_is_not_scanned_as_text(self):
         # an image's bytes are not UTF-8: scanned as text it would fail closed as unscannable

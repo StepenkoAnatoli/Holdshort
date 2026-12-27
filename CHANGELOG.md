@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **More checks say what they could not read** (follow-ups of #353).
+  - *A folder that cannot be listed is not an empty one.* `dispatch_budget.py` refuses to send where it cannot list the task store or the receipts (it started a new budget over old counters), `task_crosscheck.py` reports the mirrors as a finding, and the calibration evidence check fails.
+  - *Watcher.* A folder deleted during the walk of `watch_app_db_secrets.py` no longer makes the pass incomplete: the walk is made again, up to three times.
+  - *Spawn.* The `cleanup` of an interrupted entry no longer removes the worker that another registry spawned in the same place since.
+  - *Message store.* With SQLite before 3.38, `open_store()` made a store named through a link and `..` in the wrong folder.
+  - *Reports.* A control character or a line break in a path is shown escaped by the two credential checks and the calibration evidence check, so it cannot forge a line.
+
 - **Watchdog follow-ups of #354.** `--escalation-out` given by another path of the state's folder, which does not exist yet (a bind mount), is refused before the command runs; the report was lost after it. On Linux, where a sandbox refuses signal 0 through a pidfd and its `/proc` record cannot be read either, a timeout ends the command's tree again, through the keeper's own children, whose pids cannot be reused. The containment and failure-path tests skip where the subreaper is refused, or fail with `HOLDSHORT_REQUIRE_SECCOMP=1`, as CI sets it; the crash tests also run under a non-ASCII `TMPDIR` in the C locale and on file systems with short names.
 
 - **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).

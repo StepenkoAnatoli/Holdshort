@@ -27,6 +27,7 @@ Honest scope:
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -119,7 +120,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 def open_store(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    # SQLite before 3.38 drops `..` from a path as text: behind a link, that made the store in another folder
+    conn = sqlite3.connect(os.path.realpath(path))
     init_schema(conn)
     return conn
 
