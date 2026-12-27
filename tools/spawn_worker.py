@@ -743,7 +743,8 @@ def _cleanup(repo: Path, registry_path: Path, task_id: str, *, base: str, allow_
         if spawned == "" and _path_kind(path / BRIEF_FILENAME, follow=False) != "absent":
             raise FailClosed(f"worktree {path} holds a Brief, but the spawn this entry is of stopped before it wrote one: "
                              f"another registry has spawned a worker there since — its own cleanup removes it, then "
-                             f"finish this entry with --confirm-removed; nothing removed")
+                             f"finish this entry with --confirm-removed; or the Brief was put there by hand — then "
+                             f"remove {BRIEF_FILENAME} and run cleanup again; nothing removed")
         if _branch_tip(repo, branch, env) != tip:
             raise FailClosed(f"{branch} moved during cleanup's checks — refusing cleanup, nothing removed; run it "
                              f"again")

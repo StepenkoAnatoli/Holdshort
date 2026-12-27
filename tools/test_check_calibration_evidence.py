@@ -406,6 +406,60 @@ class KitRuns(unittest.TestCase):
             self.assertEqual(check.main([str(folder)]), 1)
         self.assertNotIn("\nFAIL forged", out.getvalue())
         self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(load_table().main([str(folder)]), 1)
+        self.assertNotIn("\nFAIL forged", out.getvalue())
+        self.assertIn("x\\nFAIL forged\\x1b[2K", out.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "names of any bytes, and an ASCII C locale")
+    def test_a_name_the_locale_cannot_decode_loses_no_line_and_forges_none(self):
+        """A strict stdout raised UnicodeEncodeError; under LC_ALL=C the bytes of U+2028 and U+0085 went out as they are.
+        The bytes of any other character still do."""
+        folder = self.copy_pass()
+        key = "sk-" + "ant-" + "a1B2c3D4" * 4
+        for name in (b"a\xe9.md", "b\u2028FAIL.md".encode(), "c\x85FAIL.md".encode(), b"d\x85FAIL.md", "e\u00e9.md".encode()):
+            (Path(os.fsdecode(os.fsencode(folder) + b"/" + name))).write_text(key, encoding="utf-8")
+        ascii_locale = {"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+        for extra in ({"PYTHONIOENCODING": "utf-8:strict"}, ascii_locale, {**ascii_locale, "PYTHONIOENCODING": "utf-8:strict"}):
+            for tool in (CHECK, CHECK.with_name("qualification_table.py")):
+                with self.subTest(tool=tool.name, **extra):
+                    env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+                    p = subprocess.run([sys.executable, str(tool), str(folder)], capture_output=True, env={**env, **extra}, timeout=120)
+                    self.assertEqual(p.returncode, 1, p.stderr)
+                    self.assertEqual(p.stderr, b"")
+                    self.assertEqual(sum(ln.startswith(b"FAIL ") for ln in p.stdout.split(b"\n")), 5, p.stdout)
+                    for raw in (b"\xe2\x80\xa8", b"\xc2\x85", b"d\x85"):
+                        self.assertNotIn(raw, p.stdout)
+                    if extra is ascii_locale:
+                        self.assertIn("e\u00e9.md".encode(), p.stdout)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "names of any bytes, and an ASCII C locale")
+    def test_a_name_in_another_script_stays_readable_in_an_ascii_locale(self):
+        """Review of e89dd88e: each byte 0x80-0x9F of a Cyrillic or Persian name was escaped, though it is part of a letter."""
+        hello, persian = "\u041f\u0440\u0438\u0432\u0435\u0442".encode(), "\u067e\u0631\u0648\u0646\u062f\u0647".encode()
+        cases = ((hello, hello), (persian, persian), ("\u00c0".encode(), "\u00c0".encode()),
+                 ("\U0001f600".encode(), "\U0001f600".encode()),
+                 (hello + "\u2028".encode() + persian, hello + b"\\udce2\\udc80\\udca8" + persian),
+                 (hello + b"\xc2\x85" + hello, hello + b"\\udcc2\\udc85" + hello),
+                 (hello + b"\xd1", hello + b"\xd1"),                   # cut off after a lead byte
+                 (b"a\xf0\x9f\x98", b"a\xf0\\udc9f\\udc98"),          # and within a character of four
+                 (hello + b"\x85x", hello + b"\\udc85x"), (b"r\xe9po", b"r\xe9po"))
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+        env.update({"LC_ALL": "C", "LANG": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"})
+        for name, want in cases:
+            home = Path(os.fsdecode(os.fsencode(self.root) + b"/" + name))
+            store = home / ".config" / "freebuff-desktop" / "projects" / "p1"
+            store.mkdir(parents=True)
+            (store / "desktop-v2.db").write_text("ghp_" + "a1B2c3D4e5" * 4, encoding="utf-8")
+            app, state = store.parent.parent, self.root / "s.json"
+            state.unlink(missing_ok=True)
+            for tool, args in (("check_calibration_evidence.py", [home]), ("qualification_table.py", [home]),
+                               ("watch_app_db_secrets.py", ["--max-scans", "1", "--debounce", "0", "--db-dir", app, "--state", state,
+                                                             "--baseline", self.root / "none.json"])):
+                with self.subTest(tool=tool, name=name):
+                    p = subprocess.run([sys.executable, str(ROOT / "tools" / tool), *map(str, args)], capture_output=True, env=env, timeout=120)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(b"/" + want + (b"/.config/freebuff-desktop (desktop" if "watch" in tool else b" "), p.stdout)
 
     def test_a_binary_file_is_not_scanned_as_text(self):
         # an image's bytes are not UTF-8: scanned as text it would fail closed as unscannable
