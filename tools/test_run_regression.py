@@ -1149,25 +1149,30 @@ class RequiredCheck(unittest.TestCase):
 
     def job(self):
         text = (gate.REPO_ROOT / ".github" / "workflows" / "regression-gate.yml").read_text(encoding="utf-8")
-        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  \S)", text)
+        (job,) = re.findall(r"(?ms)^  gate:\n(.*?)(?=^  [^\s#])", text)
         self.assertEqual(text.count("    name: regression-gate\n"), 1)
         self.assertIn("    name: regression-gate\n", job)
         return text, job
 
-    @staticmethod
-    def conditions(job):
-        """Every `if:` of the job and of its steps, with the lines that go on with it, those indented deeper: a step
-        that is skipped leaves its job green."""
-        found, column = [], None
+    def conditions(self, job):
+        """Every `if:` of the job and of its steps: a step that is skipped leaves its job green. YAML can spell the key in
+        many ways, so any line but a plain `key: value` fails. This guards against mistakes, not against someone who
+        changes the workflow and this test."""
+        found, script = [], None
         for line in job.splitlines():
-            if key := re.match(r"""( +(?:- +)?)["']?if["']? *:(.*)""", line):
-                column = len(key[1])
-                found.append(key[2].strip())
-            elif column is not None and line.strip():
-                if len(line) - len(line.lstrip()) > column:
-                    found[-1] += " " + line.strip()
-                else:
-                    column = None
+            if not line.strip(" ") or script is not None and len(line) - len(line.lstrip(" ")) > script:
+                continue
+            script = None
+            if line.lstrip(" ").startswith("#"):
+                continue
+            key = re.fullmatch(r"( *(?:- +)?)([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*))?", line)
+            value = key[3] or "" if key else ""
+            if key and (key[2], value) == ("run", "|"):
+                script = len(key[1])
+            elif not key or re.match(r"[{&*!?|>]|\[(?![A-Za-z0-9_, -]*\]$)", value):
+                self.fail(f"the required check's jobs keep to plain `key: value` lines, which this test can read: {line!r}")
+            elif key[2] == "if":
+                found.append(value)
         return found
 
     def test_it_always_runs_and_needs_the_gate_the_proof_and_the_sandbox(self):
@@ -1184,7 +1189,7 @@ class RequiredCheck(unittest.TestCase):
                 ("gate-checks", "run: python tools/run_regression.py\n", []),
                 ("onboarding-proof", "bash tools/setup_machine.sh", ["github.event_name != 'push'"]),
                 ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 3)):
-            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  \S)", text)
+            (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  [^\s#])", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
             self.assertEqual(self.conditions(needed), conditions, name)
