@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The Grok grader passes a date on with its zone, the zone's name and `fold`** (follow-ups of #188, `hosts/grok/sandbox_grade.py`; `PROTOCOL-66.json` version 11; no run has used version 10 or 11).
+  - *Zones.* Between the test and the candidate a `datetime` or `time` kept only its offset, so an honest candidate got `needs-review` from a test of `tzname()`, and the split run did not see that a candidate had put another zone with the same offset in a shared list. A `tzinfo` class of one's own still arrives as its offset.
+  - *Python under `/tmp`.* The refusal says that the grader runs no code from a folder that the candidate can write; it said `No module named 'ctypes'`.
+
 - **The watchdog signals only what is shown to be the command's, and its files on Windows are its user's alone.**
   - *Linux, a sandbox that refuses signal 0 through a pidfd (EPERM).* That was taken for proof that the process was still there, so with a reused pid another task's process could be signalled. The kernel's own record of the pidfd decides now; where it cannot be read, nothing is signalled and the result names the process.
   - *Windows.* A new or replaced state or escalation report gets an access list that names its user only, not the folder's: another account that read them through the folder's list no longer can. The lock's open no longer follows a link made after the check. The states `foo` and `foo.`, one file there, share one lock.

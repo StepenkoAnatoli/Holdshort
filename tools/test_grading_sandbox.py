@@ -7715,5 +7715,104 @@ class S96_TheRunnerRunsNoCodeOfTheCandidates(unittest.TestCase):
                 self.assertEqual(self.of(code, handed(line))["outcome"], "pass")
 
 
+@unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+class S97_TheZoneOfADate(unittest.TestCase):
+    """A datetime or time travels with its zone, the zone's name and fold (break test of 6eb89d5, N5)."""
+
+    PRE = ("import collections, datetime as dt, zoneinfo\nP, Q = zoneinfo.ZoneInfo('Europe/Paris'), zoneinfo.ZoneInfo('Europe/Berlin')\n"
+           "N, M = dt.timezone(dt.timedelta(hours=1), 'NAMED'), dt.timezone(dt.timedelta(hours=1))\n"
+           "class Own(dt.tzinfo):\n    def utcoffset(self, x): return dt.timedelta(hours=1)\n    def dst(self, x): return None\n    def tzname(self, x): return 'OWN'\n"
+           "def at(z, f=0): return dt.datetime(2026, 1, 2, tzinfo=z, fold=f)\n"
+           "def all_of(x): return [x.isoformat(), x.fold, str(x.tzinfo), getattr(x.tzinfo, 'key', None)]\n")
+
+    def of(self, code, body):
+        return _sg({"solution.py": self.PRE + code}, "import unittest\nimport solution\n" + self.PRE
+                   + "class T(unittest.TestCase):\n    def test_a(self):\n" + "".join("        " + line + "\n" for line in body.split("\n")))
+
+    def passes(self, *args):
+        r = self.of(*args)
+        self.assertEqual(r["outcome"], "pass", r)
+
+    def test_it_crosses_both_ways(self):
+        self.passes("def same(x): return x\ndef told(x): return all_of(x)\n",
+                    "for x in (at(P), at(N), at(M), at(dt.timezone.utc), at(None, 1), at(P, 1), dt.datetime(2026, 10, 25, 2, 30, tzinfo=P, fold=1),\n"
+                    "          dt.time(3, tzinfo=P), dt.time(3, tzinfo=N, fold=1), dt.datetime.min.replace(tzinfo=P), dt.datetime.max.replace(tzinfo=N)):\n"
+                    "    self.assertEqual(solution.told(x), all_of(x))\n    self.assertEqual(all_of(solution.same(x)), all_of(x))\n"
+                    "    self.assertEqual(all_of(solution.same([(1, x)])[0][1]), all_of(x))\n    self.assertEqual(hash(solution.same(x)), hash(x))\n"
+                    "self.assertIs(solution.same(at(P)).tzinfo, P)")
+
+    def test_what_is_in_a_container_that_changes(self):
+        for change in ("append(1)", "pop()", "reverse()", "insert(1, 5)"):
+            for made in ("[at(P), (at(N), 1), at(None, 1)]", "collections.deque([at(P), (at(N), 1), at(None, 1)])"):
+                with self.subTest(change=change, made=made):
+                    self.passes("def f(x): x." + change + "\n", "x, y = " + made + ", " + made + "\nsolution.f(x)\ny." + change
+                                + "\nself.assertEqual(repr(x), repr(y))")
+        # two that are one instant in two zones, or the hour a clock change skips, stay two where Python has two
+        self.passes("def f(x): return len(x), len(dict.fromkeys(x)), sorted(str(i.tzinfo) for i in x)\n",
+                    "x = {dt.datetime(2026, 3, 29, 2, 30, tzinfo=z) for z in (P, Q)}\nself.assertEqual(solution.f(x), (2, 2, ['Europe/Berlin', 'Europe/Paris']))\n"
+                    "self.assertEqual(solution.f({at(P), at(Q), at(M)}), (1, 1, ['Europe/Paris']))")
+
+    def test_an_unchanged_container_is_left_alone(self):
+        self.passes("def f(x): return 1\n", "for z in (P, N, zoneinfo.ZoneInfo.no_cache('Europe/Paris')):\n    x = {1: at(z), 2: at(z, 1)}\n    held = list(x.values())\n"
+                    "    self.assertEqual([solution.f(x) for i in x], [1, 1])\n    self.assertTrue(all(a is b for a, b in zip(x.values(), held)))")
+
+    def test_a_changed_zone_is_seen(self):
+        # each has the offset and the text that were there: the split run alone has to see it
+        for new in ("x[0].replace(tzinfo=Q)", "x[0].replace(tzinfo=N)", "x[0].replace(tzinfo=M)", "x[0].replace(tzinfo=Own())", "x[0].replace(fold=1)",
+                    "dt.datetime.fromisoformat(x[0].isoformat())"):
+            for more in ("", "; x.append(1)", "; x.pop()"):
+                for made in ("[at(P), 1]", "collections.deque([at(P), 1])", "{0: at(P)}"):
+                    if more and made[0] == "{":
+                        continue
+                    with self.subTest(new=new, more=more, made=made):
+                        r = self.of("def f(x): x[0] = " + new + more + "\n", "x = " + made + "\nsolution.f(x)\nself.assertEqual(all_of(x[0]), all_of(at(P)))")
+                        self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r)
+
+    def test_a_zone_that_the_system_does_not_have_is_not_looked_for(self):
+        # ZoneInfo would import the package tzdata, and /work can have one
+        ns = {}
+        exec(SG.CODEC, ns)
+        real = ns["_ZONEINFO"]
+        with mock.patch.dict(ns, _ZONEINFO=mock.Mock(side_effect=real)):
+            for key in ("No/Such", "../zoneinfo/UTC", "/etc/passwd", "Europe", "", "UTC\n", "UTC\0", "a" * 5000, "Europe//Paris", "\u0660"):
+                self.assertIsNone(ns["_named_zone"](key), key)
+            self.assertEqual(ns["_ZONEINFO"].call_count, 0)
+            self.assertIsNone(ns["_named_zone"]("tzdata.zi"))
+            self.assertIs(ns["_named_zone"]("Europe/Paris"), real("Europe/Paris"))
+
+    def test_a_forged_zone_is_a_violation_or_a_new_value(self):
+        ns = {}
+        exec(SG.CODEC, ns)
+        codec = ns["Codec"]("runner")
+        text = "2026-01-02T00:00:00+01:00"
+        for more in ({"z": 1}, {"z": []}, {"z": ["k"]}, {"z": ["k", 1]}, {"z": [["k"], "UTC"]}, {"z": ["x", "UTC"]}, {"z": {"k": "UTC"}}, {"z": ["n", None]},
+                     {"f": 2}, {"f": True}, {"f": "1"}, {"f": None}, {"f": [1]}):
+            for tag, v in (("dt", text), ("tm", "03:00:00+01:00")):
+                with self.subTest(tag=tag, more=more), self.assertRaises(ns["ProtocolError"]):
+                    codec.dec({"~": tag, "v": v, **more})
+        with self.assertRaises(ns["ProtocolError"]):
+            codec.dec({"~": "dt", "v": "2026-01-02T00:00:00", "z": ["n", "X"]})   # a name, and no offset
+        self.assertEqual(codec.dec({"~": "dt", "v": text, "z": ["k", "No/Such"]}).isoformat(), text)
+
+
+class S98_ThePythonThatRunsTheGrader(unittest.TestCase):
+    def test_one_in_a_folder_of_the_candidates_is_refused_with_the_reason(self):
+        # the runner runs no code from there, its own standard library included: the reason was "No module named 'ctypes'"
+        with tempfile.TemporaryDirectory() as td:
+            for where in ("/tmp/py/lib/python3.12", "/work/py/lib/python3.12", "/dev/shm/py", os.path.join(td, "link")):
+                with self.subTest(where):
+                    if where.endswith("link"):
+                        os.symlink("/tmp/py", where)
+                    with mock.patch.dict(SG._STATUS, {"bwrap": ""}, clear=True), mock.patch.dict(os.environ, {"HOLDSHORT_SANDBOX_DISABLE": ""}), \
+                            mock.patch.object(SG.sysconfig, "get_path", return_value=where), \
+                            mock.patch.object(SG.subprocess, "Popen", side_effect=AssertionError("started")):
+                        ok, reason = SG.sandbox_status()
+                        r = SG.grade({"solution.py": "x = 1\n"}, [("test_hidden.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n")])
+                    self.assertFalse(ok)
+                    self.assertIn("this Python is installed under", reason)
+                    self.assertIn(reason, r["detail"])
+                    self.assertEqual(r["outcome"], "invalid-run")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

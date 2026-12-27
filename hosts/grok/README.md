@@ -619,9 +619,9 @@ opt-in real mode described below.
     - **Honest code that needs a person.** Ordinary Python that the split run
       does not have: operators, `with`, slices and conversions on a candidate's
       object; a changed `__hash__`; a chain of causes past the third; a
-      `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
-      `datetime`; more than 32 keys with one hash value; a live iterator over a
-      deque in which one of several equal items got another value (`d[1] = 2` on
+      `NamedTuple`'s own methods; `type(x) is C`; a `datetime` with a
+      `tzinfo` class of its own (it arrives with the offset alone); more than 32
+      keys with one hash value; a live iterator over a deque in which one of several equal items got another value (`d[1] = 2` on
       `deque([1, 1])` looks like `popleft()` and `append()`); a
       `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
       `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
