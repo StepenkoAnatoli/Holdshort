@@ -43,11 +43,14 @@ MARKERS = ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 SQLITE_MAGIC = b"SQLite format 3\x00"   # the first 16 bytes of every SQLite database file
 
 
-# Opens a store once with open_store(). It asks for the path: in the command, a shell would read `$(...)`, `%x%` or a
-# backtick in a folder's name. The same text for sh, cmd.exe and PowerShell.
+# Opens a store in which this guard finds something once with open_store(); another database is left as it is. That keeps
+# old triggers without an error where it cannot write (another connection holds the store, or it is read-only), so the
+# guard has the last word, and its exit code. The command asks for the path: in it, a shell would read `$(...)`, `%x%` or
+# a backtick in a folder's name. The same text for sh, cmd.exe and PowerShell.
 RENEW = ("python" if os.name == "nt" else "python3") + (
-    " -c \"import sys, pathlib; sys.path.insert(0, 'tools'); import message_store as m; "
-    "p = pathlib.Path(input('store: ')); p.is_file() or sys.exit('no store there'); m.open_store(p).close()\"")
+    " -c \"import sys, pathlib; sys.path.insert(0, 'tools'); import check_message_schema as c; "
+    "p = pathlib.Path(input('store: ')).resolve(); p.is_file() or sys.exit('no store there'); "
+    "c.check_store(p) and c.ms.open_store(p).close(); sys.exit(c.main(['--store', str(p)]))\"")
 
 
 def check_store(path: Path) -> list[str]:
@@ -122,7 +125,9 @@ def check_store(path: Path) -> list[str]:
         # Every byte of the path is escaped, `/` and `\` too: SQLite takes the bytes back, and nothing
         # after `file:` starts with `//`, which SQLite would read as an authority (a UNC path's server,
         # which it refuses, where Path.as_uri() would give one).
-        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(path), safe="") + "?mode=ro",
+        # The path without links: an older SQLite (3.37.2) drops `..` by its text, and behind a link
+        # it opened another file than the one looked at above.
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.fsencode(os.path.realpath(path)), safe="") + "?mode=ro",
                                uri=True)
     except sqlite3.Error as e:
         return [f"{path}: unreadable ({e})"]
@@ -150,7 +155,8 @@ def check_store(path: Path) -> list[str]:
             elif sql != ms._trigger_sql(want, when):    # as open_store() tells one to replace
                 findings.append(f"{path}: trigger {want} is not the one of today, so it may let newer key classes "
                                 f"through; to replace it, run this in the checkout:\n      {RENEW}\n    and give it this "
-                                f"path:\n      {path.absolute()}")      # not abspath(): `..` behind a link stays
+                                f"path:\n      {os.path.realpath(path)}\n    Where it still fails, another program has the store "
+                                "open or it is read-only: mend that and run it again.")
     except sqlite3.Error as e:
         findings.append(f"{path}: inspection failed ({e})")
     finally:

@@ -551,6 +551,29 @@ class MessageSchema(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0)
                     self.assertIn("no store there", done.stderr)
                     self.assertFalse((Path(td) / "none").exists())
+        # a store another connection holds is left as it is by open_store(), without an error: not said to be done
+        shell = next(iter(shells))
+        with tempfile.TemporaryDirectory() as td:
+            p = fresh_db(Path(td))
+            with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                ms.open_store(p).close()
+            before = p.read_bytes()
+            with closing(sqlite3.connect(p)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                done = renew(shell, *printed(p))
+                other.rollback()
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn(f"trigger {ms.TRIGGER_BI} is not the one of today", done.stdout)
+            self.assertEqual(p.read_bytes(), before)
+            done = renew(shell, *printed(p))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            # another database, its path given by mistake, gets no table of ours
+            with closing(sqlite3.connect(Path(td) / "other.db")) as other:
+                other.execute("CREATE TABLE mine (x)")
+                other.commit()
+            before = (Path(td) / "other.db").read_bytes()
+            renew(shell, guard.RENEW, str(Path(td) / "other.db"))
+            self.assertEqual((Path(td) / "other.db").read_bytes(), before)
         if os.name == "posix":      # `..` behind a link: the store it leads to, and no other made beside the link
             with tempfile.TemporaryDirectory() as td:
                 actual = Path(td) / "actual"
@@ -564,6 +587,12 @@ class MessageSchema(unittest.TestCase):
                 self.assertEqual((done.returncode, sorted(Path(td).rglob("*"))), (0, there), done.stderr)
                 r = self._guard(actual / "m.db")
                 self.assertEqual(r.returncode, 0, r.stdout)
+                # an older SQLite (3.37.2) read the store beside the link, and the guard passed the one it was given
+                with mock.patch.object(ms, "SHAPE_GLOBS", tuple(nine)):
+                    ms.open_store(actual / "m.db").close()
+                fresh_db(Path(td))
+                r = self._guard(Path(td) / "link" / ".." / "m.db")
+                self.assertEqual(r.returncode, 1, r.stdout)
 
 
 if __name__ == "__main__":
