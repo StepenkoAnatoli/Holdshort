@@ -447,6 +447,30 @@ class EscalationOut(unittest.TestCase):
                     self.assertIn("this task's own", r.stderr)
                     self.assertEqual(list(d.iterdir()), [])
 
+    def test_a_report_by_another_path_of_a_folder_still_to_be_made_is_refused(self):
+        """Two paths of one folder that no link joins (a bind mount; macOS's /System/Volumes/Data): samefile knows them
+        for one, realpath does not. With the folder below still absent the check passed, and once the command had run
+        the report was refused: no package. SAMEFILE stands in for the mount."""
+        with tempfile.TemporaryDirectory() as td:
+            a, b, other = (Path(td).resolve() / name for name in ("a", "b", "other"))
+            for d in (a, b, other):
+                d.mkdir()
+            real = os.path.samefile
+            with patch.object(os.path, "samefile", lambda x, y: real(x, y) or {Path(x), Path(y)} <= {a, b}):
+                for new in ("new", "new/deep"):
+                    for name in ("s.json", "s.json.lock/r.json"):
+                        with self.subTest(new=new, name=name):
+                            self.assertIn("this task's own", wd.report_write_problem(b / new / name, a / new / "s.json") or "")
+                for out in (b / "new" / "r.json", b / "else" / "s.json", b / "s.json", other / "new" / "s.json"):
+                    with self.subTest(out=str(out.relative_to(Path(td).resolve()))):  # controls: other files
+                        self.assertIsNone(wd.report_write_problem(out, a / "new" / "s.json"))
+                # "new" is there on both paths, and two folders (another one mounted on b/new): two files, at any depth
+                (a / "new").mkdir()
+                (b / "new").mkdir()
+                for name in ("s.json", "deep/s.json"):
+                    with self.subTest(existing=name):
+                        self.assertIsNone(wd.report_write_problem(b / "new" / name, a / "new" / name))
+
     def test_a_report_beside_the_state_or_in_another_folder_under_its_name_is_written(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

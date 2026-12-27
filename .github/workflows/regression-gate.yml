@@ -582,6 +582,8 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Watchdog containment tests
+        env:
+          HOLDSHORT_REQUIRE_SECCOMP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_watchdog_containment.py
       - name: Watchdog behaviour suite
         if: ${{ !cancelled() }}
@@ -597,6 +599,8 @@ jobs:
         run: python tools/test_generic_host.py GenericHostSmoke.test_grok_supervise_demo_runs_a_local_command_without_dispatching
       - name: host_execution failure paths (injected)
         if: ${{ !cancelled() }}
+        env:
+          HOLDSHORT_REQUIRE_SECCOMP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: python tools/test_host_execution_failures.py
       - name: A killed or doubled supervisor (ADR-0005)
         if: ${{ !cancelled() }}

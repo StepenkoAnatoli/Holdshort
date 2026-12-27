@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Watchdog follow-ups of #354.** `--escalation-out` given by another path of the state's folder, which does not exist yet (a bind mount), is refused before the command runs; the report was lost after it. On Linux, where a sandbox refuses signal 0 through a pidfd and its `/proc` record cannot be read either, a timeout ends the command's tree again, through the keeper's own children, whose pids cannot be reused. The containment and failure-path tests skip where the subreaper is refused, or fail with `HOLDSHORT_REQUIRE_SECCOMP=1`, as CI sets it; the crash tests also run under a non-ASCII `TMPDIR` in the C locale and on file systems with short names.
+
 - **Checks that passed without a word, or lost something, say so** (follow-ups of #348 to #350).
   - *Not readable is not "nothing found".* The app-store watcher exits 2 and names a folder it cannot list (`--once` exited 0). The secrets scan fails on a tracked file it cannot look up, the live-fill gate on a sheet that is there but is no file, and the custody check on a root that is no directory.
   - *Message store.* `check_message_schema.py` fails a store that still has older triggers. **To do where it fails:** open the store once with `open_store()`, which replaces them.

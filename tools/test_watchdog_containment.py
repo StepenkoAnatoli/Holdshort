@@ -242,6 +242,14 @@ def gone_within(pid: int, seconds: float) -> bool:
     return not alive(pid)
 
 
+def subreaper_needed() -> None:
+    """The crash file's prerequisite of that name, for the tests here and in test_host_execution_failures.py whose
+    expected cleanup needs the keeper a subreaper: skip with the reason, or fail with HOLDSHORT_REQUIRE_SECCOMP=1."""
+    if LINUX:
+        from test_watchdog_crash import subreaper_needed as needed  # here: that file imports this one
+        needed()
+
+
 def pidfd_kill_reach() -> str:
     """Linux: what host_execution's last-resort kill through the command's pidfd reaches on this kernel (ADR-0006,
     _signal_command_group): "group" from Linux 6.9, which signals the process group a pidfd's process leads
@@ -333,6 +341,7 @@ class Tree(unittest.TestCase):
 
     @unittest.skipIf(WINDOWS, "setsid is POSIX")
     def test_w4_descendant_that_leaves_the_process_group(self):
+        subreaper_needed()
         pid, reason, _ = self.run_tree("setsid")
         if LINUX:
             self.assertTrue(gone_within(pid, 5), f"the setsid grandchild {pid} survived on Linux; reason: {reason}")
@@ -346,6 +355,7 @@ class Tree(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, "the subreaper is Linux")
     def test_w4f_an_escaped_descendant_that_forks_during_cleanup_leaves_nothing_when_verified(self):
+        subreaper_needed()
         pid, reason, _ = self.run_tree("storm")
         self.assertIn("process tree killed, cleanup verified", reason)
         # verified must mean empty: no process of this tree is alive, the forked ones included
@@ -370,6 +380,7 @@ class Tree(unittest.TestCase):
         self.assertTrue(refused, "Windows allowed CREATE_BREAKAWAY_FROM_JOB: the job must not permit breakaway")
 
     def test_w5_reason_states_the_verified_cleanup(self):
+        subreaper_needed()
         _, reason, _ = self.run_tree("plain")
         self.assertTrue(reason.startswith("wall-clock timeout: "), reason)
         self.assertNotIn("session killed", reason)
