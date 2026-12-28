@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROTOCOL = "hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json"
-PROTOCOL_SHA256 = "fcb0c00bfcb5a5a15c7351e7eb0a57b35ae99ee5c585007a8461865c7f3a4395"
+PROTOCOL_SHA256 = "62ea962755dbbbf7185106345e1fb604de84e1478b2d71b15e5b790f80204f8a"
 RUNNER, POLICY = "hosts/claude-anthropic/calibrate_claude.py", "hosts/claude-anthropic/claude_run_policy.py"
 EXECUTION_PATH = (RUNNER, POLICY, "hosts/claude-anthropic/claude_anthropic.py",
                   "hosts/grok/openrouter.py", "hosts/grok/openrouter_calibrate.py", "hosts/grok/openrouter_run_policy.py",

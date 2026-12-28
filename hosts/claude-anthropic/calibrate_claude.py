@@ -169,8 +169,9 @@ def _show(name: str, f: dict) -> None:
           f"{_usd(f['most'])} at the pinned price without the margin")
     print(f"  realistic         {_usd(f['low'])} to {_usd(f['high'])}")
     print(f"  can it finish?    {f['verdict']}")
-    if not f["certain"]:
+    if not f["certain"] and f["average-output"]:   # 0: no length of reply makes it certain
         print(f"                    it finishes for certain while each model's replies average {f['average-output']} output tokens or less")
+    if not f["certain"] and f["safe-max-tokens"]:
         print(f"                    it would be certain with max_tokens {f['safe-max-tokens']} or less (needs a new protocol version)")
 
 
@@ -310,14 +311,21 @@ class Run:
 
     def __init__(self, args, protocol, tasks, prices):
         self.args, self.protocol, self.tasks, self.prices = args, protocol, tasks, prices
+        self.budget, self.spent = CA.OR._stop_micro(args.budget_usd), 0   # microdollars: this run's own, whatever others do
 
     def call(self, body: dict, label: str) -> dict:
         if not (self.args.out / "results.room").exists():   # used by an earlier save: the disk is full, or the folder is gone
             raise CA.BudgetError("the room set aside in --out for the results has been used or is gone, so another paid reply "
                                  "might not be kept: free some disk space before the next run")
-        return CA.chat(body, self.prices[body["model"]], ledger=self.args.ledger, request_log=self.args.request_log,
-                       kind="calibration", label=label, stop_at=self.args.stop_at, timeout=CALL_TIMEOUT_S,
-                       qualification_path=self.args.qualification)
+        worst = _calls([body])[0]["reserved"]
+        if self.spent + worst > self.budget:
+            raise CA.BudgetError(f"worst case ${CA.micro_to_usd(worst):.6f} + ${CA.micro_to_usd(self.spent):.6f} spent by this run "
+                                 f"> --budget-usd ${CA.micro_to_usd(self.budget):.6f}")
+        r = CA.chat(body, self.prices[body["model"]], ledger=self.args.ledger, request_log=self.args.request_log,
+                    kind="calibration", label=label, stop_at=CA.STOP_AT_USD, timeout=CALL_TIMEOUT_S,
+                    qualification_path=self.args.qualification)
+        self.spent += r["cost-micro"]   # a call that raises ends the run
+        return r
 
     def probe(self, model: str) -> dict:
         r = self.call(probe_body(model, self.protocol), f"{model}:headroom")
@@ -391,8 +399,8 @@ def prepare(args, launch: dict) -> tuple[Run, dict]:
     if args.request_log.resolve().is_relative_to(args.out.resolve()):
         _refuse("--request-log is inside --out, which holds only what the run writes")
     if os.path.lexists(args.out) and not (args.out.is_dir() and not any(args.out.iterdir())):
-        _refuse(f"--out {args.out} is not a new or empty folder. A stopped run cannot be resumed: its calls stay paid, and the "
-                "model is run again from the start, in a new folder")
+        _refuse(f"--out {args.out} is not a new or empty folder. No run is resumed, or started again in its folder: "
+                "run the model from the start in a new one. Calls that an earlier run did pay for stay paid")
     try:
         tasks = {t["id"]: t for t in C.load_tasks(None, args.private_dir)}
     except SystemExit as exc:
@@ -418,11 +426,11 @@ def prepare(args, launch: dict) -> tuple[Run, dict]:
     if why:
         _refuse(why)
     start = CA.spent_micro(args.ledger)
-    args.stop_at = min(CA.STOP_AT_USD, CA.micro_to_usd(start) + args.budget_usd)
-    f = forecast(bodies, CA.OR._stop_micro(args.stop_at) - start)
+    run = Run(args, protocol, tasks, prices)
+    f = forecast(bodies, min(run.budget, CA.OR._stop_micro(CA.STOP_AT_USD) - start))
     if f["verdict"].startswith("CANNOT"):
-        _refuse(f"with {_usd(start)} recorded and a stop-at of ${args.stop_at:.2f}: {f['verdict']}")
-    return Run(args, protocol, tasks, prices), f
+        _refuse(f"with {_usd(start)} recorded, a stop-at of ${CA.STOP_AT_USD:.2f} and --budget-usd {args.budget_usd:g}: {f['verdict']}")
+    return run, f
 
 
 def _write_new(path: Path, data: bytes) -> None:
@@ -442,7 +450,8 @@ def paid_run(args, launch: dict) -> int:
            "request": protocol["request"], "headroom-probe-sha256": sha(C.headroom_probe()[0]),
            "tasks": [{"id": t["id"], "category": t["category"], "tests-sha256": sha(t["tests"]),
                       "message-sha256": sha(task_body("", t, protocol)["messages"][0]["content"])} for t in run.tasks.values()],
-           "prices": run.prices, "stop-at-usd": args.stop_at, "forecast": f["verdict"],
+           "prices": run.prices, "stop-at-usd": CA.STOP_AT_USD, "budget-usd": args.budget_usd,
+           "forecast": f["verdict"],
            "billing-qualification-sha256": hashlib.sha256(qualification).hexdigest(), "written-at": CA.now_iso()}
     run_bytes = json.dumps(doc, indent=2, sort_keys=True).encode()
     try:
@@ -454,10 +463,10 @@ def paid_run(args, launch: dict) -> int:
         _write_new(args.out / "reply.room", b"")
     except OSError as exc:
         _refuse(f"--out {args.out}: {exc}")
-    C._say(f"protocol sha256 {launch['protocol-sha256']} (pinned); stop-at ${args.stop_at:.2f}; {f['calls']} calls, realistic "
-           f"{_usd(f['low'])} to {_usd(f['high'])}; {f['verdict']}")
+    C._say(f"protocol sha256 {launch['protocol-sha256']} (pinned); stop-at ${CA.STOP_AT_USD:.2f}; budget of this run "
+           f"${args.budget_usd:g}; {f['calls']} calls, realistic {_usd(f['low'])} to {_usd(f['high'])}; {f['verdict']}")
     if not (f["certain"] or f["expected"]):
-        C._say("WARNING: with what is left under the stop-at, this run may well be cut off: its money would be spent for no result")
+        C._say("WARNING: with its budget and what is left under the stop-at, this run may well be cut off: its money would be spent for no result")
     results = {"protocol-sha256": launch["protocol-sha256"], "execution-path-sha256": protocol["execution-path-sha256"],
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
     try:
@@ -547,7 +556,8 @@ def main(argv, launch: dict | None = None) -> int:
     p.add_argument("--after", type=Path, nargs="+", default=[], help="the --out folders of finished runs: shows what they measured")
     r = sub.add_parser("run", help="PAID calls: only on the owner's explicit \"run\" for this run")
     r.add_argument("--models", nargs="+", choices=models, required=True)
-    r.add_argument("--budget-usd", type=float, required=True, help="the most this run may add to the spend ledger")
+    r.add_argument("--budget-usd", type=float, required=True, help="the most this run's own calls may cost; no call starts "
+                   "unless its worst case still fits. The stop-at on the whole ledger holds as well")
     r.add_argument("--qualification", type=Path, required=True, help="the host-reviewed billing qualification record")
     r.add_argument("--out", type=Path, required=True, help="a new or empty folder outside the repository")
     r.add_argument("--request-log", type=Path, required=True)

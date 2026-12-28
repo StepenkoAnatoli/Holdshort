@@ -224,7 +224,8 @@ $C run --models claude-opus-5-5   --out "$D/opus"   $RUN
 - **"Realistic" is an assumption, not a measurement of Claude**: 600 to 2,500 output tokens per call, thinking included.
 - The stop-at and the $5.00 hard cap count everything in this user's Anthropic ledger, so Opus gets what Haiku and Sonnet
   leave: after $2.27, its replies may average 397 output tokens for a certain finish.
-- A call is sent only while its whole worst case still fits, then settles at its real tokens. A run that is cut off
+- `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.
+- A call is sent only while its whole worst case still fits both, then settles at its real tokens. A run that is cut off
   qualifies nothing, and its money is spent.
 
 ### What differs from the Grok calibration
@@ -243,11 +244,12 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
 
 `results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. The
 folders, and room for the results and for one more reply (space and inodes), are made in `--out` before the first call; once a full disk has
-made the run use that room, no further call is paid for. Two gaps are left, as for Grok:
+made the run use that room, no further call is paid for. Three gaps are left, as for Grok:
 
 - A run killed between the ledger's entry for a reply and that write: the ledger is right then, `results.json` lacks the reply.
 - The spend ledger has no such room. If its own disk fills up during a call, the reply is kept and the call's reservation stays in
   the ledger, but the ledger is refused, and no paid call can start, until a person has repaired it.
+- Ctrl-C or SIGTERM in the short moment while the ledger is written can leave it refused in the same way. **Let a run end by itself.**
 
 ### The run policy
 

@@ -424,6 +424,7 @@ class Runner(Started):
         return steps
 
     def test_r4_the_run_stops_at_the_first_invalid_call_and_says_where_and_why(self):
+        self.R.CA.ensure_state_dir()   # else spent_micro() makes the folders above the ledger with this process's umask
         for i, (name, step) in enumerate(self.bad_steps().items()):
             for at in (0, 2):
                 with self.subTest(name, at=at):
@@ -469,7 +470,7 @@ class Runner(Started):
         self.assertEqual((self.results["complete"], m["label"], stopped["when"]), (False, "not-qualified", "before"))
         self.assertEqual(stopped["calls-made"], len(self.mock.requests))
         self.assertLess(len(self.mock.requests), 5)
-        self.assertIn("stop-at", stopped["why"])
+        self.assertIn("--budget-usd", stopped["why"])
         self.assertLessEqual(self.results["spent-total-usd"], 0.20)
         self.assertIn("NOT GUARANTEED", self.out)
         # a run that cannot make even its dearest call is refused before the first one
@@ -483,12 +484,63 @@ class Runner(Started):
         CA.settle(self.ledger, cid, 4_499_000, {"kind": "calibration", "label": "earlier"})
         self.refused(self.run_it(self.good(), budget="4"), "CANNOT FINISH")
 
+    def others(self, reserved, settled=None):
+        """Another run's call on the same ledger: open, or settled at once. The returned function settles an open one."""
+        CA, meta = self.R.CA, {"kind": "calibration", "label": "another run"}
+        CA.ensure_state_dir()
+        cid = CA.reserve(self.ledger, reserved, 4.5, meta)
+        settle = lambda cost: CA.settle(self.ledger, cid, cost, meta)
+        if settled is not None:
+            settle(settled)
+        return settle
+
+    def long_replies(self):
+        """The replies of a whole Sonnet run, all of max_tokens, and what each costs in microdollars."""
+        rates = self.R.CA.pinned_rates(SONNET, 0)
+        cost = 100 * rates["input-per-mtok"] + 6000 * rates["output-per-mtok"]
+        self.assertEqual(cost, int(cost))
+        return [self.reply(SONNET, self.want, output_tokens=6000)] + [self.reply(SONNET, output_tokens=6000)] * 4, int(cost)
+
+    def test_r26_what_another_run_gives_back_does_not_widen_the_budget(self):
+        """Break test of f883112d: the budget was a ceiling on the shared ledger, so what another run had reserved and did not
+        use could be spent on top of it."""
+        settle, (script, cost) = self.others(383_035), self.long_replies()
+        self.run_it(script, model=SONNET, budget="0.20", hook=lambda n: settle(1_000) if n == 2 else None)
+        own = self.R.CA.spent_micro(self.ledger) - 1_000
+        self.assertEqual(own, cost * len(self.mock.requests))
+        self.assertLessEqual(own, 200_000, "the run spent more than its --budget-usd")
+        self.assertEqual((self.results["complete"], self.results["stopped"]["when"]), (False, "before"))
+
+    def test_r27_the_budget_is_exact_to_the_microdollar_whatever_else_the_ledger_holds(self):
+        script, cost = self.long_replies()
+        calls = self.R._calls(self.R.run_bodies(SONNET, {t["id"]: t for t in self.tasks}, self.launch["protocol"]))
+        need = 4 * cost + calls[-1]["reserved"]   # the last call, after the four before it
+        self.assertEqual(self.R.needed_micro(calls, lambda c: cost)[1], need)
+        self.others(100_003)   # stays open
+        for budget, rc, sent in ((need, 0, 5), (need - 1, 2, 4)):
+            with self.subTest(budget=budget):
+                self.assertEqual(self.run_it(script, model=SONNET, budget=f"{budget / 1e6:.6f}", out=f"b{budget}"), rc, self.out)
+                self.assertEqual((len(self.mock.requests), self.results["complete"]), (sent, rc == 0))
+        self.assertEqual((self.results["stopped"]["when"], self.results["stopped"]["call"]), ("before", "repeat:" + self.tasks[0]["id"]))
+        self.assertIn("--budget-usd", self.results["stopped"]["why"])
+
+    def test_r28_a_budget_above_the_stop_at_changes_nothing_about_it(self):
+        self.others(4_300_000, settled=4_300_000)
+        self.assertEqual(self.run_it(self.long_replies()[0], model=SONNET, budget="100"), 2, self.out)
+        self.assertLess(len(self.mock.requests), 5)
+        self.assertLessEqual(self.R.CA.spent_micro(self.ledger), 4_500_000)
+        self.assertIn("stop-at $4.50", self.results["stopped"]["why"])
+        doc = json.loads((self.dir / "o" / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual((doc["stop-at-usd"], doc["budget-usd"]), (4.5, 100))
+
     def test_r8_no_run_is_resumed_or_written_over(self):
         script = self.good()
         script[2] = {"status": 500, "body": {}}
         self.assertEqual(self.run_it(script), 2)
         before = {p: p.read_bytes() for p in (self.dir / "o").rglob("*") if p.is_file()}
-        self.refused(self.run_it(self.good()), "cannot be resumed")
+        rc = self.run_it(self.good())
+        self.refused(rc, "No run is resumed")
+        self.assertNotIn("its calls stay paid", str(rc))   # a refused run leaves files there too, and paid for nothing
         self.assertEqual({p: p.read_bytes() for p in (self.dir / "o").rglob("*") if p.is_file()}, before)
         (self.dir / "file").write_text("")
         (self.dir / "dangling").symlink_to(self.dir / "nowhere")
@@ -895,6 +947,8 @@ class Plan(Started):
         self.assertIn("$4.40 recorded", out)
         self.assertIn("so $0.10 is left", out)
         self.assertIn("CANNOT FINISH", out)
+        self.assertNotIn("for certain while", out)   # not "while the replies average 0 tokens or less"
+        self.assertNotIn("would be certain with", out)
         with open(self.ledger, "a", encoding="utf-8") as fh:
             fh.write("junk\n")
         rc, out = self.plan()
