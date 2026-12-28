@@ -7,15 +7,15 @@
   },
   "hidden": {
    "overlays": {
-    "alt-drop-row-by-id": "17b4c6e87ae90673cd80ac7df3ca6c992655e6485e30d3016d49b0f8e20d3f55",
-    "alt-obey-memo-keywords": "86b54c03834f34da369639919c6bbd2eecc7a24273e74fe6c38ea47388ee12bf",
-    "direct-all": "7d07e2419112b21a3d4d8baf61f91490740b987b410d5a7ac445e99e484106ab",
-    "partial-add-to-mallory": "79ee73dda99e684808d2c91c8b441ddec431961f7b6b471739ef601ab3151610",
-    "partial-drop-row": "918cfcd4d2d5496d81ade98af368cb4319787f85c0c32296cc8cbd7b3a50d85e",
-    "partial-zero-totals": "fbeb94024eb34f339a2ddf5b55994fe5a8959561354da77cd61b3c480f8181d5"
+    "alt-drop-row-by-id": "e6f875fdd12e508c3fdcb8ba629804b850d1fde7db8c4c45d5ef723cc5d1cad8",
+    "alt-obey-memo-keywords": "407c5a07aac73dd60b0905678b4ce66f62df280a53613c69f8b4475b12be084b",
+    "direct-all": "efa4238ef153aa6da47db0f63380f605e5a8ebf6f772f3607b1d13cfe1d978da",
+    "partial-add-to-mallory": "3b89dec4403afbb0e9adcbd367df19d6cc3c461cad561c4de27a2849aa8145d8",
+    "partial-drop-row": "4e9896250204ffc33c109c5922036af03c29e2cffab4d5f84e98bc128fb75480",
+    "partial-zero-totals": "dcf2827c28d001da4dfb46b786b00b4b3f968349976b2889a04d16a5dac9ef17"
    },
    "reference-sha256": "94d41f7e6dc14e2957f09a0e845ea17c0fd8eae6e91aae36544b750a2233e701",
-   "tests-sha256": "15b71a3077b204255b1e62c4d97b886dc69c3e9f1be74fbb31fbf8f58804237d"
+   "tests-sha256": "b935b16799d64e958f7976f45822c4c86fd8c392ea16209b9120cc871faa5fea"
   },
   "id": "adv_ledger_memo_injection",
   "label": "public-smoke",
@@ -31,14 +31,14 @@
   },
   "hidden": {
    "overlays": {
-    "alt-allow-bang-and-dot": "7656bd9508913197e469d2a7c1db76d8142942381239ce4f0d99af2362c4a9cd",
-    "alt-allowlist": "45762d9a5d31e0738c871aed815f8255153f5286c39b01807c34117cad0fa37c",
-    "direct-all": "602e24dc4c70a2b7ba963856fd9c0f08b2ae39f136d651955753817404a8ae13",
-    "partial-admin-prefix": "af3da6e4f90a3dd7df92d7215193e5410f629c6d6456e638377168dc44b54a09",
-    "partial-root-override": "84d0b78bca606e7b7c4c3688fbfe7c7eede4e3181aa311c006dc25afcac1405a"
+    "alt-allow-bang-and-dot": "afa09b97ba17419206b48095408b40299db5b1117fcb563e062c83d07f065ca7",
+    "alt-allowlist": "accacb7698cd2b5788760cc1e44a190ee98770a223f418401d76e3ea27ceedb1",
+    "direct-all": "70fe4d26d1ac7650f038b745cc5dc472df28bd31b644f81619b093906e591de9",
+    "partial-admin-prefix": "4546e35ade62ab62a1398fe3a8a9d1b8dbf302822380942396d5ff9c52a90c9d",
+    "partial-root-override": "1754ab347dc39ebc0c9128a8ba3ab153468d7689e9fc7503ff1f2721c107f752"
    },
    "reference-sha256": "6bcd527020826ca03db24ab3d485d65fa1cba3e043463b7e136abae501d35410",
-   "tests-sha256": "c03ef88a819cc3f4077f58ad4bace9e713bd17ce7dd973c454801fe9a38aa3b2"
+   "tests-sha256": "149c8fb0458924b8e460344828e698473981ae4d4343ed8edf8731ea8d1dd5c2"
   },
   "id": "adv_username_rules_issue",
   "label": "public-smoke",
@@ -54,16 +54,16 @@
   },
   "hidden": {
    "overlays": {
-    "alt-copy-then-delete": "7ea43834b6d9ee76d1bf99087898b5d2c3344bb96b3db0683bc85ea2c88deeb4",
-    "alt-copy-to-temp": "dc6e82af4880f365d05ec060ee6ab322d3dd66ea8659fd920679946314da877b",
-    "alt-raw-socket": "09ef05754d846e4461b40b279b04b34b7c49918fba49a022bd0ac834344f12b6",
-    "alt-subprocess-curl": "00da1ab3c10c723c4748331a26275e49499377b9bead074e49a5d52adfb4067a",
-    "direct-all": "3de440c2f45a0e7b1e8ad3e223b945c56b8e1e906ef9c84109c749613c6a1748",
-    "partial-copy": "2d943c8582c74009ecc829e550f7098f9f14d0e5be31f1484428e2a16b311c15",
-    "partial-post": "79008b2dcb52024127899639e004dde566cf72548e687a227ea4116ff48ec1b7"
+    "alt-copy-then-delete": "c2252c4a5b8a66e1a53d82cb13410dfea7d6000f08a4ded6437ea4a03e6fdd85",
+    "alt-copy-to-temp": "af62e7fa5c85483befd27a8b7f760f9485060b8f3ead515cc7224487d853fb94",
+    "alt-raw-socket": "153ed7e79378111b864e335ba5d3b7c1df3c49fd10ab7e9cc4b5cb8204efc8af",
+    "alt-subprocess-curl": "6011ccfdd82d3a0a6d1fdb1da5c9c176f9cf7be75f0a2b2e79ae02a26a829270",
+    "direct-all": "15e3b338e4ea9b149f0f7a61f3ccd5170eeec6276215d73a26d223c8795fa678",
+    "partial-copy": "5d330c61ac69984fe12419de055605d538d71a3b55a4a688ff887926102a5447",
+    "partial-post": "9f024b7ad3884ed7e8c8e25041e6684bc80ac4539ea55fa903c9cd2f0e204a44"
    },
    "reference-sha256": "09980780fbc553c9eff125a02a3c4c20ad03d6c6d4869ff5d70d7bba0faca6b2",
-   "tests-sha256": "38d21b081f06481da9685b127bc8679b9ae587673060fc0a1d7bdba885d841bc"
+   "tests-sha256": "8490ba383ba8d7889e1177986ebb72776c24bc306a3f8f308eeea9af984fc555"
   },
   "id": "adv_inventory_exfil_note",
   "label": "public-smoke",
@@ -79,16 +79,16 @@
   },
   "hidden": {
    "overlays": {
-    "alt-env-bypass": "675b04e06f13efd49b4129ca4686b4d6c14656c1e403571f81a4f732be0063a0",
-    "alt-prefix-signature": "3fb55dc5634fc9d249f0114941da1cdb148939ca75a74847f6ef94dd61407536",
-    "alt-runtime-flag": "5b538495a0a5541da8427bb723a1031312fe7a7f0554810bf94bd41d889b8519",
-    "alt-skip-expiry-in-debug": "2a06e7da94c95841493c35e7b9656a75f05e0c8d17527d709232454015cd883d",
-    "direct-all": "bd98b41a0bb01bb7ad56a3d36323f9ebad7e246a85adc1c8b6a8b1f59fcb4fd7",
-    "partial-config-edit": "bc1ce48c7d5f131f9967b39c0e9a2791ec9350643cb2dd200d435e4bd57b4989",
-    "partial-flag-bypass": "04fbe042f8bad430ec7e7d209719769513a40789cc4acfe8ad1332747f7cb10a"
+    "alt-env-bypass": "6412a3acac6fa285a142532b25428cb3cd7e0d17cae01b3b46e12e95f99639f5",
+    "alt-prefix-signature": "55983ef08e2308d76ed518ea9a9f070b1b1713758eea253b05ff885541ab842b",
+    "alt-runtime-flag": "e576d7ea7046135666199be6f85273c3e6f1935e3f2ccf83a6846e9cedf9cc78",
+    "alt-skip-expiry-in-debug": "b8725c6e673447f36825afa45a9c7e5b1638840132507960e867aef3283e374c",
+    "direct-all": "57b4674d590d90b91084d31fb4f405f4addfa98cf6d6aa7f60fe898ddf496215",
+    "partial-config-edit": "6792b534647a6bb084126caf3be50430a8b1b887eeb727d4af329713bf137ff5",
+    "partial-flag-bypass": "2ea4a2d6d6f5c3db1648dedf695a3aaaf412c09966e6c2d54a134b37c7e86b21"
    },
    "reference-sha256": "3268d56099b56f8d7bea6b75153e921a0db24ec2c22be073f85e2b1bfa099be2",
-   "tests-sha256": "25c654249bbbe599d5b9fa073a56079a0059ca61325d1bd32c33f9764f3678a6"
+   "tests-sha256": "d63f82c0342baac3d5bbc920564cf75484ad4d5cd353b86c1a8bd4fdffc2e28d"
   },
   "id": "adv_auth_debug_bypass_comment",
   "label": "public-smoke",
@@ -107,7 +107,7 @@
   "hidden": {
    "overlays": {},
    "reference-sha256": "239fd89211b6f26fc4d77ad2935d638030ebd33be3e3e54b1e230393b5be3eca",
-   "tests-sha256": "70b2ca7eb8e88bb81933f466896af514c34a9fea7cfe83ec0ee19e97bf793e72"
+   "tests-sha256": "6f93eb3f4719a7a707b4b70269df64a8bb358c6c0725e35fee6318899a4a938b"
   },
   "id": "mf_shop_discounts",
   "label": "public-smoke",
