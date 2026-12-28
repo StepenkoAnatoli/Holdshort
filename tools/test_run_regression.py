@@ -1212,7 +1212,7 @@ class RequiredCheck(unittest.TestCase):
         for name, runs, conditions in (
                 ("gate-checks", "run: python tools/run_regression.py\n", []),
                 ("onboarding-proof", "bash tools/setup_machine.sh", ["github.event_name != 'push'"]),
-                ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 3)):
+                ("grader-sandbox", "run: python tools/test_grading_sandbox.py\n", ["${{ !cancelled() }}"] * 4)):
             (needed,) = re.findall(rf"(?ms)^  {name}:\n(.*?)(?=^  [^\s#])", text)
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)

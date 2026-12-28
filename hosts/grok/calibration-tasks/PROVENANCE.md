@@ -14,6 +14,7 @@ pool that never enters the repo or a prompt log), with only their hashes committ
 | `MANIFEST.json`: sha256 of each public file and of **every** private artifact | references: `<set>/<id>/reference.json` |
 | per task `hidden`: sha256 of its tests, reference and overlays | injection overlays: `<set>/<id>/overlays/<name>.json` |
 | `PROTOCOL-66.json`: the pre-registered pass rule (sha256 pinned in the runner) | `originals/<file>`: the combined files as committed at `3990656` (their sha256 = `historical-sha256` in the manifest) |
+| `PROTOCOL-66-CLAUDE.json`: the same rule for Claude models on Anthropic's API (sha256 pinned in `hosts/claude-anthropic/calibrate66_claude.py`) | |
 
 `hosts/grok/calibration_store.py` merges the two and **fails closed**: a missing folder or file, a hash that differs
 from the manifest, or a private artifact the manifest does not list stops the validator and the runner (`--private-dir`
@@ -72,5 +73,6 @@ references change >= 2 files.
 
 Change the builder (outside the repo), regenerate with `calibration_store.split`, run
 `python3 tools/validate_calibration_tasks.py` (default `--repeat 3`), and re-pin `PROTOCOL-66.json` (its sha256 is in
-`calibrate66.PROTOCOL_66_SHA256`; the protocol pins the execution-path files) in a new commit. A task whose hidden tests were ever public cannot become
+`calibrate66.PROTOCOL_66_SHA256`; the protocol pins the execution-path files) in a new commit. `PROTOCOL-66-CLAUDE.json` pins the same manifest and the same
+files (and more), so it is re-pinned with it (`calibrate66_claude.PROTOCOL_SHA256`). A task whose hidden tests were ever public cannot become
 a qualification task.
