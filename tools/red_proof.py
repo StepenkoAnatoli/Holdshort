@@ -42,7 +42,9 @@ tree, so an uncommitted change plays no part, unless a test reaches your checkou
 with an editable install of the repository imports it. Each run gets a repository of its own in a temporary folder, with
 its own HEAD and index, which borrows the objects (what `git clone --shared` makes, without copying your refs). `git
 worktree add` would write into your .git. All of it is removed at the end, also after an error, Ctrl-C or a SIGTERM. It can stay
-after a SIGKILL, after several signals within milliseconds, and where a test left a mount or another user's files in it.
+after a SIGKILL, after several signals within milliseconds, and where a test left a mount or another user's files in it,
+or folders nested too deep to delete; a message names it then, if the tool still can. A file system mounted in it is left
+alone where /proc/self/mountinfo tells of it (Linux); elsewhere its files are deleted too, as far as your rights go.
 
 How the runs are kept clean. The environment is made anew: PATH (its absolute entries), the locale, the time zone and
 what Windows needs to start a program; HOME and the temporary folder are inside the temporary folder. No other variable
@@ -145,6 +147,34 @@ class Stopped(BaseException):
 
     def __init__(self, signum: int):
         self.signum = signum
+
+
+class NotWritten(Exception):
+    """stdout did not take the report. Not an OSError: it is no fault of a file or of git, and asks for no second report."""
+
+
+_lost: list = []        # the output streams that took no more
+
+
+def _drop(stream) -> None:
+    """`stream` took no more: what is still written to it goes nowhere, and the exit code says so (_command)."""
+    _lost.append(stream)
+    os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _report(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except OSError as e:
+        raise NotWritten(str(e)) from None
+
+
+def _tell(text: str) -> None:
+    """On stderr. Where that is lost, everything else goes on as it would."""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except OSError:
+        _drop(sys.stderr)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -581,7 +611,7 @@ def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], ti
     if ended.timed_out:
         return Shown("inconclusive", f"the time limit of {timeout:g} s passed", f"{ended.cleanup_summary()}\n{said}")
     if ended.exit_cleanup == host_execution.FAILED:
-        print(f"red_proof: note: {ended.exit_cleanup_summary()}", file=sys.stderr)
+        _tell(f"red_proof: note: {ended.exit_cleanup_summary()}")
     try:
         text = result.read_text(encoding="utf-8")
         rows = [json.loads(text)] if test.endswith(".py") else [json.loads(row) for row in text.splitlines()]
@@ -598,37 +628,40 @@ def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], ti
 # the command
 # ---------------------------------------------------------------------------------------------------------------------
 def _remove(folder: Path) -> None:
-    """The temporary folder and all in it, not cut short by another Ctrl-C or SIGTERM. Nothing outside it is changed: not
-    the folder that holds it, not what a link in it leads to, not a file system that a test mounted in it."""
-    def unlock(path) -> None:           # a folder that its user cannot write holds its entries
-        with contextlib.suppress(OSError):
-            mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode) and mode & stat.S_IRWXU != stat.S_IRWXU:
-                os.chmod(path, stat.S_IRWXU)
-
+    """The temporary folder and all in it, not cut short by another Ctrl-C or SIGTERM. What goes wrong here costs nothing
+    but the folder, which is then named. Nothing outside it is changed: not the folder that holds it, not what a link in
+    it leads to, and not a file system that a test mounted in it, where /proc/self/mountinfo tells of that (Linux)."""
     def again(function, path, _):       # Windows does not delete a read-only file
         with contextlib.suppress(OSError):
             if os.name == "nt" and not os.path.islink(path):
                 os.chmod(path, stat.S_IRWXU)
                 function(path)
     mounted = False
-    with contextlib.suppress(OSError):  # Linux; the folder's name is random, and so in no other line
+    with contextlib.suppress(OSError):  # the folder's name is random, and so in no other line
         mounted = os.fsencode(folder.name) in Path("/proc/self/mountinfo").read_bytes()
     before = {s: signal.signal(s, signal.SIG_IGN) for s in STOPS}
     try:
+        inside = [] if mounted or os.name == "nt" or os.path.islink(folder) else [os.fspath(folder)]
+        while inside:                   # from the top down, and into no link: a locked folder keeps its entries
+            with contextlib.suppress(OSError):
+                top = inside.pop()
+                if os.lstat(top).st_mode & stat.S_IRWXU != stat.S_IRWXU:
+                    os.chmod(top, stat.S_IRWXU)
+                with os.scandir(top) as entries:
+                    inside += [e.path for e in entries if e.is_dir(follow_symlinks=False)]
         if not mounted:
-            unlock(folder)
-            if os.name != "nt" and not os.path.islink(folder):
-                for top, folders, _ in os.walk(folder):         # from the top down, and into no link
-                    for name in folders:
-                        unlock(os.path.join(top, name))
-            shutil.rmtree(folder, **{"onexc" if sys.version_info >= (3, 12) else "onerror": again})
+            with contextlib.suppress(RecursionError):       # up to Python 3.12, from about 1000 nested folders on
+                shutil.rmtree(folder, **{"onexc" if sys.version_info >= (3, 12) else "onerror": again})
+            if os.name != "nt" and os.path.isdir(folder) and not os.path.islink(folder):
+                subprocess.run(["rm", "-rf", "--", str(folder)], stdin=subprocess.DEVNULL, capture_output=True)
+    except Exception as e:
+        _tell(f"red_proof: the removal of the temporary folder failed: {type(e).__name__}: {e}")
     finally:
         for s, handler in before.items():
             signal.signal(s, handler)
     if os.path.lexists(folder):
-        print(f"red_proof: the temporary folder {folder} could not be removed whole; "
-              f"{'something is mounted in it: unmount that, then delete it' if mounted else 'delete it'}", file=sys.stderr)
+        _tell(f"red_proof: the temporary folder {folder} could not be removed whole; "
+              f"{'something is mounted in it: unmount that, then delete it' if mounted else 'delete it'}")
 
 
 def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: list[str], line: int | None,
@@ -688,16 +721,16 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
             *(f"{'test file' if i == 0 else 'also laid'}: {_line(p)} of the fix, sha256 {hashlib.sha256(d).hexdigest()}"
               for i, (p, d) in enumerate(laid)),
             f"run by:    {before.runner or after.runner or 'nothing'}, once on each commit"]
-    print("\n".join(rows))
+    _report("\n".join(rows))
     for label, shown in (("without the fix", before), ("with the fix", after)):
         if shown.detail:                # of a proof too: is it the failure that the fix is about?
-            print(f"--- {label} (may hold local paths; not for the pull request)\n{shown.detail.rstrip()}", file=sys.stderr)
+            _tell(f"--- {label} (may hold local paths; not for the pull request)\n{shown.detail.rstrip()}")
     changed = _git(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", older, fixed).stdout.split(b"\0")
     others = [n for n in map(os.fsdecode, changed) if n and n not in {p for p, _ in laid}]
     if others:
-        print("--- the fix also changes these files, and the older commit was run without that:",
-              *("  " + _line(n) for n in others[:10]), *([f"  and {len(others) - 10} more"] if others[10:] else []),
-              "If one of them is only a helper or data of the test, name it with --with.", sep="\n", file=sys.stderr)
+        _tell("\n".join(["--- the fix also changes these files, and the older commit was run without that:",
+                         *("  " + _line(n) for n in others[:10]), *([f"  and {len(others) - 10} more"] if others[10:] else []),
+                         "If one of them is only a helper or data of the test, name it with --with."]))
     return code
 
 
@@ -738,19 +771,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return prove(args.repo, args.test, args.text, args.fix, args.old, args.extra, args.line, args.timeout)
     except Refused as e:
-        print(f"red proof: INCONCLUSIVE: {_line(e.why)}")
+        _report(f"red proof: INCONCLUSIVE: {_line(e.why)}")
         if e.detail:
-            print(e.detail.rstrip(), file=sys.stderr)
+            _tell(e.detail.rstrip())
         return INCONCLUSIVE
     except OSError as e:
-        print("red proof: INCONCLUSIVE: a file, a folder or git could not be used")
-        print(f"red_proof: {e}", file=sys.stderr)
+        _report("red proof: INCONCLUSIVE: a file, a folder or git could not be used")
+        _tell(f"red_proof: {e}")
         return INCONCLUSIVE
     except KeyboardInterrupt:
-        print("red_proof: stopped; nothing is proven", file=sys.stderr)
+        _tell("red_proof: stopped; nothing is proven")
         return 130
     except Stopped as e:
-        print("red_proof: stopped; nothing is proven", file=sys.stderr)
+        _tell("red_proof: stopped; nothing is proven")
         return 128 + e.signum
     finally:
         for s, handler in before.items():
@@ -760,26 +793,23 @@ def main(argv: list[str] | None = None) -> int:
 def _command() -> int:
     """main(), and exit code 2 where output was lost: its reader is gone, or a disk is full. Python's own code would be 1,
     which is a verdict here, or 120."""
-    lost = sys.stdout is None           # closed by the caller. Without a stderr, print() would write its text to stdout
+    shut = sys.stdout is None           # by the caller. Without a stderr, print() would write its text to stdout
     sys.stdout, sys.stderr = (stream or open(os.devnull, "w", encoding="utf-8") for stream in (sys.stdout, sys.stderr))
     try:
         code = main()
-        if lost:
-            raise OSError("stdout is closed")
-        sys.stdout.flush()
+        if shut:
+            raise NotWritten("stdout is closed")
     except SystemExit as e:             # argparse
         code = e.code
     except Exception as e:
         code = INCONCLUSIVE
-        with contextlib.suppress(OSError):
-            print(f"red_proof: the report is not complete: {type(e).__name__}: {e}", file=sys.stderr)
+        _tell(f"red_proof: the report is not complete: {type(e).__name__}: {e}")
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
-        except OSError:
-            lost = True
-            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())      # Python flushes it once more
-    return INCONCLUSIVE if lost else code
+        except OSError:                 # and Python would flush it once more
+            _drop(stream)
+    return INCONCLUSIVE if _lost else code
 
 
 if __name__ == "__main__":

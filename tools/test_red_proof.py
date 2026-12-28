@@ -411,6 +411,12 @@ class Python(Repo):
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(self.tmp.stat().st_mode), 0o755)
 
+    def test_a_very_deep_folder_costs_neither_the_report_nor_the_folder(self):
+        # break test of ce7081d5: up to Python 3.12 the removal raised RecursionError before the report was printed
+        self.two(suite(f"import tempfile\nhere = os.getcwd()\nos.chdir(tempfile.mkdtemp())\nfor n in range(1100):\n"
+                       f"    os.mkdir('d')\n    os.chdir('d')\nos.chdir(here)\n{WANT}"))
+        self.expect(0, "PROVEN")
+
     def test_the_reader_is_told_what_else_the_fix_changes(self):
         # break test of 936f5957: a helper that only the fix has made the test fail at its assertion, which is "proven"
         self.old = self.commit({"calc.py": BUG})
@@ -448,6 +454,7 @@ class Python(Repo):
                 read, write = os.pipe()
                 os.close(read)
                 os.dup2(write, fd)
+        whole = {}
         for unbuffered in ({}, {"PYTHONUNBUFFERED": "1"}):
             for what, out, err, code in cases:
                 for command, want in ((self.command(), code), (usage, 2), (refused, 2)):
@@ -458,6 +465,9 @@ class Python(Repo):
                         self.assertEqual(p.returncode, want, p.stdout + p.stderr)
                         self.assertNotIn("Exception ignored", p.stderr)
                         self.assertNotIn("may hold local paths", p.stdout)
+                        if not out:     # break test of ce7081d5: a second verdict, for a lost stderr
+                            self.assertEqual(p.stdout, whole.setdefault(tuple(command), p.stdout))
+                            self.assertEqual(p.stdout.count("red proof: "), 0 if command == usage else 1)
                         self.assertEqual(os.listdir(self.tmp), [])
                         if out and not err and command == self.command():
                             self.assertRegex(p.stderr.splitlines()[-1], "^red_proof: the report is not complete")
@@ -674,6 +684,11 @@ class Removal(unittest.TestCase):
     def test_what_cannot_be_deleted_is_named_and_nothing_else_is_changed(self):
         self.assertIn("could not be removed whole", self.removed("", mode=0o555))
         self.assertEqual(os.listdir(self.tmp), ["red-proof-x"])
+        # an error of another kind in the removal costs nothing either, nor does a stderr that takes no message
+        fail = "def fail(*a, **k): raise RecursionError\ntool.shutil.rmtree = tool.subprocess.run = fail\n"
+        self.assertIn("could not be removed whole", self.removed(fail))
+        if os.path.exists("/dev/full"):
+            self.assertEqual(self.removed(fail + "os.dup2(os.open('/dev/full', os.O_WRONLY), 2)"), "")
 
     def test_a_link_out_of_the_folder_is_removed_and_its_target_is_left(self):
         links = "".join(f"os.symlink(os.path.abspath('outside{f}'), 'tmp/red-proof-x/old/{n}')\n" for n, f in (("b", ""), ("c", "/f")))
