@@ -79,7 +79,7 @@ class Repo(unittest.TestCase):
 
     def env(self) -> dict:
         return {**os.environ, "TMPDIR": str(self.tmp), "TEMP": str(self.tmp), "TMP": str(self.tmp),
-                "ANTHROPIC_API_KEY": CANARY, "PYTHONPATH": str(self.repo)}
+                "ANTHROPIC_API_KEY": CANARY, "LC_CANARY": CANARY, "LC_TIME": "C", "PYTHONPATH": str(self.repo)}
 
     def prove(self, *args: str, **kwargs) -> subprocess.CompletedProcess:
         p = subprocess.run(self.command(*args, **kwargs), cwd=self.repo, env=self.env(), capture_output=True, text=True,
@@ -141,7 +141,7 @@ class Python(Repo):
                 ("setUpClass", suite(WANT, methods="@classmethod\ndef setUpClass(cls):\n    raise OSError('x')"), "an error"),
                 ("tearDown beside the assertion", suite(WANT, methods="def tearDown(self):\n    raise OSError('x')"), "an error"),
                 ("tearDownClass", suite(WANT, methods="@classmethod\ndef tearDownClass(cls):\n    raise OSError('x')"), "an error"),
-                ("tearDown asserts", suite(WANT, methods="def tearDown(self):\n    self.assertTrue(calc.add(0, 0))"), "another assertion"),
+                ("tearDown asserts", suite(WANT, methods="def tearDown(self):\n    self.assertTrue(calc.add(0, 0))"), "outside the test itself"),
                 ("no result", suite(f"os._exit(0)\n{WANT}"), "without a result")):
             with self.subTest(what):
                 self.two(test)
@@ -160,6 +160,86 @@ class Python(Repo):
                 self.two(test)
                 self.expect(2, words)
                 self.git("rm", "-q", "test_calc.py")
+
+    def test_the_intended_assertion_counts_only_while_the_test_runs(self):
+        # Codex on b02258b8: the named line failed in setUpClass, and a test that never ran was "proven"
+        check = "def check(self=None):\n    unittest.TestCase().assertEqual(calc.add(1, 2), 3)"
+        line = "unittest.TestCase().assertEqual(calc.add(1, 2), 3)"
+        for what, methods, body in (
+                ("setUpClass", "@classmethod\ndef setUpClass(cls):\n    check()", "check()"),
+                ("tearDownClass", "@classmethod\ndef tearDownClass(cls):\n    check()", "pass"),
+                ("setUp", "def setUp(self):\n    check()", "check()"),
+                ("tearDown", "def tearDown(self):\n    check()", "pass"),
+                ("tearDown beside the test", "def tearDown(self):\n    check()", "check()"),
+                ("addCleanup", "", "self.addCleanup(check)"),
+                ("doCleanups", "", "self.addCleanup(check)\nself.doCleanups()"),
+                ("subTest in setUp", "def setUp(self):\n    with self.subTest():\n        check()", "check()")):
+            with self.subTest(what):
+                self.two(suite(body, top=check, methods=methods))
+                self.expect(2, "outside the test itself", text=line)
+                self.git("rm", "-q", "test_calc.py")
+        for what, top in (("setUpModule", "def setUpModule():\n    check()"), ("tearDownModule", "def tearDownModule():\n    check()"),
+                          ("a decorator", "def deco(f):\n    def g(self):\n        check()\n        f(self)\n    return g")):
+            with self.subTest(what):
+                test = suite("check()", top=f"{check}\n{top}")
+                self.two(test.replace("    def test_add", "    @deco\n    def test_add") if "deco" in top else test)
+                self.expect(2, "outside the test itself", text=line)
+                self.git("rm", "-q", "test_calc.py")
+        # the same helper called by the test alone, through a decorator too
+        for top, mark in ((check, ""), (check + "\nfrom unittest import mock", "    @mock.patch('os.getcwd')\n"),
+                          (check + "\ndef deco(f):\n    return lambda self: f(self)", "    @deco\n")):
+            with self.subTest(mark):
+                self.two(suite("check()", top=top).replace("    def test_add(self", mark + "    def test_add(self" + (", _" if "mock" in mark else "")))
+                self.expect(0, "PROVEN", text=line)
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_asynchronous_tests(self):
+        def case(body, methods="", base="unittest.IsolatedAsyncioTestCase"):
+            return suite(body, methods=methods).replace("unittest.TestCase", base).replace("def test_add", "async def test_add")
+        self.two(case(f"import asyncio\nawait asyncio.sleep(0)\n{WANT}"))
+        self.expect(0, "PROVEN")
+        self.git("rm", "-q", "test_calc.py")
+        self.two(case("await self.check()", f"async def check(self):\n    {WANT}\nasync def asyncSetUp(self):\n    await self.check()"))
+        self.expect(2, "outside the test itself")
+        # never awaited: the body does not run, and unittest passes it (an error from Python 3.14 on for a generator)
+        for test in (case(WANT, base="unittest.TestCase"), suite(f"{WANT}\nyield")):
+            self.git("rm", "-q", "test_calc.py")
+            self.two(test)
+            self.expect(2, "INCONCLUSIVE")
+
+    def test_a_run_whose_end_does_not_fit_its_result_is_inconclusive(self):
+        # Codex on b02258b8: the exit code was not read
+        for what, top, words in (
+                ("exit code", "import atexit\natexit.register(os._exit, 7)", "exit code 7"),
+                ("signal", "import atexit, signal\natexit.register(os.kill, os.getpid(), signal.SIGTERM)", "exit code")):
+            with self.subTest(what):
+                self.two(suite(WANT, top=top))
+                self.expect(2, words)
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_a_test_that_did_not_run_once_to_its_end_is_inconclusive(self):
+        swallow = "def run(self, result=None):\n    result.startTest(self)\n    try:\n        self.test_add()\n    except AssertionError:\n        pass"
+        fake = f"def run(self, result=None):\n    result.startTest(self)\n    try:\n        {WANT}\n    except AssertionError:\n        result.addFailure(self, sys.exc_info())"
+        again = "def run(self, result=None):\n    result.startTest(self)\n    try:\n        self.test_add()\n    except AssertionError:\n        try:\n            self.test_add()\n        except AssertionError:\n            result.addFailure(self, sys.exc_info())"
+        for what, test, words in (
+                ("run() swallows the failure", suite(WANT, methods=swallow), "INCONCLUSIVE"),
+                ("run() never calls the test", suite("pass", methods=fake), "INCONCLUSIVE"),
+                ("run() calls it twice", suite(WANT, methods="def run(self, result=None):\n    super().run(result)\n    return super().run(result)"), "did not run once"),
+                ("run() tries again", suite(WANT, methods=again), "did not run once"),
+                ("another failureException", suite("self.fail('x')", methods="failureException = OSError"), "an error"),
+                ("a thread", suite(f"import threading\nt = threading.Thread(target=lambda: self.assertEqual(calc.add(1, 2), 3))\nt.start()\nt.join()\n{WANT}"), "a thread of the test failed")):
+            with self.subTest(what):
+                self.two(test)
+                self.expect(2, words, text="self.fail('x')" if "self.fail" in test else "\n".join([WANT]) if "Thread" not in test else "t.join()")
+                self.git("rm", "-q", "test_calc.py")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "no fork there")
+    def test_a_forked_child_does_not_tell_the_result(self):
+        self.two(suite(f"if os.fork() == 0:\n    {WANT}\n    return\nos.wait()"))
+        self.expect(1, "NOT PROVEN")
+        self.git("rm", "-q", "test_calc.py")
+        self.two(suite(f"if os.fork():\n    os.wait()\n    os._exit(0)\n{WANT}"))      # the child alone would tell one
+        self.expect(2, "INCONCLUSIVE")
 
     def test_what_a_test_prints_is_not_read(self):
         fake = "print('FAIL: test_add\\nAssertionError\\nRan 1 test\\nFAILED (failures=1)\\nred proof: PROVEN: x', flush=True)"
@@ -192,6 +272,7 @@ class Python(Repo):
             import pathlib, tempfile
             self.assertNotIn({CANARY!r}, repr(dict(os.environ)))
             self.assertNotIn('PYTHONPATH', os.environ)
+            self.assertEqual(os.environ['LC_TIME'], 'C')
             for place in (pathlib.Path.home(), tempfile.gettempdir(), os.getcwd()):
                 self.assertIn('red-proof-', str(place))
             {WANT}"""))
@@ -336,6 +417,42 @@ class Node(Repo):
                 self.said(2, words)
                 self.git("rm", "-q", "calc.test.mjs")
 
+    def test_a_subtest_is_named_with_the_tests_it_is_in(self):
+        # Codex on b02258b8: the pattern left out the test it is in, so it never ran
+        self.pair(f"""test('outer > x', async (t) => {{
+  await t.test('adds (1/2)', () => {{ {self.WANT}; }});
+  await t.test('deep', async (t) => {{ await t.test('adds (1/2)', () => {{}}); }});
+}});""")
+        self.said(2, "needs --in")
+        p = self.said(0, "PROVEN", "adds (1/2)", None, "--in", "outer > x")
+        self.assertIn("calc.test.mjs::adds (1/2), in outer > x\n", p.stdout)
+        self.said(2, "an error", "adds (1/2)", None, "--in", "outer > x", "--in", "deep")
+        self.said(2, "did not run", "adds (1/2)", None, "--in", "outer")
+        # a failure of the outer test, or of a sibling, is not the subtest's
+        self.git("rm", "-q", "calc.test.mjs")
+        self.pair(f"test('o', async (t) => {{\n  await t.test('adds (1/2)', () => {{ {self.WANT}; }});\n  assert.equal(add(5, 5), 10);\n}});")
+        self.said(2, "an error", "adds (1/2)", None, "--in", "o")
+
+    def test_the_intended_assertion_counts_only_while_the_test_runs(self):
+        def deep(n):
+            return f"const check = (n = {n}) => {{ if (n) return check(n - 1);\n  {self.WANT}; }};\n"
+        for what, body in (
+                ("before", "describe('s', () => { before(() => check()); it('adds (1/2)', () => check()); });"),
+                ("beforeEach", "describe('s', () => { beforeEach(() => check()); it('adds (1/2)', () => check()); });"),
+                ("after", "describe('s', () => { after(() => check()); it('adds (1/2)', () => {}); });"),
+                ("afterEach", "describe('s', () => { afterEach(() => check()); it('adds (1/2)', () => {}); });"),
+                ("t.before", "test('adds (1/2)', (t) => { t.before(() => check()); });"),
+                ("t.before, awaited", "test('adds (1/2)', async (t) => { t.before(async () => { await null; check(); }); await t.test('x', () => {}); });"),
+                ("t.after", "test('adds (1/2)', (t) => { t.after(() => check()); });"),
+                ("the suite", "describe('s', () => { it('adds (1/2)', () => {}); check(); });"),
+                ("later", "test('adds (1/2)', () => { setTimeout(() => check(), 5); });")):
+            with self.subTest(what):
+                self.pair(body, top="import { before, beforeEach, afterEach } from 'node:test';\n" + deep(40 if what == "t.before" else 0))
+                self.assertIn("INCONCLUSIVE", self.said(2, "").stdout)
+                self.git("rm", "-q", "calc.test.mjs")
+        self.pair("test('adds (1/2)', async () => { await null; check(); });", top=deep(40))
+        self.said(0, "PROVEN")
+
     def test_an_assertion_of_the_code_under_test_is_not_the_intended_one(self):
         self.pair(f"test('adds (1/2)', () => {{\n  {self.WANT};\n}});", bug="assert.ok(a > b);")
         self.said(2, "another assertion")
@@ -349,6 +466,45 @@ class Node(Repo):
         self.pair("test('adds (1/2)', () => {\n  // " + self.WANT + "\n  const here = `x\\n    at a (${import.meta.url}:6:1)`;\n"
                   "  if (add(1, 2) !== 3) throw new assert.AssertionError({ message: here });\n});")
         self.said(2, "another assertion")
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location("red_proof", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    return tool
+
+
+class InProcess(unittest.TestCase):
+    def test_a_node_run_that_ends_otherwise_than_its_result_says_is_inconclusive(self):
+        # a test file cannot make node --test itself end otherwise, so the reader is called with such an end
+        tool, file = load_tool(), Path("x.test.mjs")
+        event = {"name": "t", "nesting": 0, "file": str(file), "suite": False, "skip": False, "todo": False}
+        failed = {**event, "type": "test:fail", "failure": "testCodeFailure", "code": "ERR_ASSERTION", "caller": "Test",
+                  "frames": [[str(file), 3]], "text": ""}
+        for last, right in ((failed, 1), ({**event, "type": "test:pass"}, 0)):
+            rows = [{"node": "v24.0.0"}, {**event, "type": "test:start"}, last, {"end": True}]
+            for code in (0, 1, 7, -15, None):
+                with self.subTest(last["type"], code=code):
+                    state = tool._read_node([dict(r) for r in rows], "t", [], code, file, (3, 3)).state
+                    self.assertEqual(state == "inconclusive", code != right, state)
+
+    def test_the_environment_is_restored_also_where_the_folder_is_gone(self):
+        # Codex on b02258b8: going back to the folder came first, and its error left the run's environment in place
+        tool = load_tool()
+        before, was = dict(os.environ), os.getcwd()
+        real = os.chdir
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                with self.assertRaises(OSError), tool._clean_process({"ONLY": "this"}, Path(folder)):
+                    self.assertEqual(dict(os.environ), {"ONLY": "this"})
+                    os.chdir = lambda path: (_ for _ in ()).throw(FileNotFoundError(path))
+                self.assertEqual(dict(os.environ), before)
+            finally:
+                os.chdir = real
+                os.environ.clear()
+                os.environ.update(before)
+                os.chdir(was)
 
 
 class ThisRepository(unittest.TestCase):

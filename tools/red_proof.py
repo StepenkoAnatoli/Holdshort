@@ -11,16 +11,20 @@ the network. The clean environment below keeps keys out of the tests' way; it is
 
 What counts as proof (exit 0, "PROVEN"):
 - on the older commit the test runs and fails at the intended assertion: an AssertionError (Node: ERR_ASSERTION) raised
-  by the line --assert names, in the test file, and nothing else goes wrong;
+  by the line --assert names, in the test file, while the test itself runs, and nothing else goes wrong;
 - on the fix the same test, byte for byte, passes.
 Exit 1, "NOT PROVEN": the test passes on the older commit, or fails at an assertion on the fix.
 Exit 2, "INCONCLUSIVE": anything else, on either commit. The test is missing, is there twice, was skipped or marked as an
-expected failure or a todo; an import, a set-up, a tear-down or a clean-up failed; another assertion failed, or one in
-the code under test; the time limit passed; the run ended without a result. Also a usage error.
+expected failure or a todo; an import failed; a set-up, a tear-down, a clean-up or a hook failed, also at the intended
+assertion; another assertion failed, or one in the code under test; the test did not run once from its start to its end,
+or gave back a coroutine or a generator that nobody ran; a thread of it failed; the time limit passed; the run ended
+without a result, or with an exit code that does not fit it. Also a usage error.
 130 or 128+n: stopped by a signal; the runs' processes and the copies are gone.
 
 --test   <file>::<test>. Python (.py): Class.test_method, or test_method where one class has it. Node (.js, .mjs,
          .cjs): the title of a test() or it(), exactly.
+--in     Node: the test is a subtest, made with t.test() in the test of this title; for a deeper one, name each, the
+         outermost first. All of the outermost test runs, so another failure in it is inconclusive.
 --assert text of the line on which the assertion begins. It must be on one line of the file (Python: of the test's own
          body, if it is there); --line says which where it is on several.
 --with   another file of the fix the test needs on the older commit (a helper, a fixture); may be repeated. The report
@@ -45,7 +49,8 @@ Details that may hold local paths go to stderr.
 
 What it does not do. Each commit is run once, so a flaky test can still be "proven". Nothing is installed in the
 copies: a test that needs node_modules, or a file git does not track, is inconclusive. An assertion inside a helper
-counts when the helper is in the test file (name the helper's line), not when it is in another file.
+counts when the helper is in the test file (name the helper's line), not when it is in another file. The same holds for
+an assertion in a decorator of the test. In a subTest() block, the block has to be in the test method itself.
 """
 from __future__ import annotations
 
@@ -70,18 +75,25 @@ NODE_FILES = (".js", ".mjs", ".cjs")
 DEFAULT_TIMEOUT = 600.0
 STOPS = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
 # What a run's environment keeps of the caller's: nothing here holds a key. The rest is dropped, not filtered by name.
-KEPT = ("LANG", "LANGUAGE", "TZ", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")
+KEPT = ("LANG", "LANGUAGE", "LC_ALL", "LC_ADDRESS", "LC_COLLATE", "LC_CTYPE", "LC_IDENTIFICATION", "LC_MEASUREMENT",
+        "LC_MESSAGES", "LC_MONETARY", "LC_NAME", "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME", "TZ", "SYSTEMROOT",
+        "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT")
 
 # Given to `node --test`: one JSON line per event, written to the result file.
 NODE_REPORTER = r"""
-const frames = (error) => {
-  let text = String(error?.stack ?? '');
+const stack = (error) => {
+  const text = String(error?.stack ?? '');
   const message = String(error?.message ?? '');
   const at = message ? text.indexOf(message) : -1;       // a message can hold lines that look like frames
-  if (at >= 0) text = text.slice(at + message.length);
-  return text.split('\n').map((l) => /^\s+at (?:.*\()?((?:file|node):.*?|\/.*?|[A-Za-z]:\\.*?):(\d+):\d+\)?$/.exec(l))
+  return at >= 0 ? text.slice(at + message.length) : text;
+};
+const frames = (error) => {
+  return stack(error).split('\n').map((l) => /^\s+at (?:.*\()?((?:file|node):.*?|\/.*?|[A-Za-z]:\\.*?):(\d+):\d+\)?$/.exec(l))
     .filter(Boolean).map((m) => [m[1], Number(m[2])]).filter(([f]) => !f.startsWith('node:'));
 };
+// what of node's runner called the code that failed: Test for a test's own function, TestHook or Suite otherwise. An
+// assertion in a hook made with t.before() is reported as the test's own failure, and only this tells the two apart
+const caller = (error) => /^\s+at (?:async )?(\w+)\.(?:run|runInAsyncScope) \(node:/m.exec(stack(error))?.[1] ?? null;
 export default async function* (source) {
   yield JSON.stringify({ node: process.version }) + '\n';
   for await (const { type, data } of source) {
@@ -91,7 +103,7 @@ export default async function* (source) {
     yield JSON.stringify({
       type, name: data.name, nesting: data.nesting, suite: data.details?.type === 'suite',
       skip: data.skip !== undefined && data.skip !== false, todo: data.todo !== undefined && data.todo !== false,
-      failure: e?.failureType ?? null, code: cause?.code ?? null, frames: frames(cause), text: String(cause?.stack ?? cause ?? e ?? ''),
+      failure: e?.failureType ?? null, code: cause?.code ?? null, frames: frames(cause), caller: caller(cause), text: String(cause?.stack ?? cause ?? e ?? ''),
     }) + '\n';
   }
   yield JSON.stringify({ end: true }) + '\n';
@@ -236,16 +248,20 @@ def _assertion(source: bytes, text: str, line: int | None, python: bool, test) -
 # ---------------------------------------------------------------------------------------------------------------------
 def _run_python_test(file: str, name: str, result_file: str) -> int:
     """Run one unittest test of `file` and write what happened as JSON. The working directory is the copy's top."""
+    import functools
     import importlib.util
+    import inspect
+    import threading
     import traceback
     import unittest
 
+    process = os.getpid()
     events: list[dict] = []
 
     def failure(kind: str, err) -> None:
         cls, value, tb = err
         events.append({"kind": kind, "assertion": issubclass(cls, AssertionError),
-                       "frames": [[f.f_code.co_filename, n] for f, n in traceback.walk_tb(tb)],
+                       "frames": [[f.f_code.co_filename, n, f.f_code.co_name] for f, n in traceback.walk_tb(tb)],
                        "text": "".join(traceback.format_exception(cls, value, tb))})
 
     class Record(unittest.TestResult):
@@ -274,7 +290,32 @@ def _run_python_test(file: str, name: str, result_file: str) -> int:
             super().addUnexpectedSuccess(test)
             events.append({"kind": "expected-failure"})
 
-    out: dict = {"ran": 0, "events": events}
+    out: dict = {"ran": 0, "entered": 0, "ended": 0, "events": events}
+
+    def watched(method):
+        """`method`, counted when it starts and when it ends without an error; its frame shows that the test was running."""
+        def ended(value):
+            if inspect.isawaitable(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
+                events.append({"kind": "not-run"})      # its body never ran, and unittest calls that a pass
+            out["ended"] += 1
+            return value
+
+        if inspect.iscoroutinefunction(method):
+            @functools.wraps(method)
+            async def red_proof_calls_the_test(*args, **kwargs):
+                out["entered"] += 1
+                return ended(await method(*args, **kwargs))
+        else:
+            @functools.wraps(method)
+            def red_proof_calls_the_test(*args, **kwargs):
+                out["entered"] += 1
+                return ended(method(*args, **kwargs))
+        return red_proof_calls_the_test
+
+    def thread_failed(args):
+        if args.exc_type is not SystemExit:
+            failure("thread", (args.exc_type, args.exc_value, args.exc_traceback))
+    threading.excepthook = thread_failed
     path = os.path.abspath(file)
     # as `python <file>` finds its neighbours, and as `python -m unittest` finds the packages at the top
     sys.path[:0] = [os.path.dirname(path), os.getcwd()]
@@ -293,8 +334,16 @@ def _run_python_test(file: str, name: str, result_file: str) -> int:
             out["missing"] = True
         else:
             record = Record()
-            unittest.TestSuite([unittest.defaultTestLoader.suiteClass([cls(method)])]).run(record)
-            out["ran"] = record.testsRun
+            try:
+                test = cls(method)
+                setattr(test, method, watched(getattr(test, method)))
+            except Exception:       # a class that does not let itself be made or changed: nothing can be said of its test
+                out["load"] = traceback.format_exc()
+            else:
+                unittest.TestSuite([unittest.TestSuite([test])]).run(record)
+                out["ran"] = record.testsRun
+    if os.getpid() != process:      # a test that forked, and whose child came back here: the parent tells the result
+        os._exit(1)
     out["end"] = True
     Path(result_file).write_text(json.dumps(out), encoding="utf-8")
     return 0
@@ -321,13 +370,13 @@ def _clean_process(env: dict, cwd: Path):
         os.chdir(cwd)
         yield
     finally:
-        os.chdir(was)
-        os.environ.clear()
+        os.environ.clear()              # first: going back can fail, and the environment is this process's again then too
         os.environ.update(before)
+        os.chdir(was)
 
 
 def _clean_env(home: Path, tmp: Path, empty: Path) -> dict:
-    env = {k: v for k, v in os.environ.items() if k.upper() in KEPT or k.upper().startswith("LC_")}
+    env = {k: v for k, v in os.environ.items() if k.upper() in KEPT}
     env["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
     env.update({k: str(home) for k in ("HOME", "USERPROFILE")}, **{k: str(tmp) for k in ("TMPDIR", "TMP", "TEMP")})
     env.update(GIT_CONFIG_GLOBAL=str(empty), PYTHONDONTWRITEBYTECODE="1")
@@ -343,11 +392,15 @@ def _same_file(name: str, path: Path) -> bool:
 
 
 def _judge(failures: list[dict], test_file: Path, span: tuple[int, int], runner: str) -> Shown:
-    """`failures`, not empty: each must be an assertion of the intended line."""
+    """`failures`, not empty: each must be an assertion of the intended line, raised while the test itself ran."""
     for f in failures:
         if not f["assertion"]:
             return Shown("inconclusive", "an error, not a failed assertion, ended the test, its set-up or its clean-up",
                          f["text"], runner)
+    for f in failures:
+        if not f["in_test"]:
+            return Shown("inconclusive", "an assertion failed outside the test itself: in a set-up, a tear-down, a clean-up "
+                                         "or a hook", f["text"], runner)
     for f in failures:
         # the frame that raised it: in the test file. An assertion of the code under test, or of a helper elsewhere, is
         # not the one named, though the test's line that called it is
@@ -357,43 +410,75 @@ def _judge(failures: list[dict], test_file: Path, span: tuple[int, int], runner:
     return Shown("fails", "it fails at the intended assertion", failures[0]["text"], runner)
 
 
-def _read_python(doc: dict, test_file: Path, span: tuple[int, int]) -> Shown:
+def _read_python(doc: dict, returncode: int | None, test_file: Path, span: tuple[int, int], name: str,
+                 lines: tuple[int, int] | None) -> Shown:
+    """`lines`: where the test method stands in the test file, or None where a base class or code makes it."""
     import unittest
     runner = "Python " + sys.version.split()[0]
     if "load" in doc:
         return Shown("inconclusive", "the test file could not be loaded (an import or set-up error)", doc["load"], runner)
+    if returncode != 0:
+        return Shown("inconclusive", f"the run ended with exit code {returncode} after its result", "", runner)
     if doc.get("missing"):
         return Shown("inconclusive", "the test is not in the test file's class", "", runner)
     kinds = {e["kind"] for e in doc["events"]}
-    for kind, why in (("skip", "the test, or a part of it, was skipped"), ("expected-failure", "the test is marked as an expected failure")):
+    for kind, why in (("skip", "the test, or a part of it, was skipped"), ("expected-failure", "the test is marked as an expected failure"),
+                      ("not-run", "the test gave back a coroutine or a generator, which nobody ran"),
+                      ("thread", "a thread of the test failed")):
         if kind in kinds:
             return Shown("inconclusive", why, "\n".join(e.get("text", "") for e in doc["events"]), runner)
     package = os.path.dirname(os.path.realpath(unittest.__file__))
+    method = name.rpartition(".")[2]
+
+    def the_test(frame) -> bool:
+        if lines is None:
+            return False
+        return frame[2] == method and lines[0] <= frame[1] <= lines[1] and _same_file(frame[0], test_file)
+
+    def in_test(frames) -> bool:
+        """Whether the test itself was running: this file's watched() is among the callers, or, for a subTest() block,
+        whose failure is caught inside the test, the first frame but unittest's is the test method."""
+        own = [f for f in frames if os.path.dirname(os.path.realpath(f[0])) != package]
+        if not own:
+            return False
+        if any(f[2] == "red_proof_calls_the_test" and _same_file(f[0], Path(__file__)) for f in own):
+            return lines is None or any(the_test(f) for f in own)
+        return the_test(own[0])
+
     failures = []
     for e in doc["events"]:
         # innermost first, without unittest's own frames: what is first then called the assertion, or is it
         frames = list(reversed(e["frames"]))
         while frames and os.path.dirname(os.path.realpath(frames[0][0])) == package:
             frames.pop(0)
-        failures.append({**e, "frames": frames})
+        failures.append({**e, "frames": frames, "in_test": in_test(e["frames"])})
+    if (doc["ran"], doc["entered"]) != (1, 1) and all(f["in_test"] for f in failures):
+        return Shown("inconclusive", "the test did not run once", "", runner)
     if failures:
         return _judge(failures, test_file, span, runner)
-    if doc["ran"] != 1:
-        return Shown("inconclusive", "the test did not run", "", runner)
+    if doc["ended"] != 1:           # its error was swallowed, by a run() of its class, say
+        return Shown("inconclusive", "the test did not run to its end, and no failure was reported", "", runner)
     return Shown("passes", "it passes", "", runner)
 
 
-def _read_node(rows: list[dict], name: str, returncode: int | None, test_file: Path, span: tuple[int, int]) -> Shown:
+def _read_node(rows: list[dict], name: str, inside: list[str], returncode: int | None, test_file: Path,
+               span: tuple[int, int]) -> Shown:
     runner = "Node " + str(rows[0].get("node", "?")).lstrip("v")
     events = rows[1:-1]
+    above: dict[int, str] = {}      # the title last started at each level: those above an event are what it is in
+    for e in events:
+        if e["type"] == "test:start":
+            above[e["nesting"]] = e["name"]
+        e["in"] = [above.get(n) for n in range(e["nesting"])]
     # the target's own events: from its start to its end, its subtests' between them
     ends = [i for i, e in enumerate(events) if e["type"] != "test:start" and e["name"] == name and not e["suite"]
-            and not _is_file(e, test_file)]
+            and not _is_file(e, test_file) and (not inside or e["in"] == inside)]
     if len(ends) > 1:
         return Shown("inconclusive", "more than one test of that title ran", "", runner)
     failed = [e for e in events if e["type"] == "test:fail"]
     if not ends:
-        return Shown("inconclusive", "the test did not run (no such title, or the file could not be loaded)",
+        return Shown("inconclusive", "the test did not run (no such title, or the file could not be loaded; a "
+                     "subtest needs --in with the title of its test)",
                      "\n".join(e["text"] for e in failed), runner)
     end = events[ends[0]]
     start = next((i for i in range(ends[0], -1, -1) if events[i]["type"] == "test:start" and events[i]["name"] == name
@@ -406,8 +491,11 @@ def _read_node(rows: list[dict], name: str, returncode: int | None, test_file: P
     if any(e["skip"] or e["todo"] for e in own + around):
         return Shown("inconclusive", "the test, or a part of it, was skipped or is a todo", "", runner)
     real = [{"assertion": e["failure"] == "testCodeFailure" and e["code"] == "ERR_ASSERTION" and id(e) in mine,
-             "frames": e["frames"], "text": e["text"]} for e in failed if e["failure"] != "subtestsFailed"]
+             "in_test": e["caller"] == "Test", "frames": e["frames"], "text": e["text"]}
+            for e in failed if e["failure"] != "subtestsFailed"]
     if real:
+        if returncode != 1:         # what node --test ends with after a failed test
+            return Shown("inconclusive", f"the run ended with exit code {returncode} after its result", "", runner)
         return _judge(real, test_file, span, runner)
     if failed or returncode != 0:
         return Shown("inconclusive", "the run failed outside the test", "\n".join(e["text"] for e in failed), runner)
@@ -419,7 +507,8 @@ def _is_file(event: dict, test_file: Path) -> bool:
     return event["nesting"] == 0 and os.path.isabs(event["name"]) and _same_file(event["name"], test_file)
 
 
-def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], timeout: float) -> Shown:
+def _run(copy: Path, work: Path, test: str, name: str, inside: list[str], lines: tuple[int, int] | None,
+         span: tuple[int, int], timeout: float) -> Shown:
     import host_execution
     home, tmp, result, empty = (work / n for n in ("home", "tmp", "result", "gitconfig"))
     for folder in (home, tmp):
@@ -435,7 +524,9 @@ def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], ti
             return Shown("inconclusive", "node is not on PATH")
         reporter = work / "reporter.mjs"
         reporter.write_text(NODE_REPORTER, encoding="utf-8")
-        title = "".join("\\" + c if c in r"\^$.*+?()[]{}|/" else c for c in name)
+        # --in: all of the outermost test runs, since a pattern does not reach its subtests
+        title = "".join("\\" + c if c in r"\^$.*+?()[]{}|/" else c for c in (inside or [name])[0])
+        env["NODE_OPTIONS"] = "--stack-trace-limit=200"      # so that a stack reaches the runner's own frames (caller)
         cmd = [node, "--test", f"--test-name-pattern=/^{title}$/", f"--test-reporter={reporter.as_uri()}",
                f"--test-reporter-destination={result}", str(test_file)]
     try:
@@ -456,8 +547,8 @@ def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], ti
     if not rows or not rows[-1].get("end"):
         return Shown("inconclusive", "the run ended without a result", said)
     if test.endswith(".py"):
-        return _read_python(rows[0], test_file, span)
-    return _read_node(rows, name, ended.returncode, test_file, span)
+        return _read_python(rows[0], ended.returncode, test_file, span, name, lines)
+    return _read_node(rows, name, inside, ended.returncode, test_file, span)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -485,7 +576,7 @@ def _remove(folder: Path) -> None:
 
 
 def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: list[str], line: int | None,
-          timeout: float) -> int:
+          timeout: float, inside: list[str]) -> int:
     top = _ask(repo, "rev-parse", "--show-toplevel") or _ask(repo, "rev-parse", "--absolute-git-dir")
     if not top:
         raise Refused("this is not a git repository")
@@ -493,7 +584,9 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
     file, sep, name = test.partition("::")
     if not sep or not name or not file.endswith((".py", *NODE_FILES)):
         raise Refused("--test takes <file>::<test>, a .py, .js, .mjs or .cjs file")
-    if not name.isprintable():
+    if inside and file.endswith(".py"):
+        raise Refused("--in is for a subtest of a Node test")
+    if not "".join([name, *inside]).isprintable():
         raise Refused("--test: a title with a line break or a control character cannot be named")
     fixed = _commit(repo, fix, "--fix")
     older = _commit(repo, old if old is not None else fixed + "^1", "--old" if old is not None else "the fix's first parent")
@@ -504,6 +597,7 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
     python, definition = file.endswith(".py"), None
     if python:
         name, definition = _python_test(source, name)
+    lines = (definition.lineno, definition.end_lineno) if definition is not None else None
     first, last, shown_line = _assertion(source, text, line, python, definition)
 
     folder = Path(os.path.realpath(tempfile.mkdtemp(prefix="red-proof-")))
@@ -521,7 +615,7 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
             for path, data in laid:     # .gitattributes, or a filter, could make the two differ
                 if copy.joinpath(*path.split("/")).read_bytes() != data:
                     raise Refused(f"{ascii(path)} is not checked out as it was committed, so the two runs could differ")
-            results.append(_run(copy, work, file, name, (first, last), timeout))
+            results.append(_run(copy, work, file, name, inside, lines, (first, last), timeout))
     finally:
         _remove(folder)
 
@@ -534,7 +628,7 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
         code, verdict = NOT_PROVEN, "NOT PROVEN"
     parent = " (the fix's first parent)" if _ask(repo, "rev-parse", fixed + "^1") == older else ""
     rows = [f"red proof: {verdict}",
-            f"test:      {_line(file)}::{_line(name)}",
+            f"test:      {_line(file)}::{_line(name)}" + "".join(f", in {_line(t)}" for t in reversed(inside)),
             f"assertion: line {first}: {_line(shown_line)}",
             f"without:   {older}{parent}: {before.why}",
             f"with:      {fixed}: {after.why}",
@@ -569,6 +663,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Show that a regression test fails without its fix and passes with it. It runs "
                                              "the code of both commits as you: only for commits of your own repository.")
     ap.add_argument("--test", required=True, metavar="FILE::TEST", help="tools/test_x.py::Case.test_y, or x.test.mjs::title")
+    ap.add_argument("--in", dest="inside", action="append", default=[], metavar="TITLE",
+                    help="Node: the test this subtest is in; repeat it for a deeper one, the outermost first")
     ap.add_argument("--assert", dest="text", required=True, metavar="TEXT", help="text of the line the intended assertion begins on")
     ap.add_argument("--line", type=int, help="its line number, where the text is on several lines")
     ap.add_argument("--fix", required=True, metavar="COMMIT", help="the commit with the fix and the test")
@@ -583,7 +679,8 @@ def main(argv: list[str] | None = None) -> int:
         raise Stopped(signum)
     before = {s: signal.signal(s, stop) for s in STOPS if s != signal.SIGINT and signal.getsignal(s) is not signal.SIG_IGN}
     try:
-        return prove(args.repo, args.test, args.text, args.fix, args.old, args.extra, args.line, args.timeout)
+        return prove(args.repo, args.test, args.text, args.fix, args.old, args.extra, args.line, args.timeout,
+                     args.inside)
     except Refused as e:
         print(f"red proof: INCONCLUSIVE: {_line(e.why)}")
         if e.detail:
