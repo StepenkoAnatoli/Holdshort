@@ -31,7 +31,7 @@ The split then changed the graded path several times, so `PROTOCOL-66.json` was 
 - **Version 9** (F3): a trusted runner stalled by candidate data no longer turns a failing answer into `invalid-run`: an authenticated candidate-interaction record decides. The exact text is in `outcome-classes`.
 - **Version 10:** every candidate also runs in plain Python, and a pass needs both runs. A candidate that passes only the plain run is `needs-review`: never a pass, and never a qualification. A run says whether it is `complete`, and `openrouter_run_policy.py` refuses one that does not say so. That includes both `calibration-results.json` files here, which were written before the field existed.
 - **Version 11:** follow-ups of #188 in the grader. A date crosses between the test and the candidate with its zone, the zone's name and `fold`, and a Python installed where the candidate can write is refused with that reason.
-- **Version 12:** a test, or a candidate, that mocks the clock, `os.read` or another function that the grader uses changes only what it sees itself, and a message that could not be sent loses nothing that the next one has to tell.
+- **Version 12:** a test, or a candidate, that mocks the clock, `os.read` or another function that the grader uses changes only what it sees itself, and a request that is cut off in its middle ends the split run without a pass.
 - **#186's review 8** (`4ed0e81`, `1e485e8`, `df21638` on #186's branch; rows below) was ported into #188, with its code changes under the split's version 9, not #186's "v7".
 - The membership fix (the operand of `in` never reaches candidate code) is #186's own review 7, carried into #188 unchanged.
 

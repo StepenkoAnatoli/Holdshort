@@ -3519,53 +3519,59 @@ class Channel:
         if self.gone:
             raise ExecutorGone("the candidate process has ended")
 
+    def whole(self, fn, *a):
+        """fn(*a), an exchange with the candidate's process: from a request until its answer is read. An error in the middle of
+        it (no memory, a signal handler of the test's that raises) ends the channel, and is noted: the candidate was not asked
+        or not heard, so what the test sees from then on is not what plain Python would show it. A wrong answer passed the split
+        run that way, and an answer that was left unread made an honest candidate a security-failure (review of 7fdce13b)."""
+        try:
+            return fn(*a)
+        except GraderError:   # a violation, the deadline, a candidate that has ended: each has its own outcome
+            raise
+        except BaseException as exc:
+            self.gone = True
+            raise GraderRefusal("an exchange with the candidate's process was cut off: " + type(exc).__name__) from None
+
     def send(self, obj, first=None):
         """Write one message. `first`: the operation name when this is the first candidate request of a segment
         (see op): its "interaction" progress record is written as soon as the first bytes of the request are on the
         candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
         never sent and writes none)."""
+        self.check()
         try:
             obj["s"] = CODEC.sync_state()
         except ProtocolError as exc:
             raise GraderRefusal("shared data of the test's cannot be sent: " + str(exc)) from None
-        # what is told once is told by the message that leaves: one that fails before that forgets nothing
-        drops, hashed = CODEC.drops, CODEC.hashed   # pruned once the block was made: the executor applies it (O5/N7)
+        drops = CODEC.take_drops()   # pruned once the block was made: the executor applies it, then forgets them (O5/N7)
         if drops:
             obj["d"] = drops
-        if hashed:
-            obj["hc"] = sorted(hashed)
-        cur = dict(_os.environ)
+        if CODEC.hashed:
+            obj["hc"], CODEC.hashed = sorted(CODEC.hashed), set()
+        # a test can put any mapping in its place, with values that are no strings: the candidate does not see those
+        cur = {k: v for k, v in dict(_os.environ).items() if isinstance(k, str) and isinstance(v, str)}
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
                           "del": sorted(k for k in self.env_sent if k not in cur)}
+            self.env_sent = cur
         data = (dumps(obj) + "\n").encode()
-        size = len(data)
-        try:
-            while data:
-                left = self.deadline - time.monotonic()
-                if left <= 0:
-                    self.timed_out = True
-                    raise ExecutorTimeout("the candidate did not read its input before the deadline")
-                _, w, _ = select.select([], [self.w], [], min(left, 1.0))
-                if not w:
-                    continue
-                try:
-                    n = os.write(self.w, data[:65536])
-                except (BrokenPipeError, OSError):
-                    self.gone = True
-                    raise ExecutorGone("the candidate process has ended")
-                data = data[n:]
-                if drops is CODEC.drops:
-                    CODEC.take_drops()
-                    CODEC.hashed, self.env_sent = set(), cur
-                if first is not None and n > 0:
-                    self.touched = True
-                    _progress("interaction", op=first)
-                    first = None
-        except BaseException:
-            if 0 < len(data) < size and not self.timed_out:
-                self.gone = True   # half a message is there: nothing can follow it
-            raise
+        while data:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                self.timed_out = True
+                raise ExecutorTimeout("the candidate did not read its input before the deadline")
+            _, w, _ = select.select([], [self.w], [], min(left, 1.0))
+            if not w:
+                continue
+            try:
+                n = os.write(self.w, data[:65536])
+            except (BrokenPipeError, OSError):
+                self.gone = True
+                raise ExecutorGone("the candidate process has ended")
+            data = data[n:]
+            if first is not None and n > 0:
+                self.touched = True
+                _progress("interaction", op=first)
+                first = None
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -3664,7 +3670,27 @@ class Channel:
         # class, each test) writes an "interaction" record before the runner reads any reply, so a runner that stalls
         # after it is attributed to the candidate data in play; the hello handshake never writes one. send() writes
         # it once the request's first bytes are on the pipe (break test of b4ac1f2, B6).
-        self.send({"op": op, "id": rid, "h": h, "a": args}, first=None if self.touched else op)
+        m = self.whole(self._answer, op, rid, {"op": op, "id": rid, "h": h, "a": args})
+        out = m.get("out")
+        if isinstance(out, str):
+            sys.stdout.write(out)
+        self.reissue_warnings(m.get("w"))
+        if "stop" in m:
+            raise StopIteration
+        if "rf" in m:   # what the candidate returned or raised cannot be sent
+            raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
+        try:
+            if "err" in m:
+                self.raise_err(m["err"])
+            res = _decoded(CODEC.dec_value, m["ok"])
+            if op in RESULTS and type(res) is not RESULTS[op] or op == "len" and res < 0:
+                raise ProtocolError(f"not an answer to {op}")
+            return res
+        except ProtocolError as exc:
+            self.violation(exc)
+
+    def _answer(self, op, rid, request):
+        self.send(request, first=None if self.touched else op)
         while True:
             m = self.recv()
             if "cb" in m:
@@ -3677,23 +3703,7 @@ class Channel:
             kinds = [k for k in _ANY if k in m]
             if len(kinds) != 1 or kinds[0] not in ANSWERS.get(op, _ANY) or m.get("stop", True) is not True:
                 self.violation(f"not an answer to {op}")
-            out = m.get("out")
-            if isinstance(out, str):
-                sys.stdout.write(out)
-            self.reissue_warnings(m.get("w"))
-            if "stop" in m:
-                raise StopIteration
-            if "rf" in m:   # what the candidate returned or raised cannot be sent
-                raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
-            try:
-                if "err" in m:
-                    self.raise_err(m["err"])
-                res = _decoded(CODEC.dec_value, m["ok"])
-                if op in RESULTS and type(res) is not RESULTS[op] or op == "len" and res < 0:
-                    raise ProtocolError(f"not an answer to {op}")
-                return res
-            except ProtocolError as exc:
-                self.violation(exc)
+            return m
 
     def reissue_warnings(self, ws):
         """Warnings raised by candidate code during a request, re-issued here so a test's

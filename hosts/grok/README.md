@@ -632,7 +632,9 @@ opt-in real mode described below.
       of `sys.intern` or of a private name of the standard library
       (`json.encoder.c_make_encoder`), which can also end as a
       `security-failure` (a mock of `time.monotonic`, `os.read` or
-      `json.JSONDecoder` is fine); `from
+      `json.JSONDecoder` is fine); a signal handler of the test's that raises
+      while the candidate works; a value in `os.environ` that is no string
+      (the candidate does not see it); `from
       solution import *`; a `pathlib.Path`, an `ExceptionGroup` or a dict view
       as a value; `__notes__`; `assertLogs`; a warning class of the
       candidate's; `types.GeneratorType`; `inspect.signature` or

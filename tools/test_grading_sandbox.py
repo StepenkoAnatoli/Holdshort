@@ -8046,7 +8046,8 @@ class S98_ThePythonThatRunsTheGrader(unittest.TestCase):
 
 class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
     """Break test of 69da99dc: the grader's code looked the clock, the pipe and its codecs up when it used them, so a test that
-    mocks time.monotonic or os.read broke the split run; and a message that could not be sent took what it was to tell with it."""
+    mocks time.monotonic or os.read broke the split run; and a request that could not be
+    sent, or whose answer was not read, left the test with something else than plain Python shows."""
     TESTS_SIDE = ("time.monotonic os.read os.write select.select json.JSONDecoder json.JSONEncoder json.detect_encoding keyword.iskeyword "
                   "base64.b64encode base64.b64decode itertools.islice collections.namedtuple sys.getrefcount signal.pthread_sigmask").split()
     CANDIDATES_SIDE = ("os.read os.write io.StringIO json.JSONDecoder json.JSONEncoder json.detect_encoding keyword.iskeyword base64.b64encode "
@@ -8058,9 +8059,6 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
     CODE = VALUES + ("def call(f):\n    print('text')\n    WARN('w', UserWarning)\n    return f(2)\ndef fail():\n    raise KeyError('k')\ndef ping():\n    return 1\n"
                      "def env(k):\n    return os.environ.get(k)\n")
     HEAD = "import os, unittest, solution\nfrom unittest import mock\n" + VALUES + "LOCAL = values()\nclass T(unittest.TestCase):\n"
-    # the runner cannot send an environment with an object in it: what a send that fails is without any mock
-    LOST = ("keep = os.environ\nos.environ = {**keep, 'S99': 'q', 'BAD': object()}\n%stry:\n    solution.ping()\nexcept TypeError:\n    pass\n"
-            "os.environ = keep\n")
 
     def body(self, text):
         return self.HEAD + "    def test_x(self):\n        " + text.replace("\n", "\n        ") + "\n"
@@ -8091,23 +8089,94 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
                 r = SG.grade({"solution.py": self.CODE}, [("test_hidden.py", self.body(self.both(name, forever=True)))])
                 self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r["detail"])
 
-    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
-    def test_a_message_that_cannot_be_sent_loses_nothing(self):
-        code = self.CODE + ("class E:\n    h = 5\n    def __hash__(self):\n        return self.h\n    def __eq__(self, o):\n        return self is o\nA = E()\n"
-                            "def get():\n    return A\ndef put(d):\n    d[A] = 1\n    A.h = 6\n")
-        for what, text, right in (
-                ("drops", "r = solution.values()\n" + self.LOST % "del r\n" + "self.assertEqual(solution.values(), LOCAL)", True),
-                ("environment", self.LOST % "" + "os.environ['S99'] = 'q'\nself.assertEqual(solution.env('S99'), 'q')", True),
-                # the key was found by the hash it had at first: a wrong answer passed when the runner forgot to say so
-                ("hashes", "d, x = {}, solution.get()\nsolution.put(d)\nfound = x in d\n" + self.LOST % "" + "solution.ping()\nself.assertTrue(found)", False)):
-            with self.subTest(what):
-                files, tests = {"solution.py": code}, self.body(text)
-                self.assertEqual(_plain_python(files, tests), right)
-                r = _sg(files, tests)
-                self.assertEqual((r["outcome"], r["violations"]), ("pass" if right else "model-failure", []), r["detail"])
-                self.assertEqual("an object's hash changed after it was sent to the test" in r["detail"], not right, r["detail"])
+    KEEPS = CODE + ("KEEP = [1]\ndef keep():\n    return KEEP\ndef get():\n    return list(KEEP)\ndef add():\n    KEEP.append(9)\n    return 1\n"
+                    "def cb(h):\n    h()\n    KEEP.append(7)\ndef cb2(h):\n    try: h()\n    except Exception: KEEP.append(8)\n"
+                    "class E:\n    h = 5\n    def __hash__(self):\n        return self.h\n    def __eq__(self, o):\n        return self is o\nA = E()\n"
+                    "def key():\n    return A\ndef put(d):\n    d[A] = 1\n    A.h = 6\n")
+    # name -> (a test in whose middle os.environ holds an object, what is right at its end, what is wrong)
+    ODD = "real = os.environ\ntry:\n    os.environ = {**real, 'S99': 'q', 'BAD': object(), 5: 'x'}\n    %s\nexcept TypeError:\n    pass\nos.environ = real\n"
+    CASES = {
+        "a dropped container": ("r = solution.values()\n" + ODD % "del r; solution.ping()", "solution.values() == LOCAL", "solution.values() != LOCAL"),
+        "a dropped container's last change": ("solution.keep().append(5)\n" + ODD % "solution.ping()", "solution.get() == [1, 5]", "solution.get() == [1]"),
+        "the environment": (ODD % "x = (solution.env('S99'), solution.env('BAD'))", "x[0] == 'q'", "x[0] is None"),
+        "a hash": ("d, k = {}, solution.key()\nsolution.put(d)\nfound = k in d\n" + ODD % "solution.ping()", None, "found"),
+        "the call itself": (ODD % "solution.add()", "solution.get() == [1, 9]", "solution.get() == [1]"),
+        "the call, and nothing after it": ("x = solution.keep()\n" + ODD % "solution.add()", "x == [1, 9]", "x == [1]"),
+        "a callback's reply": ("def h(): os.environ = {**os.environ, 'BAD': object()}\nreal = os.environ\ntry: solution.cb(h)\nexcept TypeError: pass\nos.environ = real",
+                               "solution.get() == [1, 7]", "solution.get() == [1]"),
+        "a request in a callback": ("def h():\n    " + (ODD % "solution.add()").replace("\n", "\n    ") + "\nsolution.cb(h)", "solution.get() == [1, 9, 7]", "solution.get() == [1, 7]"),
+        "one that the candidate catches": ("real = os.environ\ndef h():\n    os.environ = {**real, 'BAD': object()}\n    solution.add()\n    os.environ = real\nsolution.cb2(h)\nos.environ = real",
+                                           "solution.get() == [1, 9]", "solution.get() == [1, 8]"),
+        "one caught whatever it is": ((ODD % "solution.add()").replace("except TypeError", "except BaseException"), "solution.get() == [1, 9]", "solution.get() == [1]"),
+    }
 
-    def test_half_a_message_ends_the_channel_and_none_ends_nothing(self):
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_environment_with_values_that_are_no_strings(self):
+        """No JSON holds an object, so the request was not sent, the candidate not called, and a wrong answer passed the split run."""
+        sent = "for k, v in dict(_os.environ).items() if isinstance(k, str) and isinstance(v, str)}"
+        self.assertIn(sent, SG.RUNNER)
+        fails = SG.RUNNER.replace(sent, "for k, v in dict(_os.environ).items()}")   # what else can stop a message in its middle
+        for name, (text, right, wrong) in self.CASES.items():
+            for end, good in ((right, True), (wrong, False)):
+                if end is None:
+                    continue
+                with self.subTest(name, good=good):
+                    files, tests = {"solution.py": self.KEEPS}, self.body(text + "\nself.assertTrue(" + end + ")")
+                    self.assertEqual(_plain_python(files, tests), good)
+                    r = _sg(files, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass" if good else "model-failure", []), r["detail"])
+                    with mock.patch.object(SG, "RUNNER", fails):
+                        r = _sg(files, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                    self.assertIn("the grader refused" if set(r["tests"].values()) != {"pass"} else "the grader could not go on", r["detail"])
+
+    SIGNAL = ("import signal, threading\ndef raises(*a): raise ValueError\nold = signal.signal(signal.SIGUSR1, raises)\nmain = threading.main_thread().ident\n"
+              "threading.Timer(0.4, lambda: signal.pthread_kill(main, signal.SIGUSR1)).start()\n")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_signal_handler_of_the_tests_that_raises_while_the_candidate_works(self):
+        """The answer was left unread, and the next request made an honest candidate a security-failure."""
+        code = self.KEEPS + "def slow():\n    time.sleep(1)\n    KEEP.append(3)\ndef spin():\n    while True: pass\n"
+        for f in ("slow", "spin"):
+            for after in ("self.assertEqual(solution.get(), [1])", "self.assertEqual(solution.get(), [1, 3])", "pass"):
+                with self.subTest(f, after=after):
+                    start = time.monotonic()
+                    r = SG._split_run({"solution.py": code}, [("test_hidden.py", self.body(
+                        self.SIGNAL + "try: solution.%s()\nexcept BaseException: pass\n" % f + after))], timeout=20)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                    self.assertIn("was cut off: ValueError", r["detail"])
+                    self.assertLess(time.monotonic() - start, 15)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_ends_the_channel_keeps_its_own_outcome(self):
+        """A violation, the deadline and a candidate that ended are no exchange cut off, caught by the test or not, and a violation
+        that is recorded stays one."""
+        head = ("m = sys.modules['__main__']\ndef raw(b):\n    while b: b = b[m.os.write(m.OUT_FD, b):]\ndef forge():\n    ")
+        broken, late, ended = "broke the grading protocol", "timeout (the candidate did not answer in time)", "the candidate process has ended"
+        for name, act, want in (("no JSON", "raw(b'junk\\n')", broken), ("another answer", "raw(b'{\"re\": 999, \"ok\": 1}\\n')", broken),
+                                ("huge", "raw(b'x' * (17 << 20))", broken), ("deep", "raw(b'[' * 200000 + b'\\n')", broken),
+                                ("half, and the end", "raw(b'{\"re\": 3'); m.os._exit(0)", ended), ("half, and no more", "raw(b'{\"re\": 3'); time.sleep(60)", late),
+                                ("a closed pipe", "os.close(m.OUT_FD); time.sleep(60)", ended), ("no end", "while True: pass", late)):
+            for body in ("solution.forge()", "try: solution.forge()\nexcept BaseException: pass\ntry: solution.ping()\nexcept BaseException: pass",
+                         "try: solution.forge()\nexcept BaseException: pass\n" + self.SIGNAL.replace("0.4", "0.01") + "try:\n    time.sleep(0.3)\n    solution.ping()\nexcept BaseException: pass"):
+                with self.subTest(name, body=body[:30], signal="SIGUSR1" in body):
+                    r = SG._split_run({"solution.py": self.KEEPS + head + act + "\n"}, [("test_hidden.py", self.body("import time\n" + body))], timeout=3)
+                    self.assertEqual((r["outcome"], bool(r["violations"])), ("security-failure" if want == broken else "model-failure", want == broken), r["detail"])
+                    self.assertIn(want, r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_objects_of_the_candidates_after_the_channel_is_gone(self):
+        code = self.KEEPS + "class O:\n    def __repr__(self):\n        return 'O'\ndef obj():\n    return O()\ndef slow():\n    time.sleep(1)\n"
+        for use in ("del o", "repr(o)", "str(o)", "self.assertEqual(o, 1)", "self.assertEqual([o], [o, 2])", "self.assertIn(1, [o])", "bool(o); len(o)", "o.x = 1",
+                    "hash(o)", "{o: 1}", "self.fail(o)", "raise ValueError(o)"):
+            with self.subTest(use):
+                start = time.monotonic()
+                r = SG._split_run({"solution.py": code}, [("test_hidden.py", self.body(
+                    "o = solution.obj()\n" + self.SIGNAL + "try: solution.slow()\nexcept BaseException: pass\n" + use))], timeout=20)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_message_cut_off_in_the_pipe_ends_the_channel(self):
         g, src = _runner_codec(), SG.RUNNER
         exec("import os, select, sys, time, warnings", g)
         exec(compile("_REFUSED = []\n" + src[src.index("class GraderError("):src.index("class CandidateExit(")], "<runner>", "exec"), g)
@@ -8117,16 +8186,14 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
             raise ZeroDivisionError
         old = signal.signal(signal.SIGALRM, alarm)
         self.addCleanup(signal.signal, signal.SIGALRM, old)
-        for what, full, deadline, error, gone, late, kept in (
-                ("nothing left", True, 60, ZeroDivisionError, False, False, [7]), ("half left", False, 60, ZeroDivisionError, True, False, []),
-                ("half left at the deadline", False, 0.3, g["ExecutorTimeout"], False, True, []),
-                ("nothing left at the deadline", True, 0.3, g["ExecutorTimeout"], False, True, [7]),
-                ("closed", None, 60, g["ExecutorGone"], True, False, [7])):
+        for what, full, deadline, error, gone, late in (
+                ("nothing left", True, 60, "GraderRefusal", True, False), ("half left", False, 60, "GraderRefusal", True, False),
+                ("half left at the deadline", False, 0.3, "ExecutorTimeout", False, True), ("nothing left at the deadline", True, 0.3, "ExecutorTimeout", False, True),
+                ("closed", None, 60, "ExecutorGone", True, False)):
             with self.subTest(what):
                 r, w = os.pipe()
                 try:
                     channel = g["Channel"](w, r, deadline)
-                    g["CODEC"].drops[:], g["CODEC"].hashed = [7], {8}
                     if full:
                         os.set_blocking(w, False)
                         with self.assertRaises(BlockingIOError):
@@ -8137,16 +8204,13 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
                     if deadline == 60:
                         signal.setitimer(signal.ITIMER_REAL, 0.3)
                     try:
-                        with self.assertRaises(error):
-                            channel.send({"a": "x" * 300000})   # a pipe holds 64 KB
+                        with self.assertRaises(g["GraderError"]) as caught:
+                            channel.whole(channel.send, {"a": "x" * 300000})   # a pipe holds 64 KB
                     finally:
                         signal.setitimer(signal.ITIMER_REAL, 0)
-                    self.assertEqual((channel.gone, channel.timed_out, g["CODEC"].drops, sorted(g["CODEC"].hashed)), (gone, late, kept, [8] if kept else []))
-                    if gone or late:
-                        with self.assertRaises(g["GraderError"]):
-                            channel.check()
-                    else:
-                        channel.check()
+                    self.assertEqual((type(caught.exception).__name__, channel.gone, channel.timed_out, channel.violations), (error, gone, late, []))
+                    with self.assertRaises(g["ExecutorTimeout" if late else "ExecutorGone"]):
+                        channel.send({})   # nothing follows it
                 finally:
                     os.close(w)
                     if full is not None:
