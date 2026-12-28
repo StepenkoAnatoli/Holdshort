@@ -500,41 +500,46 @@ def _keep(path: Path, data: bytes, made: list) -> str | None:
     except FileNotFoundError:
         # not tempfile's: it makes the path absolute as text, where <link>/.. is another folder than the system's
         part = path.with_name(f".{secrets.token_hex(8)}.part")
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        made.append((part, None))       # each before it is there, so that an interrupt finds it in `made`
         try:
-            with open(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            mine = os.lstat(part)
-            os.replace(part, path)      # another run at the same time puts the same content there
-        except BaseException:
-            part.unlink(missing_ok=True)
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except OSError:
+            made.pop()
             raise
-        made.append((path, mine))
+        with open(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.name != ".gitignore":
+            made.append((path, os.lstat(part)))
+        os.replace(part, path)          # another run at the same time puts the same content there
         return None
     if stat.S_ISREG(st.st_mode) and st.st_size == len(data) and path.read_bytes() == data:
         return None
     return f"{path} is not the file that belongs there; it is left as it is: move it away, then decide again"
 
 
-def take_back(made: list) -> None:
-    """Take away what this run made for a decision that could not be written, last first: a file unless another run has
-    put its own there since, .gitignore and the folder only where nothing else is in them."""
-    for path, mine in reversed(made):
-        with contextlib.suppress(OSError):
-            if not os.path.samestat(os.lstat(path), mine):
-                continue
-            if stat.S_ISDIR(mine.st_mode):
-                path.rmdir()
-            elif path.name != ".gitignore" or os.listdir(path.parent) == [path.name]:
+def take_back(made: list) -> list[str]:
+    """Take away the inputs that this run kept for a decision that is not written, unless another run has put its own
+    there since. Returns what could not be taken away. The folder and its .gitignore stay: they are not private, and
+    another run may have seen them there and be about to put its inputs beside them."""
+    left = []
+    for path, mine in made:
+        try:
+            if mine is None or os.path.samestat(os.lstat(path), mine):
                 path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            left.append(f"  error: {path} cannot be taken away again ({type(exc).__name__}: {exc.strerror or exc}); "
+                        "it may hold the brief and the policy: delete it")
+    return left
 
 
 def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path, made: list) -> str | None:
     """Keep what the decision was made from beside it, in <decision file>.inputs/<decision-sha256>.json: the decision
     holds only the hashes of its brief and policy, and brief_route.decide() on the two gives the same decision again.
-    Returns why that failed, or None. What it makes is added to `made`, for take_back().
+    Returns why that failed, or None. The files it makes are added to `made`, for take_back().
 
     A brief can describe private work, so what is written is held closer than the decision file: the folder and the files
     are for this user alone (POSIX), and the folder's own .gitignore, which is there first, ignores all of it, itself
@@ -544,7 +549,6 @@ def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path, ma
     try:
         with contextlib.suppress(FileExistsError):
             folder.mkdir(mode=0o700)
-            made.append((folder, os.lstat(folder)))
         mode = os.lstat(folder).st_mode
         if not stat.S_ISDIR(mode):
             return f"{folder} is a link or a file, not a folder; it is left as it is: move it away, then decide again"
@@ -580,6 +584,13 @@ def why_nothing_beside(path: Path) -> str | None:
     return "the decision does not go to an ordinary file"
 
 
+def _is_whole(path: Path, data: bytes) -> bool:
+    try:
+        return path.read_bytes() == data
+    except OSError:
+        return False
+
+
 def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     """Brief-aware decision. A missing or malformed brief is blocked at Gate 1 and exits 1."""
     br = _brief_module()
@@ -611,24 +622,28 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
                 print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror}): {decision_out}"))
                 return 1
         made: list = []
-        why = why_nothing_beside(decision_out)
-        if why:
-            kept = f"Inputs not kept: {why}"
-        else:
-            why = keep_inputs(br, brief, policy, dec, decision_out, made)
-            if why:
-                take_back(made)
-                print(br.shown(f"  error: the decision's inputs cannot be kept ({why}); the decision is not written"))
-                return 1
-            kept = f"Inputs kept: {decision_out}.inputs/{dec['decision-sha256']}.json (the brief and the policy)"
+        refused = None
         try:
-            decision_out.write_bytes(data)
-        except BaseException as exc:
-            take_back(made)
-            if not isinstance(exc, OSError):
-                raise
-            print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"))
+            nowhere = why_nothing_beside(decision_out)
+            why = None if nowhere else keep_inputs(br, brief, policy, dec, decision_out, made)
+            if why:
+                refused = f"the decision's inputs cannot be kept ({why}); the decision is not written"
+            else:
+                decision_out.write_bytes(data)
+        except OSError as exc:
+            refused = f"the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"
+        except BaseException:           # an interrupt: a decision that is there whole keeps its inputs
+            if made and not _is_whole(decision_out, data):
+                for line in take_back(made):
+                    print(br.shown(line))
+            raise
+        if refused:
+            left = take_back(made)
+            for line in (f"  error: {refused}", *left):
+                print(br.shown(line))
             return 1
+        kept = (f"Inputs not kept: {nowhere}" if nowhere else
+                f"Inputs kept: {decision_out}.inputs/{dec['decision-sha256']}.json (the brief and the policy)")
         print(f"Decision written: {decision_out}")
         print(br.shown(kept))
     return 0

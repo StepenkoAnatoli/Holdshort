@@ -6,8 +6,10 @@ the ways in which the folder can be wrong: links, other content, loose rights, a
 Offline, with the FAKE fixtures only. No model call and no key."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -135,8 +137,10 @@ class KeptInputs(unittest.TestCase):
         dec = br.decide(brief, policy)
         for fails in ("fsync", "replace"):
             with self.subTest(fails), mock.patch.object(route.os, fails, side_effect=OSError(errno.ENOSPC, "No space left on device")):
-                self.assertIn("No space left on device", route.keep_inputs(br, brief, policy, dec, self.out, []))
-                self.assertEqual([n for n in os.listdir(self.inputs) if n != ".gitignore"], [])
+                made: list = []
+                self.assertIn("No space left on device", route.keep_inputs(br, brief, policy, dec, self.out, made))
+                self.assertEqual(route.take_back(made), [])
+                self.assertEqual(self.private(), [])
         self.assertIsNone(route.keep_inputs(br, brief, policy, dec, self.out, []))
 
     def test_runs_at_the_same_time_keep_one_whole_file(self):
@@ -302,8 +306,13 @@ class KeptInputs(unittest.TestCase):
     def tree(self) -> dict:
         return {str(p.relative_to(self.dir)): p.read_bytes() if p.is_file() else None for p in self.dir.rglob("*")}
 
+    def private(self) -> list[str]:
+        """What is in the inputs' folder but the .gitignore that hides it from git."""
+        return sorted(n for n in os.listdir(self.inputs) if n != ".gitignore") if self.inputs.is_dir() else []
+
     def not_written(self, why: str, *command) -> None:
-        """The decision cannot be written: a clear reason, and what this run kept is gone; the rest is as it was."""
+        """The decision cannot be written: a clear reason, and the inputs this run kept are gone; the folder and its
+        .gitignore stay (another run may be about to use them), and so does what was there before."""
         before = self.tree()
         p = subprocess.run(command or self.command(self.out), capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
@@ -311,21 +320,14 @@ class KeptInputs(unittest.TestCase):
         self.assertNotIn("Decision written", p.stdout)
         self.assertNotIn("Inputs kept", p.stdout)
         self.assertNotIn("Traceback", p.stderr)
-        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.tree(), {self.inputs.name: None, f"{self.inputs.name}{os.sep}.gitignore": b"*\n", **before})
 
     @posix
-    def test_when_the_decision_cannot_be_written_what_this_run_kept_is_taken_away(self):
+    def test_when_the_decision_cannot_be_written_the_inputs_this_run_kept_are_taken_away(self):
         self.out.symlink_to("missing/d.json")
-        self.not_written("FileNotFoundError")
-        self.inputs.mkdir()                                 # there before, empty: it stays
-        self.not_written("FileNotFoundError")
-        (self.inputs / ".gitignore").write_bytes(b"*\n")    # and so does what is in it
         self.not_written("FileNotFoundError")
         (self.inputs / "other").write_text("x")
         self.not_written("FileNotFoundError")
-        (self.inputs / ".gitignore").unlink()               # one made beside another's file goes on hiding it from git
-        self.route()
-        self.assertEqual(sorted(os.listdir(self.inputs)), [".gitignore", "other"])
 
     @posix
     def test_inputs_that_were_there_before_stay_when_the_decision_cannot_be_written(self):
@@ -333,7 +335,96 @@ class KeptInputs(unittest.TestCase):
         self.out.unlink()
         self.out.symlink_to("missing/d.json")
         self.not_written("FileNotFoundError")
-        self.assertEqual(len(os.listdir(self.inputs)), 2)
+        self.assertEqual(len(self.private()), 1)
+
+    def run_here(self) -> tuple[int, str]:
+        """route.py's run in this process, where a step of it can be made to fail or to wait."""
+        policy = json.loads((FIXTURES / "policy-FAKE-full.json").read_text(encoding="utf-8"))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            rc = route.run_brief(policy, FIXTURES / "brief-general.json", self.out)
+        return rc, said.getvalue()
+
+    def test_a_run_that_fails_leaves_the_folder_hidden_from_git_for_another_run(self):
+        # third break test of #364: A failed and took .gitignore away, after B had seen it and before B's inputs came
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout
+        git("init", "-q")
+        policy, brief = (json.loads((FIXTURES / n).read_text(encoding="utf-8")) for n in ("policy-FAKE-full.json", "brief-general.json"))
+        br = route._brief_module()
+        made: list = []                 # by A
+        self.assertIsNone(route.keep_inputs(br, brief, policy, br.decide(brief, policy), self.out, made))
+        keep, order = route._keep, []
+
+        def keep_of_b(path, *rest):
+            order.append(path.name)
+            if path.name != ".gitignore":
+                route.take_back(made)   # A fails here
+            return keep(path, *rest)
+        with mock.patch.object(route, "_keep", keep_of_b):
+            rc, said = self.run_here()
+        self.assertEqual((rc, order[0], len(order)), (0, ".gitignore", 2), said)
+        self.assertIn("Inputs kept: ", said)
+        self.assertEqual(len(self.private()), 1)
+        git("add", "-A")
+        self.assertEqual(git("ls-files"), "d.json\n")
+
+    def test_an_interrupt_takes_the_inputs_away_until_the_decision_is_written(self):
+        replace, write, open_ = os.replace, Path.write_bytes, os.open
+
+        def after_the_rename(src, dst):
+            replace(src, dst)
+            if Path(dst).name != ".gitignore":
+                raise KeyboardInterrupt
+
+        def part_open(path, *rest, **more):
+            fd = open_(path, *rest, **more)
+            if str(path).endswith(".part") and (self.inputs / ".gitignore").exists():
+                os.close(fd)
+                raise KeyboardInterrupt
+            return fd
+
+        def before_the_write(path, data):
+            raise KeyboardInterrupt
+
+        def half_way(path, data):
+            write(path, data[:-9])
+            raise KeyboardInterrupt
+
+        def after_the_write(path, data):
+            write(path, data)
+            raise KeyboardInterrupt
+        for where, name, step, left in ((route.os, "open", part_open, 0), (route.os, "replace", after_the_rename, 0),
+                                        (Path, "write_bytes", before_the_write, 0), (Path, "write_bytes", half_way, 0),
+                                        (Path, "write_bytes", after_the_write, 1)):
+            with self.subTest(step.__name__):
+                with mock.patch.object(where, name, step), self.assertRaises(KeyboardInterrupt):
+                    self.run_here()
+                self.assertEqual(len(self.private()), left)
+
+    def test_inputs_that_cannot_be_taken_away_are_named(self):
+        def full(path, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def stays(path, missing_ok=False):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        with mock.patch.object(Path, "write_bytes", full), mock.patch.object(Path, "unlink", stays):
+            rc, said = self.run_here()
+        self.assertEqual(rc, 1)
+        self.assertIn("  error: the decision cannot be written (OSError: No space left on device)", said)
+        name, = self.private()
+        self.assertIn(f"  error: {route._brief_module().shown(str(self.inputs / name))} cannot be taken away again (PermissionError: Permission denied); "
+                      "it may hold the brief and the policy: delete it", said)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may search any folder")
+    def test_under_a_umask_that_shuts_the_folder_nothing_private_is_named_or_left(self):
+        code = "import os, sys\nos.umask(0o177)\nos.execv(sys.argv[1], sys.argv[1:])"
+        p = subprocess.run([sys.executable, "-c", code, *self.command(self.out)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("the decision's inputs cannot be kept (PermissionError", p.stdout)
+        self.assertNotIn("taken away", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.inputs.chmod(0o700)
+        self.assertEqual(self.private(), [])
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may write a read-only file")
     def test_a_read_only_decision_file(self):
