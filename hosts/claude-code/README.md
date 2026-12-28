@@ -25,6 +25,7 @@ itself. Every output it prints carries `Advisory: recommendation only — no dis
 | `trace/policies/host-policy-7.json` | The policy before revision 8 (revision 6 plus the three G4 lines), byte-identical to the live policy when the host-policy-8 ratification started from it (sha256 `9ed52225...`). A test fixture, never edited: the host-policy-7 assertions (its diff from revision 6, its routing, G3's grade-entry support) run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-8.json` | The policy before revision 9 (revision 8 with amendment A1), byte-identical to the live policy when the host-policy-9 ratification started from it (sha256 `72c6714a...`). A test fixture, never edited: the host-policy-8 assertions (its diff from revision 7, A1, its grade entries, its routing, the fable hold, its table) and the runs-1-3 rate tests run on it. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
 | `trace/policies/host-policy-9.json` | The policy before revision 10 (the Fable re-bind), byte-identical to the live policy when host-policy-10 started from it (sha256 `82f58ce6...`). A test fixture, never edited: the host-policy-9 assertions (its diff from revision 8, the 5-2 grade entries, its routing, the README section and table) run on it. It has no `verification-contracts`, so it keeps Gate 3's archived text rule. Its typed references resolve against the directory that holds `trace/` (the fixture-root rule, E1). |
+| `trace/policies/<sha256>.json` | The policy a decision was made under, byte for byte, kept by `decide` since 2026-12-28 (section 'Replaying a decision'). Never edited. |
 | `trace/outcomes/<task>-<seq>.json` | The §10.3 Outcome objects that outcome records point at. Since host-policy-6 also the outcome store the policy's typed production references resolve against (section 'Calibration-first evidence'). |
 | `trace/calibration-<n>/` | A graded calibration run: `observations.json` (per profile: the pin, fix and review grades, since run 4 a gate grade and each task's category, and the tokens used), `results-table.md`, the lead's notes. Evidence for the qualification rules, read by `rate`, never written to the ledger. |
 | `trace/usage.jsonl` | The usage readings (the subscription's five-hour and seven-day windows) pasted by the lead with `route.mjs usage`. Append-only, never rewritten, separate from the ledger. |
@@ -66,7 +67,8 @@ Run every command from the repository root. Node 24 must be on `PATH`.
    another profile, or a Brief that changed since the decision refuses the dispatch, and the lead decides again.
    The Brief changes when the call limit, the repair allowance, the deadline cap or a price moves: the recomputed
    brief fingerprint then differs from the decided one ('the Brief changed since decision seq N; decide again',
-   naming the changed fields). The other members of the same speculative decision are the decision's own use of its
+   naming the changed fields). Any other edit of the policy refuses too ('the policy changed since decision seq N';
+   section 'Replaying a decision'). The other members of the same speculative decision are the decision's own use of its
    slots, so they do not change its Brief. Dispatching any other
    profile than the decided one is a host deviation: it needs `--deviation "<reason>"`, the ledger marks it, and it
    is allowed only to a profile that passes Gates 1-4 on the same request. An unqualified profile, or one with no
@@ -331,6 +333,38 @@ appended or nothing is recorded, or says no more of `ledger.jsonl` than that it 
 other message leaves open whether it wrote: one that says `ledger.jsonl` was read back as it was before the append
 follows an append that wrote nothing and one whose part was cut off alike). A line whose origin is not known is left as
 it is, and the ledger stays refused.
+
+## Replaying a decision
+
+`decide` first keeps the policy it decides under, byte for byte, as `trace/policies/<sha256 of those bytes>.json`, and
+then writes the decision. If the policy cannot be kept, or a file of that name holds something else, or that file or the
+`policies` folder is a link, nothing is decided (exit 4) and what is there is left as it is. Commit the policy with the
+decision. A policy given with `--policy` is kept too, all of it: a private path or a remark in it is then in the trace.
+Only a credential-shaped line refuses it.
+
+A decision file, and its ledger record, carry `decision-sha256`: the digest of the whole file, so of the request, the
+policy's sha256, the decision and the Brief. The same inputs give the same digest; another policy gives another one,
+also where the route and the Brief stay the same (`brief-fingerprint` then stays the same).
+
+`replay(taskId, seq, { traceDir })`, exported by `route.mjs`, makes a stored decision again from its request, its kept
+policy, the ledger before it and the usage readings with a time up to its own. It returns the file as stored and as made
+again, and writes nothing. It cannot give the same digest for:
+
+- a decision whose words the adapter has changed since: check out the adapter of its day (the commit that added the
+  decision, or the one before);
+- a request that was stored redacted;
+- a decision before which a usage reading was pasted later with an earlier time.
+
+`docs/evidence/README.md`, 'Policies of the first decisions', lists the decisions made before policies were kept, and
+the six whose policy is lost.
+
+**When the policy is edited between `decide` and `dispatch`.** `dispatch` refuses (exit 3, `the policy changed since
+decision seq <n>`) even when the route and the Brief stay the same: a decision is dispatched only under the policy it was
+made under. Any edit counts, a comment too, since the digest is of the file's bytes. Decide again, then dispatch the new
+decision. An edit changes nothing for a unit already dispatched: `outcome` records it as before, and its re-route is a
+new decision under the new policy. The other members of a speculative set that were not yet dispatched need a new
+decision. A decision recorded before `decision-sha256` existed is held to the older checks alone; it has a
+digest neither in its file nor in its ledger record. Taken out of one of the two, the decision is refused (exit 4).
 
 ## Enforced vs advisory in this host
 
@@ -1990,8 +2024,8 @@ Revision 4's table, untiered, kept as the record of what revision 5 re-declared 
    (trace/outcomes/<task>-<seq>.json)`, the line `rate` prints with a qualify proposal; free text supports nothing,
    section 'Calibration-first evidence'), set `qualified-at` to the ratification date, and set `expires` (at most three months out). Bump
    `policy-revision`. The decision files bind every decision to the policy digest, so old decisions stay readable.
-   A decision not yet dispatched is rechecked against the edited policy at `dispatch`, so a demotion or a
-   revocation takes effect on pending decisions too. When a revision changes what the goldens or the base tests
+   A decision not yet dispatched is refused at `dispatch` once the policy is edited, so a demotion or a revocation takes
+   effect on pending decisions too: decide those tasks again. When a revision changes what the goldens or the base tests
    assume, freeze the previous policy as `trace/policies/host-policy-<n>.json` and keep them on it (never in
    `trace/decisions/`, whose file names belong to decisions). host-policy-6 was live at the rename (ADR-0003), so its
    frozen copy keeps the upstream block named `smartrouter`; `route.mjs` accepts that name only there and in

@@ -249,6 +249,7 @@ CHECKS = [
     ("check_test_collection", [sys.executable, "tools/check_test_collection.py"]),
     ("test_check_test_collection", [sys.executable, "tools/test_check_test_collection.py"]),
     ("test_grok_host", [sys.executable, "tools/test_grok_host.py"]),
+    ("test_grok_kept_inputs", [sys.executable, "tools/test_grok_kept_inputs.py"]),
     ("test_grok_openrouter", [sys.executable, "tools/test_grok_openrouter.py"]),
     ("test_grok_review_fixes", [sys.executable, "tools/test_grok_review_fixes.py"]),
     ("test_grok_run_checks", [sys.executable, "tools/test_grok_run_checks.py"]),

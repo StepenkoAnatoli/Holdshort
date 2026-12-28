@@ -1203,7 +1203,21 @@ opt-in real mode described below.
   note, a URL but for its host, and any other source with an `@` or `://` is
   never printed, since it can hold a login or a key; the decision file has it
   whole.
-  A blocked route writes no decision. A delegate decision carries
+  A blocked route writes no decision. Beside the decision file, `--decision-out`
+  keeps what it was made from, the brief and the policy, as
+  `<decision file>.inputs/<decision-sha256>.json`: the decision itself holds
+  only their hashes. `brief_route.decide(inputs["brief"], inputs["policy"])`
+  gives the same decision again, and any other policy gives another hash. **A
+  brief can describe private work.** So the folder and the file are for your
+  user alone (0700 and 0600; on Windows the folder's inherited access list),
+  and the folder has its own `.gitignore` that ignores everything in it, so
+  `git add -A` never stages it, also where it would stage the decision file.
+  Keep the folder as long as the decision matters, and delete it with the
+  decision. Nothing sends it, and `dispatch.py` does not read it. If the inputs
+  cannot be kept, or something else (a link, other content) stands where they
+  belong, no decision is written (exit 1) and what is there is left as it is; written to something that is
+  no regular file (`/dev/stdout`), the decision is written and its inputs are
+  not, which the output says. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
   all-in bound, the remaining calls and the deadline, `attempts: 1`,
@@ -1467,9 +1481,11 @@ opt-in real mode described below.
     the task (an edit is refused, or is the restore hazard below). To do the
     work again, use a new task id; the blocked one stays blocked, with its
     reservation as the record.
-  - A durable dispatch id, assigned when a job is admitted, comes later
-    with a real admission record (the learning-loop follow-up binds the
-    policy at queue admission). A caller's own id may be logged, but never
+  - A new policy applies only to new decisions, without a queue or an
+    admission record: there is none in this repository. The one wait is
+    between `route.py` and `dispatch.py`, and `dispatch.py` decides again on
+    the policy it is given and refuses a decision that differs, whose hash
+    covers the whole policy. A caller's own id may be logged, but never
     replaces the task-id guard, and nothing (a date, a policy hash, a model,
     a process id) scopes the guard.
   - This guarantees client-side admission and replay safety within the

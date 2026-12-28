@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A decision keeps its policy, and is dispatched only under it** (`hosts/claude-code/route.mjs`, `hosts/grok/route.py`).
+  - *Claude Code: kept.* `decide` keeps the policy's bytes in `trace/policies/<sha256>.json` before it writes the decision; commit the file with it. The policies of six old decisions are lost, and `docs/evidence/README.md` names them.
+  - *Claude Code: bound.* A policy edited between `decide` and `dispatch` that left the route and the Brief the same was dispatched under the old decision. `dispatch` now refuses it. **To do then:** decide again. Decisions recorded before this change are checked as before.
+  - *Claude Code: digest.* Decision files and their ledger records carry `decision-sha256`, which covers the policy; `replay()` makes a stored decision again.
+  - *Grok.* `route.py --decision-out` keeps the brief and the policy in `<decision file>.inputs/`, for your user alone and ignored by git.
+
 - **`tools/red_proof.py` shows that a regression test fails without its fix and passes with it.** It puts the fix's test file on the commit before the fix, runs the one test on both, and prints both full commit hashes for the pull request.
   - *Proven* is only a failure of the assertion you name. A missing or skipped test, an import or set-up error, another assertion or a time-out is inconclusive (exit 2), never proven.
   - Python (unittest) and Node (`node --test`). Your checkout and its uncommitted changes play no part. Run it only on commits of your own repository: it runs their code. How to use it is in `CONTRIBUTING.md`.

@@ -621,18 +621,23 @@ export const archivedTextRule = (policy) => ARCHIVED_TEXT_RULE.has(policy) && ar
 // a loaded policy's sha256, of the bytes it was parsed from: a decision binds the policy it was made under, not the
 // file as a second read finds it (GPT review of #193, round 17, the class of R17-1: the digest was of a second read)
 const POLICY_SHA256 = new WeakMap();
+// and those bytes, which decide keeps in the trace (keepPolicy)
+const POLICY_BYTES = new WeakMap();
 // a loaded policy read from its frozen copy under <root>/trace/policies/, which validatePolicy reads by (host-policy-6's
 // old key), so computeDecision checks it again as it was loaded (F12)
 const POLICY_FROZEN = new WeakSet();
 export function loadPolicy(path = DEFAULT_POLICY) {
-  const { json: p, bytes } = readJsonBytes(path, 'policy', true);
   // typed production references resolve against the policy file's directory, never against --trace (E1)
-  const root = policyRoot(path);
+  return loadPolicyAt(path, policyRoot(path));
+}
+function loadPolicyAt(path, root) {
+  const { json: p, bytes } = readJsonBytes(path, 'policy', true);
   const frozen = root !== dirname(resolve(path));
   checkPolicyObject(p, root, frozen);
   if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
   if (frozen) POLICY_FROZEN.add(p);
   POLICY_SHA256.set(p, sha256(bytes));
+  POLICY_BYTES.set(p, bytes);
   return p;
 }
 
@@ -1248,6 +1253,8 @@ function validateLedgerRecord(r) {
   if (!(r.deadline === null || isoMs(r.deadline) !== null)) return 'deadline';
   // a string first: RegExp.prototype.test coerces its argument, so a list holding one fingerprint matched (R46-6)
   if (!(r['brief-fingerprint'] === null || (isStr(r['brief-fingerprint']) && FINGERPRINT.test(r['brief-fingerprint'])))) return 'brief-fingerprint';
+  // the decision file's own digest, where a decision has one (records written before it was added have none)
+  if (Object.hasOwn(r, 'decision-sha256') && !(isStr(r['decision-sha256']) && FINGERPRINT.test(r['decision-sha256']))) return 'decision-sha256';
   if (typeof r.detail !== 'string') return 'detail';
   if (!(r['outcome-ref'] === null || isStr(r['outcome-ref']))) return 'outcome-ref';
   // a reference to another record of the task, where a record gives one (records written before decision-seq was added
@@ -4006,24 +4013,24 @@ function policyBindings(policy) {
   };
 }
 
-export function decide(req, opts = {}) {
-  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
+// the digest of a decision file: of all it holds but the digest itself, so of the request, the policy's sha256, the
+// decision and the Brief. Another policy gives another digest also where the route and the Brief stay the same
+function decisionSha256(file) {
+  const { 'decision-sha256': _, ...rest } = file;
+  return sha256(canonicalJson(rest));
 }
-function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
-  checkInputDepth(req, 'the request', 'invalid request: ', requestDeeper);
-  const policy = loadPolicy(policyPath);
-  const { records, read } = ledgerAt(traceDir, true);
-  const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
-  const d = decision(req, policy, records, categoryMap(traceDir, records), { readings }, MAX_JSON_DEPTH);
+
+// the decision file decide writes, from its inputs alone, so that replay makes it again
+function decisionFile(req, policy, records, catMap, readings) {
+  const d = decision(req, policy, records, catMap, { readings }, MAX_JSON_DEPTH);
   const st = taskState(records, req.taskId, policy);
-  const seq = st.lastSeq + 1;
   const { text, brief, 'brief-fingerprint': fp, counters: ctr, ...decided } = d;
   // a request Gate 1 denied for a credential-shaped value is stored with every such span redacted (gates.md Gate 1:
   // checked before any cache write); its digest is of the stored copy, so the file stays self-consistent
   // and as the file will hold it: a library caller's request can hold what JSON writes as something else (a Date, any
   // object with toJSON), and a digest of the object was then not the file's, which dispatch and every later decide refuse
   const stored = JSON.parse(JSON.stringify(requestSecretFindings(req).length ? redactDeep(req) : req));
-  const file = {
+  const file = JSON.parse(JSON.stringify({
     request: stored,
     'inputs-sha256': sha256(canonicalJson(stored)),
     bindings: policyBindings(policy),
@@ -4033,8 +4040,51 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
     accounting: { mode: policy.accounting.mode, 'cash-spent': null, 'cash-cap': null, note: 'no per-call USD accounting in this host; spend is unknown, never zero' },
     brief,
     'brief-fingerprint': fp,
-    'ledger-seq': seq
-  };
+    'ledger-seq': st.lastSeq + 1
+  }));
+  return { d, file: { ...file, 'decision-sha256': decisionSha256(file) } };
+}
+
+// the policy a decision was made under, kept byte for byte as trace/policies/<its sha256>.json before the decision is
+// written, so that no decision stands without it (six decisions of October 2026 cannot be made again: their policies
+// were kept nowhere; README 'Replaying a decision'). A file that stands there is read and never replaced: with other
+// bytes than its name says, nothing is decided. The trace lock is held, and the file is written beside its path and
+// renamed over it, so that a stopped run leaves no part of it under the name
+const keptPolicy = (traceDir, sum) => join(traceDir, 'policies', `${sum}.json`);
+function keepPolicy(traceDir, policy) {
+  const sum = POLICY_SHA256.get(policy);
+  const path = keptPolicy(traceDir, sum);
+  const name = `policies/${sum}.json`;
+  // the trace itself holds the policy: committed, a link keeps the way to it and not its bytes
+  const link = (p) => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
+  for (const [p, what] of [[dirname(path), 'the trace\'s policies folder'], [path, name]]) {
+    if (link(p)) throw new RouterError(4, `${what} is a link, and the policy is kept in the trace itself; it is left as it is and nothing is decided: move it away, then decide again`);
+  }
+  if (!stands(path)) {
+    const first = 'the policy is kept before its decision is written, so nothing is decided';
+    try {
+      makeTraceDir(dirname(path));
+      replaceWhole(path, POLICY_BYTES.get(policy));
+    } catch (e) {
+      throw new RouterError(4, e instanceof RouterError ? `${e.message}; ${first}` : `cannot write ${name} (${e?.code ?? 'error'}): ${first}`);
+    }
+  }
+  let found;
+  try { found = sha256(readRegular(path).bytes); } catch (e) { throw new RouterError(4, `the policy kept as ${name} cannot be read (${e?.code ?? 'error'}); nothing is decided`); }
+  if (found !== sum) throw new RouterError(4, `${name} does not hold the policy its name says (its sha256 is ${found}); it is left as it is and nothing is decided: move it away, then decide again`);
+}
+
+export function decide(req, opts = {}) {
+  return withTraceLock(opts.traceDir ?? DEFAULT_TRACE, 'decide', () => decideLocked(req, opts), { waitMs: opts.lockWaitMs });
+}
+function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRACE } = {}) {
+  checkInputDepth(req, 'the request', 'invalid request: ', requestDeeper);
+  const policy = loadPolicy(policyPath);
+  const { records, read } = ledgerAt(traceDir, true);
+  const readings = policy['usage-windows'] ? readUsage(traceDir) : [];
+  const { d, file } = decisionFile(req, policy, records, categoryMap(traceDir, records), readings);
+  const { text, brief, 'brief-fingerprint': fp, counters: ctr } = d;
+  const seq = file['ledger-seq'];
   const dir = join(traceDir, 'decisions');
   const decisionPath = join(dir, `${req.taskId}-${seq}.json`);
   const decisionText = `${JSON.stringify(file, null, 1)}\n`;
@@ -4042,15 +4092,42 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
     'task-id': req.taskId, seq, kind: 'decision', ts: req.now, profile: d['profile-tuple'], counters: ctr,
     deadline: d.deadline, 'brief-fingerprint': fp, detail: `route ${d.route}`,
     'outcome-ref': null,
+    // additive (spec-v2 §13): the decision file's digest, so that a file with it taken out is not read as an older one
+    'decision-sha256': file['decision-sha256'],
     // additive (spec-v2 §13, D6): the request's difficulty tier under an enforced policy
     ...('difficulty-tier' in d ? { 'difficulty-tier': d['difficulty-tier'] } : {}),
     // additive (spec-v2 §13): the tokens Gate 4 projected for the chosen profile, so dispatch re-checks that count
     ...('usage-tokens' in d ? { 'usage-tokens': d['usage-tokens'] } : {}),
     ...(d['speculative-set'] ? { 'speculative-profiles': d['speculative-set'].candidates.map((c) => c.profile), 'speculative-calls': d['speculative-set']['shared-budget'].calls } : {})
   });
-  checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line]);
+  // the policy's bytes are written too, and hold what its parsed values, which loadPolicy scanned, do not (a key given twice)
+  checkWrites([{ name: `decision file ${req.taskId}-${seq}.json`, text: decisionText }, line,
+    { name: `policies/${POLICY_SHA256.get(policy)}.json`, text: POLICY_BYTES.get(policy).toString('utf8') }]);
+  keepPolicy(traceDir, policy);
   writeRecorded(`decision file ${req.taskId}-${seq}.json`, decisionPath, decisionText, traceDir, line, read);
   return { route: d.route, text, decision: d, brief, briefFingerprint: fp, decisionPath, record };
+}
+
+// a stored decision made again from what the trace keeps: its request, its policy (trace/policies/, by its sha256), the
+// ledger before it and the usage readings taken by its time. Returns the file as stored and as this adapter makes it now;
+// nothing is written. A typed reference of the policy is read under the folder that holds the trace, unless policyDir says
+// another. The words of a Brief are the adapter's own, so an older decision may need the adapter of its day (README
+// 'Replaying a decision'); a request stored redacted cannot give the same decision again
+export function replay(taskId, seq, { traceDir = DEFAULT_TRACE, policyDir = dirname(resolve(traceDir)) } = {}) {
+  checkTaskId(taskId);
+  const records = readLedger(traceDir);
+  const at = records.findIndex((r) => r.kind === 'decision' && r['task-id'] === taskId && r.seq === seq);
+  if (at < 0) throw refused(`no decision of task ${taskId} at seq ${seq}`);
+  const stored = storedDecision(traceDir, taskId, records[at]);
+  const sum = stored.bindings?.['policy-sha256'];
+  const dir = join(traceDir, 'policies');
+  const holds = (f) => { try { return sha256(readRegular(join(dir, f)).bytes) === sum; } catch { return false; } };
+  const kept = !isStr(sum) || !existsSync(dir) ? undefined : [`${sum}.json`, ...folderNames(dir, 'policies folder of the trace').sort()].find(holds);
+  if (!kept) throw refused(`the policy decision seq ${seq} of ${taskId} was made under (sha256 ${sum}) is not in the trace\'s policies folder: it cannot be made again`);
+  const policy = loadPolicyAt(join(dir, kept), policyDir);
+  const before = records.slice(0, at);
+  const readings = policy['usage-windows'] ? readUsage(traceDir).filter((u) => isoMs(u.ts) <= isoMs(stored.request.now)) : [];
+  return { stored, again: decisionFile(stored.request, policy, before, categoryMap(traceDir, before), readings).file };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4088,7 +4165,10 @@ function storedDecision(traceDir, taskId, dec) {
     throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json does not match ledger decision seq ${dec.seq}`);
   }
   // and its Brief, the one handed to the worker, is the one its brief-fingerprint, which the ledger holds, names
-  const edited = editOf(j, dec) ?? ((j.brief == null ? null : briefFingerprint(j.brief)) === (j['brief-fingerprint'] ?? null) ? null : 'its Brief is not the one its brief-fingerprint names');
+  const edited = editOf(j, dec) ?? ((j.brief == null ? null : briefFingerprint(j.brief)) === (j['brief-fingerprint'] ?? null) ? null : 'its Brief is not the one its brief-fingerprint names')
+    // and all of it, its policy's sha256 too, is what the digest the ledger holds names. Only a decision with a digest in
+    // neither place is an older one: taken out of the file, or of the ledger record, it is refused
+    ?? (![dec, j].some((x) => Object.hasOwn(x, 'decision-sha256')) || [j['decision-sha256'], decisionSha256(j)].every((x) => x === dec['decision-sha256']) ? null : 'it is not the file its ledger decision\'s decision-sha256 names');
   if (edited) throw new RouterError(4, `decision file ${taskId}-${dec.seq}.json was changed after it was decided: ${edited}; decide again`);
   return j;
 }
@@ -4116,6 +4196,7 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
     if (!p.eligible) throw refused(`pre-dispatch recheck refused deviation ${profileId} (decision seq ${dec.seq}): gate ${p['first-failing-gate']}: ${p.reason}; a host deviation must still pass Gates 1-4 (spec-v2 §11.2)`);
     // the deviating worker is handed the decided Brief too (README step 2), so it is bound the same way (R3-1)
     assertBriefUnchanged(stored, again, dec);
+    assertPolicyUnchanged(stored, policy, dec);
     return;
   }
   // the profile named on the command line is read as an own entry only (R40-3)
@@ -4131,6 +4212,18 @@ function recheck({ traceDir, policy, records, readings, taskId, dec, route, prof
     throw refused(`pre-dispatch recheck: the route changed since decision seq ${dec.seq} (now ${again.route}${again.profile ? ` ${again.profile}` : ''}); decide again`);
   }
   assertBriefUnchanged(stored, again, dec);
+  assertPolicyUnchanged(stored, policy, dec);
+}
+
+// a decision waits between decide and dispatch, and is dispatched only under the policy it was made under (the owner,
+// 2026-12-08): an edit that left the route and the Brief as they were was dispatched, and its record named no policy. The
+// checks before this one say what an edit changed; this one refuses the rest. A decision recorded before decisions had a
+// digest is held to those alone, as it was; the ledger tells which it is (storedDecision)
+function assertPolicyUnchanged(stored, policy, dec) {
+  if (!Object.hasOwn(dec, 'decision-sha256')) return;
+  const was = stored.bindings['policy-sha256'];
+  const is = POLICY_SHA256.get(policy);
+  if (was !== is) throw refused(`pre-dispatch recheck: the policy changed since decision seq ${dec.seq} (sha256 ${was.slice(0, 12)}..., now ${is.slice(0, 12)}...), though the route and the Brief did not; decide again`);
 }
 
 // gates.md binding item 3: the worker is handed the decided Brief, so its allowance (calls, deadline, attempts,

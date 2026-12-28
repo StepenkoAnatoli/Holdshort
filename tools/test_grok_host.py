@@ -19,6 +19,7 @@ import io
 import itertools
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -634,6 +635,53 @@ class Routing(Base):
                     self.assertEqual(dec["route"], "delegate")
                     self.assertEqual(len(dec["decision-sha256"]), 64)
                     self.assertIn(f"Decision:          {dec['decision-sha256']}", p.stdout)
+
+    def test_r1b_a_decision_keeps_its_brief_and_policy_and_is_made_again_from_them(self):
+        out = self.dir / "a decision.json"
+        inputs = self.dir / "a decision.json.inputs"
+        p = self.route(FIX / "brief-general.json", decision_out=out)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        dec = json.loads(out.read_text(encoding="utf-8"))
+        kept = inputs / f"{dec['decision-sha256']}.json"
+        self.assertEqual({x.name for x in inputs.iterdir()}, {".gitignore", kept.name})
+        got = json.loads(kept.read_text(encoding="utf-8"))
+        self.assertEqual(BR.decide(got["brief"], got["policy"]), dec)
+        # another policy: another hash, kept beside the first, which stays
+        policy = {**got["policy"], "notes": "one word more"}
+        again = self.route(FIX / "brief-general.json", policy=self.write("p.json", policy), decision_out=out)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        other = json.loads(out.read_text(encoding="utf-8"))["decision-sha256"]
+        self.assertNotEqual(other, dec["decision-sha256"])
+        self.assertEqual({x.name for x in inputs.iterdir()}, {".gitignore", kept.name, f"{other}.json"})
+        self.assertEqual(json.loads(kept.read_text(encoding="utf-8")), got)
+        if os.name != "nt":
+            self.assertEqual([stat.S_IMODE(x.stat().st_mode) for x in (inputs, kept)], [0o700, 0o600])
+
+    def test_r1c_git_ignores_all_of_the_kept_inputs(self):
+        # the folder's own ignore file, of the one pattern that matches everything in it, itself included
+        self.assertEqual(self.route(FIX / "brief-general.json", decision_out=self.dir / "d.json").returncode, 0)
+        self.assertEqual((self.dir / "d.json.inputs" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+
+    def test_r1d_no_decision_is_written_when_its_inputs_cannot_be_kept(self):
+        dec = self.decide(read("brief-general.json"))
+        inputs = self.dir / "d.json.inputs"
+        inputs.mkdir()
+        (inputs / f"{dec['decision-sha256']}.json").write_text("x", encoding="utf-8")
+        for what, out in (("other content under the name", self.dir / "d.json"),
+                          ("no folder to keep them in", self.dir / "none" / "d.json")):
+            with self.subTest(what):
+                p = self.route(FIX / "brief-general.json", decision_out=out)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("the decision's inputs cannot be kept", p.stdout)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertFalse(out.exists())
+
+    @unittest.skipIf(os.name == "nt", "no /dev/stdout there")
+    def test_r1e_a_decision_written_to_no_regular_file_says_that_its_inputs_are_not_kept(self):
+        p = self.route(FIX / "brief-general.json", decision_out=Path("/dev/stdout"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Inputs not kept: the decision is not written to a regular file", p.stdout)
+        self.assertFalse(Path("/dev/stdout.inputs").exists())
 
     def test_r2_risky_wipe_is_gate1_even_without_the_secrets_class(self):
         b = read("brief-risky-wipe.json")

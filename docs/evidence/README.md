@@ -82,3 +82,23 @@ does not support, as its header states:
 - No cross-host comparison outside the shared pack's cells: a host pack is graded on that host's own code.
 - No claim about tiers it did not run: runs 1-3 record no tier.
 - No qualification: the host's rules qualify a profile for a category; the table grants nothing.
+
+## Policies of the first decisions
+
+The Claude Code host's decisions (`hosts/claude-code/trace/decisions/`) name the policy they were made under by its
+sha256. Since 2026-12-28 `decide` keeps that policy in `trace/policies/`. For the 28 decisions of October 2026, checked on
+2026-12-27 on `f5e64c5f`:
+
+| Decisions | Policy | State |
+|---|---|---|
+| 12 | kept then, as a frozen copy `trace/policies/host-policy-<n>.json` with the same bytes | can be made again |
+| `fix-u7-r3-1`, `fix-u7-r3-2`, `fix-x2-1-1`, `fix-x2-2-1`, `sr-item4-host-1`, `sr-ci-item4-1` | `ed888a35...` | can be made again. Recovered on 2026-12-28 from this repository's history (`ed782631`), not kept at the time |
+| `sr-policy-3-1` | `99c3f798...` | the same, from `fc718b7b` |
+| `sr-evidence-1`, `sr-pack-1` | `222febc5...` | **lost**: no commit of this repository holds those bytes |
+| `sr-host-fix1-1`, `sr-host-fix2-1`, `sr-host-rereview1-1`, `sr-host-rereview2-1` | `0ae2145a...` | **lost**, the same |
+| `hand-gsi-u5-rereview4`, `hand-sr-host-build`, `hand-sr-host-review` | none named | walked by hand before the adapter existed: there is no stored request to decide again |
+
+"Can be made again" was tried for all 19: route and profile are the same, and so is the Brief's fingerprint in the 15
+that have a Brief (the other four are blocked). Most need the adapter of their day, because the rename to Holdshort
+changed a sentence of the Brief. The lost policies are not reconstructed: a file that does not hash to the recorded
+sha256 would be a guess.

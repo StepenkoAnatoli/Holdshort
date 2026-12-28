@@ -15,6 +15,7 @@ refuse on missing qualification, unknown usage, or an exhausted budget.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import math
@@ -489,6 +490,52 @@ def _brief_module():
     return module
 
 
+def _keep(path: Path, data: bytes) -> str | None:
+    """`data` in `path`, whole or not at all, for this user alone. What stands there already is never written over or
+    through: it is that regular file, or the reason returned says that it is not. An OSError is the caller's."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        fd, part = tempfile.mkstemp(prefix=".", suffix=".part", dir=path.parent)    # 0600
+        try:
+            with open(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(part, path)      # another run at the same time puts the same content there
+        except BaseException:
+            Path(part).unlink(missing_ok=True)
+            raise
+        return None
+    if stat.S_ISREG(st.st_mode) and st.st_size == len(data) and path.read_bytes() == data:
+        return None
+    return f"{path} is not the file that belongs there; it is left as it is: move it away, then decide again"
+
+
+def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path) -> str | None:
+    """Keep what the decision was made from beside it, in <decision file>.inputs/<decision-sha256>.json: the decision
+    holds only the hashes of its brief and policy, and brief_route.decide() on the two gives the same decision again.
+    Returns why that failed, or None.
+
+    A brief can describe private work, so what is written is held closer than the decision file: the folder and the files
+    are for this user alone (POSIX), and the folder's own .gitignore, which is there first, ignores all of it, itself
+    included, so `git add -A` stages none of it wherever the decision file is."""
+    folder = decision_out.with_name(decision_out.name + ".inputs")
+    data = (br.canonical({"brief": brief, "policy": policy}) + "\n").encode("utf-8")
+    try:
+        with contextlib.suppress(FileExistsError):
+            folder.mkdir(mode=0o700)
+        mode = os.lstat(folder).st_mode
+        if not stat.S_ISDIR(mode):
+            return f"{folder} is a link or a file, not a folder; it is left as it is: move it away, then decide again"
+        if os.name != "nt" and mode & 0o077:
+            with contextlib.suppress(OSError):      # a file system without such rights; the files are 0600 all the same
+                os.chmod(folder, 0o700)
+        return _keep(folder / ".gitignore", b"*\n") or _keep(folder / f"{dec['decision-sha256']}.json", data)
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc.strerror or exc}"
+
+
 def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     """Brief-aware decision. A missing or malformed brief is blocked at Gate 1 and exits 1."""
     br = _brief_module()
@@ -513,8 +560,17 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
         if len(data) > br.DECISION_MAX_BYTES:  # unreachable: decide() blocks such a decision; kept as a backstop
             print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
             return 1
+        if decision_out.exists() and not decision_out.is_file():  # /dev/stdout, a pipe: nothing stands beside it
+            kept = "Inputs not kept: the decision is not written to a regular file"
+        else:
+            why = keep_inputs(br, brief, policy, dec, decision_out)
+            if why:
+                print(br.shown(f"  error: the decision's inputs cannot be kept ({why}); the decision is not written"))
+                return 1
+            kept = f"Inputs kept: {decision_out}.inputs/{dec['decision-sha256']}.json (the brief and the policy)"
         decision_out.write_bytes(data)
         print(f"Decision written: {decision_out}")
+        print(br.shown(kept))
     return 0
 
 

@@ -30,3 +30,5 @@
 # The Grok runs' evidence: protocol and results files are hashed as raw bytes (hashes.txt, the results' protocol-sha256;
 # tools/check_grok_evidence.py). No file there holds a CR of its own, so LF everywhere changes none of them.
 /docs/evidence/grok-openrouter/** text eol=lf
+# A policy kept with its decision is named by the sha256 of its bytes: no conversion of any kind.
+/hosts/claude-code/trace/policies/** -text
