@@ -45,6 +45,10 @@ CA = _load("hosts/claude-anthropic/claude_anthropic.py", _VERIFIED)
 
 CALL_TIMEOUT_S = 300
 
+# Set aside in --out before the first call, for a disk with no block or no inode left when a reply comes. results.room
+# (C._Results): the space, and the inode for each new results.json. reply.room, empty: the inode for the reply's own file.
+ROOMS = ("results.room", "reply.room")
+
 
 def use_pinned_manifest(protocol: dict) -> None:
     """MANIFEST.json is read here, once, and checked against the protocol; the task store then takes these very bytes, and
@@ -328,7 +332,7 @@ class Run:
 
     def attempt(self, model: str, task: dict, name: str, keep) -> dict:
         """One paid call and its grade. The reply's text and its record are kept before it is graded: the text first, and
-        when that cannot be written, once more with the room set aside for results.json; the run then ends all the same."""
+        when that cannot be written, once more with all the room set aside; the run then ends all the same."""
         r = self.call(task_body(model, task, self.protocol), f"{model}:{name}")
         kind, text, why = reading(r)
         rec = _record(r, {"task": task["id"], "category": task["category"], "outcome": "interrupted", "passed": False,
@@ -342,7 +346,8 @@ class Run:
             try:
                 keep(rec)
             finally:
-                (self.args.out / "results.room").unlink(missing_ok=True)
+                for name in ROOMS:
+                    (self.args.out / name).unlink(missing_ok=True)
                 C._write_reply(path, raw, rec)
             raise
         except BaseException:
@@ -444,6 +449,9 @@ def paid_run(args, launch: dict) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         _write_new(args.out / "run.json", run_bytes)   # of two runs started on one folder, the second ends here
         _write_new(args.out / "protocol.json", launch["protocol-bytes"])   # read by claude_run_policy.py
+        for model in args.models:   # here, not at the first reply: a full disk would have no inode for them then
+            (args.out / "replies" / model).mkdir(parents=True)
+        _write_new(args.out / "reply.room", b"")
     except OSError as exc:
         _refuse(f"--out {args.out}: {exc}")
     C._say(f"protocol sha256 {launch['protocol-sha256']} (pinned); stop-at ${args.stop_at:.2f}; {f['calls']} calls, realistic "
@@ -452,7 +460,10 @@ def paid_run(args, launch: dict) -> int:
         C._say("WARNING: with what is left under the stop-at, this run may well be cut off: its money would be spent for no result")
     results = {"protocol-sha256": launch["protocol-sha256"], "execution-path-sha256": protocol["execution-path-sha256"],
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
-    kept = C._Results(args.out, args.ledger, results, len(args.models) << 20)
+    try:
+        kept = C._Results(args.out, args.ledger, results, len(args.models) << 20)
+    except OSError as exc:
+        _refuse(f"--out {args.out}: {exc}")
 
     def stop(signum, frame):
         raise SystemExit(128 + signum)
@@ -465,6 +476,7 @@ def paid_run(args, launch: dict) -> int:
             if not one_model(run, model, results, kept):
                 break
         raw = kept.finish(complete="stopped" not in results)
+        (args.out / "reply.room").unlink(missing_ok=True)
     finally:
         if before is not None:
             signal.signal(signal.SIGTERM, before)

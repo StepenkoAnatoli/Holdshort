@@ -241,9 +241,13 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
   headroom probe's worst case in the ledger, not 79. `stopped` in `results.json` names the call and the reason.
 - **No run is resumed.** `--out` must be a new or empty folder; run the model again from the start.
 
-`results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. Room
-for it is set aside in `--out` at the start; once a full disk has made the run use that room, no further call is paid for. One gap is left, as
-for Grok: a run killed between the ledger's entry for a reply and that write. The ledger is right then.
+`results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. The
+folders, and room for the results and for one more reply (space and inodes), are made in `--out` before the first call; once a full disk has
+made the run use that room, no further call is paid for. Two gaps are left, as for Grok:
+
+- A run killed between the ledger's entry for a reply and that write: the ledger is right then, `results.json` lacks the reply.
+- The spend ledger has no such room. If its own disk fills up during a call, the reply is kept and the call's reservation stays in
+  the ledger, but the ledger is refused, and no paid call can start, until a person has repaired it.
 
 ### The run policy
 

@@ -10,6 +10,7 @@ guard refuses any address outside loopback. The private tasks are not needed: a 
 """
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hashlib
 import importlib.util
@@ -631,6 +632,76 @@ class Runner(Started):
         rc = self.run_it(self.good(), hook=gone)
         self.assertLessEqual(len(self.mock.requests), 2, "a call was paid for with no folder for its reply")
         self.assertNotEqual(rc, 0)
+
+    def no_new_files_from(self, call, script, out="o", **kw):
+        """A run whose --out takes no more files or folders than it holds when the call-th request is sent: no inode is left,
+        and one is free again only when a file there is removed or renamed over another."""
+        folder, limit = self.dir / out, []
+        opened, write, mkdir = builtins.open, Path.write_bytes, Path.mkdir
+
+        def check(path):
+            path = Path(path)
+            if limit and path.is_relative_to(folder) and not path.exists() and len(list(folder.rglob("*"))) >= limit[0]:
+                raise OSError(28, "No space left on device", str(path))
+
+        def open_(file, mode="r", *a, **k):
+            if isinstance(file, (str, Path)) and set(mode) & set("wxa"):
+                check(file)
+            return opened(file, mode, *a, **k)
+
+        def write_bytes(path, data):
+            check(path)
+            return write(path, data)
+
+        def make(path, *a, **k):
+            check(path)
+            return mkdir(path, *a, **k)
+
+        def hook(n):
+            if n == call:
+                limit.append(len(list(folder.rglob("*"))))
+        with mock.patch.object(builtins, "open", open_), mock.patch.object(Path, "write_bytes", write_bytes), \
+                mock.patch.object(Path, "mkdir", make):
+            return self.run_it(script, out=out, hook=hook, **kw)
+
+    def kept_whole(self, out, model, paid):
+        """Every paid reply of the model is there: its text in one file, and its record with that text's hash."""
+        m = self.results["models"][model]
+        records = m["attempts"] + m["repeats"]
+        self.assertEqual(len(records), paid)
+        files = [p for p in (self.dir / out / "replies" / model).iterdir()]
+        self.assertEqual(sorted(p.read_text(encoding="utf-8") for p in files), [RIGHT] * paid, "the text of a paid reply is lost")
+        self.assertEqual({hashlib.sha256(p.read_bytes()).hexdigest() for p in files}, {x["reply-sha256"] for x in records},
+                         "the record of a paid reply has no hash of its text")
+
+    def test_r24_with_no_inode_left_the_reply_and_its_record_are_kept(self):
+        """Codex on 63541865: the first reply needed two folders and a file, and the room gave back one inode."""
+        for call in (2, 3, 5):   # the first task, a later one, the last call of the run
+            with self.subTest(call=call):
+                rc = self.no_new_files_from(call, self.good(), out=f"i{call}")
+                self.assertEqual(len(self.mock.requests), call)
+                self.kept_whole(f"i{call}", HAIKU, call - 1)
+                self.assertIsInstance(rc, OSError)
+                self.assertIs(self.results["complete"], False)
+        with self.subTest("the first task of a later model"):
+            self.no_new_files_from(7, self.good() + self.good(SONNET), model=[HAIKU, SONNET], out="two")
+            self.assertEqual(len(self.mock.requests), 7)
+            self.kept_whole("two", SONNET, 1)
+
+    def test_r25_a_folder_that_cannot_take_what_a_run_needs_is_refused_before_any_call(self):
+        """Whatever the run makes in --out before its first call, with no space for it nothing is sent."""
+        opened, write, mkdir = builtins.open, Path.write_bytes, Path.mkdir
+        for i, name in enumerate(("run.json", "protocol.json", "replies", HAIKU, "reply.room", "results.room")):
+            def fails(real):
+                def do(path, *a, **k):
+                    if isinstance(path, (str, Path)) and Path(path).name == name and (self.dir / f"n{i}") in Path(path).parents:
+                        raise OSError(28, "No space left on device")
+                    return real(path, *a, **k)
+                return do
+            with self.subTest(name), mock.patch.object(builtins, "open", fails(opened)), \
+                    mock.patch.object(Path, "write_bytes", fails(write)), mock.patch.object(Path, "mkdir", fails(mkdir)):
+                self.refused(self.run_it(self.good(), out=f"n{i}"), "No space left")
+        self.assertFalse(self.ledger.exists())
 
     def made_store(self, name, prompt):
         """A whole task store of this run's three tasks, public and private, whose prompts are `prompt`."""
