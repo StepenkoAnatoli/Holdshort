@@ -181,8 +181,14 @@ everything here is tested offline, against the loopback mock.** A run gives a mo
 
 `calibrate66_claude.py` is the only way to start any part of it. It checks
 `hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json` and the 15 files the protocol pins by sha256 (the Grok runner, grader and
-ledger code, this transport, the adapter and what it loads, the prices), and runs exactly the bytes it checked. Any
-change to one of them needs a new protocol version and pin. A pinned Grok file is pinned by both hosts' protocols.
+ledger code, this transport, the adapter and what it loads, the prices), and runs no other code of this repository than the
+bytes it checked. Any change to one of them needs a new protocol version and pin. A pinned Grok file is pinned by both hosts'
+protocols. What is read from the repository after that check is data only:
+
+- `MANIFEST.json`, read once and checked against the protocol, and the task files, checked against it;
+- `tools/prices-2.json`, checked by sha256 at each use, and `tools/profiles/anthropic.json`, compared with the checked bytes;
+- for `policy`, the text `OUTPUT_CONTRACT` of `hosts/grok/dispatch.py`, which is not pinned: it is parsed, never run, and only
+  enters the profile's `config-revision`.
 
 ### The order the owner chose (2026-12-28): one run per model, Haiku, Sonnet, Opus
 
@@ -235,7 +241,8 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
   headroom probe's worst case in the ledger, not 79. `stopped` in `results.json` names the call and the reason.
 - **No run is resumed.** `--out` must be a new or empty folder; run the model again from the start.
 
-`results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. One gap is left, as
+`results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. Room
+for it is set aside in `--out` at the start; once a full disk has made the run use that room, no further call is paid for. One gap is left, as
 for Grok: a run killed between the ledger's entry for a reply and that write. The ledger is right then.
 
 ### The run policy

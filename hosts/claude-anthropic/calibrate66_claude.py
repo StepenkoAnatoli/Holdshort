@@ -2,8 +2,11 @@
 """Trusted launcher of the Claude smoke calibration (PROTOCOL-66-CLAUDE): the only way to start any part of it.
 
 It reads PROTOCOL-66-CLAUDE.json and every file its execution-path-sha256 names ONCE, refuses unless each has the pinned
-sha256, and runs exactly those bytes (compiled from memory, never a second read from disk). It cannot pin itself: whoever
-can edit it can do anything a local user can, which is out of scope (as for hosts/grok/calibrate66.py).
+sha256, and runs no other code of this repository (compiled from memory, never from a second read of the disk). What is read
+from the repository after that is data: MANIFEST.json, the task files, the prices and the adapter's profile, each checked
+against its hash or the verified bytes when it is used, and, for `policy`, dispatch.py, which is parsed and never run. The
+launcher cannot pin itself: whoever can edit it can do anything a local user can, which is out of scope (as for
+hosts/grok/calibrate66.py).
 
   calibrate66_claude.py plan     offline, no key: calls, max_tokens, worst case, realistic range, and whether a run can
                                  finish under the stop-at and the hard cap
@@ -21,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROTOCOL = "hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json"
-PROTOCOL_SHA256 = "c8d19d744500314df8c55c12beceb0e9bd38aab4de347c6f8a08a6444f2bc00c"
+PROTOCOL_SHA256 = "f843319901aeaaa2771f9d87cfea33111bef60b013bfc66d039b7889f6a4c259"
 RUNNER, POLICY = "hosts/claude-anthropic/calibrate_claude.py", "hosts/claude-anthropic/claude_run_policy.py"
 EXECUTION_PATH = (RUNNER, POLICY, "hosts/claude-anthropic/claude_anthropic.py",
                   "hosts/grok/openrouter.py", "hosts/grok/openrouter_calibrate.py", "hosts/grok/openrouter_run_policy.py",
@@ -72,4 +75,6 @@ def main(argv=None, root: Path = ROOT) -> int:
 
 
 if __name__ == "__main__":
+    # Python puts this script's folder first: no later import may find a file of the repository there
+    sys.path[:] = [p for p in sys.path if not Path(p).resolve().is_relative_to(ROOT)]
     raise SystemExit(main())

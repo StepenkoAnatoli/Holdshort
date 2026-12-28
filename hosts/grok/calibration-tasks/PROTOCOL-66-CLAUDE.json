@@ -72,9 +72,9 @@
   "version": 12
  },
  "execution-path-sha256": {
-  "hosts/claude-anthropic/calibrate_claude.py": "0b5d4191e184b8796376be183e3cc8c2cbeadebe9d7eb960e5f754046314cb4e",
-  "hosts/claude-anthropic/claude_anthropic.py": "d0b3e2c939340bcc82569090401f335024b198c53ba28c3d8667bd9211863934",
-  "hosts/claude-anthropic/claude_run_policy.py": "5d1602c4729f6534012be60faf2528c93684d0b8cb3c51ddbbc1cf476f3c0c36",
+  "hosts/claude-anthropic/calibrate_claude.py": "029d7d276e7d6abfb433b0c500a6e31b0ecb52694e365b1093e825aee27a4f3c",
+  "hosts/claude-anthropic/claude_anthropic.py": "978110c31ea63219eb9ffa6e2ae37eed9efed53ceff6e8f07878d754933d8e1d",
+  "hosts/claude-anthropic/claude_run_policy.py": "4e28ce60f51cc250be80c45c5805c89d963979742194015a21d983eea6b2cb4a",
   "hosts/grok/calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "hosts/grok/openrouter.py": "8d68b46fe2fb60e99fcf2ac5b56be722e7ad56ff429f4888feebd2be2dd69153",
   "hosts/grok/openrouter_calibrate.py": "47da57c88951fb9579757e3bdc18428500005b9e024d2ea7fb1591d4aa5a2ebe",

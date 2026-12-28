@@ -108,6 +108,8 @@ def _load(name: str, path: Path):
 
 OR = _load("holdshort_claude_anthropic_money", GROK_OPENROUTER)   # money + ledger, never mutated
 DA = _load("holdshort_claude_anthropic_adapter", TOOLS / "dispatch_adapter.py")
+if _VERIFIED is not None and DA._PROFILE != json.loads(_VERIFIED["tools/profiles/anthropic.json"]):
+    raise SystemExit("refusing: tools/profiles/anthropic.json changed while it was loaded")  # the adapter reads it from disk
 
 MICRO, HARD_CAP_USD, STOP_AT_USD, PRICE_MARGIN = OR.MICRO, OR.HARD_CAP_USD, OR.STOP_AT_USD, OR.PRICE_MARGIN
 CHAT_TIMEOUT_S = OR.CHAT_TIMEOUT_S

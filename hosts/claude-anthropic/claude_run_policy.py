@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A run policy for dispatch.py from finished Claude smoke calibrations, one or several (calibrate66_claude.py policy; offline).
 
-The counterpart of hosts/grok/openrouter_run_policy.py, whose verifiers, lead rules and configuration hash it uses. It refuses
+The counterpart of hosts/grok/openrouter_run_policy.py, whose verifiers and lead rules it takes from that file's verified source
+(loading the module would read and run openrouter.py from disk). It refuses
 a run that is not complete, or that was made under another protocol or other code than the launcher has verified now. Only the
 label "smoke-qualified" puts the category in a profile's qualified-for; needs-review, not-qualified and invalid-run never do.
 Prices are the pinned ones (tools/prices-2.json), the allowance is what this user's Anthropic spend ledger leaves of the
@@ -10,9 +11,11 @@ stop-at, and the authorization is what the operator states. The policy is writte
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
 import hashlib
 import json
+import math
 import re
 import types
 from pathlib import Path
@@ -33,6 +36,33 @@ def _load(rel: str):
 
 def _refuse(why: str):
     raise SystemExit(f"refusing: {why}")
+
+
+def grok_rules() -> types.SimpleNamespace:
+    """VERIFIERS and lead_args_problem of openrouter_run_policy.py: these two definitions of the verified source, nothing else
+    of it, are run."""
+    names = ("VERIFIERS", "lead_args_problem")
+    tree = ast.parse(_VERIFIED["hosts/grok/openrouter_run_policy.py"])
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names
+                 or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets)]
+    found = {"math": math}
+    exec(compile(tree, "openrouter_run_policy.py (verified)", "exec"), found)
+    return types.SimpleNamespace(**{n: found[n] for n in names})
+
+
+def config_revision() -> str:
+    """openrouter_run_policy._config_revision({}): what dispatch.py sends besides the prompt. dispatch.py is not pinned, so it is
+    read as data and never run: its OUTPUT_CONTRACT must be one plain string constant, bound once."""
+    try:
+        tree = ast.parse((ROOT / "hosts/grok/dispatch.py").read_bytes())
+    except (OSError, SyntaxError, ValueError) as exc:
+        _refuse(f"hosts/grok/dispatch.py cannot be read ({exc})")
+    bound = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "OUTPUT_CONTRACT" and not isinstance(n.ctx, ast.Load)]
+    given = [n.value for n in tree.body if isinstance(n, ast.Assign) and n.targets == bound]
+    if len(given) != 1 or not isinstance(given[0], ast.Constant) or type(given[0].value) is not str:
+        _refuse("OUTPUT_CONTRACT in hosts/grok/dispatch.py is not one plain string constant")
+    cfg = {"request-params": {}, "tools": [], "output-contract": given[0].value}
+    return "sha256:" + hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def read_run(cal: Path, launch: dict) -> tuple[dict, str]:
@@ -95,7 +125,7 @@ def build(args, launch: dict, G, CA) -> dict:
         _refuse(f"--lead-model {args.lead_model} is also a calibrated model; the lead works direct only")
     rule = launch["protocol"]["pass-rule"]
     try:
-        config = G._config_revision({})
+        config = config_revision()
         profiles = [profile(m, r, results, results_sha, rule, config) for results, results_sha in runs
                     for m, r in results["models"].items()]
     except (KeyError, TypeError, ValueError) as exc:
@@ -158,7 +188,7 @@ def main(argv, launch: dict | None = None) -> int:
     ap.add_argument("--lead-output-per-mtok", type=float, required=True)
     ap.add_argument("--direct-max-tokens", type=int, required=True)
     args = ap.parse_args(argv[1:])
-    G, CA = _load("hosts/grok/openrouter_run_policy.py"), _load("hosts/claude-anthropic/claude_anthropic.py")
+    G, CA = grok_rules(), _load("hosts/claude-anthropic/claude_anthropic.py")
     why = G.lead_args_problem(args)
     if why:
         _refuse(why)

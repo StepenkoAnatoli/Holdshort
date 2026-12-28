@@ -42,10 +42,20 @@ def _load(rel: str, sources=None):
 
 C = _load("hosts/grok/openrouter_calibrate.py", {Path(k).name: v for k, v in (_VERIFIED or {}).items()})
 CA = _load("hosts/claude-anthropic/claude_anthropic.py", _VERIFIED)
-if _VERIFIED is not None and CA.DA._PROFILE != json.loads(_VERIFIED["tools/profiles/anthropic.json"]):
-    raise SystemExit("refusing: tools/profiles/anthropic.json changed while it was loaded")   # the adapter reads it from disk
 
 CALL_TIMEOUT_S = 300
+
+
+def use_pinned_manifest(protocol: dict) -> None:
+    """MANIFEST.json is read here, once, and checked against the protocol; the task store then takes these very bytes, and
+    checks every task file it reads against the hashes in them."""
+    try:
+        raw = (C.CS.TASK_DIR / "MANIFEST.json").read_bytes()
+    except OSError as exc:
+        raise SystemExit(f"refusing: MANIFEST.json unreadable ({exc.strerror})")
+    if hashlib.sha256(raw).hexdigest() != protocol["task-manifest-sha256"]:
+        raise SystemExit("refusing: MANIFEST.json is not the protocol's")
+    C.CS.read_manifest = lambda task_dir=None: json.loads(raw)   # in this process's own copy of calibration_store.py
 
 
 # ---- the requests ---------------------------------------------------------------------------------
@@ -200,7 +210,7 @@ def plan(args, launch: dict) -> int:
         request.update({"max-tokens": args.max_tokens, "headroom-probe-max-tokens": args.max_tokens})
     given = protocol
     protocol = {**protocol, "request": request}
-    _man, sets, problems = C.CS.load_public()
+    _man, sets, problems = C.CS.load_public(C.CS.TASK_DIR)
     if problems:
         raise SystemExit("refusing: task store: " + "; ".join(problems))
     tasks = {t["id"]: t for s in sets for t in s["tasks"]}
@@ -298,6 +308,9 @@ class Run:
         self.args, self.protocol, self.tasks, self.prices = args, protocol, tasks, prices
 
     def call(self, body: dict, label: str) -> dict:
+        if not (self.args.out / "results.room").exists():   # used by an earlier save: the disk is full, or the folder is gone
+            raise CA.BudgetError("the room set aside in --out for the results has been used or is gone, so another paid reply "
+                                 "might not be kept: free some disk space before the next run")
         return CA.chat(body, self.prices[body["model"]], ledger=self.args.ledger, request_log=self.args.request_log,
                        kind="calibration", label=label, stop_at=self.args.stop_at, timeout=CALL_TIMEOUT_S,
                        qualification_path=self.args.qualification)
@@ -379,8 +392,6 @@ def prepare(args, launch: dict) -> tuple[Run, dict]:
         tasks = {t["id"]: t for t in C.load_tasks(None, args.private_dir)}
     except SystemExit as exc:
         _refuse(str(exc))
-    if hashlib.sha256((C.CS.TASK_DIR / "MANIFEST.json").read_bytes()).hexdigest() != protocol["task-manifest-sha256"]:
-        _refuse("MANIFEST.json is not the protocol's")
     if [(t["id"], t["category"]) for t in protocol["task-order"]] != [(t["id"], t["category"]) for t in tasks.values()]:
         _refuse("the task store does not match the protocol's task order")
     ok, why = C.SG.sandbox_status()
@@ -499,7 +510,7 @@ def one_model(run: Run, model: str, results: dict, kept) -> bool:
             one(t["id"], t["id"], attempts)
         for tid in run.protocol["repeat-panel"]["tasks"]:
             one(tid, f"repeat:{tid}", repeats)
-    except (CA.BudgetError, Stopped) as exc:   # BudgetError: chat() refused before the call (the budget, the ledger, ...)
+    except (CA.BudgetError, Stopped) as exc:   # BudgetError: refused before the call (the budget, the ledger, the disk, ...)
         paid = len(attempts) + len(repeats) + (state["probe"] is not None)
         when = "after" if isinstance(exc, Stopped) else "before"
         results["stopped"] = {"model": model, "call": state["call"], "when": when, "calls-made": paid, "why": str(exc)}
@@ -533,4 +544,5 @@ def main(argv, launch: dict | None = None) -> int:
     args = ap.parse_args(argv)
     if len(set(args.models)) != len(args.models):
         raise SystemExit("refusing: --models names a model more than once")
+    use_pinned_manifest(launch["protocol"])
     return plan(args, launch) if args.cmd == "plan" else paid_run(args, launch)

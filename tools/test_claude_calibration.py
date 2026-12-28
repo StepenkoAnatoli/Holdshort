@@ -56,6 +56,29 @@ if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:
     sys.exit("HOLDSHORT_REQUIRE_SANDBOX is set and the grading sandbox is unavailable")
 TESTS = ("import unittest\nfrom solution import f\n\n\nclass T(unittest.TestCase):\n"
          "    def test_a(self):\n        self.assertEqual(f(2), 4)\n")
+READ: list | None = None   # while it is a list, every file this process opens is added to it (an audit hook stays for good)
+
+
+def _audit(event, args):
+    if event == "open" and READ is not None and isinstance(args[0], (str, bytes, os.PathLike)):
+        READ.append(os.fsdecode(args[0]))
+
+
+sys.addaudithook(_audit)
+
+
+@contextlib.contextmanager
+def files_read():
+    """The repository's files opened in the block, as paths in the repository."""
+    global READ
+    READ, found = [], set()
+    try:
+        yield found
+    finally:
+        opened, READ = READ, None
+        found.update(p.relative_to(ROOT).as_posix() for p in map(Path, opened) if p.is_relative_to(ROOT))
+
+
 RIGHT, WRONG = "```python\ndef f(x):\n    return x * 2\n```\n", "```python\ndef f(x):\n    return x\n```\n"
 
 
@@ -203,6 +226,7 @@ class LoaderHook(Base):
 class Started(Base):
     """A runner loaded as the launcher loads it, with a small protocol, made-up private tests, the mock and its own ledger."""
     NTASKS = 3
+    store = None   # the real load_tasks(), where a test has a task store of its own
 
     def setUp(self):
         super().setUp()
@@ -244,17 +268,20 @@ class Started(Base):
                 hook(len(self.mock.requests) + 1)
             return real_chat(*a, **k)
         with M.MockAnthropic(script) as self.mock, mock.patch.object(CA.DA, "APPROVED_ENDPOINT", self.mock.endpoint), \
-                mock.patch.object(R.C, "load_tasks", return_value=[dict(t) for t in self.tasks]), mock.patch.object(CA, "chat", chat), \
+                mock.patch.object(R.C, "load_tasks", self.store or (lambda *a: [dict(t) for t in self.tasks])), mock.patch.object(CA, "chat", chat), \
                 mock.patch.object(R.C, "grade_reply", fake if grade == "fake" else grade or R.C.grade_reply), \
                 mock.patch.object(R.C.SG, "sandbox_status", return_value=(True, "")):
             qual = A.synthetic_qualification(self.dir / "qual", self.mock.endpoint, **(qualify or {}))
             rc, self.out = self.quiet(R.main, ["run", "--models", *models, "--budget-usd", budget, "--qualification", str(qual),
                                                "--out", str(self.dir / out), "--request-log", str(self.dir / "requests.jsonl"), *extra],
                                       self.launch)
-        res = self.dir / out / "results.json"
-        self.results = json.loads(res.read_text(encoding="utf-8")) if res.exists() else None
+        self.read_results(out)
         self.assertNotIn(A.ADUMMY, self.out + str(rc))
         return rc
+
+    def read_results(self, out="o"):
+        res = self.dir / out / "results.json"
+        self.results = json.loads(res.read_text(encoding="utf-8")) if res.exists() else None
 
     def refused(self, rc, text, paid=0):
         self.assertIsInstance(rc, SystemExit, self.out)
@@ -564,6 +591,82 @@ class Runner(Started):
         self.assertEqual((self.results["models"][HAIKU]["label"], len(self.mock.requests)), ("invalid-run", 2))
 
 
+    def spoil_disk_at(self, call, script, out="o", **kw):
+        """A run whose results.json finds no space from the reply to the call-th request on, until the room is given back."""
+        real, folder = os.fsync, self.dir / out
+
+        def fsync(fd):
+            if (len(self.mock.requests) >= call and (folder / "results.room").exists()
+                    and (folder / "results.tmp").exists()
+                    and os.path.samestat(os.fstat(fd), os.stat(folder / "results.tmp"))):
+                raise OSError(28, "No space left on device")
+            return real(fd)
+        with mock.patch.object(os, "fsync", fsync):
+            return self.run_it(script, out=out, **kw)
+
+    def test_r20_no_call_is_paid_for_once_the_room_for_the_results_is_used(self):
+        """Codex on 5cae8b71: a save that used the room succeeded, and the run went on paying with nothing set aside."""
+        names = ["headroom", *(t["id"] for t in self.tasks), "repeat:" + self.tasks[0]["id"]]
+        for call in range(1, 5):
+            with self.subTest(call=call):
+                rc = self.spoil_disk_at(call, self.good(), out=f"d{call}")
+                self.assertEqual(len(self.mock.requests), call, "a call was paid for with no room for its reply")
+                self.assertEqual((rc, self.results["complete"]), (2, False))
+                stopped = self.results["stopped"]
+                self.assertEqual((stopped["when"], stopped["call"], stopped["calls-made"]), ("before", names[call], call))
+                self.assertIn("room set aside", stopped["why"])
+                m = self.results["models"][HAIKU]
+                self.assertEqual((m["label"], [x["outcome"] for x in m["attempts"] + m["repeats"]]), ("not-qualified", ["pass"] * (call - 1)))
+
+    def test_r21_the_last_call_may_use_the_room_but_no_next_model_starts(self):
+        self.assertEqual(self.spoil_disk_at(5, self.good()), 0, self.out)
+        self.assertEqual((self.results["complete"], self.results["models"][HAIKU]["label"]), (True, "smoke-qualified"))
+        self.assertEqual(self.spoil_disk_at(5, self.good() + self.good(SONNET), model=[HAIKU, SONNET], out="two"), 2)
+        self.assertEqual((len(self.mock.requests), self.results["stopped"]["model"], self.results["stopped"]["call"]), (5, SONNET, "headroom"))
+
+    def test_r22_no_call_is_paid_for_when_the_folder_is_gone(self):
+        def gone(n):
+            if n == 2:
+                shutil.move(self.dir / "o", self.dir / "moved")
+        rc = self.run_it(self.good(), hook=gone)
+        self.assertLessEqual(len(self.mock.requests), 2, "a call was paid for with no folder for its reply")
+        self.assertNotEqual(rc, 0)
+
+    def made_store(self, name, prompt):
+        """A whole task store of this run's three tasks, public and private, whose prompts are `prompt`."""
+        CS = self.R.C.CS
+        tasks = [{"id": t["id"], "category": t["category"], "schema": "files", "prompt": prompt, "files": {}, "visible_tests": "",
+                  "tests": TESTS, "reference": {"solution.py": "def f(x):\n    return x * 2\n"}} for t in self.tasks]
+        CS.split([{"file": "s.json", "kind": "k", "author": "a", "tasks": tasks}], self.dir / name, self.dir / (name + "-private"), "d")
+        return self.dir / name
+
+    def test_r23_the_tasks_come_from_the_manifest_that_was_checked(self):
+        """Codex on 5cae8b71: the store read MANIFEST.json once, and the check read it again."""
+        good, evil = self.made_store("store", "GOOD prompt"), self.made_store("evil", "EVIL prompt")
+        self.launch["protocol"]["task-manifest-sha256"] = hashlib.sha256((good / "MANIFEST.json").read_bytes()).hexdigest()
+        CS, real = self.R.C.CS, self.R.C.CS.load_public
+        self.store = self.R.C.load_tasks
+
+        def load_public(task_dir):   # the files are others while the store reads them, and are back for any later check
+            was = {f: (good / f).read_bytes() for f in ("MANIFEST.json", "s.json")}
+            for f in was:
+                shutil.copy(evil / f, good / f)
+            try:
+                return real(task_dir)
+            finally:
+                for f, raw in was.items():
+                    (good / f).write_bytes(raw)
+        with mock.patch.object(CS, "TASK_DIR", good):
+            private = ("--private-dir", str(self.dir / "store-private"))
+            self.assertEqual(self.run_it(self.good(), extra=private, out="control"), 0, self.out)
+            self.assertIn("GOOD prompt", self.mock.requests[1]["body"]["messages"][0]["content"])
+            with mock.patch.object(CS, "load_public", load_public):
+                rc = self.run_it(self.good(), extra=private)
+                sent = [r["body"]["messages"][0]["content"] for r in self.mock.requests]
+                self.assertEqual([x for x in sent if "EVIL" in x], [], "a task that the checked manifest does not name was sent")
+                self.refused(rc, "differs from the manifest")
+
+
 class WholeProtocol(Started):
     def small(self):
         """The pinned protocol as it is, on the public tasks; their hidden tests are made up, and so is the grade."""
@@ -672,6 +775,18 @@ class Plan(Started):
         self.assertIn("WHAT IF: the protocol says 6000", out)
         self.assertIn("everything above finishes for certain", out)
         self.assertIsInstance(self.plan("--max-tokens", "0")[0], SystemExit)
+
+    def test_c7_the_plan_refuses_another_manifest_than_the_protocols(self):
+        store = self.dir / "tasks"
+        shutil.copytree(TASKS, store)
+        with mock.patch.object(self.R.C.CS, "TASK_DIR", store):
+            self.assertEqual(self.plan("--models", HAIKU)[0], 0)
+            with open(store / "MANIFEST.json", "ab") as fh:
+                fh.write(b"\n")
+            rc, _ = self.plan("--models", HAIKU)
+            self.assertIn("MANIFEST.json is not the protocol's", str(rc))
+            (store / "MANIFEST.json").unlink()
+            self.assertIn("MANIFEST.json unreadable", str(self.plan("--models", HAIKU)[0]))
 
     def test_c6_it_runs_from_the_command_line_with_no_key_under_lc_all_c(self):
         for lang in ("C", "C.UTF-8"):
@@ -815,6 +930,48 @@ class Policy(Started):
         with open(self.ledger, "a", encoding="utf-8") as fh:
             fh.write("junk\n")
         self.assertIsInstance(self.policy("o")[0], SystemExit)
+
+    DATA = {"hosts/grok/calibration-tasks/MANIFEST.json", "tools/profiles/anthropic.json", "tools/prices-2.json"}
+
+    def test_g6_after_the_verification_no_code_of_the_repository_is_read(self):
+        """Codex on 5cae8b71: policy ran openrouter.py from the disk, and dispatch.py, which is not pinned. The whole class: plan,
+        a run and policy, each loaded afresh. Every file here is data that is checked where it is used; dispatch.py is parsed."""
+        sets = {"hosts/grok/calibration-tasks/" + s["file"] for s in json.loads((TASKS / "MANIFEST.json").read_text())["sets"]}
+        self.assertEqual(self.run_it(self.good()), 0)
+        with files_read() as reads:
+            self.P = L.load(L.POLICY, self.launch)
+            rc, doc = self.policy("o")
+        self.assertEqual(reads - self.DATA, {"hosts/grok/dispatch.py"}, "code of the repository was read after the verification")
+        self.assertEqual(rc, 0, doc)
+        with files_read() as reads:
+            self.R = L.load(L.RUNNER, self.launch)
+            self.assertEqual(self.quiet(self.R.main, ["plan", "--models", HAIKU], self.launch)[0], 0)
+        self.assertEqual(reads - self.DATA - sets, set())
+        self.R.CA.OR.TEST_STATE_ROOT = self.R.C.OR.TEST_STATE_ROOT = self.dir / "state-root"
+        with files_read() as reads:
+            self.assertEqual(self.run_it(self.good(), out="whole"), 0, self.out)
+        # (the test's own billing record reads the prices and the module that checks such records)
+        self.assertEqual(reads - self.DATA - {"tools/billing_qualification.py"}, set())
+
+    def test_g7_the_rules_and_the_configuration_hash_are_the_grok_generators(self):
+        G = _load_path("grok_policy_cc", ROOT / "hosts" / "grok" / "openrouter_run_policy.py")
+        rules = self.P.grok_rules()
+        self.assertEqual(rules.VERIFIERS, G.VERIFIERS)
+        self.assertEqual(self.P.config_revision(), G._config_revision({}))
+        for name, value in (("lead_model", "a b"), ("lead_input_per_mtok", float("nan")), ("direct_max_tokens", -1), ("lead_model", "ok")):
+            args = SimpleNamespace(**{"lead_model": "m", "lead_input_per_mtok": 1.0, "lead_output_per_mtok": 1.0, "direct_max_tokens": 1, name: value})
+            self.assertEqual(rules.lead_args_problem(args), G.lead_args_problem(args))
+        path = self.dir / "hosts" / "grok" / "dispatch.py"
+        path.parent.mkdir(parents=True)
+        with mock.patch.object(self.P, "ROOT", self.dir):
+            path.write_text("raise RuntimeError('it ran')\nOUTPUT_CONTRACT = 'x' 'y'\n")
+            self.assertTrue(self.P.config_revision().startswith("sha256:"))
+            for text in ("", "OUTPUT_CONTRACT = 'x' + y", "OUTPUT_CONTRACT = 'x'\nOUTPUT_CONTRACT += 'y'", "OUTPUT_CONTRACT = 1", "x = (",
+                         "OUTPUT_CONTRACT = 'x'\nif 1:\n    OUTPUT_CONTRACT = 'y'", "OUTPUT_CONTRACT = z = 'x'", "OUTPUT_CONTRACT = f'x'"):
+                with self.subTest(text):
+                    path.write_text(text)
+                    with self.assertRaises(SystemExit):
+                        self.P.config_revision()
 
     def test_g5_plan_after_takes_finished_runs_of_this_protocol_only(self):
         script = self.good()
