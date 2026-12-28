@@ -55,6 +55,7 @@ import re
 import sys
 import threading
 import time
+import types
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -65,7 +66,36 @@ TOOLS = ROOT / "tools"
 GROK_OPENROUTER = ROOT / "hosts" / "grok" / "openrouter.py"
 
 
+# Set by calibrate66_claude.py (the trusted launcher of a calibration run) before this code runs: {path in the repository:
+# bytes it verified against PROTOCOL-66-CLAUDE's execution-path-sha256}. Then every module below is built from those
+# bytes, never read from disk. Nothing else sets it.
+_VERIFIED = globals().get("HOLDSHORT_VERIFIED_SOURCES")
+ADAPTER_PARTS = ("pricing", "billing_qualification", "dispatch_core", "adapter_config")  # dispatch_adapter's siblings
+
+
+def _load_verified(name: str, path: Path):
+    """The module built from _VERIFIED; the siblings that dispatch_adapter imports by bare name come from it too."""
+    def build(name, path):
+        module = types.ModuleType(name)
+        module.__file__ = str(path)
+        exec(compile(_VERIFIED[path.relative_to(ROOT).as_posix()], module.__file__, "exec"), module.__dict__)
+        return module
+    before = {part: sys.modules.get(part) for part in ADAPTER_PARTS}
+    try:
+        for part in ADAPTER_PARTS:
+            sys.modules[part] = build(part, TOOLS / f"{part}.py")
+        return build(name, path)
+    finally:
+        for part, module in before.items():
+            if module is None:
+                sys.modules.pop(part, None)
+            else:
+                sys.modules[part] = module
+
+
 def _load(name: str, path: Path):
+    if _VERIFIED is not None:
+        return _load_verified(name, path)
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.path.insert(0, str(TOOLS))  # dispatch_adapter imports its siblings by bare name
@@ -78,6 +108,8 @@ def _load(name: str, path: Path):
 
 OR = _load("holdshort_claude_anthropic_money", GROK_OPENROUTER)   # money + ledger, never mutated
 DA = _load("holdshort_claude_anthropic_adapter", TOOLS / "dispatch_adapter.py")
+if _VERIFIED is not None and DA._PROFILE != json.loads(_VERIFIED["tools/profiles/anthropic.json"]):
+    raise SystemExit("refusing: tools/profiles/anthropic.json changed while it was loaded")  # the adapter reads it from disk
 
 MICRO, HARD_CAP_USD, STOP_AT_USD, PRICE_MARGIN = OR.MICRO, OR.HARD_CAP_USD, OR.STOP_AT_USD, OR.PRICE_MARGIN
 CHAT_TIMEOUT_S = OR.CHAT_TIMEOUT_S

@@ -173,49 +173,98 @@ Every paid run needs the owner's explicit go, each time.
    section), or a profile the owner qualifies by other evidence.
 3. **An explicit go** for each paid run, with its model, `max_tokens`, worst case and ledger path.
 
-## Design note: registering a Claude smoke calibration
+## Claude smoke calibration
 
-PROTOCOL-66 is Grok-specific and pinned (identity "provider xAI"; its execution path pins `openrouter.py`). It is
-not edited. A Claude smoke calibration would be registered as follows:
+The 66 public-smoke tasks that the Grok host has, for Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5. **No run has been made:
+everything here is tested offline, against the loopback mock.** A run gives a model the label `smoke-qualified`,
+`needs-review`, `not-qualified` or `invalid-run`, never a full qualification: the tasks have been public in git history.
 
-1. **A protocol file of its own, `hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json`.** It copies PROTOCOL-66
-   and changes only:
-   - `name` and `version`;
-   - `identity`: the requested model id from Anthropic's API, and no cache read or write;
-   - `request`: one user message, no system and no thinking field;
-   - `budget`: against the Anthropic ledger;
-   - `execution-path-sha256`: `sandbox_grade.py` and `calibration_store.py` as pinned now, plus
-     `claude_anthropic.py`, `tools/dispatch_adapter.py`, `hosts/grok/openrouter.py` (money and ledger), and the
-     Claude runner and run-policy generator.
+`calibrate66_claude.py` is the only way to start any part of it. It checks
+`hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json` and the 15 files the protocol pins by sha256 (the Grok runner, grader and
+ledger code, this transport, the adapter and what it loads, the prices), and runs no other code of this repository than the
+bytes it checked. Any change to one of them needs a new protocol version and pin. A pinned Grok file is pinned by both hosts'
+protocols. What is read from the repository after that check is data only:
 
-   It keeps the same `task-manifest-sha256` (the same 66 public-smoke tasks), the same grader and pin, and the same
-   outcome classes, labels, repeat panel, thresholds and no-silent-retry rule. As of version 10 that includes:
-   - every candidate runs twice, and a pass needs both runs;
-   - the outcome and label `needs-review`: never a pass, never a qualification; a person reads those tasks;
-   - before any run, the validator passes on the private tasks in both runs.
-2. **A Claude runner and launcher.** `openrouter_calibrate.py` and `openrouter_run_policy.py` are pinned and
-   xAI-specific, so a Claude run needs:
-   - `calibrate_claude.py`, calling `claude_anthropic.chat`. Like `openrouter_calibrate.py`, it writes `results.json`
-     from the start, sets `complete: true` only when every model ran to its end, and records a spend total it cannot
-     read as `null`, never as 0 or an earlier total;
-   - `calibrate66_claude.py`, which pins the new protocol by sha256 and runs only verified bytes;
-   - a run-policy generator writing `provider: "anthropic"` profiles at the pinned prices. Like
-     `openrouter_run_policy.py`, it refuses a run that does not say `complete: true`, and only `smoke-qualified`
-     (never `needs-review`) puts a category in `qualified-for`.
+- `MANIFEST.json`, read once and checked against the protocol, and the task files, checked against it;
+- `tools/prices-2.json`, checked by sha256 at each use, and `tools/profiles/anthropic.json`, compared with the checked bytes;
+- for `policy`, the text `OUTPUT_CONTRACT` of `hosts/grok/dispatch.py`, which is not pinned: it is parsed, never run, and only
+  enters the profile's `config-revision`.
 
-   These belong in their own PR, with the protocol file.
-3. **Data flow.** Only the public-smoke prompts and starting files go to Anthropic. Hidden tests, references and
-   overlays stay in the private store and are graded locally in the sandbox, as for Grok.
+### The order the owner chose (2026-12-28): one run per model, Haiku, Sonnet, Opus
 
-**The owner approves:**
+A run that is cut off spoils only its own model that way. Each `run` line is **paid** and needs the owner's explicit "run",
+each time. Before the first: the reviewed billing record and the key (section above), and
+`python3 tools/validate_calibration_tasks.py` passed on the private tasks, on the machine of the run.
 
-- the protocol text and its pin;
-- the models;
-- `max_tokens`;
-- the budget and the Anthropic ledger path;
-- the destination `anthropic`;
-- the cold-cache confirmation;
-- an explicit go for the run.
+```bash
+C="python3 hosts/claude-anthropic/calibrate66_claude.py"; D=~/claude-calibration; mkdir -p "$D"
+RUN="--budget-usd 4.50 --qualification /path/to/record.json --request-log $D/requests.jsonl"
+
+$C plan                                                      # offline, no key: read it before each run
+$C run --models claude-haiku-5-5  --out "$D/haiku"  $RUN
+$C run --models claude-sonnet-5-5 --out "$D/sonnet" $RUN
+$C plan --models claude-opus-5-5 --after "$D/haiku" "$D/sonnet"   # what is left, and what the first two measured
+$C run --models claude-opus-5-5   --out "$D/opus"   $RUN
+```
+
+`--private-dir` names the private tasks when they are not in the default folder.
+
+### What it costs
+
+`plan` prints this from the pinned prices, less what the spend ledger already holds. 79 calls per model: the headroom probe,
+66 tasks and 12 repeats, `max_tokens` 6000 each. On an empty ledger:
+
+| Model | Reserved in all (x1.25 margin) | Realistic | Finishes under the $4.50 stop-at? | For certain while replies average |
+|---|---|---|---|---|
+| Haiku 5.5 | $0.33 | $0.03 to $0.11 | yes, always | any length |
+| Sonnet 5.5 | $6.69 | $0.57 to $2.16 | not guaranteed; the realistic range fits | 4,682 output tokens or less |
+| Opus 5.5 | $13.37 | $1.13 to $4.32 | not guaranteed; the realistic range only just fits | 1,834 or less |
+| all three, one ledger | $20.39 | $1.73 to $6.59 | not guaranteed; the high end does not fit | 937 or less, in each model |
+
+- **"Realistic" is an assumption, not a measurement of Claude**: 600 to 2,500 output tokens per call, thinking included.
+- The stop-at and the $5.00 hard cap count everything in this user's Anthropic ledger, so Opus gets what Haiku and Sonnet
+  leave: after $2.27, its replies may average 397 output tokens for a certain finish.
+- `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.
+- A call is sent only while its whole worst case still fits both, then settles at its real tokens. A run that is cut off
+  qualifies nothing, and its money is spent.
+
+### What differs from the Grok calibration
+
+Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lists what it changes.
+
+- **Request.** One user message, led by the instructions that Grok gets as a system message. No system prompt, cache,
+  thinking, effort or temperature field may be sent, so the models think as they do by default, within `max_tokens`. Grok ran at low
+  effort and temperature 0: the two hosts' results are no like-for-like comparison.
+- **A reply cut at `max_tokens`** is a model failure and is never graded. `results.json` counts such replies beside the label and by
+  category (`cut-replies`), so a model that was cut can be told from one that was wrong.
+- **The run stops at the first invalid call** (an HTTP error, another model, cache usage, a malformed reply, an unsettled
+  call, a grader crash). The label is `invalid-run` by then, and each such call books its worst case, so a rejected key costs one
+  headroom probe's worst case in the ledger, not 79. `stopped` in `results.json` names the call and the reason.
+- **A run takes one model**, and `run` refuses more. Until `results.json` says `complete: true`, its label is `not-qualified` or `invalid-run`.
+- **No run is resumed.** `--out` must be a new or empty folder; run the model again from the start.
+
+`results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. The
+folders, and room for the results and for one more reply (space and inodes), are made in `--out` before the first call; once a full disk has
+made the run use that room, no further call is paid for. Three gaps are left, as for Grok:
+
+- A run killed between the ledger's entry for a reply and that write: the ledger is right then, `results.json` lacks the reply.
+- The spend ledger has no such room. If its own disk fills up during a call, the reply is kept and the call's reservation stays in
+  the ledger, but the ledger is refused, and no paid call can start, until a person has repaired it.
+- Ctrl-C or SIGTERM in the short moment while the ledger is written can leave it refused in the same way. **Let a run end by itself.**
+
+### The run policy
+
+```bash
+$C policy --calibration "$D/haiku" "$D/sonnet" "$D/opus" --out ~/claude-policy.json --workspace ... --tasks ... --actor ... \
+  --granted ... --provenance ... --lead-model ... --lead-input-per-mtok ... --lead-output-per-mtok ... --direct-max-tokens ...
+```
+
+It takes one or several runs and refuses an incomplete one, one made under another protocol, and a model that is in two of them.
+Only `smoke-qualified` puts the category in `qualified-for`. The policy is for `hosts/grok/dispatch.py --real`, whose gates decide as
+for any other policy. The prices are the pinned base rates, so a Haiku prompt that may pass 100,000 tokens is refused.
+
+**Data flow.** Only the public prompts and starting files go to Anthropic. Hidden tests, references and overlays stay in the
+private store and are graded locally in the sandbox (bubblewrap; without it a run is refused).
 
 ## Files
 
@@ -233,6 +282,8 @@ not edited. A Claude smoke calibration would be registered as follows:
   reply. Exit 5 is also a spend ledger that cannot be read after the call: the result and cost are printed all the
   same, with `ledger-after-micro` as `unreadable` (A19, A20). A whole reply without any text is no success here, while
   `dispatch.py` calls it completed, as it does an empty OpenRouter reply: a follow-up for both providers.
+- `calibrate66_claude.py`, `calibrate_claude.py`, `claude_run_policy.py`: the smoke calibration's launcher, runner (with the
+  cost plan) and run-policy generator (above).
 - `mock_anthropic.py`: a loopback-only Messages API mock for tests. It records requests and keeps only a sha256 of
   `x-api-key`.
 
@@ -241,6 +292,7 @@ sends nothing and is unchanged.
 
 ## Tests
 
-`python3 tools/test_claude_anthropic.py` (in `tools/run_regression.py`) runs offline. It uses the loopback mock, a
+`python3 tools/test_claude_anthropic.py` and `python3 tools/test_claude_calibration.py` (both in `tools/run_regression.py`) run offline.
+They use the loopback mock, a
 SYNTHETIC qualification record in a temp folder, an OpenRouter recorder, and dummy keys set only in the test's own
 environment.

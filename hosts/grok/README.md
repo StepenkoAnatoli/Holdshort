@@ -1028,7 +1028,8 @@ opt-in real mode described below.
   call. Real calls take the decided profile's provider's route (Providers,
   below): Grok goes through OpenRouter, via `dispatch.py --real-openrouter`
   (tasks) or `calibrate66.py` (calibration); Claude goes directly to
-  `https://api.anthropic.com`, via `dispatch.py --real-openrouter` (tasks only).
+  `https://api.anthropic.com`, via `dispatch.py --real-openrouter` (tasks) or
+  `hosts/claude-anthropic/calibrate66_claude.py` (calibration).
 - `host-policy.json` — template. `route.py` blocks it at Gate 1, and
   `dispatch.py --real-openrouter` refuses it before any gate because it does
   not say `"FAKE": false`. Its example profiles

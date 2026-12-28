@@ -1939,7 +1939,7 @@ class StrictSandbox(unittest.TestCase):
     """Break test of 77f302e, item 6: both hosted gate jobs skipped every sandbox test (145 of 263 in the grader's suite,
     20 of 65 here), so a green CI said nothing about the sandbox."""
     SUITES = {"test_grading_sandbox.py": "S50_TheSandboxSourcesAreAscii", "test_grok_run_checks.py": "StrictSandbox.test_ci_runs_the_suites_strict",
-              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol",
+              "test_calibration_tasks.py": "T9_GraderPinnedByProtocol", "test_claude_calibration.py": "LoaderHook",
               "test_grok_openrouter.py": "Helpers.test_q3_checks_run_supervised_with_a_scrubbed_environment"}
 
     def test_the_flag_makes_a_missing_sandbox_a_failure(self):

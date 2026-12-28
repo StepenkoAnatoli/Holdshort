@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A smoke calibration of Claude models on the 66 public tasks, built and tested offline; no run has been made** (`hosts/claude-anthropic/calibrate66_claude.py`).
+  - *Protocol.* `PROTOCOL-66-CLAUDE.json` has PROTOCOL-66's tasks, grader, pass rule and labels, for Haiku, Sonnet and Opus 5.5 on Anthropic's API. The launcher runs only bytes with the pinned sha256.
+  - *Cost.* `plan` needs no key and says whether each model can finish under the $4.50 stop-at, after what the spend ledger already holds. Haiku always does; Sonnet and Opus are not guaranteed to.
+  - *Runs.* One per model. A run stops at its first invalid call and is never resumed; replies cut at `max_tokens` are counted beside the label. `policy` makes one run policy from the complete runs; only `smoke-qualified` qualifies.
+  - A change to a grader file that PROTOCOL-66 pins now needs both protocols re-pinned.
+
 - **A decision keeps its policy, and is dispatched only under it** (`hosts/claude-code/route.mjs`, `hosts/grok/route.py`).
   - *Claude Code: kept.* `decide` keeps the policy's bytes in `trace/policies/<sha256>.json` before it writes the decision; commit the file with it. The policies of six old decisions are lost, and `docs/evidence/README.md` names them.
   - *Claude Code: bound.* A policy edited between `decide` and `dispatch` that left the route and the Brief the same was dispatched under the old decision. `dispatch` now refuses it. **To do then:** decide again. Decisions recorded before this change are checked as before.
