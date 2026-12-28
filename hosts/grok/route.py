@@ -536,6 +536,21 @@ def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path) ->
         return f"{type(exc).__name__}: {exc.strerror or exc}"
 
 
+def has_a_place_beside(path: Path) -> bool:
+    """Whether `path` is a file, or a file to be made, with a folder that something can be kept in. A descriptor
+    (/dev/stdout, /dev/fd/3, /proc/self/fd/1) or a device is not, also where it is redirected to a file, or where a link
+    of one's own leads to it: every link on the way is looked at, not only what the last one ends at."""
+    for _ in range(40):                 # as many links as Linux follows
+        folder = os.path.realpath(path.parent)
+        if folder.split(os.sep)[:2] in (["", "dev"], ["", "proc"]):
+            return False
+        path = Path(folder, path.name)
+        if not path.is_symlink():
+            return path.is_file() or not os.path.lexists(path)
+        path = Path(folder, os.readlink(path))
+    return False
+
+
 def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
     """Brief-aware decision. A missing or malformed brief is blocked at Gate 1 and exits 1."""
     br = _brief_module()
@@ -560,8 +575,8 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
         if len(data) > br.DECISION_MAX_BYTES:  # unreachable: decide() blocks such a decision; kept as a backstop
             print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
             return 1
-        if decision_out.exists() and not decision_out.is_file():  # /dev/stdout, a pipe: nothing stands beside it
-            kept = "Inputs not kept: the decision is not written to a regular file"
+        if not has_a_place_beside(decision_out):
+            kept = "Inputs not kept: the decision goes to a descriptor or a device, not to a file with a folder of its own"
         else:
             why = keep_inputs(br, brief, policy, dec, decision_out)
             if why:

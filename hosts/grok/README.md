@@ -1208,16 +1208,26 @@ opt-in real mode described below.
   `<decision file>.inputs/<decision-sha256>.json`: the decision itself holds
   only their hashes. `brief_route.decide(inputs["brief"], inputs["policy"])`
   gives the same decision again, and any other policy gives another hash. **A
-  brief can describe private work.** So the folder and the file are for your
-  user alone (0700 and 0600; on Windows the folder's inherited access list),
-  and the folder has its own `.gitignore` that ignores everything in it, so
-  `git add -A` never stages it, also where it would stage the decision file.
+  brief can describe private work.** So the folder and the files in it are for
+  your user alone (0700 and 0600; on Windows the folder's inherited access
+  list), and the folder has its own `.gitignore` that ignores everything in it,
+  so `git add -A` never stages it, also where it would stage the decision file.
+  If a folder of that name is there already, it is used: your own is set to
+  0700 and gets that `.gitignore`; another user's keeps its rights, and only
+  the files in it, which are 0600, are for you alone.
   Keep the folder as long as the decision matters, and delete it with the
   decision. Nothing sends it, and `dispatch.py` does not read it. If the inputs
   cannot be kept, or something else (a link, other content) stands where they
-  belong, no decision is written (exit 1) and what is there is left as it is; written to something that is
-  no regular file (`/dev/stdout`), the decision is written and its inputs are
-  not, which the output says. A delegate decision carries
+  belong, no decision is written (exit 1) and what is there is left as it is.
+  That also refuses two decision files that could be written before the inputs
+  were kept: one whose name has about 249 bytes or more, since `.inputs` makes
+  it too long, and one you may write in a folder you may not. A decision that
+  goes to a descriptor or a device (`/dev/stdout`, `/dev/fd/3`, a pipe, also
+  through a link, and also when it is redirected to a file) is written, and its
+  inputs are not kept, which the output says. Nothing is ever made in `/dev` or
+  `/proc`. For a file, use a descriptor of its own (`--decision-out /dev/fd/3
+  3> d.json`): with `/dev/stdout > d.json` the printed output goes to the same
+  file and overwrites the decision. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
   all-in bound, the remaining calls and the deadline, `attempts: 1`,

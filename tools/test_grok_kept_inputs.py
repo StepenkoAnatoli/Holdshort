@@ -159,6 +159,61 @@ class KeptInputs(unittest.TestCase):
                 self.assertTrue(line[0].endswith(".json (the brief and the policy)"))
         self.assertEqual(len(os.listdir(self.dir / (name + ".inputs"))), 2)
 
+    @posix
+    def test_beside_a_descriptor_nothing_is_kept_and_the_decision_is_written(self):
+        # break test of 8bc4f2f3's successor e9143f7a: redirected to a file, /dev/fd/N looked like a file with a place
+        # beside it, so no decision was written; as root, /dev/stdout.inputs would have been made
+        written = self.dir / "written.json"
+        links = {"fd": Path("/dev/fd/1"), "a link of one's own": self.dir / "own", "a link to that": self.dir / "own2"}
+        links["a link of one's own"].symlink_to("/dev/fd/1")
+        links["a link to that"].symlink_to("own")
+        if Path("/proc/self/fd").exists():
+            links["proc"] = self.dir / "own3"
+            links["proc"].symlink_to("/proc/self/fd/1")
+        if os.getuid() != 0:            # were this to fail as root, it would write in the real /dev
+            links["stdout"] = Path("/dev/stdout")
+        for what, out in links.items():
+            for pipe in (False, True):
+                with self.subTest(what, pipe=pipe):
+                    written.write_bytes(b"")
+                    with open(written, "ab") as f:      # appended: else what is printed overwrites the decision, as ever
+                        p = subprocess.run(self.command(out), stdout=subprocess.PIPE if pipe else f, stderr=subprocess.PIPE, timeout=60)
+                    said = (p.stdout if pipe else written.read_bytes()).decode("utf-8", "replace")
+                    self.assertEqual(p.returncode, 0, said + str(p.stderr))
+                    self.assertIn('"decision-sha256"', said)
+                    self.assertIn("Inputs not kept: the decision goes to a descriptor or a device", said)
+                    self.assertEqual([n for n in os.listdir(self.dir) if n.endswith(".inputs")], [])
+        # another descriptor than stdout: the decision whole, in a file of the caller's
+        with open(written, "wb") as f:
+            p = subprocess.run(self.command(Path(f"/dev/fd/{f.fileno()}")), pass_fds=[f.fileno()], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Inputs not kept: ", p.stdout)
+        self.assertEqual(json.loads(written.read_text(encoding="utf-8"))["route"], "delegate")
+
+    @posix
+    def test_what_has_a_place_beside_it(self):
+        (self.dir / "file").write_text("x")
+        (self.dir / "folder").mkdir()
+        os.mkfifo(self.dir / "pipe")
+        for name, to in (("to-file", "file"), ("to-nothing", "none"), ("to-pipe", "pipe"), ("to-stdout", "/dev/stdout"),
+                         ("to-shm", "/dev/shm/x"), ("loop", "loop"), ("dev", "/dev"), ("proc", "/proc/self/fd")):
+            (self.dir / name).symlink_to(to)
+        for name, has in (("file", True), ("none", True), ("to-file", True), ("to-nothing", True), ("folder", False),
+                          ("pipe", False), ("to-pipe", False), ("to-stdout", False), ("to-shm", False), ("loop", False),
+                          ("dev/stdout", False), ("dev/none", False), ("proc/1", False), ("folder/../file", True)):
+            with self.subTest(name):
+                self.assertIs(route.has_a_place_beside(self.dir / name), has)
+        for path in ("/dev/stdout", "/dev/fd/1", "/dev/null", "/proc/self/fd/1", f"/proc/{os.getpid()}/fd/1"):
+            with self.subTest(path):
+                self.assertIs(route.has_a_place_beside(Path(path)), False)
+
+    @posix
+    def test_an_ordinary_link_keeps_the_inputs_beside_the_link(self):
+        (self.dir / "real").mkdir()
+        self.out.symlink_to("real/decision.json")
+        self.kept()
+        self.assertEqual(os.listdir(self.dir / "real"), ["decision.json"])
+
     def test_no_local_path_and_no_environment_is_kept(self):
         kept = self.kept()["inputs"].read_text(encoding="utf-8")
         self.assertEqual(set(json.loads(kept)), {"brief", "policy"})
