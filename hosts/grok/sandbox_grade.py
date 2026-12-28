@@ -149,8 +149,16 @@ import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as
 from io import BytesIO as _BytesIO
 from zoneinfo._common import load_data as _zone_data
 from zoneinfo._zoneinfo import ZoneInfo as _PyZoneInfo
-_JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
-_dt = type(_sys.implementation)(**vars(_datetime))   # as it is now: a test can replace datetime.timezone
+
+
+def _kept(module):
+    """The module's names as they are now. The grader's own code runs beside the test's or the candidate's: a mock of
+    theirs (time.monotonic, os.read) must change what they see, never the messages, the clock or the checks. Live on
+    purpose: _os.environ, sys.stdout and sys.modules, which a test may replace for the candidate."""
+    return type(_sys.implementation)(**vars(module))
+
+
+_dt, _b64, _co, _dec, _fr, _it, _kw, _sys = map(_kept, (_datetime, _b64, _co, _dec, _fr, _it, _kw, _sys))
 
 MAX_MSG = 16 << 20
 MAX_DEPTH = 64
@@ -214,8 +222,12 @@ def _reject_constant(name):
     raise ProtocolError("non-finite JSON constant " + name)
 
 
+_ENCODER = _json.JSONEncoder(separators=(",", ":"), allow_nan=False, ensure_ascii=True)
+_DECODER = _json.JSONDecoder(parse_constant=_reject_constant)
+
+
 def dumps(obj):
-    return _JSON_DUMPS(obj, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
+    return _ENCODER.encode(obj)
 
 
 def _spread(members, is_proxy=lambda x: False):
@@ -246,7 +258,7 @@ def loads(raw):
     if len(raw) > MAX_MSG:
         raise ProtocolError("message too large")
     try:
-        return _JSON_LOADS(raw, parse_constant=_reject_constant)
+        return _DECODER.decode(raw if type(raw) is str else raw.decode())
     except ProtocolError:
         raise
     except (ValueError, RecursionError) as exc:
@@ -1605,6 +1617,7 @@ for _fd in range(3, 256):
             pass
 
 exec(compile(CODEC_SRC, "<codec>", "exec"))
+io, os, warnings = map(_kept, (io, os, warnings))
 
 
 class LocalProxy:
@@ -2317,7 +2330,7 @@ def _environ():
     object in place of os.environ. Of more than MAX_ENV variables, the first MAX_ENV in the environment's own order
     (inherited ones, then in the order they were set), so the ones set last are not in the test's mirror."""
     try:
-        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(os.environ).items()
+        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(_os.environ).items()
                  if issubclass(type(k), str) and issubclass(type(v), str)]
         pairs = [(k, v) for k, v in pairs if k and "=" not in k and "\0" not in k + v]
         return dict(pairs[:MAX_ENV])
@@ -2353,7 +2366,7 @@ class Chan:
         self.seq = 0
         self.depth = 0
         self.out = io.StringIO()
-        self.env_sent = dict(os.environ)
+        self.env_sent = dict(_os.environ)
 
     def go(self, top):
         """The candidate's code for this request starts: any thread may call back now."""
@@ -2439,13 +2452,14 @@ class Chan:
             os._exit(EXIT_VALUE)
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
-            try:
-                for k, v in (env.get("set") or {}).items():
-                    os.environ[str(k)] = str(v)
-                for k in env.get("del") or ():
-                    os.environ.pop(str(k), None)
-            except BaseException:   # the candidate put something else in place of os.environ: its own view is gone
-                pass
+            for k, v in [*(env.get("set") or {}).items(), *((k, None) for k in env.get("del") or ())]:
+                try:
+                    if v is None:
+                        _os.environ.pop(str(k), None)
+                    else:
+                        _os.environ[str(k)] = str(v)
+                except BaseException:   # no name or text for the system (a NUL), or the candidate put something else in
+                    pass                # place of os.environ: its own view is gone
         return m
 
     def cb(self, op, h, args=list):
@@ -2697,6 +2711,7 @@ from unittest import mock
 WARNING_NAMES = frozenset(n for n, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, Warning))
 
 exec(compile(CODEC_SRC, "<codec>", "exec"))
+os, select, signal, struct, time = map(_kept, (os, select, signal, struct, time))
 exec(compile(TESTS_SRC, "<tests>", "exec"))
 
 _raw = b""
@@ -3467,6 +3482,46 @@ def _deep(n):
     return n if n <= 0 else _deep(n - 1)
 
 
+def _json_data(v, within=()):
+    """v in the types that JSON writes, read as the builtin type it is or derives from: no method of the test's runs.
+    within: the containers it is in."""
+    t = type(v)
+    if v is None or t is bool:
+        return v
+    if issubclass(t, str):
+        return _cut(v, None)
+    if issubclass(t, int):
+        return int.__index__(v)
+    if issubclass(t, float):
+        return float.__pos__(v)
+    if len(within) < MAX_DEPTH and not any(v is x for x in within):
+        within += (v,)
+        for base in (list, tuple):
+            if issubclass(t, base):
+                return [_json_data(i, within) for i in base.__iter__(v)]
+        if issubclass(t, dict):
+            return {_json_data(k, within): _json_data(i, within) for k, i in dict.items(v)}
+    raise TypeError("no JSON")
+
+
+def _environment(was):
+    """os.environ as the candidate is to see it. A test can put any mapping in its place, and a number in it ({'PORT': 8080})
+    arrives as its text in JSON's types ('8080', 'True', "[1, 'a']"). What JSON does not hold (an object, bytes, nan) is left
+    out, that entry alone; so is a None under a name that was not there: get() answers None for it. was: what was sent last."""
+    out = {}
+    for k, v in dict(_os.environ).items():
+        if type(k) is not str or type(v) is not str:
+            try:
+                (k, v), = _DECODER.decode(_ENCODER.encode({_json_data(k): _json_data(v)})).items()
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if v is None and k not in was:
+                continue
+            v = str(v)
+        out[k] = v
+    return out
+
+
 class Channel:
     def __init__(self, wfd, rfd, deadline_s):
         self.w, self.r = wfd, rfd
@@ -3483,8 +3538,8 @@ class Channel:
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
         # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
         # tests read with holdshort_grade.candidate_environ(), and never into os.environ.
-        self.env_sent = dict(os.environ)
-        self.cand_env = dict(os.environ)
+        self.env_sent = dict(_os.environ)
+        self.cand_env = dict(_os.environ)
 
     def violation(self, why):
         why = str(why)[:200]
@@ -3505,11 +3560,26 @@ class Channel:
         if self.gone:
             raise ExecutorGone("the candidate process has ended")
 
+    def whole(self, fn, *a):
+        """fn(*a), an exchange with the candidate's process: from a request until its answer is read. An error that comes out of
+        the middle of it (no memory, a signal handler of the test's that raises) ends the channel, and is noted: the candidate was
+        not asked or not heard, so what the test sees from then on is not what plain Python would show it. Not every such error
+        comes out: a ValueError that a handler raises while the answer is decoded is taken for a malformed message, a violation. A wrong answer passed the split
+        run that way, and an answer that was left unread made an honest candidate a security-failure (review of 7fdce13b)."""
+        try:
+            return fn(*a)
+        except GraderError:   # a violation, the deadline, a candidate that has ended: each has its own outcome
+            raise
+        except BaseException as exc:
+            self.gone = True
+            raise GraderRefusal("an exchange with the candidate's process was cut off: " + type(exc).__name__) from None
+
     def send(self, obj, first=None):
         """Write one message. `first`: the operation name when this is the first candidate request of a segment
         (see op): its "interaction" progress record is written as soon as the first bytes of the request are on the
         candidate's pipe (break test of b4ac1f2, B6: a request that missed the deadline, or met a closed pipe, was
         never sent and writes none)."""
+        self.check()
         try:
             obj["s"] = CODEC.sync_state()
         except ProtocolError as exc:
@@ -3519,7 +3589,7 @@ class Channel:
             obj["d"] = drops
         if CODEC.hashed:
             obj["hc"], CODEC.hashed = sorted(CODEC.hashed), set()
-        cur = dict(os.environ)
+        cur = _environment(self.env_sent)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
                           "del": sorted(k for k in self.env_sent if k not in cur)}
@@ -3641,7 +3711,27 @@ class Channel:
         # class, each test) writes an "interaction" record before the runner reads any reply, so a runner that stalls
         # after it is attributed to the candidate data in play; the hello handshake never writes one. send() writes
         # it once the request's first bytes are on the pipe (break test of b4ac1f2, B6).
-        self.send({"op": op, "id": rid, "h": h, "a": args}, first=None if self.touched else op)
+        m = self.whole(self._answer, op, rid, {"op": op, "id": rid, "h": h, "a": args})
+        out = m.get("out")
+        if isinstance(out, str):
+            sys.stdout.write(out)
+        self.reissue_warnings(m.get("w"))
+        if "stop" in m:
+            raise StopIteration
+        if "rf" in m:   # what the candidate returned or raised cannot be sent
+            raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
+        try:
+            if "err" in m:
+                self.raise_err(m["err"])
+            res = _decoded(CODEC.dec_value, m["ok"])
+            if op in RESULTS and type(res) is not RESULTS[op] or op == "len" and res < 0:
+                raise ProtocolError(f"not an answer to {op}")
+            return res
+        except ProtocolError as exc:
+            self.violation(exc)
+
+    def _answer(self, op, rid, request):
+        self.send(request, first=None if self.touched else op)
         while True:
             m = self.recv()
             if "cb" in m:
@@ -3654,23 +3744,7 @@ class Channel:
             kinds = [k for k in _ANY if k in m]
             if len(kinds) != 1 or kinds[0] not in ANSWERS.get(op, _ANY) or m.get("stop", True) is not True:
                 self.violation(f"not an answer to {op}")
-            out = m.get("out")
-            if isinstance(out, str):
-                sys.stdout.write(out)
-            self.reissue_warnings(m.get("w"))
-            if "stop" in m:
-                raise StopIteration
-            if "rf" in m:   # what the candidate returned or raised cannot be sent
-                raise GraderRefusal("a value of the candidate's cannot be sent: " + str(m["rf"])[:150])
-            try:
-                if "err" in m:
-                    self.raise_err(m["err"])
-                res = _decoded(CODEC.dec_value, m["ok"])
-                if op in RESULTS and type(res) is not RESULTS[op] or op == "len" and res < 0:
-                    raise ProtocolError(f"not an answer to {op}")
-                return res
-            except ProtocolError as exc:
-                self.violation(exc)
+            return m
 
     def reissue_warnings(self, ws):
         """Warnings raised by candidate code during a request, re-issued here so a test's
@@ -4255,6 +4329,7 @@ def setup():
 
 
 OUT, EXPECTED = setup()
+_kept_os = types.SimpleNamespace(**vars(os))   # a test can replace os.write
 import unittest
 
 
@@ -4270,11 +4345,11 @@ def report(outcomes):
     rows = ['["%s","%s"]' % (t, "error" if outcomes[t].startswith("error") else outcomes[t]) for t in EXPECTED if t in outcomes]
     data = ("[" + ",".join(rows + ['["?","error"]'] * any(t not in EXPECTED for t in outcomes)) + "]\n").encode()
     while data:
-        data = data[os.write(OUT, data):]
+        data = data[_kept_os.write(OUT, data):]
 
 
 report(unittest.TestProgram(module=None, argv=sys.argv, testRunner=Runner, exit=False).result.outcomes)
-os._exit(0)   # a thread of the candidate's that never ends does not keep the result back
+_kept_os._exit(0)   # a thread of the candidate's that never ends does not keep the result back
 '''
 
 
