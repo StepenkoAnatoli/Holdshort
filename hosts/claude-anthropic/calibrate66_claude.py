@@ -2,11 +2,11 @@
 """Trusted launcher of the Claude smoke calibration (PROTOCOL-66-CLAUDE): the only way to start any part of it.
 
 It reads PROTOCOL-66-CLAUDE.json and every file its execution-path-sha256 names ONCE, refuses unless each has the pinned
-sha256, and runs no other code of this repository (compiled from memory, never from a second read of the disk). What is read
-from the repository after that is data: MANIFEST.json, the task files, the prices and the adapter's profile, each checked
-against its hash or the verified bytes when it is used, and, for `policy`, dispatch.py, which is parsed and never run. The
-launcher cannot pin itself: whoever can edit it can do anything a local user can, which is out of scope (as for
-hosts/grok/calibrate66.py).
+sha256, and runs no other code of this repository (compiled from memory, never from a second read of the disk; the
+folders of the repository are taken off the import path before anything is imported). What is read from it after that is
+data: MANIFEST.json, the task files, the prices and the adapter's profile, each checked against its hash or the verified
+bytes when it is used, and, for `policy`, dispatch.py, which is parsed and never run. The launcher cannot pin itself:
+whoever can edit it can do anything a local user can, which is out of scope (as for hosts/grok/calibrate66.py).
 
   calibrate66_claude.py plan     offline, no key: calls, max_tokens, worst case, realistic range, and whether a run can
                                  finish under the stop-at and the hard cap
@@ -14,11 +14,20 @@ hosts/grok/calibrate66.py).
   calibrate66_claude.py policy   offline: a run policy from a finished run
 Each takes --help. See README.md, "Claude smoke calibration".
 """
-from __future__ import annotations
+import sys
+
+if __name__ == "__main__":
+    # Before any other import, `from __future__` included: Python looks in this script's folder first, so a json.py there
+    # would run unverified. sys is built in, and os is the module Python itself has loaded at its start. An entry inside the
+    # repository goes, by its real path, and so does "" or a relative one, which means the current folder.
+    os = sys.modules.get("os")
+    if os is None:
+        raise SystemExit("refusing: start this without -S, which leaves out what the launcher needs to guard its imports")
+    _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    sys.path[:] = [p for p in sys.path if os.path.isabs(p) and not (os.path.realpath(p) + os.sep).startswith(_root + os.sep)]
 
 import hashlib
 import json
-import sys
 import types
 from pathlib import Path
 
@@ -75,6 +84,4 @@ def main(argv=None, root: Path = ROOT) -> int:
 
 
 if __name__ == "__main__":
-    # Python puts this script's folder first: no later import may find a file of the repository there
-    sys.path[:] = [p for p in sys.path if not Path(p).resolve().is_relative_to(ROOT)]
     raise SystemExit(main())

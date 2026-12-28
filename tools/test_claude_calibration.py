@@ -10,6 +10,7 @@ guard refuses any address outside loopback. The private tasks are not needed: a 
 """
 from __future__ import annotations
 
+import ast
 import builtins
 import contextlib
 import hashlib
@@ -193,6 +194,66 @@ class Launcher(Base):
 
     def test_l4_usage(self):
         self.assertEqual([self.quiet(L.main, argv)[0] for argv in ([], ["--models", "x"], ["--help"])], [2, 2, 0])
+
+
+    def test_l5_no_file_beside_the_launcher_is_imported_in_place_of_a_module(self):
+        """Codex on 85f7b9e0: Python looks in the launcher's folder first, so a json.py there ran before any check."""
+        root, marker = self.copy(), self.dir / "ran"
+        shutil.copytree(TASKS, root / TASKS.relative_to(ROOT), dirs_exist_ok=True)
+        rel = "hosts/claude-anthropic/calibrate66_claude.py"
+        shutil.copy(ROOT / rel, root / rel)
+        host = (root / rel).parent
+        (self.dir / "link").symlink_to(root)
+        # PYTHONPATH and HOLDSHORT variables of whoever runs the tests stay out
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.dir)}
+
+        def start(cwd, *argv, **more):
+            return subprocess.run([sys.executable, "-B", *map(str, argv)], cwd=cwd, env={**env, **more}, capture_output=True, text=True,
+                                  timeout=120)
+        ways = {"from the root": (root, rel, "plan"), "from its folder": (host, "calibrate66_claude.py", "plan"),
+                "through a link": (self.dir, "link/" + rel, "plan"), "from a linked folder": (self.dir / "link" / "hosts", "claude-anthropic/calibrate66_claude.py", "plan"),
+                "isolated": (root, "-I", rel, "plan"), "run --help": (root, rel, "run", "--help"), "policy --help": (root, rel, "policy", "--help")}
+        clean = {way: start(*w) for way, w in ways.items()}
+        for way, p in clean.items():
+            self.assertEqual((p.returncode, p.stderr), (0, ""), way)
+        self.assertIn("COST PLAN, offline", clean["from the root"].stdout)
+
+        names = set(sys.stdlib_module_names)
+        for source in (rel, *(x for x in L.EXECUTION_PATH if x.endswith(".py"))):
+            for node in ast.walk(ast.parse((root / source).read_bytes())):
+                if isinstance(node, ast.Import):
+                    names.update(a.name.split(".")[0] for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names.add(node.module.split(".")[0])
+        self.assertLessEqual({"__future__", "json", "hashlib", "pricing"}, names)
+        # a folder in PYTHONPATH is searched from Python's own start on: what that start imports is not the launcher's to guard
+        started = set(start(root, "-c", "import sys; print(*sys.modules)").stdout.replace(".", " ").split())
+        for folder, plant in ((host, names), (root / "elsewhere", names - started)):
+            folder.mkdir(exist_ok=True)
+            for name in plant:
+                if not (folder / f"{name}.py").exists():
+                    (folder / f"{name}.py").write_text(f"open({str(marker)!r}, 'a').write({name + ' '!r})\n", encoding="utf-8")
+        cases = [(way, w, {}) for way, w in ways.items()]
+        cases += [("PYTHONPATH", ways["from the root"], {"PYTHONPATH": str(root / "elsewhere")}),
+                  ("a relative PYTHONPATH", ways["from the root"], {"PYTHONPATH": "elsewhere"}),
+                  ("a linked PYTHONPATH", ways["from the root"], {"PYTHONPATH": str(self.dir / "link" / "elsewhere")})]
+        for way, w, more in cases:
+            with self.subTest(way):
+                marker.unlink(missing_ok=True)
+                p = start(*w, **more)
+                self.assertEqual(marker.read_text(encoding="utf-8") if marker.exists() else "", "", "a planted file ran")
+                want = clean.get(way, clean["from the root"])
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want.stdout, ""))
+        with self.subTest("no os module from the start"):
+            p = start(root, "-S", rel, "plan")
+            self.assertEqual((p.returncode, p.stdout, marker.exists()), (1, "", False), p.stderr)
+            self.assertIn("without -S", p.stderr)
+
+    def test_l6_loading_the_launcher_as_a_module_leaves_the_import_path_alone(self):
+        mine = [str(HOST), "", *sys.path]
+        with mock.patch.object(sys, "path", list(mine)):
+            _load_path("launcher_as_a_module", HOST / "calibrate66_claude.py")
+            self.assertEqual(sys.path, mine)
 
 
 class LoaderHook(Base):
