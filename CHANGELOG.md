@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`tools/red_proof.py` shows that a regression test fails without its fix and passes with it.** It puts the fix's test file on the commit before the fix, runs the one test on both, and prints both full commit hashes for the pull request.
+  - *Proven* is only a failure of the assertion you name. A missing or skipped test, an import or set-up error, another assertion or a time-out is inconclusive (exit 2), never proven.
+  - Python (unittest) and Node (`node --test`). Your checkout and its uncommitted changes play no part. Run it only on commits of your own repository: it runs their code. How to use it is in `CONTRIBUTING.md`.
+
 - **A mock of the clock or the pipe no longer reaches the Grok grader** (follow-up of #358, `hosts/grok/sandbox_grade.py`; `PROTOCOL-66.json` version 12; no run has used version 11 or 12). A test that mocked `time.monotonic`, `os.read` or `json.JSONDecoder` made an honest candidate `needs-review`, an invalid run or a `security-failure`. The grader's own code now uses the functions as they were at the start. A request that is cut off in its middle (a signal handler of the test's that raises, no memory) now ends the split run without a pass: a wrong answer could pass it. A value in `os.environ` that JSON does not hold (an object) is left out, and no longer stops the message; a number still arrives as its text.
 
 - **The Grok grader passes a date on with its zone, the zone's name and `fold`** (follow-ups of #188, `hosts/grok/sandbox_grade.py`; `PROTOCOL-66.json` version 11; no run has used version 10 or 11).

@@ -67,6 +67,21 @@ agrees with the canonical policy. For code, add or update a meaningful test for
 the behavior you changed, including a relevant failure or boundary case. A test
 that repeats the implementation without checking observable behavior adds little.
 
+For a bug fix, show that its test fails without the fix. Commit the fix with its
+test, then name the test and the line on which the intended assertion begins:
+
+```bash
+python tools/red_proof.py --fix HEAD \
+  --test tools/test_example.py::Case.test_the_bug --assert 'self.assertEqual(rows, 3)'
+```
+
+It runs the same test file on the commit before the fix and on the fix, and prints
+a report for the pull request's Validation section. Exit 0 means proven, 1 not
+proven, and 2 inconclusive: the test was missing or skipped, or failed for another
+reason. A Node test is `x.test.mjs::its title`. It runs the code of both commits as
+you, so use it only on commits of your own repository. The top of
+`tools/red_proof.py` lists the rules and the limits.
+
 Preserve the project's core rules:
 
 - Apply eligibility checks before comparing models or sending work.
