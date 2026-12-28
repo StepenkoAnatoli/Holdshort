@@ -480,15 +480,15 @@ class Runner(Started):
     def test_r7_the_stop_at_counts_what_earlier_runs_spent(self):
         CA = self.R.CA
         CA.ensure_state_dir()
-        cid = CA.reserve(self.ledger, 4_499_000, 4.5, {"kind": "calibration", "label": "earlier"})
-        CA.settle(self.ledger, cid, 4_499_000, {"kind": "calibration", "label": "earlier"})
+        cid = CA.reserve(self.ledger, 44_999_000, 45, {"kind": "calibration", "label": "earlier"})
+        CA.settle(self.ledger, cid, 44_999_000, {"kind": "calibration", "label": "earlier"})
         self.refused(self.run_it(self.good(), budget="4"), "CANNOT FINISH")
 
     def others(self, reserved, settled=None):
         """Another run's call on the same ledger: open, or settled at once. The returned function settles an open one."""
         CA, meta = self.R.CA, {"kind": "calibration", "label": "another run"}
         CA.ensure_state_dir()
-        cid = CA.reserve(self.ledger, reserved, 4.5, meta)
+        cid = CA.reserve(self.ledger, reserved, 45, meta)
         settle = lambda cost: CA.settle(self.ledger, cid, cost, meta)
         if settled is not None:
             settle(settled)
@@ -525,13 +525,13 @@ class Runner(Started):
         self.assertIn("--budget-usd", self.results["stopped"]["why"])
 
     def test_r28_a_budget_above_the_stop_at_changes_nothing_about_it(self):
-        self.others(4_300_000, settled=4_300_000)
+        self.others(44_800_000, settled=44_800_000)
         self.assertEqual(self.run_it(self.long_replies()[0], model=SONNET, budget="100"), 2, self.out)
         self.assertLess(len(self.mock.requests), 5)
-        self.assertLessEqual(self.R.CA.spent_micro(self.ledger), 4_500_000)
-        self.assertIn("stop-at $4.50", self.results["stopped"]["why"])
+        self.assertLessEqual(self.R.CA.spent_micro(self.ledger), 45_000_000)
+        self.assertIn("stop-at $45.00", self.results["stopped"]["why"])
         doc = json.loads((self.dir / "o" / "run.json").read_text(encoding="utf-8"))
-        self.assertEqual((doc["stop-at-usd"], doc["budget-usd"]), (4.5, 100))
+        self.assertEqual((doc["stop-at-usd"], doc["budget-usd"]), (45, 100))
 
     def test_r29_a_run_takes_exactly_one_model(self):
         """Codex on 435f2a6c: in a run of two, the first kept its qualifying label when the second stopped the run."""
@@ -936,11 +936,26 @@ class Plan(Started):
         self.assertEqual(re.findall(r": (\d+) calls", out), ["79", "79", "79", "237"])
         self.assertIn("max_tokens 6000 per task, 6000 for the headroom probe", out)
         verdicts = re.findall(r"can it finish\?\s+(.*)", out)
+        self.assertEqual([v.split(":")[0] for v in verdicts], ["YES"] * 4)
+        self.assertIn("everything above finishes for certain", out)
+        self.assertIn("stop-at $45.00, so $45.00 is left", out)
+        self.assertIn("hard cap $50.00", out)
+        self.assertFalse((self.dir / "state-root").exists(), "the plan created the spend ledger's folder")
+        # with $4.50 left
+        self.R.CA.ensure_state_dir()
+        cid = self.R.CA.reserve(self.ledger, 40_500_000, 45, {"kind": "calibration", "label": "earlier"})
+        self.R.CA.settle(self.ledger, cid, 40_500_000, {"kind": "calibration", "label": "earlier"})
+        rc, out = self.plan()
+        verdicts = re.findall(r"can it finish\?\s+(.*)", out)
         self.assertEqual([v.split(":")[0] for v in verdicts], ["YES", "NOT GUARANTEED", "NOT GUARANTEED", "NOT GUARANTEED"])
         self.assertIn("cut off at the high end", verdicts[3])
         self.assertIn("NOT everything above is certain to finish", out)
-        self.assertIn("hard cap $5.00", out)
-        self.assertFalse((self.dir / "state-root").exists(), "the plan created the spend ledger's folder")
+
+    def test_c8_a_repeated_models_option_adds_and_a_model_named_twice_is_refused(self):
+        rc, out = self.plan("--models", HAIKU, "--models", SONNET)
+        self.assertEqual((rc, re.findall(r"^(claude-\S+) \(", out, re.M)), (0, [HAIKU, SONNET]))
+        self.assertIn("ALL 2 MODELS", out)
+        self.assertIn("more than once", str(self.plan("--models", HAIKU, "--models", HAIKU)[0]))
 
     def test_c2_the_worst_case_is_the_sum_of_what_the_transport_reserves(self):
         CA = self.R.CA
@@ -983,11 +998,11 @@ class Plan(Started):
     def test_c4_what_the_ledger_holds_is_taken_off_and_an_unreadable_one_is_unknown(self):
         CA = self.R.CA
         CA.ensure_state_dir()
-        cid = CA.reserve(self.ledger, 4_400_000, 4.5, {"kind": "calibration", "label": "earlier"})
-        CA.settle(self.ledger, cid, 4_400_000, {"kind": "calibration", "label": "earlier"})
+        cid = CA.reserve(self.ledger, 44_900_000, 45, {"kind": "calibration", "label": "earlier"})
+        CA.settle(self.ledger, cid, 44_900_000, {"kind": "calibration", "label": "earlier"})
         rc, out = self.plan("--models", OPUS)
         self.assertEqual(rc, 0)
-        self.assertIn("$4.40 recorded", out)
+        self.assertIn("$44.90 recorded", out)
         self.assertIn("so $0.10 is left", out)
         self.assertIn("CANNOT FINISH", out)
         self.assertNotIn("for certain while", out)   # not "while the replies average 0 tokens or less"
@@ -1048,6 +1063,7 @@ class Policy(Started):
                 "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(self.dir / out), *lead, *extra]
         with mock.patch.object(P, "_load", load):
             rc, said = self.quiet(P.main, argv, self.launch)
+        self.said = said
         path = self.dir / out
         return rc, json.loads(path.read_text(encoding="utf-8")) if rc == 0 else said
 
@@ -1095,6 +1111,13 @@ class Policy(Started):
             body, price, why = D.real_plan(args, brief, dec)
         self.assertIsNone(why)
         self.assertEqual((body["model"], set(body)), (HAIKU, {"model", "messages", "max_tokens"}))
+        self.assertEqual((doc["allowances"]["stop-at-usd"], doc["allowances"]["hard-cap-usd"]), (45, 50))
+        # past OpenRouter's $4.50 the same call is still planned, up to this account's own limit
+        with mock.patch.object(CA.DA, "APPROVED_ENDPOINT", "http://127.0.0.1:9"):
+            for reserved, want in ((4_600_000, None), (None, "stop-at $45.00")):   # None: all but one microdollar
+                self.R.CA.reserve(self.ledger, reserved or 44_999_999 - self.R.CA.spent_micro(self.ledger), 45, {"kind": "calibration", "label": "another run"})
+                why = D.real_plan(args, brief, dec)[2]
+                self.assertIsNone(why) if want is None else self.assertIn(want, why)
 
     def test_g2_only_smoke_qualified_qualifies(self):
         self.assertEqual(self.run_it(self.good()), 0)
@@ -1215,6 +1238,19 @@ class Policy(Started):
             with self.subTest(name):
                 rc, _ = self.quiet(self.R.main, ["plan", "--after", str(self.dir / name)], self.launch)
                 self.assertIn(text, str(rc))
+
+    def test_g8_runs_that_cost_more_than_the_ledger_holds_are_pointed_out(self):
+        self.assertEqual(self.run_it(self.good()), 0)
+        after = ["plan", "--models", HAIKU, "--after", str(self.dir / "o")]
+        for ledger, warned in (("the one they were paid from", False), ("another one", True)):
+            with self.subTest(ledger):
+                if warned:
+                    for f in self.R.CA.ledger_files(self.ledger):
+                        f.unlink(missing_ok=True)
+                rc, out = self.quiet(self.R.main, after, self.launch)
+                self.assertEqual((rc, "WARNING: those runs cost" in out), (0, warned), out)
+                self.assertEqual(self.policy("o", out=f"p{warned}.json")[0], 0)
+                self.assertEqual("WARNING: the runs cost" in self.said, warned, self.said)
 
 
 if __name__ == "__main__":

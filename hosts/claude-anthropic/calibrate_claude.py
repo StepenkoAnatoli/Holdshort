@@ -187,9 +187,10 @@ def _recorded_micro() -> int | None:
     return CA.spent_micro(path)
 
 
-def finished_runs(folders: list[Path], launch: dict) -> list[str]:
-    """What the replies of complete runs under this protocol came to: the one measurement of Claude there is."""
-    out = []
+def finished_runs(folders: list[Path], launch: dict) -> tuple[list[str], int]:
+    """What the replies of complete runs under this protocol came to, the one measurement of Claude there is, and their cost
+    in microdollars."""
+    out, cost = [], 0
     for folder in folders:
         try:
             results = json.loads((folder / "results.json").read_bytes())
@@ -199,11 +200,12 @@ def finished_runs(folders: list[Path], launch: dict) -> list[str]:
                 raise SystemExit(f"refusing: --after {folder}: that run was made under another protocol")
             for model, m in results["models"].items():
                 used = [x["completion-tokens"] for x in [m["headroom"], *m["attempts"], *m["repeats"]]]
+                cost += round(m["cost-usd"] * CA.MICRO)
                 out.append(f"  {model}: {len(used)} calls, {sum(used) / len(used):.0f} output tokens on average, {max(used)} at most; "
                            f"${m['cost-usd']:.4f}; {m['cut-replies']['total']} cut at max_tokens; {m['label']}")
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError, RecursionError) as exc:
             raise SystemExit(f"refusing: --after {folder}: its results.json cannot be used ({type(exc).__name__}: {exc})")
-    return out
+    return out, cost
 
 
 def plan(args, launch: dict) -> int:
@@ -219,13 +221,13 @@ def plan(args, launch: dict) -> int:
     if problems:
         raise SystemExit("refusing: task store: " + "; ".join(problems))
     tasks = {t["id"]: t for s in sets for t in s["tasks"]}
-    measured = finished_runs(args.after, launch)
+    measured, cost = finished_runs(args.after, launch)
     try:
         spent = _recorded_micro()
     except (CA.BudgetError, OSError) as exc:
         print(f"UNKNOWN: this user's Anthropic spend ledger cannot be read, and a run would refuse ({exc})")
         return 3
-    stop = CA.OR._stop_micro(CA.STOP_AT_USD)
+    stop = CA.stop_micro(CA.STOP_AT_USD)
     room = max(0, stop - (spent or 0))
     print(f"COST PLAN, offline: no key read, nothing sent. Protocol {given['name']} version {given['version']}.")
     print(f"max_tokens {request['max-tokens']} per task, {request['headroom-probe-max-tokens']} for the headroom probe"
@@ -240,6 +242,8 @@ def plan(args, launch: dict) -> int:
           "off qualifies no model, and its money is spent.")
     if measured:
         print("Measured in the finished runs given with --after:", *measured, sep="\n")
+    if cost > (spent or 0):
+        print(f"WARNING: those runs cost {_usd(cost)}, more than this ledger holds. It is not the one they were paid from, or it is not whole.")
     print()
     every, certain = [], True
     for model in args.models:
@@ -311,7 +315,7 @@ class Run:
 
     def __init__(self, args, protocol, tasks, prices):
         self.args, self.protocol, self.tasks, self.prices = args, protocol, tasks, prices
-        self.budget, self.spent = CA.OR._stop_micro(args.budget_usd), 0   # microdollars: this run's own, whatever others do
+        self.budget, self.spent = CA.stop_micro(args.budget_usd), 0   # microdollars: this run's own, whatever others do
 
     def call(self, body: dict, label: str) -> dict:
         if not (self.args.out / "results.room").exists():   # used by an earlier save: the disk is full, or the folder is gone
@@ -427,7 +431,7 @@ def prepare(args, launch: dict) -> tuple[Run, dict]:
         _refuse(why)
     start = CA.spent_micro(args.ledger)
     run = Run(args, protocol, tasks, prices)
-    f = forecast(bodies, min(run.budget, CA.OR._stop_micro(CA.STOP_AT_USD) - start))
+    f = forecast(bodies, min(run.budget, CA.stop_micro(CA.STOP_AT_USD) - start))
     if f["verdict"].startswith("CANNOT"):
         _refuse(f"with {_usd(start)} recorded, a stop-at of ${CA.STOP_AT_USD:.2f} and --budget-usd {args.budget_usd:g}: {f['verdict']}")
     return run, f
@@ -555,7 +559,7 @@ def main(argv, launch: dict | None = None) -> int:
     ap = argparse.ArgumentParser(prog="calibrate66_claude.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan", help="the cost of a run, offline and without a key")
-    p.add_argument("--models", nargs="+", choices=models, default=models)
+    p.add_argument("--models", nargs="+", action="extend", choices=models)
     p.add_argument("--max-tokens", type=int, help="what if every request had this max_tokens; no run takes it")
     p.add_argument("--after", type=Path, nargs="+", default=[], help="the --out folders of finished runs: shows what they measured")
     r = sub.add_parser("run", help="PAID calls: only on the owner's explicit \"run\" for this run")
@@ -569,6 +573,7 @@ def main(argv, launch: dict | None = None) -> int:
     r.add_argument("--ledger", type=Path, help="this user's Anthropic spend ledger (the default; no other is taken)")
     r.add_argument("--private-dir", type=Path, help=f"the private tasks (default {C.CS.PRIVATE_DEFAULT})")
     args = ap.parse_args(argv)
+    args.models = args.models or models   # plan: all of them
     if args.cmd == "run" and len(args.models) != 1:
         raise SystemExit("refusing: a run takes one model. Start one run for each, one after the other, each with its own --out")
     if len(set(args.models)) != len(args.models):

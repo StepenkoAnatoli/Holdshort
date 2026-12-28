@@ -44,11 +44,12 @@ Every paid run needs the owner's explicit go, each time.
     - the hash-chained, `flock`ed ledger's primitives (this module's own `reserve()` and `settle()` use them:
       `openrouter.py`'s write only to the OpenRouter ledger);
     - #188's call machinery: one absolute deadline, the bounded pre-send log line and recheck, deadline-tracked
-      connections (never via an environment proxy, redirects refused), the bounded body reader;
-    - `STOP_AT_USD` $4.50 and `HARD_CAP_USD` $5.00. These bound the spend recorded in **one ledger**, so they hold
-      per account. **The owner's decision (2026-12-06): separate caps, no joint cap.** The Anthropic ledger and the
-      OpenRouter ledger each have their own $5.00 hard cap and $4.50 stop-at, so one user can record up to $4.50 on
-      each, $9.00 in all (break test of #192, H-7).
+      connections (never via an environment proxy, redirects refused), the bounded body reader.
+- **Its own limits: `STOP_AT_USD` $45.00 and `HARD_CAP_USD` $50.00** (the owner's decision, 2026-12-28). They bound the
+  spend recorded in **one ledger**, so they hold per account, for every use of it: dispatches as well as the calibration.
+  No argument, policy or environment variable raises them. OpenRouter's stay $4.50 and $5.00 in `openrouter.py`. **There
+  is no joint cap** (the owner's decision, 2026-12-06), so one user can record up to $49.50 on the two (break test of
+  #192, H-7).
 
 ## Guarantees (each tested in `tools/test_claude_anthropic.py`)
 
@@ -198,13 +199,13 @@ each time. Before the first: the reviewed billing record and the key (section ab
 
 ```bash
 C="python3 hosts/claude-anthropic/calibrate66_claude.py"; D=~/claude-calibration; mkdir -p "$D"
-RUN="--budget-usd 4.50 --qualification /path/to/record.json --request-log $D/requests.jsonl"
+RUN="--qualification /path/to/record.json --request-log $D/requests.jsonl"
 
 $C plan                                                      # offline, no key: read it before each run
-$C run --models claude-haiku-5-5  --out "$D/haiku"  $RUN
-$C run --models claude-sonnet-5-5 --out "$D/sonnet" $RUN
+$C run --models claude-haiku-5-5  --out "$D/haiku"  --budget-usd 0.40  $RUN
+$C run --models claude-sonnet-5-5 --out "$D/sonnet" --budget-usd 7.00  $RUN
 $C plan --models claude-opus-5-5 --after "$D/haiku" "$D/sonnet"   # what is left, and what the first two measured
-$C run --models claude-opus-5-5   --out "$D/opus"   $RUN
+$C run --models claude-opus-5-5   --out "$D/opus"   --budget-usd 14.00 $RUN
 ```
 
 `--private-dir` names the private tasks when they are not in the default folder.
@@ -214,16 +215,16 @@ $C run --models claude-opus-5-5   --out "$D/opus"   $RUN
 `plan` prints this from the pinned prices, less what the spend ledger already holds. 79 calls per model: the headroom probe,
 66 tasks and 12 repeats, `max_tokens` 6000 each. On an empty ledger:
 
-| Model | Reserved in all (x1.25 margin) | Realistic | Finishes under the $4.50 stop-at? | For certain while replies average |
-|---|---|---|---|---|
-| Haiku 5.5 | $0.33 | $0.03 to $0.11 | yes, always | any length |
-| Sonnet 5.5 | $6.69 | $0.57 to $2.16 | not guaranteed; the realistic range fits | 4,682 output tokens or less |
-| Opus 5.5 | $13.37 | $1.13 to $4.32 | not guaranteed; the realistic range only just fits | 1,834 or less |
-| all three, one ledger | $20.39 | $1.73 to $6.59 | not guaranteed; the high end does not fit | 937 or less, in each model |
+| Model | Reserved in all (x1.25 margin) | Realistic | Finishes under the $45.00 stop-at? |
+|---|---|---|---|
+| Haiku 5.5 | $0.33 | $0.03 to $0.11 | yes, always |
+| Sonnet 5.5 | $6.69 | $0.57 to $2.16 | yes, always |
+| Opus 5.5 | $13.37 | $1.13 to $4.32 | yes, always |
+| all three, one ledger | $20.39 | $1.73 to $6.59 | yes, always |
 
 - **"Realistic" is an assumption, not a measurement of Claude**: 600 to 2,500 output tokens per call, thinking included.
-- The stop-at and the $5.00 hard cap count everything in this user's Anthropic ledger, so Opus gets what Haiku and Sonnet
-  leave: after $2.27, its replies may average 397 output tokens for a certain finish.
+- The stop-at and the $50.00 hard cap count everything in this user's Anthropic ledger, dispatches included: `plan` says what is left.
+- The budgets in the commands above are a little more than what each model reserves in all, so none of them cuts a run off.
 - `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.
 - A call is sent only while its whole worst case still fits both, then settles at its real tokens. A run that is cut off
   qualifies nothing, and its money is spent.

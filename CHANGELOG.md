@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+- **Claude calls on Anthropic's API have their own spending limits: a $45.00 stop-at under a $50.00 hard cap** (`hosts/claude-anthropic/claude_anthropic.py`; the owner's decision, 2026-12-28). They were OpenRouter's $4.50 and $5.00, which stay as they are for OpenRouter.
+  - They hold for everything on the Anthropic ledger, dispatches as well as the calibration. No argument, policy or environment variable raises them.
+  - `dispatch.py` holds a policy's stop-at to the limit of the provider that the decision is bound to. **To use the new limit in a dispatch,** make a new policy; one that says $4.50 still stops there.
+  - `calibrate66_claude.py plan` adds up a repeated `--models`, and `plan` and `policy` warn when the runs given to them cost more than the ledger holds.
+
 - **A smoke calibration of Claude models on the 66 public tasks, built and tested offline; no run has been made** (`hosts/claude-anthropic/calibrate66_claude.py`).
   - *Protocol.* `PROTOCOL-66-CLAUDE.json` has PROTOCOL-66's tasks, grader, pass rule and labels, for Haiku, Sonnet and Opus 5.5 on Anthropic's API. The launcher runs only bytes with the pinned sha256.
-  - *Cost.* `plan` needs no key and says whether each model can finish under the $4.50 stop-at, after what the spend ledger already holds. Haiku always does; Sonnet and Opus are not guaranteed to.
+  - *Cost.* `plan` needs no key and says whether each model can finish under the stop-at, after what the spend ledger already holds. On an empty ledger all three always do.
   - *Runs.* One per model. A run stops at its first invalid call and is never resumed; replies cut at `max_tokens` are counted beside the label. `policy` makes one run policy from the complete runs; only `smoke-qualified` qualifies.
   - A change to a grader file that PROTOCOL-66 pins now needs both protocols re-pinned.
 

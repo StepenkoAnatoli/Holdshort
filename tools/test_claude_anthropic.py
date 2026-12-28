@@ -555,10 +555,56 @@ class ClaudeTransport(Base):
         self.assert_refused_before_anything("another account")
         for f in OR.ledger_files(self.ledger):
             f.unlink(missing_ok=True)
-        x = self.CA.reserve(self.ledger, 4499000, 4.5, {})
-        self.CA.settle(self.ledger, x, 4499000, {})
-        for stop in (4.5, 50.0):
-            self.assert_refused_before_anything("stop-at $4.50", stop_at=stop)
+        x = self.CA.reserve(self.ledger, 44999000, 45, {})
+        self.CA.settle(self.ledger, x, 44999000, {})
+        for stop in (45.0, 500.0):
+            self.assert_refused_before_anything("stop-at $45.00", stop_at=stop)
+
+    def recorded(self, micro):
+        """A fresh Anthropic ledger that holds `micro` microdollars."""
+        self.CA.ensure_state_dir()
+        for f in self.CA.ledger_files(self.ledger):
+            f.unlink(missing_ok=True)
+        self.CA.settle(self.ledger, self.CA.reserve(self.ledger, micro, 45, {}), micro, {})
+
+    def test_l1_this_account_has_its_own_limits_and_openrouter_keeps_its(self):
+        CA, OR, worst = self.CA, self.CA.OR, self.worst()
+        self.assertEqual((CA.STOP_AT_USD, CA.HARD_CAP_USD, CA.STOP_AT_MICRO, CA.HARD_CAP_MICRO), (45, 50, 45_000_000, 50_000_000))
+        self.assertEqual((OR.STOP_AT_USD, OR.HARD_CAP_USD, OR.STOP_AT_MICRO, OR.HARD_CAP_MICRO), (4.5, 5, 4_500_000, 5_000_000))
+        for micro in (4_600_000, 45_000_000 - worst):      # past OpenRouter's limit, and exactly up to this one
+            with self.subTest(sent_at=micro):
+                self.recorded(micro)
+                self.assertIsNone(CA.budget_problem(self.ledger, worst))
+                self.assertTrue(self.run_chat([{"body": M.reply()}])["ok"])
+        self.log.unlink()
+        self.recorded(45_000_000 - worst + 1)
+        raised = {"STOP_AT_USD": "900", "HARD_CAP_USD": "900", "HOLDSHORT_STOP_AT_USD": "900"}
+        for stop in (45, 45.000001, 50, 1e9):
+            with self.subTest(one_microdollar_more=stop), mock.patch.dict(os.environ, raised):
+                self.assertIn("stop-at $45.00 (hard cap $50.00)", CA.budget_problem(self.ledger, worst, stop))
+                self.assert_refused_before_anything("stop-at $45.00 (hard cap $50.00)", stop_at=stop)
+                with self.assertRaisesRegex(CA.BudgetError, r"stop-at \$45\.00"):
+                    CA.reserve(self.ledger, worst, stop, {})
+        self.assertEqual(CA.stop_micro(0.0000019), 1)      # rounds down; a lower limit stays what it is
+        # OpenRouter's edge, on its own ledger
+        grok = OR.spend_ledger_path()
+        OR.ensure_state_dir()
+        OR.reserve(grok, 4_499_999, 1e9, {})
+        self.assertIsNone(OR.budget_problem(grok, 1, 1e9))
+        self.assertIn("stop-at $4.50 (hard cap $5.00)", OR.budget_problem(grok, 2, 1e9))
+        OR.reserve(grok, 1, 1e9, {})
+        with self.assertRaisesRegex(OR.BudgetError, r"stop-at \$4\.50"):
+            OR.reserve(grok, 1, 1e9, {})
+
+    def test_l2_no_claude_file_uses_a_limit_of_openrouters(self):
+        import ast
+        theirs = {"STOP_AT_USD", "HARD_CAP_USD", "STOP_AT_MICRO", "HARD_CAP_MICRO", "_stop_micro", "budget_problem", "reserve",
+                  "settle", "chat"}
+        for path in sorted((ROOT / "hosts" / "claude-anthropic").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Attribute) and node.attr in theirs:
+                    owner = node.value.attr if isinstance(node.value, ast.Attribute) else getattr(node.value, "id", None)
+                    self.assertNotEqual(owner, "OR", f"{path.name}:{node.lineno} uses openrouter.py's {node.attr}")
 
     def test_a6b_only_this_users_anthropic_ledger_is_written(self):
         # #188's openrouter.py reserve() and settle() accept only this user's OpenRouter ledger; the Claude transport
@@ -2470,6 +2516,20 @@ class ClaudeRealDispatchRefusals(Base):
                 self.assert_refused(self.run_dispatch(self.claude_only(), base=base),
                                     "real mode for provider anthropic accepts only the base URL https://api.anthropic.com")
         self.assert_refused(self.run_dispatch(self.claude_only(), akey=False), "ANTHROPIC_API_KEY (or Antropic_API) is not set")
+
+    def test_c8e_the_policys_stop_at_is_held_to_the_limit_of_the_decisions_provider(self):
+        def with_stop(policy, stop):
+            policy["allowances"]["stop-at-usd"] = stop
+            return policy
+        for stop in (45.000001, 50, 0, -1, True, "45", None):
+            with self.subTest(claude=stop):
+                self.assert_refused(self.run_dispatch(with_stop(self.claude_only(), stop)), "real mode needs allowances.stop-at-usd in (0, 45.0]")
+        # at the limit the next check is reached
+        self.assert_refused(self.run_dispatch(with_stop(self.claude_only(), 45)), "billing qualification is not established")
+        for stop in (4.500001, 45):
+            with self.subTest(grok=stop):
+                self.assert_refused(self.run_dispatch(with_stop(self.real_policy(), stop), base=T.REAL_BASE, okey=True),
+                                    "real mode needs allowances.stop-at-usd in (0, 4.5]")
 
     def refused_line(self, p):
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
