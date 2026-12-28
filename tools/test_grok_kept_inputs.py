@@ -207,6 +207,72 @@ class KeptInputs(unittest.TestCase):
             with self.subTest(path):
                 self.assertIs(route.has_a_place_beside(Path(path)), False)
 
+    def longest(self, name: str, end: str, step=lambda before: before) -> int:
+        """Makes the links name1 -> end, name2 -> step(name1), ... and says how many of them the system still follows
+        (40 on Linux, fewer where the end is a link too, or where a step goes through links); there is one more."""
+        (self.dir / f"{name}1").symlink_to(end)
+        for n in range(2, 100):
+            (self.dir / f"{name}{n}").symlink_to(step(f"{name}{n - 1}"))
+            try:
+                os.stat(self.dir / f"{name}{n}")
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                self.assertEqual(e.errno, errno.ELOOP)
+                return n - 1
+        self.fail("the system follows any number of links")
+
+    @posix
+    def test_as_many_links_as_the_system_follows_and_one_more(self):
+        # Codex's third review of #364: the end of the fortieth link was not looked at, and called a descriptor
+        (self.dir / "real").mkdir()
+        (self.dir / "way").symlink_to("real")
+        last = self.longest("a", "real/a.json")
+        by_folder = self.longest("b", "way/b.json", lambda before: f"way/../{before}")   # each step goes through a folder's link
+        for n in range(1, 100):         # a folder of links
+            (self.dir / f"f{n}").symlink_to(f"f{n - 1}" if n > 1 else "real")
+            try:
+                os.stat(self.dir / f"f{n}" / "c.json")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break
+        self.assertGreater(last, by_folder)
+        for out in (f"a{last}", f"b{by_folder}", f"f{n - 1}/c.json"):
+            with self.subTest(out):
+                p = self.route(self.dir / out)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(f"Inputs kept: {self.dir / out}.inputs/", p.stdout)
+                self.assertEqual(json.loads((self.dir / out).read_text(encoding="utf-8"))["route"], "delegate")
+        before = sorted(self.dir.rglob("*"))
+        (self.dir / "loop1").symlink_to("loop2")
+        (self.dir / "loop2").symlink_to("loop1")
+        for out in (f"a{last + 1}", f"b{by_folder + 1}", f"f{n}/c.json", "loop1", "loop1/d.json"):
+            with self.subTest(out):
+                p = self.route(self.dir / out)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("  error: the decision cannot be written (OSError: Too many levels of symbolic links)", p.stdout)
+                self.assertNotIn("Decision written", p.stdout)
+                self.assertNotIn("Inputs ", p.stdout)
+                self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(sorted(p for p in self.dir.rglob("*") if not p.name.startswith("loop")), before)
+
+    @posix
+    def test_as_many_links_as_the_system_follows_to_a_descriptor(self):
+        for name, end in (("d", "/dev/fd/1"), ("p", "/proc/self/fd/1")):
+            if not Path(end).exists():
+                continue
+            last = self.longest(name, end)
+            with self.subTest(end):
+                p = self.route(self.dir / f"{name}{last}")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn('"decision-sha256"', p.stdout)
+                self.assertIn("Inputs not kept: the decision goes to a descriptor or a device", p.stdout)
+                p = self.route(self.dir / f"{name}{last + 1}")
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("the decision cannot be written", p.stdout)
+        self.assertEqual([n for n in os.listdir(self.dir) if n.endswith(".inputs")], [])
+
     @posix
     def test_an_ordinary_link_keeps_the_inputs_beside_the_link(self):
         (self.dir / "real").mkdir()

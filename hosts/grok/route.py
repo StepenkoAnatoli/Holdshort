@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import importlib.util
 import json
 import math
@@ -539,8 +540,11 @@ def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path) ->
 def has_a_place_beside(path: Path) -> bool:
     """Whether `path` is a file, or a file to be made, with a folder that something can be kept in. A descriptor
     (/dev/stdout, /dev/fd/3, /proc/self/fd/1) or a device is not, also where it is redirected to a file, or where a link
-    of one's own leads to it: every link on the way is looked at, not only what the last one ends at."""
-    for _ in range(40):                 # as many links as Linux follows
+    of one's own leads to it: every link on the way is looked at, not only what the last one ends at. How many links may
+    be followed is the system's to say (run_brief asks it first), so none are counted here."""
+    seen = set()
+    while path not in seen:             # else a circle
+        seen.add(path)
         folder = os.path.realpath(path.parent)
         if folder.split(os.sep)[:2] in (["", "dev"], ["", "proc"]):
             return False
@@ -575,6 +579,12 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
         if len(data) > br.DECISION_MAX_BYTES:  # unreachable: decide() blocks such a decision; kept as a backstop
             print(f"  error: the decision exceeds {br.DECISION_MAX_BYTES} bytes; not written")
             return 1
+        try:
+            os.stat(decision_out)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:    # a circle, or more links than the system follows: before anything is kept
+                print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror}): {decision_out}"))
+                return 1
         if not has_a_place_beside(decision_out):
             kept = "Inputs not kept: the decision goes to a descriptor or a device, not to a file with a folder of its own"
         else:
