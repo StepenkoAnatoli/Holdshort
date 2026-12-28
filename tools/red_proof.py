@@ -11,15 +11,16 @@ the network. The clean environment below keeps keys out of the tests' way; it is
 
 What counts as proof (exit 0, "PROVEN"):
 - on the older commit the test runs and fails at the intended assertion: an AssertionError (Node: ERR_ASSERTION) raised
-  by the line --assert names, in the test file, while the test itself runs, and nothing else goes wrong;
-- on the fix the same test, byte for byte, passes.
+  by the line --assert names, in the test file, while the test itself runs, and unittest (or node --test) reports no
+  other failure;
+- on the fix the same test, byte for byte, passes, as unittest (or node --test) reports it.
 Exit 1, "NOT PROVEN": the test passes on the older commit, or fails at an assertion on the fix.
 Exit 2, "INCONCLUSIVE": anything else, on either commit. The test is missing, is there twice, was skipped or marked as an
 expected failure or a todo; an import failed; a set-up, a tear-down, a clean-up or a hook failed, also at the intended
 assertion; another assertion failed, or one in the code under test; the test did not run once from its start to its end
 (a coroutine that nobody awaits does not run); its class does not define it in one def, so that its own code cannot be
-told from what is around it; a thread failed; the time limit passed; the run ended without a result, or with an exit
-code that does not fit it. Also a usage error.
+told from what is around it; a thread was seen to fail; the time limit passed; the run ended without a result, or
+with an exit code that does not fit it. Also a usage error.
 130 or 128+n: stopped by a signal; the runs' processes and the copies are gone.
 
 --test   <file>::<test>. Python (.py): Class.test_method, or test_method where one class has it. Node (.js, .mjs,
@@ -49,9 +50,11 @@ Details that may hold local paths go to stderr.
 What it does not do. Each commit is run once, so a flaky test can still be "proven". Nothing is installed in the
 copies: a test that needs node_modules, or a file git does not track, is inconclusive. An assertion inside a helper
 counts when the helper is in the test file (name the helper's line), not when it is in another file. A subTest() block
-counts when it is in the test method itself. The run waits for the test's threads, but not for its daemon threads: a
-failure one of those would come to later is not seen, nor is one in a process the test starts, nor an assertion in the
-__del__ of an object that only the sys module holds, which Python frees last of all.
+counts when it is in the test method itself.
+
+A failure that the test runner does not report is outside the promise. That is background work: asyncio callbacks and
+tasks nobody awaits, daemon threads, processes, objects freed last. Where Python tells of such a failure in time (a
+thread, a callback, a __del__), the run is inconclusive; otherwise it is not seen, and the test can still be "proven".
 """
 from __future__ import annotations
 
