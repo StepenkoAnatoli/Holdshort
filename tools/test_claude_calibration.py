@@ -1063,7 +1063,7 @@ class Policy(Started):
                 "--actor", "a", "--granted", "g", "--provenance", "p", "--out", str(self.dir / out), *lead, *extra]
         with mock.patch.object(P, "_load", load):
             rc, said = self.quiet(P.main, argv, self.launch)
-        self.said = said
+        self.said, self.last = said, str(rc)
         path = self.dir / out
         return rc, json.loads(path.read_text(encoding="utf-8")) if rc == 0 else said
 
@@ -1251,6 +1251,25 @@ class Policy(Started):
                 self.assertEqual((rc, "WARNING: those runs cost" in out), (0, warned), out)
                 self.assertEqual(self.policy("o", out=f"p{warned}.json")[0], 0)
                 self.assertEqual("WARNING: the runs cost" in self.said, warned, self.said)
+
+    def test_g9_a_run_named_twice_is_refused_and_two_runs_add_up(self):
+        """Codex on 13c90d22: its cost counted twice, and the ledger was then called the wrong one."""
+        for model in (HAIKU, SONNET):
+            self.assertEqual(self.run_it(self.good(model), model=model, out=model), 0, self.out)
+        run = self.dir / HAIKU
+        (self.dir / "link").symlink_to(run)
+        shutil.copytree(run, self.dir / "copy")
+        for name, again in (("the same path", run), ("another spelling", self.dir / SONNET / ".." / HAIKU),
+                            ("a link", self.dir / "link"), ("a copy", self.dir / "copy")):
+            with self.subTest(name):
+                rc, out = self.quiet(self.R.main, ["plan", "--after", str(run), str(self.dir / SONNET), str(again)], self.launch)
+                self.assertIn("is named twice", str(rc), out)
+                self.policy(HAIKU, str(again), out="twice.json")
+                self.assertIn("more than one of the runs", self.last)
+        lines, cost = self.R.finished_runs([run, self.dir / SONNET], self.launch)
+        self.assertEqual((len(lines), cost), (2, self.R.CA.spent_micro(self.ledger)))
+        rc, out = self.quiet(self.R.main, ["plan", "--after", str(run), str(self.dir / SONNET)], self.launch)
+        self.assertEqual((rc, "WARNING" in out), (0, False), out)
 
 
 if __name__ == "__main__":

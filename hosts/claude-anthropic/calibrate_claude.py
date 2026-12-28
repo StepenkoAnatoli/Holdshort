@@ -190,10 +190,14 @@ def _recorded_micro() -> int | None:
 def finished_runs(folders: list[Path], launch: dict) -> tuple[list[str], int]:
     """What the replies of complete runs under this protocol came to, the one measurement of Claude there is, and their cost
     in microdollars."""
-    out, cost = [], 0
+    out, cost, seen = [], 0, set()
     for folder in folders:
         try:
-            results = json.loads((folder / "results.json").read_bytes())
+            raw = (folder / "results.json").read_bytes()
+            if raw in seen:   # by what it holds: another spelling, a link and a copy are the same run
+                raise SystemExit(f"refusing: --after {folder}: that run is named twice")
+            seen.add(raw)
+            results = json.loads(raw)
             if results["complete"] is not True or "stopped" in results:
                 raise SystemExit(f"refusing: --after {folder}: that run is not complete")
             if results["protocol-sha256"] != launch["protocol-sha256"]:
