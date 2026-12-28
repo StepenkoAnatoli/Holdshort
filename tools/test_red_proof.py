@@ -15,6 +15,7 @@ import importlib.util
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -400,6 +401,59 @@ class Python(Repo):
         self.expect(0, "PROVEN", fix=self.new)
         self.repo = whole
 
+    def test_folders_a_test_locked_are_removed_and_the_callers_stays_as_it_was(self):
+        # break test of 936f5957; as root nothing here is locked: InProcess tests the removal as another user
+        self.tmp.chmod(0o755)
+        self.two(suite(f"import tempfile\nd = tempfile.mkdtemp()\nos.makedirs(d + '/a')\nopen(d + '/a/f', 'w').close()\n"
+                       f"os.chmod(d + '/a', 0o500)\nos.chmod(d, 0)\n{WANT}"))
+        self.expect(0, "PROVEN")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.tmp.stat().st_mode), 0o755)
+
+    def test_the_reader_is_told_what_else_the_fix_changes(self):
+        # break test of 936f5957: a helper that only the fix has made the test fail at its assertion, which is "proven"
+        self.old = self.commit({"calc.py": BUG})
+        want = "self.assertEqual(p.returncode, 0)"
+        self.new = self.commit({"calc.py": BUG, "show.py": "print(1)\n", "a\u202eb.txt": "x", "test_calc.py": suite(
+            f"import subprocess\np = subprocess.run([sys.executable, 'show.py'], capture_output=True)\n{want}")})
+        p = self.expect(0, "PROVEN", text=want)
+        self.assertIn("AssertionError: 2 != 0", p.stderr)
+        self.assertIn("\n  a\\u202eb.txt\n  show.py\n", p.stderr)
+        self.assertIn("name it with --with", p.stderr)
+        self.assertNotIn("test_calc.py\n", p.stderr.split("--with")[0].split("also changes")[1])
+        p = self.expect(1, "NOT PROVEN", "--with", "show.py", text=want)
+        self.assertNotIn("  show.py\n", p.stderr)
+        self.new = self.commit({"calc.py": BUG, **{f"many/{n:02}": "x" for n in range(30)}, "test_calc.py": suite(WANT)})
+        p = self.prove()
+        self.assertIn("\n  many/09\n  and 20 more\n", p.stderr)
+
+    @unittest.skipIf(os.name == "nt", "another kind of pipe there")
+    def test_a_report_that_cannot_be_written_is_no_verdict(self):
+        # break test of 936f5957: a traceback and exit code 1, which means not proven
+        self.two(suite(WANT))
+        read, write = os.pipe()
+        os.close(read)
+        full = [os.open("/dev/full", os.O_WRONLY)] if os.path.exists("/dev/full") else []
+        for fd in (write, *full):
+            with self.subTest(fd):
+                p = subprocess.run(self.command(), cwd=self.repo, env=self.env(), stdout=fd, stderr=subprocess.PIPE, text=True)
+                os.close(fd)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                # the last thing said, so that Python adds no traceback of its own
+                self.assertRegex(p.stderr.splitlines()[-1], "^red_proof: the report is not complete: ")
+                self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_a_test_reads_an_empty_stdin(self):
+        self.two(suite(f"self.assertEqual(sys.stdin.read(), '')\n{WANT}"))
+        read, write = os.pipe()         # never closed while the tool runs
+        try:
+            p = subprocess.run(self.command("--timeout", "20"), cwd=self.repo, env=self.env(), stdin=read,
+                               capture_output=True, text=True)
+        finally:
+            os.close(read)
+            os.close(write)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_the_time_limit_ends_the_whole_tree(self):
         mark = self.folder / "pid"
         self.two(suite(f"""
@@ -543,6 +597,74 @@ def load_tool():
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
     return tool
+
+
+# _remove() as a user whom file modes hold: root (a container's gate) becomes one first. Paths are relative, since that
+# user may not reach the folder by its whole path.
+REMOVE = """
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("red_proof", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+os.chdir(sys.argv[2])
+if os.getuid() == 0:
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+os.makedirs("tmp/red-proof-x/old/a")
+open("tmp/red-proof-x/old/a/f", "w").close()
+exec(sys.argv[3])
+tool._remove(Path("tmp/red-proof-x"))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "file modes are POSIX's")
+class Removal(unittest.TestCase):
+    # break test of 936f5957: the folder that holds the temporary one, the caller's TMPDIR, was made 0700
+    def removed(self, before: str, mode: int = 0o755):
+        folder = tempfile.TemporaryDirectory(prefix="test-red-proof-")
+        self.addCleanup(folder.cleanup)
+        self.top = Path(folder.name)
+        self.tmp, self.outside = self.top / "tmp", self.top / "outside"
+        self.tmp.mkdir()
+        self.outside.mkdir()
+        (self.outside / "f").write_text("x")
+        if os.getuid() == 0:
+            for path in (self.top, self.tmp, self.outside, self.outside / "f"):
+                os.chown(path, 65534, 65534)
+        (self.outside / "f").chmod(0o400)
+        self.outside.chmod(0o555)
+        self.addCleanup(self.outside.chmod, 0o755)
+        self.addCleanup(self.tmp.chmod, 0o755)
+        p = subprocess.run([sys.executable, "-c", REMOVE, str(TOOL), str(self.top), f"{before}\nos.chmod('tmp', {mode})"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
+        self.assertEqual(stat.S_IMODE(self.tmp.stat().st_mode), mode, "the caller's folder was changed")
+        self.assertEqual(stat.S_IMODE(self.outside.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((self.outside / "f").stat().st_mode), 0o400)
+        return p.stderr
+
+    def test_locked_folders_are_removed_whole(self):
+        for before in ("os.chmod('tmp/red-proof-x/old/a', 0o500); os.chmod('tmp/red-proof-x/old', 0)",
+                       "os.chmod('tmp/red-proof-x/old/a', 0); os.chmod('tmp/red-proof-x', 0)"):
+            with self.subTest(before):
+                self.assertEqual(self.removed(before), "")
+                self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_what_cannot_be_deleted_is_named_and_nothing_else_is_changed(self):
+        self.assertIn("could not be removed whole", self.removed("", mode=0o555))
+        self.assertEqual(os.listdir(self.tmp), ["red-proof-x"])
+
+    def test_a_link_out_of_the_folder_is_removed_and_its_target_is_left(self):
+        links = "".join(f"os.symlink(os.path.abspath('outside{f}'), 'tmp/red-proof-x/old/{n}')\n" for n, f in (("b", ""), ("c", "/f")))
+        self.assertEqual(self.removed(links + "os.chmod('tmp/red-proof-x/old', 0o500)"), "")
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertEqual(os.listdir(self.outside), ["f"])
+        # also where the test put a link in the place of a folder of the tool's
+        put = "import shutil\nshutil.rmtree('tmp/red-proof-x')\nos.symlink(os.path.abspath('outside'), 'tmp/red-proof-x')"
+        self.assertIn("could not be removed whole", self.removed(put))
+        self.assertEqual(os.listdir(self.outside), ["f"])
 
 
 class InProcess(unittest.TestCase):

@@ -15,33 +15,38 @@ What counts as proof (exit 0, "PROVEN"):
   other failure of the run;
 - on the fix the same test, byte for byte, passes, as unittest (or node --test) reports it.
 Exit 2, "INCONCLUSIVE", where one of these holds. On either commit: the test is missing, is there twice, was skipped or
-marked as an expected failure or a todo; an import failed; the test runner reported an error that is no failed assertion; an assertion
-failed in a set-up, a tear-down, a clean-up or a hook, or in code that cannot be told from one, also if it is the intended
-one; the time limit passed; the run ended without a result, or with an exit code that does not fit it. For Python also:
-the test did not run once from its start to its end (a coroutine that nobody awaits does not run); its class does not
-define it in one def, so that its own code cannot be told from what is around it; a thread failed, or an assertion in a
-callback or a __del__, as far as Python tells of it (see the end).
+marked as an expected failure or a todo; an import failed; the test runner reported an error that is no failed
+assertion; an assertion failed in a set-up, a tear-down, a clean-up or a hook, or in code that cannot be told from one,
+also if it is the intended one; the time limit passed; the run ended without a result, or with an exit code that does
+not fit it. For Python also: the test did not run once from its start to its end (a coroutine that nobody awaits does
+not run); its class does not define it in one def, so that its own code cannot be told from what is around it; a thread
+failed, or an assertion in a callback or a __del__, as far as Python tells of it (see the end).
 On the older commit: another assertion failed, or one in the code under test. Also a usage error.
 Exit 1, "NOT PROVEN", otherwise: the test passes on the older commit, or fails at an assertion on the fix.
-130 or 128+n: stopped by a signal; the runs' processes and the copies are gone.
+130 or 128+n: stopped by a signal; nothing is proven.
 
 --test   <file>::<test>. Python (.py): Class.test_method, or test_method where one class has it. Node (.js, .mjs,
          .cjs): the title of a test() or it(), exactly. A subtest, made with t.test(), cannot be named: name its outer test.
 --assert text of the line on which the assertion begins. It must be on one line of the file (Python: of the test's own
          body, if it is there); --line says which where it is on several.
 --with   another file of the fix the test needs on the older commit (a helper, a fixture); may be repeated. The report
-         names each one, so that a reviewer sees what else was put there. Never name the fixed code itself.
+         names each one, so that a reviewer sees what else was put there. Never name the fixed code itself. A helper that
+         only the fix has, and that is not named here, is missing on the older commit; a test that runs it as a program
+         can then fail at its own assertion, and that counts as proof. The tool cannot tell such a helper from the fix:
+         read the failure and the list of the fix's other files, which it prints on stderr.
 
 How it is kept apart from your checkout. The commits are read from the repository's objects, never from the working
-tree, so an uncommitted change plays no part. Each run gets a repository of its own in a temporary folder, with its own
-HEAD and index, which borrows the objects (what `git clone --shared` makes, without copying your refs). `git worktree
-add` would write into your .git. All of it is removed at the end, also after an error, Ctrl-C or a SIGTERM; only a
-SIGKILL leaves it.
+tree, so an uncommitted change plays no part, unless a test reaches your checkout by another way: a virtual environment
+with an editable install of the repository imports it. Each run gets a repository of its own in a temporary folder, with
+its own HEAD and index, which borrows the objects (what `git clone --shared` makes, without copying your refs). `git
+worktree add` would write into your .git. All of it is removed at the end, also after an error, Ctrl-C or a SIGTERM. It can stay
+after a SIGKILL, after several signals within milliseconds, and where a test left a mount or another user's files in it.
 
 How the runs are kept clean. The environment is made anew: PATH (its absolute entries), the locale, the time zone and
 what Windows needs to start a program; HOME and the temporary folder are inside the temporary folder. No other variable
 of yours is passed on. tools/host_execution.py runs each test with a time limit (--timeout) and ends the whole process
-tree at the limit, and whatever the test left running after it.
+tree at the limit, and whatever the test left running after it. A Python test reads an empty stdin; node --test gives a
+test file one that never ends.
 
 How the result is read. A test can print anything, so its output is never read for the result: a runner in this file
 (unittest), or a reporter given to `node --test`, writes the result objects to a file. A test that writes that file on
@@ -50,9 +55,10 @@ purpose can still cheat: this guards against mistakes, not against the author of
 Details that may hold local paths go to stderr.
 
 What it does not do. Each commit is run once, so a flaky test can still be "proven". Nothing is installed in the
-copies: a test that needs node_modules, or a file git does not track, cannot be proven. An assertion inside a helper
-counts when the helper is in the test file (name the helper's line), not when it is in another file. A subTest() block
-counts when it is in the test method itself.
+copies: a test that needs node_modules, or a file git does not track, cannot be proven. A Python test file is loaded as a
+file, not as part of a package, so one with `from . import x` cannot be loaded. An assertion inside a helper counts when
+the helper is in the test file (name the helper's line), not when it is in another file. A subTest() block counts when it
+is in the test method itself.
 
 In Node, an assertion counts when it fails in the test's own synchronous or awaited code. One that fails in a timer or in
 a callback that node calls later, and reaches the test by done() or by a promise, is inconclusive: node's stack does not
@@ -270,6 +276,7 @@ def _run_python_test(file: str, name: str, result_file: str) -> int:
     import traceback
     import unittest
 
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)        # a test that reads stdin does not wait for the caller's
     process = os.getpid()
     package = os.path.dirname(unittest.__file__) + os.sep
     events: list[dict] = []
@@ -589,24 +596,37 @@ def _run(copy: Path, work: Path, test: str, name: str, span: tuple[int, int], ti
 # the command
 # ---------------------------------------------------------------------------------------------------------------------
 def _remove(folder: Path) -> None:
-    """The temporary folder and all in it, not cut short by another Ctrl-C or SIGTERM."""
-    def again(function, path, _):       # Windows does not delete a read-only file, nor POSIX in a read-only folder
+    """The temporary folder and all in it, not cut short by another Ctrl-C or SIGTERM. Nothing outside it is changed: not
+    the folder that holds it, not what a link in it leads to, not a file system that a test mounted in it."""
+    def unlock(path) -> None:           # a folder that its user cannot write holds its entries
         with contextlib.suppress(OSError):
-            os.chmod(os.path.dirname(path), stat.S_IRWXU)
-            if not os.path.islink(path):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISDIR(mode) and mode & stat.S_IRWXU != stat.S_IRWXU:
                 os.chmod(path, stat.S_IRWXU)
-            if function in (os.open, os.scandir, os.listdir):
-                shutil.rmtree(path, ignore_errors=True)
-            else:
+
+    def again(function, path, _):       # Windows does not delete a read-only file
+        with contextlib.suppress(OSError):
+            if os.name == "nt" and not os.path.islink(path):
+                os.chmod(path, stat.S_IRWXU)
                 function(path)
+    mounted = False
+    with contextlib.suppress(OSError):  # Linux; the folder's name is random, and so in no other line
+        mounted = os.fsencode(folder.name) in Path("/proc/self/mountinfo").read_bytes()
     before = {s: signal.signal(s, signal.SIG_IGN) for s in STOPS}
     try:
-        shutil.rmtree(folder, **{"onexc" if sys.version_info >= (3, 12) else "onerror": again})
+        if not mounted:
+            unlock(folder)
+            if os.name != "nt" and not os.path.islink(folder):
+                for top, folders, _ in os.walk(folder):         # from the top down, and into no link
+                    for name in folders:
+                        unlock(os.path.join(top, name))
+            shutil.rmtree(folder, **{"onexc" if sys.version_info >= (3, 12) else "onerror": again})
     finally:
         for s, handler in before.items():
             signal.signal(s, handler)
     if os.path.lexists(folder):
-        print(f"red_proof: the temporary folder {folder} could not be removed whole; delete it", file=sys.stderr)
+        print(f"red_proof: the temporary folder {folder} could not be removed whole; "
+              f"{'something is mounted in it: unmount that, then delete it' if mounted else 'delete it'}", file=sys.stderr)
 
 
 def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: list[str], line: int | None,
@@ -668,8 +688,14 @@ def prove(repo: Path, test: str, text: str, fix: str, old: str | None, extra: li
             f"run by:    {before.runner or after.runner or 'nothing'}, once on each commit"]
     print("\n".join(rows))
     for label, shown in (("without the fix", before), ("with the fix", after)):
-        if shown.detail and not (label == "without the fix" and shown.state == "fails"):
+        if shown.detail:                # of a proof too: is it the failure that the fix is about?
             print(f"--- {label} (may hold local paths; not for the pull request)\n{shown.detail.rstrip()}", file=sys.stderr)
+    changed = _git(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", older, fixed).stdout.split(b"\0")
+    others = [n for n in map(os.fsdecode, changed) if n and n not in {p for p, _ in laid}]
+    if others:
+        print("--- the fix also changes these files, and the older commit was run without that:",
+              *("  " + _line(n) for n in others[:10]), *([f"  and {len(others) - 10} more"] if others[10:] else []),
+              "If one of them is only a helper or data of the test, name it with --with.", sep="\n", file=sys.stderr)
     return code
 
 
@@ -730,6 +756,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] != ["--run-python-test"]:      # the runner is started with -I and needs neither
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["--run-python-test"]:      # started with -I
+        raise SystemExit(main())
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        code = main()
+        sys.stdout.flush()
+    except Exception as e:      # a full stdout, say, or one whose reader is gone: Python's own exit code 1 is a verdict here
+        code = INCONCLUSIVE
+        print(f"red_proof: the report is not complete: {type(e).__name__}: {e}", file=sys.stderr)
+        if sys.stdout is not None:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())      # Python flushes it once more
+    raise SystemExit(code)
