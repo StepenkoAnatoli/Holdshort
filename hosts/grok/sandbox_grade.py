@@ -149,8 +149,16 @@ import itertools as _it, json as _json, keyword as _kw, sys as _sys, zoneinfo as
 from io import BytesIO as _BytesIO
 from zoneinfo._common import load_data as _zone_data
 from zoneinfo._zoneinfo import ZoneInfo as _PyZoneInfo
-_JSON_DUMPS, _JSON_LOADS = _json.dumps, _json.loads
-_dt = type(_sys.implementation)(**vars(_datetime))   # as it is now: a test can replace datetime.timezone
+
+
+def _kept(module):
+    """The module's names as they are now. The grader's own code runs beside the test's or the candidate's: a mock of
+    theirs (time.monotonic, os.read) must change what they see, never the messages, the clock or the checks. Live on
+    purpose: _os.environ, sys.stdout and sys.modules, which a test may replace for the candidate."""
+    return type(_sys.implementation)(**vars(module))
+
+
+_dt, _b64, _co, _dec, _fr, _it, _kw, _sys = map(_kept, (_datetime, _b64, _co, _dec, _fr, _it, _kw, _sys))
 
 MAX_MSG = 16 << 20
 MAX_DEPTH = 64
@@ -214,8 +222,12 @@ def _reject_constant(name):
     raise ProtocolError("non-finite JSON constant " + name)
 
 
+_ENCODER = _json.JSONEncoder(separators=(",", ":"), allow_nan=False, ensure_ascii=True)
+_DECODER = _json.JSONDecoder(parse_constant=_reject_constant)
+
+
 def dumps(obj):
-    return _JSON_DUMPS(obj, separators=(",", ":"), allow_nan=False, ensure_ascii=True)
+    return _ENCODER.encode(obj)
 
 
 def _spread(members, is_proxy=lambda x: False):
@@ -246,7 +258,7 @@ def loads(raw):
     if len(raw) > MAX_MSG:
         raise ProtocolError("message too large")
     try:
-        return _JSON_LOADS(raw, parse_constant=_reject_constant)
+        return _DECODER.decode(raw if type(raw) is str else raw.decode())
     except ProtocolError:
         raise
     except (ValueError, RecursionError) as exc:
@@ -1605,6 +1617,7 @@ for _fd in range(3, 256):
             pass
 
 exec(compile(CODEC_SRC, "<codec>", "exec"))
+io, os, warnings = map(_kept, (io, os, warnings))
 
 
 class LocalProxy:
@@ -2317,7 +2330,7 @@ def _environ():
     object in place of os.environ. Of more than MAX_ENV variables, the first MAX_ENV in the environment's own order
     (inherited ones, then in the order they were set), so the ones set last are not in the test's mirror."""
     try:
-        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(os.environ).items()
+        pairs = [(_cut(k, None), _cut(v, None)) for k, v in dict(_os.environ).items()
                  if issubclass(type(k), str) and issubclass(type(v), str)]
         pairs = [(k, v) for k, v in pairs if k and "=" not in k and "\0" not in k + v]
         return dict(pairs[:MAX_ENV])
@@ -2353,7 +2366,7 @@ class Chan:
         self.seq = 0
         self.depth = 0
         self.out = io.StringIO()
-        self.env_sent = dict(os.environ)
+        self.env_sent = dict(_os.environ)
 
     def go(self, top):
         """The candidate's code for this request starts: any thread may call back now."""
@@ -2441,9 +2454,9 @@ class Chan:
         if isinstance(env, dict):
             try:
                 for k, v in (env.get("set") or {}).items():
-                    os.environ[str(k)] = str(v)
+                    _os.environ[str(k)] = str(v)
                 for k in env.get("del") or ():
-                    os.environ.pop(str(k), None)
+                    _os.environ.pop(str(k), None)
             except BaseException:   # the candidate put something else in place of os.environ: its own view is gone
                 pass
         return m
@@ -2697,6 +2710,7 @@ from unittest import mock
 WARNING_NAMES = frozenset(n for n, v in vars(builtins).items() if isinstance(v, type) and issubclass(v, Warning))
 
 exec(compile(CODEC_SRC, "<codec>", "exec"))
+os, select, signal, struct, time = map(_kept, (os, select, signal, struct, time))
 exec(compile(TESTS_SRC, "<tests>", "exec"))
 
 _raw = b""
@@ -3483,8 +3497,8 @@ class Channel:
         # review 4 F-02: this process's os.environ belongs to the tests. The executor receives only the changes a
         # test makes (a delta); the candidate's own environment comes back into cand_env, a mirror that hidden
         # tests read with holdshort_grade.candidate_environ(), and never into os.environ.
-        self.env_sent = dict(os.environ)
-        self.cand_env = dict(os.environ)
+        self.env_sent = dict(_os.environ)
+        self.cand_env = dict(_os.environ)
 
     def violation(self, why):
         why = str(why)[:200]
@@ -3514,35 +3528,44 @@ class Channel:
             obj["s"] = CODEC.sync_state()
         except ProtocolError as exc:
             raise GraderRefusal("shared data of the test's cannot be sent: " + str(exc)) from None
-        drops = CODEC.take_drops()   # pruned once the block was made: the executor applies it, then forgets them (O5/N7)
+        # what is told once is told by the message that leaves: one that fails before that forgets nothing
+        drops, hashed = CODEC.drops, CODEC.hashed   # pruned once the block was made: the executor applies it (O5/N7)
         if drops:
             obj["d"] = drops
-        if CODEC.hashed:
-            obj["hc"], CODEC.hashed = sorted(CODEC.hashed), set()
-        cur = dict(os.environ)
+        if hashed:
+            obj["hc"] = sorted(hashed)
+        cur = dict(_os.environ)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
                           "del": sorted(k for k in self.env_sent if k not in cur)}
-            self.env_sent = cur
         data = (dumps(obj) + "\n").encode()
-        while data:
-            left = self.deadline - time.monotonic()
-            if left <= 0:
-                self.timed_out = True
-                raise ExecutorTimeout("the candidate did not read its input before the deadline")
-            _, w, _ = select.select([], [self.w], [], min(left, 1.0))
-            if not w:
-                continue
-            try:
-                n = os.write(self.w, data[:65536])
-            except (BrokenPipeError, OSError):
-                self.gone = True
-                raise ExecutorGone("the candidate process has ended")
-            data = data[n:]
-            if first is not None and n > 0:
-                self.touched = True
-                _progress("interaction", op=first)
-                first = None
+        size = len(data)
+        try:
+            while data:
+                left = self.deadline - time.monotonic()
+                if left <= 0:
+                    self.timed_out = True
+                    raise ExecutorTimeout("the candidate did not read its input before the deadline")
+                _, w, _ = select.select([], [self.w], [], min(left, 1.0))
+                if not w:
+                    continue
+                try:
+                    n = os.write(self.w, data[:65536])
+                except (BrokenPipeError, OSError):
+                    self.gone = True
+                    raise ExecutorGone("the candidate process has ended")
+                data = data[n:]
+                if drops is CODEC.drops:
+                    CODEC.take_drops()
+                    CODEC.hashed, self.env_sent = set(), cur
+                if first is not None and n > 0:
+                    self.touched = True
+                    _progress("interaction", op=first)
+                    first = None
+        except BaseException:
+            if 0 < len(data) < size and not self.timed_out:
+                self.gone = True   # half a message is there: nothing can follow it
+            raise
 
     def recv(self):
         while b"\n" not in self.buf:
@@ -4255,6 +4278,7 @@ def setup():
 
 
 OUT, EXPECTED = setup()
+_kept_os = types.SimpleNamespace(**vars(os))   # a test can replace os.write
 import unittest
 
 
@@ -4270,11 +4294,11 @@ def report(outcomes):
     rows = ['["%s","%s"]' % (t, "error" if outcomes[t].startswith("error") else outcomes[t]) for t in EXPECTED if t in outcomes]
     data = ("[" + ",".join(rows + ['["?","error"]'] * any(t not in EXPECTED for t in outcomes)) + "]\n").encode()
     while data:
-        data = data[os.write(OUT, data):]
+        data = data[_kept_os.write(OUT, data):]
 
 
 report(unittest.TestProgram(module=None, argv=sys.argv, testRunner=Runner, exit=False).result.outcomes)
-os._exit(0)   # a thread of the candidate's that never ends does not keep the result back
+_kept_os._exit(0)   # a thread of the candidate's that never ends does not keep the result back
 '''
 
 
