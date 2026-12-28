@@ -401,6 +401,103 @@ class KeptInputs(unittest.TestCase):
                     self.run_here()
                 self.assertEqual(len(self.private()), left)
 
+    def test_nothing_that_goes_wrong_after_an_interrupt_skips_the_taking_away(self):
+        # Codex's sixth review of #364: a big old file at the decision's place was read whole before the inputs went
+        replace, open_, read_bytes, take_back = os.replace, open, Path.read_bytes, route.take_back
+        with open(self.out, "wb") as f:
+            f.truncate(1 << 26)
+        asked = []
+
+        def after_the_rename(src, dst):
+            replace(src, dst)
+            if Path(dst).name != ".gitignore":
+                raise KeyboardInterrupt
+
+        class Counted:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def read(self, n=-1):
+                asked.append(n)
+                return self.f.read(n)
+
+        def counted(path, *rest, **more):
+            f = open_(path, *rest, **more)
+            return Counted(f) if path == self.out else f
+
+        def fails(path, *rest, **more):
+            if path == self.out:
+                raise error
+            return open_(path, *rest, **more)
+
+        def not_whole(path):            # not by a way that is not counted
+            self.assertNotEqual(path, self.out, "the whole file is read")
+            return read_bytes(path)
+        with mock.patch.object(route.os, "replace", after_the_rename), mock.patch.object(Path, "read_bytes", not_whole):
+            with mock.patch.object(route, "open", counted, create=True), self.assertRaises(KeyboardInterrupt):
+                self.run_here()
+            self.assertEqual(len(asked), 1)
+            self.assertTrue(0 < asked[0] < 1 << 20, asked)
+            self.assertEqual(self.private(), [])
+            for error in (MemoryError(), PermissionError(errno.EACCES, "Permission denied"), KeyboardInterrupt()):
+                with self.subTest(type(error).__name__):
+                    with mock.patch.object(route, "open", fails, create=True), self.assertRaises(KeyboardInterrupt):
+                        self.run_here()
+                    self.assertEqual(self.private(), [])
+        # an interrupt after a refusal, before its inputs are taken away
+        calls = []
+
+        def interrupted_once(made):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return take_back(made)
+
+        def full(path, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(Path, "write_bytes", full), mock.patch.object(route, "take_back", interrupted_once), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_here()
+        self.assertEqual((len(calls), self.private()), (2, []))
+
+    def test_one_file_that_cannot_be_taken_away_does_not_keep_the_others(self):
+        files = [self.dir / "a", self.dir / "b"]
+        for f in files:
+            f.write_text("x")
+        unlink = Path.unlink
+
+        def first_fails(path, missing_ok=False):
+            if path == files[0]:
+                raise RuntimeError("no such thing here")
+            unlink(path)
+        with mock.patch.object(Path, "unlink", first_fails):
+            left = route.take_back([(f, None) for f in files])
+        self.assertEqual(len(left), 1)
+        self.assertIn(f"{files[0]} cannot be taken away again (RuntimeError: no such thing here)", left[0])
+        self.assertEqual([f.exists() for f in files], [True, False])
+
+    def test_an_interrupt_with_no_one_to_tell_stays_an_interrupt(self):
+        def interrupt(path, data):
+            raise KeyboardInterrupt
+
+        def stays(path, missing_ok=False):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        real = print
+
+        def closed(*args, **more):
+            if "cannot be taken away" in str(args):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+            real(*args, **more)
+        with mock.patch.object(Path, "write_bytes", interrupt), mock.patch.object(Path, "unlink", stays), \
+                mock.patch.object(route, "print", closed, create=True), self.assertRaises(KeyboardInterrupt):
+            self.run_here()
+
     def test_inputs_that_cannot_be_taken_away_are_named(self):
         def full(path, data):
             raise OSError(errno.ENOSPC, "No space left on device")

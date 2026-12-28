@@ -530,8 +530,8 @@ def take_back(made: list) -> list[str]:
                 path.unlink()
         except FileNotFoundError:
             pass
-        except OSError as exc:
-            left.append(f"  error: {path} cannot be taken away again ({type(exc).__name__}: {exc.strerror or exc}); "
+        except Exception as exc:        # whatever it is, the next file has its turn
+            left.append(f"  error: {path} cannot be taken away again ({type(exc).__name__}: {getattr(exc, 'strerror', None) or exc}); "
                         "it may hold the brief and the policy: delete it")
     return left
 
@@ -585,9 +585,12 @@ def why_nothing_beside(path: Path) -> str | None:
 
 
 def _is_whole(path: Path, data: bytes) -> bool:
+    """Whether `path` holds `data`. It is asked after an interrupt, before the inputs are taken away, so it reads no more
+    than it needs of what may be another, big file, and whatever goes wrong here means no: nothing may skip the rest."""
     try:
-        return path.read_bytes() == data
-    except OSError:
+        with open(path, "rb") as f:
+            return f.read(len(data) + 1) == data
+    except BaseException:
         return False
 
 
@@ -622,23 +625,27 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
                 print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror}): {decision_out}"))
                 return 1
         made: list = []
-        refused = None
+        refused, left = None, []
         try:
-            nowhere = why_nothing_beside(decision_out)
-            why = None if nowhere else keep_inputs(br, brief, policy, dec, decision_out, made)
-            if why:
-                refused = f"the decision's inputs cannot be kept ({why}); the decision is not written"
-            else:
-                decision_out.write_bytes(data)
-        except OSError as exc:
-            refused = f"the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"
+            try:
+                nowhere = why_nothing_beside(decision_out)
+                why = None if nowhere else keep_inputs(br, brief, policy, dec, decision_out, made)
+                if why:
+                    refused = f"the decision's inputs cannot be kept ({why}); the decision is not written"
+                else:
+                    decision_out.write_bytes(data)
+            except OSError as exc:
+                refused = f"the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"
+            if refused:
+                left = take_back(made)
         except BaseException:           # an interrupt: a decision that is there whole keeps its inputs
             if made and not _is_whole(decision_out, data):
-                for line in take_back(made):
-                    print(br.shown(line))
+                left = take_back(made)  # all of it, before a word is said
+                with contextlib.suppress(Exception):
+                    for line in left:
+                        print(br.shown(line))
             raise
         if refused:
-            left = take_back(made)
             for line in (f"  error: {refused}", *left):
                 print(br.shown(line))
             return 1
