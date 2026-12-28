@@ -963,6 +963,22 @@ class S28_TupleIdentity(unittest.TestCase):
 
 # Review 6 (GPT, on a20e68b): G-01 the candidate could replace the executor's comparator; G-02 expected values were
 # sent to the executor and could be read there through a metaclass hook and frame inspection.
+def _assert_a_leak_is_seen(self, files, tests):
+    """The control of a watch on the channel: a grader that sends the operands of ==, != and `in` to the candidate. Each marker
+    that must not arrive arrives then, and the test as it is fails."""
+    leaky = SG.RUNNER
+    for name in ("__eq__(self, o)", "__ne__(self, o)", "__contains__(self, v)"):
+        head = "    def " + name + ":\n"
+        self.assertIn(head, leaky)
+        leaky = leaky.replace(head, head + "        if isinstance(self, RemoteRef): self._op('setattr', '_leak', _enc(" + name[-2] + "))\n")
+    seen = tests.replace("assertFalse(arrived", "assertTrue(arrived")
+    self.assertNotEqual(seen, tests)
+    with mock.patch.object(SG, "RUNNER", leaky):
+        for body, want in ((seen, "pass"), (tests, "fail")):
+            r = _sg(files, body)
+            self.assertEqual(list(r["tests"].values()), [want], r["detail"])
+
+
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
 class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
     """G-01 / G-02: a candidate value is compared with an expected value in the trusted runner, on a plain-data
@@ -1017,9 +1033,9 @@ class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
     def test_no_expected_operand_crosses_the_channel(self):
         # the candidate records every byte the executor receives (os.read on the channel) and reports whether the
         # expected values' unique markers ever arrived; the runner sends them only as assertion operands
-        code = ("import os, collections\n_real = os.read\nGOT = bytearray()\n"
+        code = ("import os, sys, collections\n_real = os.read\nGOT = bytearray()\n"
                 "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
-                "os.read = _read\n"
+                "sys.modules['__main__'].os.read = _read\n"
                 "class EL(list):\n    __hash__ = object.__hash__\n"
                 "class Obj:\n    def __iter__(self):\n        return iter([1, 2])\n"
                 "def answer(kind):\n"
@@ -1037,6 +1053,7 @@ class S29_ComparisonInTheTrustedRunner(unittest.TestCase):
                  "        self.assertTrue(arrived('bus'))\n")
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+        _assert_a_leak_is_seen(self, {"solution.py": code}, tests)
 
     def test_candidate_against_candidate_still_uses_the_candidate_eq(self):
         code = ("class P:\n    def __init__(self, v):\n        self.v = v\n"
@@ -1072,9 +1089,9 @@ class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
         # the candidate records every byte the executor receives; markers used only as membership operands
         # must never arrive. A non-enumerable __contains__ is refused; iterable / keys() containers still
         # answer in the runner without sending the operand, even when their own __contains__ is hostile.
-        code = ("import os\n_real = os.read\nGOT = bytearray()\n"
+        code = ("import os, sys\n_real = os.read\nGOT = bytearray()\n"
                 "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
-                "os.read = _read\n"
+                "sys.modules['__main__'].os.read = _read\n"
                 "class OnlyContains:\n"
                 "    def __contains__(self, value):\n        self.last_seen = value\n        return True\n"
                 "class HostileIter:\n"
@@ -1102,6 +1119,7 @@ class S30_MembershipNeverSendsTheOperand(unittest.TestCase):
         r = _sg({"solution.py": code}, tests)
         self.assertEqual(set(r["tests"].values()), {"pass"}, r["detail"])
         _refused(self, r, "membership of a runner value")
+        _assert_a_leak_is_seen(self, {"solution.py": code}, tests)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
@@ -1715,9 +1733,9 @@ class S38_StringBytesSubclassMembership(unittest.TestCase):
     """Review 8 P2-01: `x in s` for a candidate str / bytes / bytearray subclass is the builtin containment on the
     normalized snapshot, evaluated in the trusted runner. The candidate's __contains__ (and __iter__) never run and
     the operand is never sent to the executor."""
-    CODE = ("import os\n_real = os.read\nGOT = bytearray()\n"
+    CODE = ("import base64, os, sys\n_real = os.read\nGOT = bytearray()\n"
             "def _read(fd, n):\n    b = _real(fd, n)\n    GOT.extend(b)\n    return b\n"
-            "os.read = _read\nCALLED = []\n"
+            "sys.modules['__main__'].os.read = _read\nCALLED = []\n"
             "class HostileString(str):\n"
             "    def __contains__(self, item):\n        CALLED.append(1)\n        raise RuntimeError('candidate __contains__ executed')\n"
             "    def __iter__(self):\n        CALLED.append(1)\n        raise RuntimeError('candidate __iter__ executed')\n"
@@ -1731,7 +1749,8 @@ class S38_StringBytesSubclassMembership(unittest.TestCase):
             "def b():\n    return HostileBytes(b'alphabet')\n"
             "def ba():\n    return HostileBA(b'alphabet')\n"
             "def called():\n    return len(CALLED)\n"
-            "def arrived(reversed_marker):\n    return reversed_marker[::-1].encode() in bytes(GOT)\n")
+            "def arrived(reversed_marker):   # bytes are sent in base64\n    m = reversed_marker[::-1].encode()\n"
+            "    return m in bytes(GOT) or base64.b64encode(m) in bytes(GOT)\n")
 
     def test_positive_and_negative_membership_without_candidate_contains(self):
         tests = ("import unittest\nfrom solution import s, b, ba, called\n\nclass Tests(unittest.TestCase):\n"
@@ -1753,6 +1772,7 @@ class S38_StringBytesSubclassMembership(unittest.TestCase):
                  "        self.assertFalse(arrived('03f5-AS-KRAM'))\n        self.assertTrue(arrived('devirra'))\n")
         r = _sg({"solution.py": self.CODE}, tests)
         self.assertEqual(r["outcome"], "pass", r["detail"])
+        _assert_a_leak_is_seen(self, {"solution.py": self.CODE}, tests)
 
 
 class S39_DecidedBy(unittest.TestCase):
@@ -8022,6 +8042,242 @@ class S98_ThePythonThatRunsTheGrader(unittest.TestCase):
                     self.assertIn("this Python is installed under", reason)
                     self.assertIn(reason, r["detail"])
                     self.assertEqual(r["outcome"], "invalid-run")
+
+
+class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
+    """Break test of 69da99dc: the grader's code looked the clock, the pipe and its codecs up when it used them, so a test that
+    mocks time.monotonic or os.read broke the split run; and a request that could not be
+    sent, or whose answer was not read, left the test with something else than plain Python shows."""
+    TESTS_SIDE = ("time.monotonic os.read os.write select.select json.JSONDecoder json.JSONEncoder json.detect_encoding keyword.iskeyword "
+                  "base64.b64encode base64.b64decode itertools.islice collections.namedtuple sys.getrefcount signal.pthread_sigmask").split()
+    CANDIDATES_SIDE = ("os.read os.write io.StringIO json.JSONDecoder json.JSONEncoder json.detect_encoding keyword.iskeyword base64.b64encode "
+                       "base64.b64decode itertools.islice collections.namedtuple warnings.catch_warnings warnings.simplefilter").split()
+    VALUES = ("import base64, collections, decimal, io, itertools, json, keyword, os, select, signal, sys, time, warnings\n"
+              "NT = collections.namedtuple('NT', 'a b')\nWARN = warnings.warn\n"
+              "def values():\n    return [1.5, b'ab', bytearray(b'c'), decimal.Decimal('1.50'), collections.deque([1], 3), collections.OrderedDict(a=1),\n"
+              "            collections.Counter('aab'), NT(1, 2), {'k': {2: 3}}, {1, 2}]\n")
+    CODE = VALUES + ("def call(f):\n    print('text')\n    WARN('w', UserWarning)\n    return f(2)\ndef fail():\n    raise KeyError('k')\ndef ping():\n    return 1\n"
+                     "def env(k):\n    return os.environ.get(k)\n")
+    HEAD = "import os, unittest, solution\nfrom unittest import mock\n" + VALUES + "LOCAL = values()\nclass T(unittest.TestCase):\n"
+
+    def body(self, text):
+        return self.HEAD + "    def test_x(self):\n        " + text.replace("\n", "\n        ") + "\n"
+
+    def both(self, name, forever=False):
+        return ("p = mock.patch(%r); p.start()\ntry:\n    a = solution.call(lambda n: n + 1); b = solution.values(); b.append(3)\n"
+                "    try: solution.fail()\n    except KeyError as e: c = e.args\nfinally:\n    %s\n"
+                "self.assertEqual((a, b, c), (3, LOCAL + [3], ('k',)))\nself.assertEqual(solution.ping(), 1)" % (name, "pass" if forever else "p.stop()"))
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_mock_changes_only_what_the_test_and_the_candidate_see(self):
+        for name in self.TESTS_SIDE + ["solution." + n for n in self.CANDIDATES_SIDE]:
+            with self.subTest(name):
+                files, tests = {"solution.py": self.CODE}, self.body(self.both(name))
+                self.assertTrue(_plain_python(files, tests))
+                r = _sg(files, tests)
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+        with self.subTest("the control: the mock is there"):
+            r = _sg({"solution.py": self.CODE + "def clock():\n    return time.monotonic()\n"}, self.body(
+                "with mock.patch('time.monotonic', return_value=5), mock.patch('solution.time.monotonic', return_value=7):\n"
+                "    self.assertEqual((time.monotonic(), solution.clock()), (5, 7))"))
+            self.assertEqual(r["outcome"], "pass", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_mock_that_is_never_taken_back(self):
+        for name in ("os.write", "time.monotonic"):   # the plain run's report too
+            with self.subTest(name):
+                r = SG.grade({"solution.py": self.CODE}, [("test_hidden.py", self.body(self.both(name, forever=True)))])
+                self.assertEqual((r["outcome"], r["split"]), ("pass", "pass"), r["detail"])
+
+    KEEPS = CODE + ("KEEP = [1]\ndef keep():\n    return KEEP\ndef get():\n    return list(KEEP)\ndef add():\n    KEEP.append(9)\n    return 1\n"
+                    "def cb(h):\n    h()\n    KEEP.append(7)\ndef cb2(h):\n    try: h()\n    except Exception: KEEP.append(8)\n"
+                    "class E:\n    h = 5\n    def __hash__(self):\n        return self.h\n    def __eq__(self, o):\n        return self is o\nA = E()\n"
+                    "def key():\n    return A\ndef put(d):\n    d[A] = 1\n    A.h = 6\n")
+    # name -> (a test in whose middle os.environ holds an object, what is right at its end, what is wrong)
+    ODD = "real = os.environ\ntry:\n    os.environ = {**real, 'S99': 'q', 'BAD': object(), 5: 'x'}\n    %s\nexcept TypeError:\n    pass\nos.environ = real\n"
+    CASES = {
+        "a dropped container": ("r = solution.values()\n" + ODD % "del r; solution.ping()", "solution.values() == LOCAL", "solution.values() != LOCAL"),
+        "a dropped container's last change": ("solution.keep().append(5)\n" + ODD % "solution.ping()", "solution.get() == [1, 5]", "solution.get() == [1]"),
+        "the environment": (ODD % "x = (solution.env('S99'), solution.env('BAD'))", "x[0] == 'q'", "x[0] is None"),
+        "a hash": ("d, k = {}, solution.key()\nsolution.put(d)\nfound = k in d\n" + ODD % "solution.ping()", None, "found"),
+        "the call itself": (ODD % "solution.add()", "solution.get() == [1, 9]", "solution.get() == [1]"),
+        "the call, and nothing after it": ("x = solution.keep()\n" + ODD % "solution.add()", "x == [1, 9]", "x == [1]"),
+        "a callback's reply": ("def h(): os.environ = {**os.environ, 'BAD': object()}\nreal = os.environ\ntry: solution.cb(h)\nexcept TypeError: pass\nos.environ = real",
+                               "solution.get() == [1, 7]", "solution.get() == [1]"),
+        "a request in a callback": ("def h():\n    " + (ODD % "solution.add()").replace("\n", "\n    ") + "\nsolution.cb(h)", "solution.get() == [1, 9, 7]", "solution.get() == [1, 7]"),
+        "one that the candidate catches": ("real = os.environ\ndef h():\n    os.environ = {**real, 'BAD': object()}\n    solution.add()\n    os.environ = real\nsolution.cb2(h)\nos.environ = real",
+                                           "solution.get() == [1, 9]", "solution.get() == [1, 8]"),
+        "one caught whatever it is": ((ODD % "solution.add()").replace("except TypeError", "except BaseException"), "solution.get() == [1, 9]", "solution.get() == [1]"),
+    }
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_an_environment_with_values_that_are_no_strings(self):
+        """No JSON holds an object, so the request was not sent, the candidate not called, and a wrong answer passed the split run."""
+        sent = "cur = _environment(self.env_sent)"
+        self.assertIn(sent, SG.RUNNER)
+        fails = SG.RUNNER.replace(sent, "cur = dict(_os.environ)")   # what else can stop a message in its middle
+        for name, (text, right, wrong) in self.CASES.items():
+            for end, good in ((right, True), (wrong, False)):
+                if end is None:
+                    continue
+                with self.subTest(name, good=good):
+                    files, tests = {"solution.py": self.KEEPS}, self.body(text + "\nself.assertTrue(" + end + ")")
+                    self.assertEqual(_plain_python(files, tests), good)
+                    r = _sg(files, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("pass" if good else "model-failure", []), r["detail"])
+                    with mock.patch.object(SG, "RUNNER", fails):
+                        r = _sg(files, tests)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                    self.assertIn("the grader refused" if set(r["tests"].values()) != {"pass"} else "the grader could not go on", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_number_in_the_environment_reaches_the_candidate(self):
+        """Break test of 12e668e1, F1: it was left out, so the candidate took its default, and the wrong answer passed the split run."""
+        code = "import os\ndef port():\n    return int(os.environ.get('PORT', '80'))\ndef debug():\n    return bool(os.environ.get('DEBUG'))\n"
+        for env, f, right, wrong in (("{'PORT': 8080}", "port", 8080, 80), ("{'DEBUG': True}", "debug", True, False), ("{'DEBUG': 1}", "debug", True, False)):
+            for want in (right, wrong):
+                with self.subTest(env, want=want):
+                    files, tests = {"solution.py": code}, ("import unittest, solution\nfrom unittest import mock\nclass T(unittest.TestCase):\n"
+                        "    @mock.patch('os.environ', %s)\n    def test_x(self):\n        self.assertEqual(solution.%s(), %r)\n" % (env, f, want))
+                    self.assertEqual(_plain_python(files, tests), want is right)
+                    r = SG.grade(files, [("test_hidden.py", tests)])
+                    self.assertEqual((r["outcome"], r["split"]), ("pass", "pass") if want is right else ("model-failure", "model-failure"), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_the_candidate_sees_of_an_environment_of_any_values(self):
+        """The text that JSON's types give (as before version 12), and only what JSON does not hold, or the system refuses, is left out.
+        No method of a value runs meanwhile."""
+        code = "import os\ndef see():\n    return {k: v for k, v in dict(os.environ).items() if k not in OLD}\nOLD = dict(os.environ)\n"
+        own = ("import collections, enum, os, unittest, solution\nRAN = []\nclass I(enum.IntEnum):\n    A = 5\n    def __str__(self): RAN.append(1); return 'five'\n"
+               "class F(float):\n    def __repr__(self): RAN.append(1); return '7'\nclass L(list):\n    def __iter__(self): RAN.append(1); return iter([9])\n"
+               "class D(dict):\n    def items(self): RAN.append(1); return [('q', 9)]\nclass S(str):\n    def __str__(self): RAN.append(1); return 'no'\n"
+               "    def __eq__(self, o): RAN.append(1); return str.__eq__(self, o)\n    def __hash__(self): RAN.append(1); return str.__hash__(self)\n"
+               "class Lie:\n    @property\n    def __class__(self): RAN.append(1); return str\nNT = collections.namedtuple('NT', 'a b')\nC = []; C += [C, C]\n")
+        for given, seen in (
+                (["{'Z': 8080}", "{'Z': '8080'}", "{'Z': 8080}", "{}"], [{"Z": "8080"}] * 3 + [{}]),
+                (["{'A': 1.5, 'B': -0.0, 'C': 1e22, 'D': F(2.5)}"], [{"A": "1.5", "B": "-0.0", "C": "1e+22", "D": "2.5"}]),
+                (["{'Z': True}", "{'Z': 1}"], [{"Z": "True"}, {"Z": "1"}]), (["{'Z': I.A, 'Y': S('t'), S('X'): 'k'}"], [{"Z": "5", "Y": "t", "X": "k"}]),
+                (["{'Z': None}", "{'Z': 'a'}", "{'Z': None}"], [{}, {"Z": "a"}, {"Z": "None"}]),
+                (["{'A': [1, 'a', None, (3,)], 'B': NT(1, 2), 'C': {1: 'a', None: True}, 'D': L([1]), 'E': D(a=1)}"],
+                 [{"A": "[1, 'a', None, [3]]", "B": "[1, 2]", "C": "{'1': 'a', 'null': True}", "D": "[1]", "E": "{'a': 1}"}]),
+                (["{5: 'x', True: 'y', None: 'z', 1.5: 'w', 'Z': 'v'}", "{'Z': 'v'}"], [{"5": "x", "true": "y", "null": "z", "1.5": "w", "Z": "v"}, {"Z": "v"}]),
+                (["{'A': 1, 'B': %s, 'C': 'c'}" % bad for bad in ("object()", "b'x'", "float('nan')", "[float('inf')]", "10 ** 11000", "C", "Lie()", "{1, 2}", "{(1, 2): 3}",
+                                                                 "'a\\0b'", "'\\ud800'")], [{"A": "1", "C": "c"}] * 11),
+                (["{'A': 1, %s: 'b', 'C': 'c'}" % bad for bad in ("b'x'", "(1, 2)", "'x=y'", "''", "Lie()")] + ["{}"], [{"A": "1", "C": "c"}] * 5 + [{}]),
+                (["{'A': 'a'}", "{'A': object(), 'C': 2}"], [{"A": "a"}, {"C": "2"}])):
+            with self.subTest(given):
+                body = "real = dict(os.environ)\n" + "".join("env = {**real, **%s}; os.environ = env; RAN.clear()\ngot = solution.see()\nself.assertEqual((got, RAN), (%r, []))\n"
+                                                             % pair for pair in zip(given, seen))
+                r = _sg({"solution.py": code}, own + "class T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "pass\n")
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
+
+    SIGNAL = ("import signal, threading\ndef raises(*a): raise ValueError\nold = signal.signal(signal.SIGUSR1, raises)\nmain = threading.main_thread().ident\n"
+              "threading.Timer(0.4, lambda: signal.pthread_kill(main, signal.SIGUSR1)).start()\n")
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_signal_handler_of_the_tests_that_raises_while_the_candidate_works(self):
+        """The answer was left unread, and the next request made an honest candidate a security-failure."""
+        code = self.KEEPS + "def slow():\n    time.sleep(1)\n    KEEP.append(3)\ndef spin():\n    while True: pass\n"
+        for f in ("slow", "spin"):
+            for after in ("self.assertEqual(solution.get(), [1])", "self.assertEqual(solution.get(), [1, 3])", "pass"):
+                with self.subTest(f, after=after):
+                    start = time.monotonic()
+                    r = SG._split_run({"solution.py": code}, [("test_hidden.py", self.body(
+                        self.SIGNAL + "try: solution.%s()\nexcept BaseException: pass\n" % f + after))], timeout=20)
+                    self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                    self.assertIn("was cut off: ValueError", r["detail"])
+                    self.assertLess(time.monotonic() - start, 15)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_ends_the_channel_keeps_its_own_outcome(self):
+        """A violation, the deadline and a candidate that ended are no exchange cut off, caught by the test or not, and a violation
+        that is recorded stays one."""
+        head = ("m = sys.modules['__main__']\ndef raw(b):\n    while b: b = b[m.os.write(m.OUT_FD, b):]\ndef forge():\n    ")
+        broken, late, ended = "broke the grading protocol", "timeout (the candidate did not answer in time)", "the candidate process has ended"
+        for name, act, want in (("no JSON", "raw(b'junk\\n')", broken), ("another answer", "raw(b'{\"re\": 999, \"ok\": 1}\\n')", broken),
+                                ("huge", "raw(b'x' * (17 << 20))", broken), ("deep", "raw(b'[' * 200000 + b'\\n')", broken),
+                                ("half, and the end", "raw(b'{\"re\": 3'); m.os._exit(0)", ended), ("half, and no more", "raw(b'{\"re\": 3'); time.sleep(60)", late),
+                                ("a closed pipe", "os.close(m.OUT_FD); time.sleep(60)", ended), ("no end", "while True: pass", late)):
+            for body in ("solution.forge()", "try: solution.forge()\nexcept BaseException: pass\ntry: solution.ping()\nexcept BaseException: pass",
+                         "try: solution.forge()\nexcept BaseException: pass\n" + self.SIGNAL.replace("0.4", "0.01") + "try:\n    time.sleep(0.3)\n    solution.ping()\nexcept BaseException: pass"):
+                with self.subTest(name, body=body[:30], signal="SIGUSR1" in body):
+                    r = SG._split_run({"solution.py": self.KEEPS + head + act + "\n"}, [("test_hidden.py", self.body("import time\n" + body))], timeout=3)
+                    self.assertEqual((r["outcome"], bool(r["violations"])), ("security-failure" if want == broken else "model-failure", want == broken), r["detail"])
+                    self.assertIn(want, r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_objects_of_the_candidates_after_the_channel_is_gone(self):
+        code = self.KEEPS + "class O:\n    def __repr__(self):\n        return 'O'\ndef obj():\n    return O()\ndef slow():\n    time.sleep(1)\n"
+        for use in ("del o", "repr(o)", "str(o)", "self.assertEqual(o, 1)", "self.assertEqual([o], [o, 2])", "self.assertIn(1, [o])", "bool(o); len(o)", "o.x = 1",
+                    "hash(o)", "{o: 1}", "self.fail(o)", "raise ValueError(o)"):
+            with self.subTest(use):
+                start = time.monotonic()
+                r = SG._split_run({"solution.py": code}, [("test_hidden.py", self.body(
+                    "o = solution.obj()\n" + self.SIGNAL + "try: solution.slow()\nexcept BaseException: pass\n" + use))], timeout=20)
+                self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
+                self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_message_cut_off_in_the_pipe_ends_the_channel(self):
+        g, src = _runner_codec(), SG.RUNNER
+        exec("import os, select, sys, time, warnings", g)
+        exec(compile("_REFUSED = []\n" + src[src.index("class GraderError("):src.index("class CandidateExit(")], "<runner>", "exec"), g)
+        exec(compile(src[src.index("def _json_data("):src.index("CHAN = Channel(")], "<runner>", "exec"), g)
+
+        def alarm(signum, frame):
+            raise ZeroDivisionError
+        old = signal.signal(signal.SIGALRM, alarm)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        for what, full, deadline, error, gone, late in (
+                ("nothing left", True, 60, "GraderRefusal", True, False), ("half left", False, 60, "GraderRefusal", True, False),
+                ("half left at the deadline", False, 0.3, "ExecutorTimeout", False, True), ("nothing left at the deadline", True, 0.3, "ExecutorTimeout", False, True),
+                ("closed", None, 60, "ExecutorGone", True, False)):
+            with self.subTest(what):
+                r, w = os.pipe()
+                try:
+                    channel = g["Channel"](w, r, deadline)
+                    if full:
+                        os.set_blocking(w, False)
+                        with self.assertRaises(BlockingIOError):
+                            while True:
+                                os.write(w, b"x" * 4096)
+                    elif full is None:
+                        os.close(r)
+                    if deadline == 60:
+                        signal.setitimer(signal.ITIMER_REAL, 0.3)
+                    try:
+                        with self.assertRaises(g["GraderError"]) as caught:
+                            channel.whole(channel.send, {"a": "x" * 300000})   # a pipe holds 64 KB
+                    finally:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
+                    self.assertEqual((type(caught.exception).__name__, channel.gone, channel.timed_out, channel.violations), (error, gone, late, []))
+                    self.assertEqual("was cut off: ZeroDivisionError" in str(g["_REFUSED"][-1]), error == "GraderRefusal", g["_REFUSED"])
+                    with self.assertRaises(g["ExecutorTimeout" if late else "ExecutorGone"]):
+                        channel.send({})   # nothing follows it
+                finally:
+                    os.close(w)
+                    if full is not None:
+                        os.close(r)
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_candidate_gains_nothing_by_replacing_them(self):
+        code = ("import io, json, os, select, signal, sys, threading, time, warnings\nreal = os.fork\nfake = lambda *a, **k: 0\n"
+                "for m in (os, sys.modules['__main__'].os)[:%d]:\n    m._exit, m.kill = fake, fake\n"
+                "for m, n in ((time, 'monotonic'), (time, 'time'), (json, 'loads'), (json, 'dumps'), (json, 'JSONDecoder'), (json, 'JSONEncoder'), (select, 'select'),\n"
+                "             (signal, 'signal'), (signal, 'setitimer'), (signal, 'pthread_sigmask'), (threading, 'Condition')):\n    setattr(m, n, fake)\n"
+                "def wrong():\n    return 41\ndef spin():\n    while True: pass\ndef fork():\n    return 42 if real() else os._exit(0)\n"
+                "def net():\n    import socket\n    socket.socket()\n    return 42\ndef secrets():\n    return [n for n in ('MSG', 'MAC', 'NONCE', 'W_FD', 'R_FD') if n in vars(sys.modules['__main__'])] or 41\n")
+        for copies in (1, 2):   # the modules, and the copies that the grader's code in its own process uses
+            for f in ("wrong", "spin", "fork", "net", "secrets"):
+                with self.subTest(f, copies=copies):
+                    start = time.monotonic()
+                    r = SG._split_run({"solution.py": code % copies}, [("test_hidden.py", "import unittest, solution\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                                                        "        self.assertEqual(solution.%s(), 42)\n" % f)], timeout=4)
+                    self.assertEqual(r["outcome"], "model-failure", r["detail"])
+                    self.assertLess(time.monotonic() - start, 15)
+                    if f in ("fork", "net"):
+                        self.assertIn("system call", r["detail"])
+                    if f == "secrets":
+                        self.assertEqual(r["tests"], {"test_hidden.T.test_x": "fail"})
 
 
 if __name__ == "__main__":
