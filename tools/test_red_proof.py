@@ -37,6 +37,8 @@ BUG = "def add(a, b):\n    return a - b\n"
 FIX = "def add(a, b):\n    return a + b\n"
 WANT = "self.assertEqual(calc.add(1, 2), 3)"
 CANARY = "not passed on"
+# an object that lives until Python takes the modules apart, after the result is written
+LAST = "class Last:\n    __del__ = {}\nsys.last = Last()"
 
 
 def suite(body: str, *, top: str = "", methods: str = "") -> str:
@@ -173,6 +175,8 @@ class Python(Repo):
                 ("tearDown beside the test", "def tearDown(self):\n    check()", "check()"),
                 ("addCleanup", "", "self.addCleanup(check)"),
                 ("doCleanups", "", "self.addCleanup(check)\nself.doCleanups()"),
+                ("tearDown calls the test's code", "done = 0\ndef tearDown(self):\n    type(self).test_add(self)",
+                 "if self.done:\n    check()\nself.done = 1"),
                 ("subTest in setUp", "def setUp(self):\n    with self.subTest():\n        check()", "check()")):
             with self.subTest(what):
                 self.two(suite(body, top=check, methods=methods))
@@ -207,11 +211,72 @@ class Python(Repo):
             self.two(test)
             self.expect(2, "INCONCLUSIVE")
 
+    def test_an_inherited_test_is_judged_as_the_classs_own(self):
+        # Codex on 80b2ccbf: it had no bounds, so a failure in its decorator was proof, and its subTest() was refused
+        check = "import functools\ndef check():\n    unittest.TestCase().assertEqual(calc.add(1, 2), 3)\n"
+        text = "unittest.TestCase().assertEqual(calc.add(1, 2), 3)"
+        plain = "def deco(f):\n    def g(self):\n        {}\n        f(self)\n    return g\n"
+        wrapped = plain.replace("    def g", "    @functools.wraps(f)\n    def g")
+        kinds = {"": (0, "PROVEN"), plain.format("check()"): (2, "outside the test itself"),
+                 wrapped.format("check()"): (2, "outside the test itself"), plain.format("pass"): (0, "PROVEN"),
+                 wrapped.format("pass"): (0, "PROVEN"),
+                 # on the fix it leaves the test out, and returns as if it had passed
+                 plain.format("if calc.add(1, 2) == 3: return"): (2, "did not run to its end")}
+        for asynchronous in (False, True):
+            for body in ("self.want()", "with self.subTest(1):\n    self.want()"):
+                for top, (code, words) in kinds.items():
+                    if asynchronous and "wraps" not in top and top:
+                        continue
+                    base = suite(body, top=check + top)
+                    base = base.replace("class T(", "class Base(").replace("    def test_add", ("    @deco\n" if top else "") + "    def test_add")
+                    if asynchronous:
+                        base = (base.replace("unittest.TestCase)", "unittest.IsolatedAsyncioTestCase)").replace("def test_add", "async def test_add")
+                                .replace("def g", "async def g").replace(" f(self)", " await f(self)"))
+                    own = "class T({}Base):\n    def want(self):\n        check()\n"
+                    head = "import unittest\nimport base, calc\n" + check
+                    with self.subTest(body, top=top, asynchronous=asynchronous, file="the same"):
+                        self.two(base + "\n" + own.format(""))
+                        self.expect(code, words, text=text)
+                    with self.subTest(body, top=top, asynchronous=asynchronous, file="another"):
+                        self.git("rm", "-q", "test_calc.py")
+                        self.commit({"base.py": base, "calc.py": BUG})
+                        self.new = self.commit({"calc.py": FIX, "test_calc.py": head + own.format("base.")})
+                        # a decorator of the other file fails there, not at a line of the test file
+                        self.expect(code, words, text=text)
+                    self.git("rm", "-q", "test_calc.py")
+
+    def test_a_test_whose_own_code_cannot_be_told_is_inconclusive(self):
+        made = f"def made(self):\n    {WANT}"
+        for what, test in (("set by code", suite("pass", top=made).replace("test_add", "test_b") + "\nT.test_add = made\n"),
+                           ("one of two", "import unittest\nimport calc\nclass Base(unittest.TestCase):\n    if calc:\n        def test_add(self):\n"
+                            f"            {WANT}\n    else:\n        def test_add(self):\n            pass\nclass T(Base):\n    pass\n"),
+                           ("set on a subclass", suite("pass", top=made).replace("test_add", "test_b") + "\nclass U(T):\n    pass\nU.test_add = made\nT = U\n")):
+            with self.subTest(what):
+                self.two(test)
+                self.expect(2, "own code cannot be told")
+                self.git("rm", "-q", "test_calc.py")
+
+    def test_the_run_waits_for_the_tests_threads(self):
+        # Codex on 80b2ccbf: the result was written first, and the failure of a thread that ended later was lost
+        late = "import threading\ndef late():\n    time.sleep(0.5)\n    {}\n"
+        for what, top, words in (
+                ("a thread", late.format("assert False"), "a thread or a callback of the test failed"),
+                ("a thread of a thread", late.format("threading.Thread(target=calc.nothing).start()"), "a thread or a callback"),
+                ("one that ends well", late.format("pass"), "PROVEN")):
+            with self.subTest(what):
+                self.two(suite(f"threading.Thread(target=late).start()\n{WANT}", top=top))
+                self.expect(0 if words == "PROVEN" else 2, words)
+                self.git("rm", "-q", "test_calc.py")
+        # an assertion whose failure Python only prints
+        self.two(suite(f"class X:\n    def __del__(x):\n        self.fail('x')\nX()\n{WANT}"))
+        self.expect(2, "a thread or a callback")
+
     def test_a_run_whose_end_does_not_fit_its_result_is_inconclusive(self):
         # Codex on b02258b8: the exit code was not read
         for what, top, words in (
-                ("exit code", "import atexit\natexit.register(os._exit, 7)", "exit code 7"),
-                ("signal", "import atexit, signal\natexit.register(os.kill, os.getpid(), signal.SIGTERM)", "exit code")):
+                ("exit code", LAST.format("lambda self, end=os._exit: end(7)"), "exit code 7"),
+                ("signal", LAST.format("lambda self, kill=os.kill, pid=os.getpid(): kill(pid, 15)"), "exit code"),
+                ("before the result", "import atexit\natexit.register(os._exit, 0)", "without a result")):
             with self.subTest(what):
                 self.two(suite(WANT, top=top))
                 self.expect(2, words)
@@ -227,7 +292,7 @@ class Python(Repo):
                 ("run() calls it twice", suite(WANT, methods="def run(self, result=None):\n    super().run(result)\n    return super().run(result)"), "did not run once"),
                 ("run() tries again", suite(WANT, methods=again), "did not run once"),
                 ("another failureException", suite("self.fail('x')", methods="failureException = OSError"), "an error"),
-                ("a thread", suite(f"import threading\nt = threading.Thread(target=lambda: self.assertEqual(calc.add(1, 2), 3))\nt.start()\nt.join()\n{WANT}"), "a thread of the test failed")):
+                ("a thread", suite(f"import threading\nt = threading.Thread(target=lambda: self.assertEqual(calc.add(1, 2), 3))\nt.start()\nt.join()\n{WANT}"), "a thread or a callback of the test failed")):
             with self.subTest(what):
                 self.two(test)
                 self.expect(2, words, text="self.fail('x')" if "self.fail" in test else "\n".join([WANT]) if "Thread" not in test else "t.join()")
@@ -417,21 +482,10 @@ class Node(Repo):
                 self.said(2, words)
                 self.git("rm", "-q", "calc.test.mjs")
 
-    def test_a_subtest_is_named_with_the_tests_it_is_in(self):
-        # Codex on b02258b8: the pattern left out the test it is in, so it never ran
-        self.pair(f"""test('outer > x', async (t) => {{
-  await t.test('adds (1/2)', () => {{ {self.WANT}; }});
-  await t.test('deep', async (t) => {{ await t.test('adds (1/2)', () => {{}}); }});
-}});""")
-        self.said(2, "needs --in")
-        p = self.said(0, "PROVEN", "adds (1/2)", None, "--in", "outer > x")
-        self.assertIn("calc.test.mjs::adds (1/2), in outer > x\n", p.stdout)
-        self.said(2, "an error", "adds (1/2)", None, "--in", "outer > x", "--in", "deep")
-        self.said(2, "did not run", "adds (1/2)", None, "--in", "outer")
-        # a failure of the outer test, or of a sibling, is not the subtest's
-        self.git("rm", "-q", "calc.test.mjs")
-        self.pair(f"test('o', async (t) => {{\n  await t.test('adds (1/2)', () => {{ {self.WANT}; }});\n  assert.equal(add(5, 5), 10);\n}});")
-        self.said(2, "an error", "adds (1/2)", None, "--in", "o")
+    def test_a_subtest_cannot_be_named(self):
+        self.pair(f"test('outer', async (t) => {{ await t.test('adds (1/2)', () => {{ {self.WANT}; }}); }});")
+        self.said(2, "name its outer test")
+        self.said(0, "PROVEN", "outer")
 
     def test_the_intended_assertion_counts_only_while_the_test_runs(self):
         def deep(n):
@@ -486,7 +540,7 @@ class InProcess(unittest.TestCase):
             rows = [{"node": "v24.0.0"}, {**event, "type": "test:start"}, last, {"end": True}]
             for code in (0, 1, 7, -15, None):
                 with self.subTest(last["type"], code=code):
-                    state = tool._read_node([dict(r) for r in rows], "t", [], code, file, (3, 3)).state
+                    state = tool._read_node([dict(r) for r in rows], "t", code, file, (3, 3)).state
                     self.assertEqual(state == "inconclusive", code != right, state)
 
     def test_the_environment_is_restored_also_where_the_folder_is_gone(self):
