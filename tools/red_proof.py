@@ -49,8 +49,9 @@ Details that may hold local paths go to stderr.
 What it does not do. Each commit is run once, so a flaky test can still be "proven". Nothing is installed in the
 copies: a test that needs node_modules, or a file git does not track, is inconclusive. An assertion inside a helper
 counts when the helper is in the test file (name the helper's line), not when it is in another file. A subTest() block
-counts when it is in the test method itself. The run waits for the test's threads, but not for its daemon threads: what
-one of those does after the test is not seen, nor is a failure in a process the test starts.
+counts when it is in the test method itself. The run waits for the test's threads, but not for its daemon threads: a
+failure one of those would come to later is not seen, nor is one in a process the test starts, nor an assertion in the
+__del__ of an object that only the sys module holds, which Python frees last of all.
 """
 from __future__ import annotations
 
@@ -261,7 +262,9 @@ def _run_python_test(file: str, name: str, result_file: str) -> int:
     package = os.path.dirname(unittest.__file__) + os.sep
     events: list[dict] = []
 
-    def failure(kind: str, err) -> None:
+    def failure(kind: str, err, end=os._exit) -> None:
+        if "end" in out:                # the result is told, and Python may be half taken apart: the exit code says it
+            end(1)
         cls, value, tb = err
         frames = list(traceback.walk_tb(tb))
         codes = [f.f_code for f, _ in frames if not f.f_code.co_filename.startswith(package)]

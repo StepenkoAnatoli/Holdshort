@@ -271,6 +271,19 @@ class Python(Repo):
         self.two(suite(f"class X:\n    def __del__(x):\n        self.fail('x')\nX()\n{WANT}"))
         self.expect(2, "a thread or a callback")
 
+    def test_a_failure_while_python_shuts_down_is_not_lost(self):
+        # Codex on d733a0fd: an assertion in a __del__, after the result was written, was lost
+        last = "class Last:\n    def __del__(self):\n        {}\n{} = Last()"
+        for what, top, code, words in (
+                ("a global", last.format("assert False", "last"), 2, "exit code 1"),
+                ("a cycle", last.format("assert False", "last") + "\nlast.me = last", 2, "exit code 1"),
+                ("another error, which Python ignores", last.format("raise OSError('x')", "last"), 0, "PROVEN"),
+                ("nothing", last.format("pass", "last"), 0, "PROVEN")):
+            with self.subTest(what):
+                self.two(suite(WANT, top=top))
+                self.expect(code, words)
+                self.git("rm", "-q", "test_calc.py")
+
     def test_a_run_whose_end_does_not_fit_its_result_is_inconclusive(self):
         # Codex on b02258b8: the exit code was not read
         for what, top, words in (
