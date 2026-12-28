@@ -12,15 +12,16 @@ the network. The clean environment below keeps keys out of the tests' way; it is
 What counts as proof (exit 0, "PROVEN"):
 - on the older commit the test runs and fails at the intended assertion: an AssertionError (Node: ERR_ASSERTION) raised
   by the line --assert names, in the test file, while the test itself runs, and unittest (or node --test) reports no
-  other failure;
+  other failure of the run;
 - on the fix the same test, byte for byte, passes, as unittest (or node --test) reports it.
-Exit 1, "NOT PROVEN": the test passes on the older commit, or fails at an assertion on the fix.
-Exit 2, "INCONCLUSIVE": anything else, on either commit. The test is missing, is there twice, was skipped or marked as an
-expected failure or a todo; an import failed; a set-up, a tear-down, a clean-up or a hook failed, also at the intended
-assertion; another assertion failed, or one in the code under test; the test did not run once from its start to its end
-(a coroutine that nobody awaits does not run); its class does not define it in one def, so that its own code cannot be
-told from what is around it; a thread was seen to fail; the time limit passed; the run ended without a result, or
-with an exit code that does not fit it. Also a usage error.
+Exit 2, "INCONCLUSIVE", where one of these holds. On either commit: the test is missing, is there twice, was skipped or
+marked as an expected failure or a todo; an import failed; an error that is no failed assertion was reported; an assertion
+failed in a set-up, a tear-down, a clean-up or a hook, or in code that cannot be told from one, also if it is the intended
+one; the time limit passed; the run ended without a result, or with an exit code that does not fit it. For Python also:
+the test did not run once from its start to its end (a coroutine that nobody awaits does not run); its class does not
+define it in one def, so that its own code cannot be told from what is around it; a thread or a callback was seen to fail.
+On the older commit: another assertion failed, or one in the code under test. Also a usage error.
+Exit 1, "NOT PROVEN", otherwise: the test passes on the older commit, or fails at an assertion on the fix.
 130 or 128+n: stopped by a signal; the runs' processes and the copies are gone.
 
 --test   <file>::<test>. Python (.py): Class.test_method, or test_method where one class has it. Node (.js, .mjs,
@@ -48,9 +49,13 @@ purpose can still cheat: this guards against mistakes, not against the author of
 Details that may hold local paths go to stderr.
 
 What it does not do. Each commit is run once, so a flaky test can still be "proven". Nothing is installed in the
-copies: a test that needs node_modules, or a file git does not track, is inconclusive. An assertion inside a helper
+copies: a test that needs node_modules, or a file git does not track, cannot be proven. An assertion inside a helper
 counts when the helper is in the test file (name the helper's line), not when it is in another file. A subTest() block
 counts when it is in the test method itself.
+
+In Node, an assertion counts when it fails in the test's own synchronous or awaited code. One that fails in a timer or in
+a callback that node calls later, and reaches the test by done() or by a promise, is inconclusive: node's stack does not
+tell it from a hook. Await assert.rejects() in the test; where it is only returned, the stack does not hold its line.
 
 A failure that the test runner does not report is outside the promise. That is background work: asyncio callbacks and
 tasks nobody awaits, daemon threads, processes, objects freed last. Where Python tells of such a failure in time (a
@@ -444,18 +449,19 @@ def _judge(failures: list[dict], test_file: Path, span: tuple[int, int], runner:
     """`failures`, not empty: each must be an assertion of the intended line, raised while the test itself ran."""
     for f in failures:
         if not f["assertion"]:
-            return Shown("inconclusive", "an error, not a failed assertion, ended the test, its set-up or its clean-up",
+            return Shown("inconclusive", "an error, not a failed assertion, was reported for the test or what is around it",
                          f["text"], runner)
     for f in failures:
         if not f["in_test"]:
-            return Shown("inconclusive", "an assertion failed outside the test itself: in a set-up, a tear-down, a clean-up "
-                                         "or a hook", f["text"], runner)
+            return Shown("inconclusive", "an assertion failed in a set-up, a tear-down, a clean-up or a hook, or in code "
+                                         "that cannot be told from one (a decorator, a callback)", f["text"], runner)
     for f in failures:
         # the frame that raised it: in the test file. An assertion of the code under test, or of a helper elsewhere, is
         # not the one named, though the test's line that called it is
         at = f["frames"][0] if f["frames"] else None
         if at is None or not _same_file(at[0], test_file) or not span[0] <= at[1] <= span[1]:
-            return Shown("fails-elsewhere", "it fails at another assertion than the intended one", f["text"], runner)
+            return Shown("fails-elsewhere", "it fails at another assertion than the intended one, or at one whose "
+                                            "line the stack does not hold", f["text"], runner)
     return Shown("fails", "it fails at the intended assertion", failures[0]["text"], runner)
 
 
@@ -502,7 +508,8 @@ def _read_node(rows: list[dict], name: str, returncode: int | None, test_file: P
         return Shown("inconclusive", "more than one test of that title ran", "", runner)
     failed = [e for e in events if e["type"] == "test:fail"]
     if not ends:
-        return Shown("inconclusive", "the test did not run: no such title, or the file could not be loaded. A subtest "
+        return Shown("inconclusive", "the test did not run: no such title, its suite is skipped, or the file could not "
+                     "be loaded. A subtest "
                      "(t.test) cannot be named; name its outer test",
                      "\n".join(e["text"] for e in failed), runner)
     end = events[ends[0]]

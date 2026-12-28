@@ -143,7 +143,7 @@ class Python(Repo):
                 ("setUpClass", suite(WANT, methods="@classmethod\ndef setUpClass(cls):\n    raise OSError('x')"), "an error"),
                 ("tearDown beside the assertion", suite(WANT, methods="def tearDown(self):\n    raise OSError('x')"), "an error"),
                 ("tearDownClass", suite(WANT, methods="@classmethod\ndef tearDownClass(cls):\n    raise OSError('x')"), "an error"),
-                ("tearDown asserts", suite(WANT, methods="def tearDown(self):\n    self.assertTrue(calc.add(0, 0))"), "outside the test itself"),
+                ("tearDown asserts", suite(WANT, methods="def tearDown(self):\n    self.assertTrue(calc.add(0, 0))"), "in a set-up, a tear-down"),
                 ("no result", suite(f"os._exit(0)\n{WANT}"), "without a result")):
             with self.subTest(what):
                 self.two(test)
@@ -180,14 +180,14 @@ class Python(Repo):
                 ("subTest in setUp", "def setUp(self):\n    with self.subTest():\n        check()", "check()")):
             with self.subTest(what):
                 self.two(suite(body, top=check, methods=methods))
-                self.expect(2, "outside the test itself", text=line)
+                self.expect(2, "in a set-up, a tear-down", text=line)
                 self.git("rm", "-q", "test_calc.py")
         for what, top in (("setUpModule", "def setUpModule():\n    check()"), ("tearDownModule", "def tearDownModule():\n    check()"),
                           ("a decorator", "def deco(f):\n    def g(self):\n        check()\n        f(self)\n    return g")):
             with self.subTest(what):
                 test = suite("check()", top=f"{check}\n{top}")
                 self.two(test.replace("    def test_add", "    @deco\n    def test_add") if "deco" in top else test)
-                self.expect(2, "outside the test itself", text=line)
+                self.expect(2, "in a set-up, a tear-down", text=line)
                 self.git("rm", "-q", "test_calc.py")
         # the same helper called by the test alone, through a decorator too
         for top, mark in ((check, ""), (check + "\nfrom unittest import mock", "    @mock.patch('os.getcwd')\n"),
@@ -204,7 +204,7 @@ class Python(Repo):
         self.expect(0, "PROVEN")
         self.git("rm", "-q", "test_calc.py")
         self.two(case("await self.check()", f"async def check(self):\n    {WANT}\nasync def asyncSetUp(self):\n    await self.check()"))
-        self.expect(2, "outside the test itself")
+        self.expect(2, "in a set-up, a tear-down")
         # never awaited: the body does not run, and unittest passes it (an error from Python 3.14 on for a generator)
         for test in (case(WANT, base="unittest.TestCase"), suite(f"{WANT}\nyield")):
             self.git("rm", "-q", "test_calc.py")
@@ -217,8 +217,8 @@ class Python(Repo):
         text = "unittest.TestCase().assertEqual(calc.add(1, 2), 3)"
         plain = "def deco(f):\n    def g(self):\n        {}\n        f(self)\n    return g\n"
         wrapped = plain.replace("    def g", "    @functools.wraps(f)\n    def g")
-        kinds = {"": (0, "PROVEN"), plain.format("check()"): (2, "outside the test itself"),
-                 wrapped.format("check()"): (2, "outside the test itself"), plain.format("pass"): (0, "PROVEN"),
+        kinds = {"": (0, "PROVEN"), plain.format("check()"): (2, "in a set-up, a tear-down"),
+                 wrapped.format("check()"): (2, "in a set-up, a tear-down"), plain.format("pass"): (0, "PROVEN"),
                  wrapped.format("pass"): (0, "PROVEN"),
                  # on the fix it leaves the test out, and returns as if it had passed
                  plain.format("if calc.add(1, 2) == 3: return"): (2, "did not run to its end")}
@@ -512,7 +512,10 @@ class Node(Repo):
                 ("t.before, awaited", "test('adds (1/2)', async (t) => { t.before(async () => { await null; check(); }); await t.test('x', () => {}); });"),
                 ("t.after", "test('adds (1/2)', (t) => { t.after(() => check()); });"),
                 ("the suite", "describe('s', () => { it('adds (1/2)', () => {}); check(); });"),
-                ("later", "test('adds (1/2)', () => { setTimeout(() => check(), 5); });")):
+                ("later", "test('adds (1/2)', () => { setTimeout(() => check(), 5); });"),
+                # the test's own, but its stack does not tell it from a hook: a stated limit
+                ("a timer and done()", "test('adds (1/2)', (t, done) => { setImmediate(() => { try { check(); done(); } catch (e) { done(e); } }); });"),
+                ("a timer and a promise", "test('adds (1/2)', async () => { await new Promise((r, no) => setTimeout(() => { try { check(); r(); } catch (e) { no(e); } }, 5)); });")):
             with self.subTest(what):
                 self.pair(body, top="import { before, beforeEach, afterEach } from 'node:test';\n" + deep(40 if what == "t.before" else 0))
                 self.assertIn("INCONCLUSIVE", self.said(2, "").stdout)
