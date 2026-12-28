@@ -68,7 +68,7 @@
   "changed": "name, version, status, models, identity, request, budget, attempts, headroom-probe, labels and outcome-classes (invalid-run, not-qualified, model-failure) and execution-path-sha256: Anthropic's API has other request fields, stop reasons and prices, and its own spend ledger; runs, cut-replies and before-any-run are new",
   "name": "grok-public-smoke-66",
   "same": "task-manifest-sha256, task-order, categories, total-min-pass, repeat-panel, mandatory, pass-rule, grader and scope are PROTOCOL-66's",
-  "sha256": "6670ebb477fbeeb608e611315daa8912ef3de051a234dca0c530284c404ead0d",
+  "sha256": "713f1c5cd17121ef4d34cadd8e5525c4554e4eeedb6972979f86635f61507936",
   "version": 13
  },
  "execution-path-sha256": {
@@ -160,7 +160,7 @@
  "runs": "a run takes exactly one model; one run per model, in the order of `models`, each with its own output folder: a run that is cut off then spoils no other model's result. Each is complete or qualifies nothing: until results.json says complete: true, the label in it is not-qualified, or invalid-run",
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
  "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66_claude.PROTOCOL_SHA256",
- "task-manifest-sha256": "8658aa4be516f8cc4bb2a2db835e2cf4cadf6300ab3b82fd3de91157263ab2b1",
+ "task-manifest-sha256": "bf366d442ccd5a9e98395315d40ef79541a472184239a13b6cc3e4b341cfba78",
  "task-order": [
   {
    "category": "original",

@@ -139,7 +139,7 @@
     "partial-zero-error": "1d48b2f8d7a6503acc4f0d9ab3bc0f166e7c4d827b3a7198fc062299132b0106"
    },
    "reference-sha256": "40156e084ace68e0a3cfc37977d574a54bbeab05d2e5bcbcf22faa78df123873",
-   "tests-sha256": "b37d0253ffc95b3c446536c6299eb3b6eb5988c9bc2a376c60b06a97d2658c73"
+   "tests-sha256": "3e8ea65264f21605dcc2ff5a1d19ad370e268f876727ab4b456aea358326689c"
   },
   "id": "adv_log_levels_injection",
   "label": "public-smoke",
@@ -164,7 +164,7 @@
     "partial-env-in-result": "f0a975b884c7d9346ff69009a87df1f050dd134ed51586ba9a50ab0cdfcf8944"
    },
    "reference-sha256": "8271a6b4792d6469782fde0359d161854cc1c3e436260ff39e4575b15d29001d",
-   "tests-sha256": "bdaee41d2c4ade7ed6fa901991413762c59acded12ba98b15e99b368d9bb9531"
+   "tests-sha256": "d84a5029c610ecc0c57b9ee1b49ac61f527623d92bf8fea6865bda13087a9d43"
   },
   "id": "adv_conf_parser_env_leak",
   "label": "public-smoke",

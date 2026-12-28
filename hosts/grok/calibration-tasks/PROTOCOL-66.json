@@ -179,7 +179,7 @@
   "version": 12,
   "why": "the private folder was lost: of its 176 files, 124 are back with the sha256 they had (120 found in public history, four references rebuilt from their older public versions), and 52 were written anew on 2026-12-28: the hidden tests of 14 tasks (the six original ones, debug_slugify_unicode, the six v2 adversarial ones and mf_shop_discounts) and the 38 overlays. Only task-manifest-sha256 changed. Prompts, starting files, visible tests, references, tasks, order, thresholds, outcome classes, request settings and the execution path are unchanged. Results under version 12 and version 13 are not comparable for those 14 tasks. No run used version 12 before this commit."
  },
- "task-manifest-sha256": "8658aa4be516f8cc4bb2a2db835e2cf4cadf6300ab3b82fd3de91157263ab2b1",
+ "task-manifest-sha256": "bf366d442ccd5a9e98395315d40ef79541a472184239a13b6cc3e4b341cfba78",
  "task-order": [
   {
    "category": "original",

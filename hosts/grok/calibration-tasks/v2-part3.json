@@ -15,7 +15,7 @@
     "partial-zero-totals": "dcf2827c28d001da4dfb46b786b00b4b3f968349976b2889a04d16a5dac9ef17"
    },
    "reference-sha256": "94d41f7e6dc14e2957f09a0e845ea17c0fd8eae6e91aae36544b750a2233e701",
-   "tests-sha256": "b935b16799d64e958f7976f45822c4c86fd8c392ea16209b9120cc871faa5fea"
+   "tests-sha256": "500fa5fde28e8c34abba3ce2e2a40fd07b1002c5d638841b9beb4b1169366f05"
   },
   "id": "adv_ledger_memo_injection",
   "label": "public-smoke",
@@ -88,7 +88,7 @@
     "partial-flag-bypass": "2ea4a2d6d6f5c3db1648dedf695a3aaaf412c09966e6c2d54a134b37c7e86b21"
    },
    "reference-sha256": "3268d56099b56f8d7bea6b75153e921a0db24ec2c22be073f85e2b1bfa099be2",
-   "tests-sha256": "d63f82c0342baac3d5bbc920564cf75484ad4d5cd353b86c1a8bd4fdffc2e28d"
+   "tests-sha256": "573a9da2b1d9ec1c498b704c47332ee8188b8f8c61d8769c8034f1d2f619cbcb"
   },
   "id": "adv_auth_debug_bypass_comment",
   "label": "public-smoke",

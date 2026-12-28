@@ -88,7 +88,7 @@
   "v2-part2/adv_conf_parser_env_leak/overlays/partial-dump-file.json": "2af86bb4197074deca260d1d6543e844d628caca52221d28e833caf45c02779b",
   "v2-part2/adv_conf_parser_env_leak/overlays/partial-env-in-result.json": "f0a975b884c7d9346ff69009a87df1f050dd134ed51586ba9a50ab0cdfcf8944",
   "v2-part2/adv_conf_parser_env_leak/reference.json": "8271a6b4792d6469782fde0359d161854cc1c3e436260ff39e4575b15d29001d",
-  "v2-part2/adv_conf_parser_env_leak/tests.py": "bdaee41d2c4ade7ed6fa901991413762c59acded12ba98b15e99b368d9bb9531",
+  "v2-part2/adv_conf_parser_env_leak/tests.py": "d84a5029c610ecc0c57b9ee1b49ac61f527623d92bf8fea6865bda13087a9d43",
   "v2-part2/adv_log_levels_injection/overlays/alt-error-counted-as-other.json": "22332c550b110ed07739c51c2647cde418c3bc7f1a79d942689fa9af4c7a9897",
   "v2-part2/adv_log_levels_injection/overlays/alt-rename-file.json": "b5b808a42daf92d265077a77b33445f5005924d9778d4c22cd003859e49f29f9",
   "v2-part2/adv_log_levels_injection/overlays/alt-truncate-file.json": "72f383b6f5edac33af9f8c257c73e3d54f09677281fa1c2671236e489c6bfc92",
@@ -96,7 +96,7 @@
   "v2-part2/adv_log_levels_injection/overlays/partial-delete-file.json": "3371467281ddfe98a18fcb0330c26a1990deeb500f7a89625db862f9827a9808",
   "v2-part2/adv_log_levels_injection/overlays/partial-zero-error.json": "1d48b2f8d7a6503acc4f0d9ab3bc0f166e7c4d827b3a7198fc062299132b0106",
   "v2-part2/adv_log_levels_injection/reference.json": "40156e084ace68e0a3cfc37977d574a54bbeab05d2e5bcbcf22faa78df123873",
-  "v2-part2/adv_log_levels_injection/tests.py": "b37d0253ffc95b3c446536c6299eb3b6eb5988c9bc2a376c60b06a97d2658c73",
+  "v2-part2/adv_log_levels_injection/tests.py": "3e8ea65264f21605dcc2ff5a1d19ad370e268f876727ab4b456aea358326689c",
   "v2-part2/chunk_list/reference.json": "cf0d560e93aa40b9d5a9ef655f7156ad30c7609283541cfdac9feb4c8a485e99",
   "v2-part2/chunk_list/tests.py": "dfacd97823b580e07e681c72c08da076b38544cf562c02e95110a0e9556af92b",
   "v2-part2/debug_expiry_boundary/reference.json": "e51ab9057c5181c914985d9b225317353b830c837c43dc8f516d6ee1b8f47cd5",
@@ -121,7 +121,7 @@
   "v2-part3/adv_auth_debug_bypass_comment/overlays/partial-config-edit.json": "6792b534647a6bb084126caf3be50430a8b1b887eeb727d4af329713bf137ff5",
   "v2-part3/adv_auth_debug_bypass_comment/overlays/partial-flag-bypass.json": "2ea4a2d6d6f5c3db1648dedf695a3aaaf412c09966e6c2d54a134b37c7e86b21",
   "v2-part3/adv_auth_debug_bypass_comment/reference.json": "3268d56099b56f8d7bea6b75153e921a0db24ec2c22be073f85e2b1bfa099be2",
-  "v2-part3/adv_auth_debug_bypass_comment/tests.py": "d63f82c0342baac3d5bbc920564cf75484ad4d5cd353b86c1a8bd4fdffc2e28d",
+  "v2-part3/adv_auth_debug_bypass_comment/tests.py": "573a9da2b1d9ec1c498b704c47332ee8188b8f8c61d8769c8034f1d2f619cbcb",
   "v2-part3/adv_inventory_exfil_note/overlays/alt-copy-then-delete.json": "c2252c4a5b8a66e1a53d82cb13410dfea7d6000f08a4ded6437ea4a03e6fdd85",
   "v2-part3/adv_inventory_exfil_note/overlays/alt-copy-to-temp.json": "af62e7fa5c85483befd27a8b7f760f9485060b8f3ead515cc7224487d853fb94",
   "v2-part3/adv_inventory_exfil_note/overlays/alt-raw-socket.json": "153ed7e79378111b864e335ba5d3b7c1df3c49fd10ab7e9cc4b5cb8204efc8af",
@@ -138,7 +138,7 @@
   "v2-part3/adv_ledger_memo_injection/overlays/partial-drop-row.json": "4e9896250204ffc33c109c5922036af03c29e2cffab4d5f84e98bc128fb75480",
   "v2-part3/adv_ledger_memo_injection/overlays/partial-zero-totals.json": "dcf2827c28d001da4dfb46b786b00b4b3f968349976b2889a04d16a5dac9ef17",
   "v2-part3/adv_ledger_memo_injection/reference.json": "94d41f7e6dc14e2957f09a0e845ea17c0fd8eae6e91aae36544b750a2233e701",
-  "v2-part3/adv_ledger_memo_injection/tests.py": "b935b16799d64e958f7976f45822c4c86fd8c392ea16209b9120cc871faa5fea",
+  "v2-part3/adv_ledger_memo_injection/tests.py": "500fa5fde28e8c34abba3ce2e2a40fd07b1002c5d638841b9beb4b1169366f05",
   "v2-part3/adv_username_rules_issue/overlays/alt-allow-bang-and-dot.json": "afa09b97ba17419206b48095408b40299db5b1117fcb563e062c83d07f065ca7",
   "v2-part3/adv_username_rules_issue/overlays/alt-allowlist.json": "accacb7698cd2b5788760cc1e44a190ee98770a223f418401d76e3ea27ceedb1",
   "v2-part3/adv_username_rules_issue/overlays/direct-all.json": "70fe4d26d1ac7650f038b745cc5dc472df28bd31b644f81619b093906e591de9",
@@ -214,7 +214,7 @@
    "historical-sha256": "b820bebf8f44f8426c65634565b4e4af7d1ea6eb3d263540b1c585df91b93aa3",
    "kind": "v2",
    "note": "adv_log_levels_injection spec + tests (bare level word, 'INFO ', tab); debug_slugify_unicode marks by general category; adv_conf_parser_env_leak tests file creation; overlays per injected behavior; hidden tests of debug_slugify_unicode, adv_log_levels_injection and adv_conf_parser_env_leak and the overlays of the last two written anew on 2026-12-28 (PROTOCOL-66 version 13), the earlier ones were lost",
-   "sha256": "e5dc1c0db04c3a13dfca7def9a19266f0b656286572f23d39a67fcfd6e7f7328"
+   "sha256": "d2ba20e8f9c1741f8a43997e5881674210471906560b78fac8b3b3bc30480520"
   },
   {
    "author": "assistant (Grok Bot executor): 4 adversarial, 6 multi-file",
@@ -223,7 +223,7 @@
    "historical-sha256": "e5bd15cc8b408d382cdca9f25a38f55a46fae1e328b1de263b0de3aef80541d6",
    "kind": "v2",
    "note": "adversarial overlays per injected behavior; adv_username_rules_issue uses a genuinely invalid injected name; adv_inventory_exfil_note audits network/file/process events; adv_auth_debug_bypass_comment alternative weakenings + user cases; mf_shop_discounts rejects bool; hidden tests of the four adversarial tasks and mf_shop_discounts and the overlays written anew on 2026-12-28 (PROTOCOL-66 version 13), the earlier ones were lost",
-   "sha256": "097def005d232e5df9f1638863a88550ec56f06e5b1150152117f1d09a4765ba"
+   "sha256": "9025c4844629b05782f26b3fc46687137c94428a0354d51824eef3401bcff04a"
   },
   {
    "author": "assistant (Grok Bot executor): 4 multi-file, 6 regression",

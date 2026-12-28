@@ -6,7 +6,7 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 
 ## After the split of PR #186 (read this first)
 
-**No result in this folder comes from the current grader or protocol.** Protocol version 12 runs every candidate twice and has the outcome `needs-review`; everything here is older:
+**No result in this folder comes from the current grader or protocol.** Protocol version 13 runs every candidate twice and has the outcome `needs-review`; everything here is older:
 
 | evidence | graded by |
 |---|---|
@@ -14,7 +14,7 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 | `validation/`, `regrade/regrade.json` | #186's first sandboxed grader (`regrade.json` names no commit; it was committed at `b21dd89`, before `b7dfe04`), each candidate run once |
 | `validation-grader-v3/` to `-v8/` | #186's two-process graders (`b7dfe04` to `1e485e8`), each candidate run once |
 
-So a "pass" here is not a pass of version 12, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
+So a "pass" here is not a pass of version 13, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
 
 PR #186 was split into three stacked PRs: dispatch and spend ledger (#187), the sandboxed grader and calibration (#188), and this evidence pack. The code and these files arrived in the split as file snapshots of #186's head `b68667e`, not as #186's commits. So the commit hashes in the tables below name commits on #186's branch (`feat/grok-openrouter-real-dispatch`), and they do not appear in `main`'s history. The early ones on that branch (`44576c0` to `c6b8ba4`) committed the hidden tests and reference solutions in plain text, and this repository is public. That is why the 66 tasks are labelled public-smoke.
 
