@@ -15,11 +15,12 @@ What counts as proof (exit 0, "PROVEN"):
   other failure of the run;
 - on the fix the same test, byte for byte, passes, as unittest (or node --test) reports it.
 Exit 2, "INCONCLUSIVE", where one of these holds. On either commit: the test is missing, is there twice, was skipped or
-marked as an expected failure or a todo; an import failed; an error that is no failed assertion was reported; an assertion
+marked as an expected failure or a todo; an import failed; the test runner reported an error that is no failed assertion; an assertion
 failed in a set-up, a tear-down, a clean-up or a hook, or in code that cannot be told from one, also if it is the intended
 one; the time limit passed; the run ended without a result, or with an exit code that does not fit it. For Python also:
 the test did not run once from its start to its end (a coroutine that nobody awaits does not run); its class does not
-define it in one def, so that its own code cannot be told from what is around it; a thread or a callback was seen to fail.
+define it in one def, so that its own code cannot be told from what is around it; a thread failed, or an assertion in a
+callback or a __del__, as far as Python tells of it (see the end).
 On the older commit: another assertion failed, or one in the code under test. Also a usage error.
 Exit 1, "NOT PROVEN", otherwise: the test passes on the older commit, or fails at an assertion on the fix.
 130 or 128+n: stopped by a signal; the runs' processes and the copies are gone.
@@ -57,9 +58,12 @@ In Node, an assertion counts when it fails in the test's own synchronous or awai
 a callback that node calls later, and reaches the test by done() or by a promise, is inconclusive: node's stack does not
 tell it from a hook. Await assert.rejects() in the test; where it is only returned, the stack does not hold its line.
 
-A failure that the test runner does not report is outside the promise. That is background work: asyncio callbacks and
-tasks nobody awaits, daemon threads, processes, objects freed last. Where Python tells of such a failure in time (a
-thread, a callback, a __del__), the run is inconclusive; otherwise it is not seen, and the test can still be "proven".
+A failure in background work that the test runner does not report is outside the promise. For Python, some of it makes
+the run inconclusive all the same, where Python tells of it before it ends: an error of any kind but SystemExit in a
+thread of the threading module, and a failed assertion in a callback that Python itself calls (of weakref or atexit, say)
+or in a __del__. Any other error in such a callback or a __del__ is only printed, as Python does, and does not refuse a
+proof. Not seen at all: an asyncio callback or a task nobody awaits (asyncio only logs its error), a result of a thread
+pool that nobody reads, a process, a daemon thread that fails too late, an object that Python frees last.
 """
 from __future__ import annotations
 
