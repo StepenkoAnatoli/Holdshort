@@ -1203,7 +1203,44 @@ opt-in real mode described below.
   note, a URL but for its host, and any other source with an `@` or `://` is
   never printed, since it can hold a login or a key; the decision file has it
   whole.
-  A blocked route writes no decision. A delegate decision carries
+  A blocked route writes no decision. Beside the decision file, `--decision-out`
+  keeps what it was made from, the brief and the policy, as
+  `<decision file>.inputs/<decision-sha256>.json`: the decision itself holds
+  only their hashes. `brief_route.decide(inputs["brief"], inputs["policy"])`
+  gives the same decision again, and any other policy gives another hash. **A
+  brief can describe private work.** So the folder and the files in it are for
+  your user alone (0700 and 0600, whatever the umask; on Windows the folder's
+  inherited access list), and the folder has its own `.gitignore` that ignores
+  everything in it, so `git add -A` never stages it, also where it would stage
+  the decision file.
+  If a folder of that name is there already, it is used: your own is set to
+  0700 and gets that `.gitignore`; another user's keeps its rights, and only
+  the files in it, which are 0600, are for you alone.
+  Keep the folder as long as the decision matters, and delete it with the
+  decision. Nothing sends it, and `dispatch.py` does not read it. If the inputs
+  cannot be kept, or something else (a link, other content) stands where they
+  belong, no decision is written (exit 1) and what is there is left as it is.
+  That also refuses decision files that could be written before the inputs were
+  kept: one whose name has 249 bytes or more, since `.inputs` makes it too
+  long; one whose whole path is less than about 80 bytes below the system's
+  limit; and one you may write in a folder you may not. If the inputs are kept
+  and the decision then cannot be written, or the run is interrupted (Ctrl-C)
+  before it is, that is an error too, and the inputs this run kept are taken
+  away again; a file that cannot be taken away is named, for you to delete.
+  What was there before stays, and a decision file that was written in part is
+  left. After any refusal an `.inputs` folder with nothing but its `.gitignore`
+  can stay, and a folder of your own that was there stays at 0700. A run ended
+  by SIGTERM, a kill or a second Ctrl-C while it takes its inputs away does not
+  finish that: its inputs, or a part file of them (`.*.part`), can stay, 0600
+  and ignored by git. A decision that goes to a place under `/dev` or `/proc`
+  (`/dev/stdout`, `/dev/fd/3`, `/dev/shm/d.json`, also through a link, and also
+  when it is redirected to a file) or to a pipe is written, and its inputs are
+  not kept, which the output says: they are never put under `/dev` or `/proc`.
+  The same holds for a relative path from a current folder that was deleted.
+  For a file, use a descriptor of its own (`--decision-out /dev/fd/3 3>
+  d.json`): with `/dev/stdout > d.json` the printed output goes to the same
+  file and overwrites the decision.
+  A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
   all-in bound, the remaining calls and the deadline, `attempts: 1`,
@@ -1467,9 +1504,11 @@ opt-in real mode described below.
     the task (an edit is refused, or is the restore hazard below). To do the
     work again, use a new task id; the blocked one stays blocked, with its
     reservation as the record.
-  - A durable dispatch id, assigned when a job is admitted, comes later
-    with a real admission record (the learning-loop follow-up binds the
-    policy at queue admission). A caller's own id may be logged, but never
+  - A new policy applies only to new decisions, without a queue or an
+    admission record: there is none in this repository. The one wait is
+    between `route.py` and `dispatch.py`, and `dispatch.py` decides again on
+    the policy it is given and refuses a decision that differs, whose hash
+    covers the whole policy. A caller's own id may be logged, but never
     replaces the task-id guard, and nothing (a date, a policy hash, a model,
     a process id) scopes the guard.
   - This guarantees client-side admission and replay safety within the

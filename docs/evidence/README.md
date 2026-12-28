@@ -82,3 +82,32 @@ does not support, as its header states:
 - No cross-host comparison outside the shared pack's cells: a host pack is graded on that host's own code.
 - No claim about tiers it did not run: runs 1-3 record no tier.
 - No qualification: the host's rules qualify a profile for a category; the table grants nothing.
+
+## Policies of the first decisions
+
+The Claude Code host's decisions (`hosts/claude-code/trace/decisions/`) name the policy they were made under by its
+sha256. Since 2026-12-28 `decide` keeps that policy in `trace/policies/`. For the 28 decisions of October 2026, checked on
+2026-12-27 on `f5e64c5f`:
+
+| Decisions | Policy | State |
+|---|---|---|
+| 12 | kept then, as a frozen copy `trace/policies/host-policy-<n>.json` with the same bytes | can be made again |
+| `fix-u7-r3-1`, `fix-u7-r3-2`, `fix-x2-1-1`, `fix-x2-2-1`, `sr-item4-host-1`, `sr-ci-item4-1` | `ed888a35...` | can be made again. Recovered on 2026-12-28 from this repository's history (`ed782631`), not kept at the time |
+| `sr-policy-3-1` | `99c3f798...` | the same, from `fc718b7b` |
+| `sr-evidence-1`, `sr-pack-1` | `222febc5...` | **lost**: no commit of this repository holds those bytes |
+| `sr-host-fix1-1`, `sr-host-fix2-1`, `sr-host-rereview1-1`, `sr-host-rereview2-1` | `0ae2145a...` | **lost**, the same |
+| `hand-gsi-u5-rereview4`, `hand-sr-host-build`, `hand-sr-host-review` | none named | walked by hand before the adapter existed: there is no stored request to decide again |
+
+What "can be made again" means was run on 2026-12-28 for all 19, with `replay()` of this repository's adapter; a test
+repeats it (`hosts/claude-code/route.test.mjs`, 'the committed decisions'):
+
+- **The same for all 19:** the route, the profile, and every other field of the decision but its usage figures.
+- **The usage figures** differ in all 19: the adapter now adds `reading-age-ms`, and in some of them the last digit of a
+  `headroom-mtok` is rounded down (0.9166 for 0.9167).
+- **The Brief** (15 of the 19 have one; the other four are blocked) is the same, fingerprint included, for `sr-kit-cases`
+  and `sr-pack-4a`. In the other 13 one stop trigger says "fresh Holdshort decision" where it said "fresh SmartRouter
+  decision", so their fingerprint differs. The adapter of their day gives the same fingerprint (tried on 2026-12-27).
+- None of the 19 has a `decision-sha256`: they were recorded before it existed.
+
+The lost policies are not reconstructed: a file that does not hash to the recorded sha256 would be a
+guess.

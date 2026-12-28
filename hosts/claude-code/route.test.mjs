@@ -92,6 +92,16 @@ const OPUS_TUPLE = `(${OPUS.id}, ${POLICY.harness.id}, anthropic, ${OPUS.model},
 // (review of f926e30e: B15)
 const resealed = (j) => ({ ...j, 'inputs-sha256': createHash('sha256').update(route.canonicalJson(j.request)).digest('hex') });
 function tmp() { return mkdtempSync(join(TMP_ROOT, 'sr-host-test-')); }
+// a trace as the adapter wrote it before a decision had a digest (decision-sha256): dispatch holds its decision files to
+// the older checks alone, so a test can edit one
+function asOlder(trace) {
+  const ledger = join(trace, 'ledger.jsonl');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map((l) => { const { 'decision-sha256': _, ...x } = JSON.parse(l); return `${JSON.stringify(x)}\n`; }).join(''));
+  for (const f of readdirSync(join(trace, 'decisions'))) {
+    const { 'decision-sha256': _, ...j } = JSON.parse(readFileSync(join(trace, 'decisions', f), 'utf8'));
+    writeFileSync(join(trace, 'decisions', f), JSON.stringify(j, null, 1));
+  }
+}
 // records with the fields every ledger record has, where a fixture leaves them out
 const COUNTERS = { 'calls-used': 0, 'calls-limit': 6, 'cash-spent': null, 'cash-cap': null, 'repairs-used': 0, 'repairs-allowed': 1 };
 const whole = (records) => records.map((r) => ({ counters: COUNTERS, deadline: null, 'brief-fingerprint': null, 'outcome-ref': null, ...r }));
@@ -806,6 +816,10 @@ test('a file the adapter writes is written whole or not at all: a write that fai
   if (process.platform !== 'win32') {
     const ct = tmp();
     const request = writeJson(req({ taskId: 'pf-4' }));
+    // the policy, which is kept first and is larger, stands already
+    const kept = createHash('sha256').update(POLICY_TEXT).digest('hex');
+    mkdirSync(join(ct, 'policies'));
+    writeFileSync(join(ct, 'policies', `${kept}.json`), POLICY_TEXT);
     const limited = spawnSync('sh', ['-c', 'ulimit -f 1 && exec "$@"', 'sh', process.execPath, ROUTE, 'decide', request, '--trace', ct, '--policy', POLICY_PATH], { encoding: 'utf8' });
     assert.equal(limited.status, 4, limited.stderr);
     assert.equal(limited.stderr, 'route.mjs: cannot write decision file pf-4-1.json (EFBIG); the part written was removed again, so nothing is recorded\n');
@@ -900,7 +914,7 @@ test('one run at a time per trace: a run that meets another run\'s lock waits, t
     assert.equal(readFileSync(lockFile, 'utf8'), stale, `${what}: the lock is left`);
   }
   assert.equal(ledger(), kept);
-  assert.deepEqual(readdirSync(trace).sort(), ['decisions', 'ledger.jsonl', 'route.lock'], 'nothing written');
+  assert.deepEqual(readdirSync(trace).sort(), ['decisions', 'ledger.jsonl', 'policies', 'route.lock'], 'nothing written');
   writeFileSync(lockFile, 'not json');
   assert.throws(() => status('pl-1', opts), { code: 4, message: /^the trace is locked by another run \(route\.lock: unreadable\)/ });
   rmSync(lockFile);
@@ -1080,7 +1094,8 @@ test('second break test of #193 (H7, H8, H9): an append that could not be undone
   const h9 = join(tmp(), 'fresh');
   const nothing = (code) => (orig) => (path) => { orig(path, ''); throw fsError(code); };
   assert.throws(() => withFs({ appendFileSync: nothing('ENOSPC') }, () => run(req({ taskId: 'bt-9' }), { traceDir: h9 })), { code: 4, message: 'cannot append to ledger.jsonl (ENOSPC); nothing stood at the path of ledger.jsonl, which this run created, when it was looked at: check it before the next run; decision file bt-9-1.json was removed again' });
-  assert.deepEqual(readdirSync(h9, { recursive: true }), ['decisions']);
+  assert.deepEqual(readdirSync(h9).sort(), ['decisions', 'policies'], 'the policy kept before the decision stays');
+  assert.deepEqual(readdirSync(join(h9, 'decisions')), []);
   const usage = join(tmp(), 'fresh');
   const reading = { windows: { five_hour: { utilization: 0.2, 'resets-at': '2026-10-17T23:00:00Z' }, seven_day: { utilization: 0.05, 'resets-at': '2026-10-23T19:00:00Z' } } };
   assert.throws(() => withFs({ appendFileSync: nothing('EDQUOT') }, () => route.recordUsage(reading, { traceDir: usage, policyPath: USAGE_POLICY_PATH, now: NOW })), { code: 4, message: 'cannot append to usage.jsonl (EDQUOT); nothing stood at the path of usage.jsonl, which this run created, when it was looked at: check it before the next run' });
@@ -4795,6 +4810,40 @@ test('Gate 3: the text rule is kept only for the content of an archived revision
   assert.equal(computeDecision(req({ category: 'build-core', acceptanceChecks: contractChecks(withContracts, 'build-core') }), withContracts, []).route, 'delegate');
   // the live policy is never archived
   assert.ok(!route.archivedTextRule(loadPolicy(COMMITTED_POLICY_PATH)));
+});
+
+test('Gate 3: the digests of the archived text rule are those of the policies kept in trace/policies/, no more and no fewer: nine frozen copies, each with its feature-off form, and the two recovered ones', () => {
+  const dir = join(HERE, 'trace', 'policies');
+  const of = (p) => createHash('sha256').update(route.canonicalJson(p)).digest('hex');
+  const read = (name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+  const recovered = { 2: '99c3f798754ded41b99303f7c26568a35fb04415e581196d3e155af1d3aea4ed', 3: 'ed888a35b73260272af80943e37b8e61171f62732fa131c43344e8def16e924d' };
+  const want = {};
+  for (let n = 1; n <= 9; n += 1) {
+    const p = read(`host-policy-${n}.json`);
+    const { 'usage-windows': _, ...off } = p;
+    want[`host-policy-${n}`] = [of(p), of(off), ...(recovered[n] ? [of(read(`${recovered[n]}.json`))] : [])];
+  }
+  assert.deepEqual(route.ARCHIVED_CONTENT_SHA256, want);
+  // the recovered ones too keep the rule only there, and only as they are
+  for (const [n, sum] of Object.entries(recovered)) {
+    const p = read(`${sum}.json`);
+    assert.equal(p['policy-revision'], `host-policy-${n}`);
+    assert.ok(route.archivedTextRule(loadPolicy(join(dir, `${sum}.json`))));
+    const elsewhere = join(tmp(), 'host-policy.json');
+    writeFileSync(elsewhere, readFileSync(join(dir, `${sum}.json`)));
+    assert.ok(!route.archivedTextRule(loadPolicy(elsewhere)), 'outside trace/policies/');
+    // decide too reads it by structure from there, though it then keeps a copy in its own trace
+    const trace = tmp();
+    const d = decide(req({ taskId: 'ar-1', category: 'build-core' }), { traceDir: trace, policyPath: elsewhere }).decision;
+    assert.equal(d.route, 'blocked');
+    assert.match(d.candidates['cc-opus-high'].reason, /no verification contract in the policy/);
+    const at = join(tmp(), 'trace', 'policies');
+    mkdirSync(at, { recursive: true });
+    for (const edit of [{ _comment: 'x' }, { 'policy-revision': 'host-policy-4' }, { 'usage-windows': undefined }]) {
+      writeFileSync(join(at, 'p.json'), JSON.stringify({ ...p, ...edit }));
+      assert.ok(!route.archivedTextRule(loadPolicy(join(at, 'p.json'))), JSON.stringify(edit));
+    }
+  }
 });
 
 test('Gate 3: verification-contracts is validated at load - an object of names the categories use, each a command contract (any-of: argv prefix, expect) or a review contract, nothing else (exit 2)', () => {
@@ -10757,6 +10806,7 @@ test('GPT review of #193, round 38 (R38-1): a ledger or usage.jsonl line, a deci
   for (const n of [127, 128]) {
     const t = tmp();
     run(req({ taskId: 'r38-d', category: 'fix' }), { traceDir: t });
+    asOlder(t);
     const path = join(t, 'decisions', 'r38-d-1.json');
     writeFileSync(path, withX(readFileSync(path, 'utf8'), n));
     const r = cli(['dispatch', 'r38-d', 'cc-opus-high', '--project-stop', CLEAR_JSON, '--trace', t, '--now', NOW]);
@@ -10926,6 +10976,7 @@ test('GPT review of #193, round 39 (R39-1): a stored request nested so its decis
       const where = `${shape}, the stored request ${n + 1} deep`;
       const t = tmp();
       run(req({ taskId: 'r39-1', category: 'fix' }), { traceDir: t });
+      asOlder(t);
       const path = join(t, 'decisions', 'r39-1-1.json');
       const j = JSON.parse(readFileSync(path, 'utf8'));
       j.request.x = JSON.parse(mk(n));
@@ -15157,6 +15208,7 @@ test('review of f926e30e (B15): a stored request the current tier floor refuses 
   const pol = loadPolicy(HP5_OFF_PATH);
   decide(reqFor(pol, 'fix', { taskId: 'fl-1', difficultyTier: 'T1', now: LATE }), { traceDir: trace, policyPath: HP5_OFF_PATH });
   // as an earlier version, whose floor read 'src/**' as one file, decided it
+  asOlder(trace);
   const file = join(trace, 'decisions', 'fl-1-1.json');
   const j = JSON.parse(readFileSync(file, 'utf8'));
   j.request.permittedEffects = ['src/**'];
@@ -15638,4 +15690,217 @@ test('follow-up (H3): an outcome from before the qualification that itself demot
   };
   for (const second of [F, O]) assert.deepEqual(offered(second), [], second);
   assert.deepEqual(offered(A), ['qualify cc-opus-high fix: 3 accepted while unqualified (host deviations: a, b, c)']);
+});
+
+// ---------------------------------------------------------------------------------------------
+// a decision keeps its policy and is dispatched only under it (the owner's criteria of 2026-12-08)
+// ---------------------------------------------------------------------------------------------
+const digest = (x) => createHash('sha256').update(x).digest('hex');
+// a policy file of a test's own, with an edit; never the archived content, which only trace/policies/ reads by its old rule
+function policyFile(edit = () => {}) {
+  const p = JSON.parse(POLICY_TEXT);
+  p._comment = 'a test policy';
+  edit(p);
+  const path = join(tmp(), 'host-policy.json');
+  writeFileSync(path, policyJson(p));
+  return path;
+}
+
+test('decide keeps the policy it decides under, byte for byte and before the decision; it never replaces a kept file, and decides nothing when it cannot keep it', () => {
+  const trace = tmp();
+  run(req({ taskId: 'kp-1' }), { traceDir: trace });
+  const sum = digest(readFileSync(POLICY_PATH));
+  const kept = join(trace, 'policies', `${sum}.json`);
+  assert.deepEqual(readFileSync(kept), readFileSync(POLICY_PATH));
+  assert.equal(JSON.parse(readFileSync(join(trace, 'decisions', 'kp-1-1.json'), 'utf8')).bindings['policy-sha256'], sum);
+  assert.deepEqual(readdirSync(join(trace, 'policies')), [`${sum}.json`], 'no copy is left beside it');
+  run(req({ taskId: 'kp-2' }), { traceDir: trace });
+  assert.deepEqual(readdirSync(join(trace, 'policies')), [`${sum}.json`], 'kept once');
+  // other bytes under the name: left as they are
+  const ledger = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  writeFileSync(kept, '{}');
+  assert.throws(() => run(req({ taskId: 'kp-3' }), { traceDir: trace }), { code: 4, message: `policies/${sum}.json does not hold the policy its name says (its sha256 is ${digest('{}')}); it is left as it is and nothing is decided: move it away, then decide again` });
+  assert.equal(readFileSync(kept, 'utf8'), '{}');
+  // a write or a rename that fails
+  for (const fs of [{ writeFileSync: failingHalfway('ENOSPC') }, { renameSync: failing('EXDEV') }]) {
+    rmSync(kept, { force: true });
+    assert.throws(() => withFs(fs, () => run(req({ taskId: 'kp-4' }), { traceDir: trace })), { code: 4, message: /; the policy is kept before its decision is written, so nothing is decided$/ });
+    assert.deepEqual(readdirSync(join(trace, 'policies')), []);
+  }
+  // half written, as after a crash without a rename
+  writeFileSync(kept, readFileSync(POLICY_PATH).subarray(0, 500));
+  assert.throws(() => run(req({ taskId: 'kp-4' }), { traceDir: trace }), { code: 4, message: /does not hold the policy its name says/ });
+  rmSync(kept);
+  // a link, also to the right bytes, in its place or in the folder's: committed, it would not hold the policy
+  if (process.platform !== 'win32') {
+    for (const to of [POLICY_PATH, '/nowhere']) {
+      symlinkSync(to, kept);
+      assert.throws(() => run(req({ taskId: 'kp-4' }), { traceDir: trace }), { code: 4, message: new RegExp(`^policies/${sum}\\.json is a link, `) });
+      rmSync(kept);
+    }
+    const policies = join(trace, 'policies');
+    rmSync(policies, { recursive: true });
+    for (const to of [tmp(), '/nowhere/at/all']) {
+      symlinkSync(to, policies);
+      assert.throws(() => run(req({ taskId: 'kp-4' }), { traceDir: trace }), { code: 4, message: /^the trace's policies folder is a link, / });
+      rmSync(policies);
+    }
+    mkdirSync(policies);
+  }
+  // no folder can be made there
+  rmSync(join(trace, 'policies'), { recursive: true });
+  assert.throws(() => withFs({ mkdirSync: failing('EACCES') }, () => run(req({ taskId: 'kp-4' }), { traceDir: trace })), { code: 4, message: `cannot write policies/${sum}.json (EACCES): the policy is kept before its decision is written, so nothing is decided` });
+  mkdirSync(join(trace, 'policies'));
+  // a folder of that name
+  mkdirSync(kept);
+  assert.throws(() => run(req({ taskId: 'kp-5' }), { traceDir: trace }), { code: 4, message: `the policy kept as policies/${sum}.json cannot be read (EISDIR); nothing is decided` });
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), ledger, 'nothing is decided');
+  assert.deepEqual(readdirSync(join(trace, 'decisions')).sort(), ['kp-1-1.json', 'kp-2-1.json']);
+});
+
+test('a policy whose bytes hold a credential-shaped line its values do not (a key given twice) is not kept, and nothing is decided', () => {
+  const trace = tmp();
+  const path = join(tmp(), 'host-policy.json');
+  writeFileSync(path, readFileSync(POLICY_PATH, 'utf8').replace('{', `{\n "_comment": "ghp_${'a1B2c3D4e5'.repeat(4)}",`));
+  loadPolicy(path);   // the later _comment is the one parsed
+  assert.throws(() => decide(req({ taskId: 'cr-1' }), { traceDir: trace, policyPath: path }), { code: 2, message: /^policies\/[0-9a-f]{64}\.json would hold a credential-shaped line/ });
+  assert.ok(!existsSync(join(trace, 'policies')) && !existsSync(join(trace, 'ledger.jsonl')));
+});
+
+test('a decision waiting for its dispatch is dispatched only under the policy it was made under, also where the route and the Brief stay the same', () => {
+  const same = policyFile();
+  const go = (trace, policyPath, more = {}) => dispatch('pb-1', more.to ?? 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath, now: NOW, ...more });
+  const decided = () => { const trace = tmp(); assert.equal(decide(req({ taskId: 'pb-1' }), { traceDir: trace, policyPath: same }).decision.profile, 'cc-opus-high'); return trace; };
+  const commented = policyFile((p) => { p._comment += ' and a word'; });
+  const refusal = { code: 3, message: `pre-dispatch recheck: the policy changed since decision seq 1 (sha256 ${digest(readFileSync(same)).slice(0, 12)}..., now ${digest(readFileSync(commented)).slice(0, 12)}...), though the route and the Brief did not; decide again` };
+  const trace = decided();
+  const before = readFileSync(join(trace, 'ledger.jsonl'), 'utf8');
+  assert.throws(() => go(trace, commented), refusal);
+  assert.equal(readFileSync(join(trace, 'ledger.jsonl'), 'utf8'), before);
+  // an edit the earlier checks tell keeps their words
+  assert.throws(() => go(trace, policyFile((p) => { const pr = p.profiles.find((x) => x.id === 'cc-opus-high'); pr['qualified-for'] = []; })), { code: 3, message: /^pre-dispatch recheck refused cc-opus-high \(decision seq 1\): gate 2: / });
+  // decided again under the new policy, it is dispatched; the first decision and its policy stay
+  decide(req({ taskId: 'pb-1' }), { traceDir: trace, policyPath: commented });
+  assert.equal(go(trace, commented)['decision-seq'], 2);
+  assert.equal(readdirSync(join(trace, 'policies')).length, 2);
+  assert.equal(go(decided(), same)['decision-seq'], 1, 'under its own policy');
+  // a decision recorded before decisions had a digest is held to the older checks alone
+  const old = decided();
+  asOlder(old);
+  assert.equal(go(old, commented)['decision-seq'], 1);
+});
+
+test('a decision file cannot be edited to get around its policy: not by taking its digest out, nor by naming another policy with a digest made anew', () => {
+  const same = policyFile();
+  const commented = policyFile((p) => { p._comment += ' and a word'; });
+  for (const edit of [
+    ({ 'decision-sha256': _, ...j }) => j,
+    ({ 'decision-sha256': _, ...j }) => ({ ...j, bindings: { ...j.bindings, 'policy-sha256': digest(readFileSync(commented)) } }),
+    ({ 'decision-sha256': _, ...j }) => { const x = { ...j, bindings: { ...j.bindings, 'policy-sha256': digest(readFileSync(commented)) } }; return { ...x, 'decision-sha256': digest(route.canonicalJson(x)) }; }
+  ]) {
+    const trace = tmp();
+    decide(req({ taskId: 'ed-1' }), { traceDir: trace, policyPath: same });
+    const path = join(trace, 'decisions', 'ed-1-1.json');
+    writeFileSync(path, JSON.stringify(edit(JSON.parse(readFileSync(path, 'utf8')))));
+    // nor by taking it out of the ledger record alone
+    const ledger = join(trace, 'ledger.jsonl');
+    const lines = readFileSync(ledger, 'utf8');
+    const go = () => dispatch('ed-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: commented, now: NOW });
+    if (JSON.parse(readFileSync(path, 'utf8'))['decision-sha256']) {
+      writeFileSync(ledger, lines.replace(/,"decision-sha256":"[0-9a-f]{64}"/, ''));
+      assert.throws(go, { code: 4, message: /it is not the file its ledger decision's decision-sha256 names; decide again$/ });
+      writeFileSync(ledger, lines);
+    }
+    assert.throws(go, { code: 4, message: "decision file ed-1-1.json was changed after it was decided: it is not the file its ledger decision's decision-sha256 names; decide again" });
+  }
+});
+
+test('replay makes a stored decision again from what the trace keeps, with the same digest; the same request under another policy gives another one', () => {
+  const trace = tmp();
+  const a = policyFile();
+  const b = policyFile((p) => { p._comment += ' and a word'; });
+  const at = { traceDir: trace };
+  decide(req({ taskId: 'rp-1' }), { traceDir: trace, policyPath: a });
+  dispatch('rp-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: a, now: NOW });
+  decide(req({ taskId: 'rp-2' }), { traceDir: trace, policyPath: a });
+  const files = () => Object.fromEntries(readdirSync(trace, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => [f.name, digest(readFileSync(join(f.parentPath ?? f.path, f.name)))]));
+  const before = files();
+  const first = route.replay('rp-1', 1, at);
+  assert.deepEqual(first.again, first.stored);
+  assert.match(first.stored['decision-sha256'], /^[0-9a-f]{64}$/);
+  assert.deepEqual(files(), before, 'nothing is written');
+  // a later policy, decisions and outcomes change nothing about it
+  decide(req({ taskId: 'rp-3' }), { traceDir: trace, policyPath: b });
+  for (const id of ['rp-1', 'rp-2', 'rp-3']) { const x = route.replay(id, 1, at); assert.deepEqual(x.again, x.stored, id); }
+  // the same request in a fresh trace: the route and the Brief are the same under both policies, the digest is not
+  const [x, y] = [a, b].map((policyPath) => { const t = tmp(); decide(req({ taskId: 'rp-1' }), { traceDir: t, policyPath }); return JSON.parse(readFileSync(join(t, 'decisions', 'rp-1-1.json'), 'utf8')); });
+  assert.equal(x['decision-sha256'], first.stored['decision-sha256'], 'the same inputs');
+  assert.deepEqual([y.decision, y['brief-fingerprint']], [x.decision, x['brief-fingerprint']]);
+  assert.notEqual(y['decision-sha256'], x['decision-sha256']);
+  assert.throws(() => route.replay('rp-1', 2, at), { code: 3, message: 'no decision of task rp-1 at seq 2' });
+  rmSync(join(trace, 'policies'), { recursive: true });
+  assert.throws(() => route.replay('rp-1', 1, at), { code: 3, message: /is not in .*: it cannot be made again$/ });
+});
+
+test('replay reads a kept policy as decide read it, not by the place of the copy: archived content given from outside trace/policies/, the same content read there, and a policy whose typed references lie elsewhere', () => {
+  // Codex's first review of #364: decided outside, "blocked"; replayed from the copy, "delegate" and another digest
+  const read = (name) => JSON.parse(readFileSync(join(HERE, 'trace', 'policies', name), 'utf8'));
+  const { 'usage-windows': _, ...off } = read('host-policy-1.json');
+  for (const [what, p] of [['feature-off revision 1', off], ['revision 1', read('host-policy-1.json')],
+    ['a recovered one', read('ed888a35b73260272af80943e37b8e61171f62732fa131c43344e8def16e924d.json')]]) {
+    const outside = join(tmp(), 'host-policy.json');
+    const there = join(tmp(), 'trace', 'policies', 'host-policy.json');
+    mkdirSync(dirname(there), { recursive: true });
+    const seen = [outside, there].map((policyPath) => {
+      writeFileSync(policyPath, JSON.stringify(p));
+      const trace = tmp();
+      decide(req({ taskId: 'ra-1', category: 'build-core' }), { traceDir: trace, policyPath });
+      const { stored, again } = route.replay('ra-1', 1, { traceDir: trace });
+      assert.deepEqual(again, stored, what);
+      return stored;
+    });
+    assert.equal(seen[0].bindings['policy-sha256'], seen[1].bindings['policy-sha256'], 'the same policy');
+    assert.deepEqual(seen.map((x) => x.bindings['policy-read-from']), [undefined, 'trace/policies']);
+    const byStructure = seen.map((x) => /no verification contract in the policy/.test(JSON.stringify(x.decision.candidates)));
+    assert.deepEqual(byStructure, [true, false], what);
+    assert.notEqual(seen[0]['decision-sha256'], seen[1]['decision-sha256']);
+    assert.ok(!JSON.stringify(seen).includes(JSON.stringify(dirname(outside)).slice(1, -1)), 'no local path is recorded');
+  }
+  // the committed policy names outcomes of its own folder's trace, which another trace's folder does not hold
+  assert.match(readFileSync(COMMITTED_POLICY_PATH, 'utf8'), /outcomes\/[a-z0-9-]+-\d+\.json/);
+  const trace = tmp();
+  decide(req({ taskId: 'ra-2' }), { traceDir: trace, policyPath: COMMITTED_POLICY_PATH });
+  const { stored, again } = route.replay('ra-2', 1, { traceDir: trace });
+  assert.deepEqual(again, stored);
+});
+
+test('the committed decisions: each names a policy the trace keeps, but the six docs/evidence/README.md calls lost and the three walked by hand; all the others come back with the same route, profile and candidates', () => {
+  const dir = join(HERE, 'trace');
+  const kept = new Set(readdirSync(join(dir, 'policies')).map((f) => digest(readFileSync(join(dir, 'policies', f)))));
+  for (const f of readdirSync(join(dir, 'policies'))) if (/^[0-9a-f]{64}\.json$/.test(f)) assert.equal(`${digest(readFileSync(join(dir, 'policies', f)))}.json`, f);
+  const all = readdirSync(join(dir, 'decisions')).map((f) => [f.slice(0, -5), JSON.parse(readFileSync(join(dir, 'decisions', f), 'utf8'))]);
+  const without = all.filter(([, j]) => !kept.has(j.bindings?.['policy-sha256'])).map(([id]) => id);
+  assert.deepEqual(without, ['hand-gsi-u5-rereview4', 'hand-sr-host-build', 'hand-sr-host-review', 'sr-evidence-1', 'sr-host-fix1-1', 'sr-host-fix2-1', 'sr-host-rereview1-1', 'sr-host-rereview2-1', 'sr-pack-1']);
+  const evidence = readFileSync(join(HERE, '..', '..', 'docs', 'evidence', 'README.md'), 'utf8');
+  for (const id of without) assert.ok(evidence.includes(`\`${id}\``), id);
+  // every decision whose policy is kept, by the ledger: the same route, profile and candidates
+  const ledger = readFileSync(join(dir, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'decision');
+  const made = ledger.filter((r) => { const x = all.find(([id]) => id === `${r['task-id']}-${r.seq}`); return x && !without.includes(x[0]); });
+  assert.equal(made.length, all.length - without.length);
+  const same = [];
+  for (const r of made) {
+    const id = `${r['task-id']}-${r.seq}`;
+    const { stored, again } = route.replay(r['task-id'], r.seq);
+    assert.deepEqual([again.decision.route, again.decision.profile], [stored.decision.route, stored.decision.profile], id);
+    if (Object.hasOwn(stored, 'decision-sha256')) continue;
+    // a decision recorded before decisions had a digest differs in what README 'Replaying a decision' says, and no more:
+    // the figures of its usage (a field added, a rounding), and one word of its Brief
+    const rest = ({ usage: _, ...d }) => d;
+    assert.deepEqual(rest(again.decision), rest(stored.decision), id);
+    if (stored.brief) {
+      assert.deepEqual(again.brief, { ...stored.brief, 'stop-triggers': stored.brief['stop-triggers'].map((t) => t.replace('fresh SmartRouter decision', 'fresh Holdshort decision')) }, id);
+      if (again['brief-fingerprint'] === stored['brief-fingerprint']) same.push(id);
+    }
+  }
+  assert.deepEqual(same.sort(), ['sr-kit-cases-1', 'sr-pack-4a-1']);
 });
