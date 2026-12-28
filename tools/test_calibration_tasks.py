@@ -2537,7 +2537,7 @@ class T25_NeedsReview(unittest.TestCase):
         self.assertEqual(C.classify66(att, rep, probe, self.p)["label"], "invalid-run")
 
     def test_the_protocol_names_what_the_code_uses(self):
-        self.assertEqual((self.p["version"], self.p["supersedes"]["version"]), (10, 9))
+        self.assertEqual((self.p["version"], self.p["supersedes"]["version"]), (11, 10))
         self.assertEqual(set(self.p["outcome-classes"]), set(C.OUTCOMES))
         self.assertEqual(C.OUTCOMES, C.SG.OUTCOMES)
         self.assertEqual(set(self.p["labels"]), set(C.LABELS))
