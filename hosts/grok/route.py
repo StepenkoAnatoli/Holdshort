@@ -507,12 +507,16 @@ def _keep(path: Path, data: bytes, made: list) -> str | None:
             made.pop()
             raise
         with open(fd, "wb") as f:
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)    # a umask of 0777 would shut it for the next run too
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         if path.name != ".gitignore":
             made.append((path, os.lstat(part)))
         os.replace(part, path)          # another run at the same time puts the same content there
+        made.remove((part, None))
         return None
     if stat.S_ISREG(st.st_mode) and st.st_size == len(data) and path.read_bytes() == data:
         return None
@@ -552,7 +556,7 @@ def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path, ma
         mode = os.lstat(folder).st_mode
         if not stat.S_ISDIR(mode):
             return f"{folder} is a link or a file, not a folder; it is left as it is: move it away, then decide again"
-        if os.name != "nt" and mode & 0o077:
+        if os.name != "nt" and mode & 0o777 != 0o700:   # open to others, or shut for its owner too (a umask of 0177)
             with contextlib.suppress(OSError):      # a file system without such rights; the files are 0600 all the same
                 os.chmod(folder, 0o700)
         return (_keep(folder / ".gitignore", b"*\n", made)
@@ -638,9 +642,10 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
                 refused = f"the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"
             if refused:
                 left = take_back(made)
-        except BaseException:           # an interrupt: a decision that is there whole keeps its inputs
-            if made and not _is_whole(decision_out, data):
-                left = take_back(made)  # all of it, before a word is said
+        except BaseException:           # an interrupt: a decision that is there whole keeps its inputs, no part of them
+            if made:
+                whole = _is_whole(decision_out, data)
+                left = take_back([(path, mine) for path, mine in made if mine is None or not whole])    # before a word is said
                 with contextlib.suppress(Exception):
                     for line in left:
                         print(br.shown(line))

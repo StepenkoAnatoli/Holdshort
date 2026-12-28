@@ -509,18 +509,44 @@ class KeptInputs(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("  error: the decision cannot be written (OSError: No space left on device)", said)
         name, = self.private()
+        self.assertEqual(said.count("cannot be taken away again"), 1, said)    # not a part file that is gone
         self.assertIn(f"  error: {route._brief_module().shown(str(self.inputs / name))} cannot be taken away again (PermissionError: Permission denied); "
                       "it may hold the brief and the policy: delete it", said)
 
+    def under(self, umask: int, out: Path) -> subprocess.CompletedProcess:
+        code = f"import os, sys\nos.umask({umask})\nos.execv(sys.argv[1], sys.argv[1:])"
+        return subprocess.run([sys.executable, "-c", code, *self.command(out)], capture_output=True, text=True, timeout=60)
+
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may search any folder")
-    def test_under_a_umask_that_shuts_the_folder_nothing_private_is_named_or_left(self):
-        code = "import os, sys\nos.umask(0o177)\nos.execv(sys.argv[1], sys.argv[1:])"
-        p = subprocess.run([sys.executable, "-c", code, *self.command(self.out)], capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("the decision's inputs cannot be kept (PermissionError", p.stdout)
-        self.assertNotIn("taken away", p.stdout)
-        self.assertNotIn("Traceback", p.stderr)
-        self.inputs.chmod(0o700)
+    def test_a_umask_that_shuts_the_folder_does_not_shut_it_for_good(self):
+        # fourth break test of #364: under 0177 the folder was made 0600, and refused every later run too
+        for umask in (0o177, 0o022, 0o777):
+            with self.subTest(oct(umask)):
+                out = self.dir / "new.json" if umask == 0o777 else self.out
+                p = self.under(umask, out)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("Inputs kept: ", p.stdout)
+                folder = out.with_name(out.name + ".inputs")
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                self.assertEqual([stat.S_IMODE(p.stat().st_mode) for p in folder.iterdir()], [0o600] * 2)
+                out.unlink()                    # a decision file made under 0777 is shut, as ever
+                p = self.under(0o022, out)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for mode in (0o600, 0o000, 0o500):      # one left so by an earlier run, or by hand
+            with self.subTest(oct(mode)):
+                self.inputs.chmod(mode)
+                self.kept()
+
+    def test_an_interrupt_leaves_no_part_file_where_the_decision_was_there_before(self):
+        path = self.kept()["inputs"]
+        path.unlink()
+        fsync = os.fsync
+
+        def in_the_part(fd):
+            fsync(fd)
+            raise KeyboardInterrupt
+        with mock.patch.object(route.os, "fsync", in_the_part), self.assertRaises(KeyboardInterrupt):
+            self.run_here()
         self.assertEqual(self.private(), [])
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may write a read-only file")

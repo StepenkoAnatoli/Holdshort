@@ -1209,9 +1209,10 @@ opt-in real mode described below.
   only their hashes. `brief_route.decide(inputs["brief"], inputs["policy"])`
   gives the same decision again, and any other policy gives another hash. **A
   brief can describe private work.** So the folder and the files in it are for
-  your user alone (0700 and 0600; on Windows the folder's inherited access
-  list), and the folder has its own `.gitignore` that ignores everything in it,
-  so `git add -A` never stages it, also where it would stage the decision file.
+  your user alone (0700 and 0600, whatever the umask; on Windows the folder's
+  inherited access list), and the folder has its own `.gitignore` that ignores
+  everything in it, so `git add -A` never stages it, also where it would stage
+  the decision file.
   If a folder of that name is there already, it is used: your own is set to
   0700 and gets that `.gitignore`; another user's keeps its rights, and only
   the files in it, which are 0600, are for you alone.
@@ -1222,24 +1223,23 @@ opt-in real mode described below.
   That also refuses decision files that could be written before the inputs were
   kept: one whose name has 249 bytes or more, since `.inputs` makes it too
   long; one whose whole path is less than about 80 bytes below the system's
-  limit; and one you may write in a folder you may not. Under a umask of 0177
-  or stricter an ordinary user is refused too. If the inputs are kept and the
-  decision then cannot be written, or the run is interrupted (Ctrl-C) before it
-  is, that is an error too, and the inputs this run kept are taken away again;
-  a file that cannot be taken away is named, for you to delete. What was there
-  before stays, and a decision file that was written in part is left. After any
-  refusal an `.inputs` folder with nothing but its `.gitignore` can stay, and a
-  folder of your own that was there stays at 0700. A run ended by SIGTERM, a
-  kill or a second Ctrl-C while it takes its inputs away does not finish that:
-  its inputs, or a part file of them (`.*.part`), can stay, 0600 and ignored by
-  git. A decision that goes to a place under `/dev` or `/proc` (`/dev/stdout`,
-  `/dev/fd/3`, `/dev/shm/d.json`, also through a link, and also when it is
-  redirected to a file) or to a pipe is written, and its inputs are not kept,
-  which the output says: they are never put under `/dev` or `/proc`. The same
-  holds for a relative path from a current folder that was deleted. For a file,
-  use a descriptor of its own (`--decision-out /dev/fd/3 3> d.json`): with
-  `/dev/stdout > d.json` the printed output goes to the same file and
-  overwrites the decision.
+  limit; and one you may write in a folder you may not. If the inputs are kept
+  and the decision then cannot be written, or the run is interrupted (Ctrl-C)
+  before it is, that is an error too, and the inputs this run kept are taken
+  away again; a file that cannot be taken away is named, for you to delete.
+  What was there before stays, and a decision file that was written in part is
+  left. After any refusal an `.inputs` folder with nothing but its `.gitignore`
+  can stay, and a folder of your own that was there stays at 0700. A run ended
+  by SIGTERM, a kill or a second Ctrl-C while it takes its inputs away does not
+  finish that: its inputs, or a part file of them (`.*.part`), can stay, 0600
+  and ignored by git. A decision that goes to a place under `/dev` or `/proc`
+  (`/dev/stdout`, `/dev/fd/3`, `/dev/shm/d.json`, also through a link, and also
+  when it is redirected to a file) or to a pipe is written, and its inputs are
+  not kept, which the output says: they are never put under `/dev` or `/proc`.
+  The same holds for a relative path from a current folder that was deleted.
+  For a file, use a descriptor of its own (`--decision-out /dev/fd/3 3>
+  d.json`): with `/dev/stdout > d.json` the printed output goes to the same
+  file and overwrites the decision.
   A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,
   permitted-effects, non-goals, isolation, branch-hint, allowance with the
