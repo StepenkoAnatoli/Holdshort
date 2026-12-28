@@ -258,19 +258,19 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     folders = a.folders or CHECK.discover()
     if not folders:
-        print("qualification_table: refused: no calibration evidence folder found; nothing written")
+        CHECK._say("qualification_table: refused: no calibration evidence folder found; nothing written")
         return 1
     reports = CHECK.check_folders(folders)
     failed = [(r, rule, text) for r in reports for rule, text in r.failures]
     if failed:
         for r, rule, text in failed:
-            print(f"FAIL {CHECK.label(r.folder)} {rule}: {text}")
-        print("qualification_table: refused: the evidence check fails; nothing written")
+            CHECK._say(f"FAIL {CHECK.label(r.folder)} {rule}: {text}")
+        CHECK._say("qualification_table: refused: the evidence check fails; nothing written")
         return 1
     try:
         text = generate(reports=reports)
     except Refused as e:
-        print(f"qualification_table: refused: {e}; nothing written")
+        CHECK._say(f"qualification_table: refused: {e}; nothing written")
         return 1
     shown = CHECK.label(a.table)
     if a.check:
@@ -279,13 +279,13 @@ def main(argv=None) -> int:
         except OSError:
             current = None
         if current != text:
-            print(f"qualification_table: {shown} differs from the generated table; run python3 tools/qualification_table.py and commit the result")
+            CHECK._say(f"qualification_table: {shown} differs from the generated table; run python3 tools/qualification_table.py and commit the result")
             return 1
-        print(f"qualification_table: {shown} is the generated table")
+        CHECK._say(f"qualification_table: {shown} is the generated table")
         return 0
     a.table.parent.mkdir(parents=True, exist_ok=True)
     a.table.write_text(text, encoding="utf-8", newline="\n")
-    print(f"qualification_table: written {shown}")
+    CHECK._say(f"qualification_table: written {shown}")
     return 0
 
 

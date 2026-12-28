@@ -619,9 +619,11 @@ opt-in real mode described below.
     - **Honest code that needs a person.** Ordinary Python that the split run
       does not have: operators, `with`, slices and conversions on a candidate's
       object; a changed `__hash__`; a chain of causes past the third; a
-      `NamedTuple`'s own methods; `type(x) is C`; the zone name of a
-      `datetime`; more than 32 keys with one hash value; a live iterator over a
-      deque in which one of several equal items got another value (`d[1] = 2` on
+      `NamedTuple`'s own methods; `type(x) is C`; a `datetime` with a
+      `tzinfo` class of its own, or with a `ZoneInfo` made by `no_cache` or
+      `from_file` (it arrives with the offset alone, so the split run does not
+      see one swapped for another with that offset either); more than 32
+      keys with one hash value; a live iterator over a deque in which one of several equal items got another value (`d[1] = 2` on
       `deque([1, 1])` looks like `popleft()` and `append()`); a
       `dataclasses.FrozenInstanceError`, `json.JSONDecodeError`,
       `decimal.InvalidOperation` or `SystemExit` that a test waits for by its
@@ -698,7 +700,9 @@ opt-in real mode described below.
     - **Time.** Each run has the full limit (20 seconds), so a grade can take
       twice as long. In the split run every message carries every container the
       test has: reading one attribute from each of 1,000 objects takes about 9
-      seconds, 2,000 do not end in time (`needs-review`).
+      seconds, 2,000 do not end in time (`needs-review`). Dates with a named
+      zone cost most: 1,000 of them in a list, set or dict take 40 to 50 ms a
+      message.
     The split run's result is one HMAC-authenticated final record (a dict of
     per-test outcomes) written by the runner, never an exit code. No
     sandbox means `invalid-run`. Its sha256, with `calibration_store.py`,

@@ -76,6 +76,7 @@ def _load_check():
 
 
 cads = _load_check()
+_say = cads._say    # print() of one line that cannot crash on the console's encoding, and that no path can break
 
 
 # ---------------------------------------------------------------- scan (reuses the check)
@@ -187,7 +188,8 @@ def scan_stores(stores: list[Path], max_bytes: int | None = None) \
 def list_stores(app_dir: Path) -> tuple[list[Path], str | None]:
     """(stores, why the listing is incomplete or None). The walk is the check's own, which refuses a folder it cannot
     list; the stores that can be found are still watched then. A folder that is gone when the walk comes to it may have
-    been moved to where the walk had been, so the walk is made again: only a whole one says that nothing was passed over."""
+    been moved to where the walk had been, so the walk is made again. A walk that meets no error can still miss
+    a folder that was moved, during it, into one it had listed already."""
     for _ in range(LIST_TRIES):
         try:
             return cads.store_files(app_dir, strict=True), None
@@ -238,7 +240,7 @@ def load_state(path: Path) -> dict:
         doc = json.loads(path.read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else {}
     except Exception as e:
-        print(f"watch_app_db_secrets: state file {path} is unreadable ({e}) — starting fresh "
+        _say(f"watch_app_db_secrets: state file {path} is unreadable ({e}) — starting fresh "
               f"(digests may repeat)", file=sys.stderr)
         return {}
 
@@ -265,7 +267,7 @@ def run_on_new(command: str, store: Path, name: str, digest: str) -> None:
     try:
         subprocess.run(command, shell=True, env=env, timeout=60)
     except Exception as e:  # a broken notifier must not stop the watch
-        print(f"watch_app_db_secrets: --on-new command failed ({e})", file=sys.stderr)
+        _say(f"watch_app_db_secrets: --on-new command failed ({e})", file=sys.stderr)
 
 
 def parse_args(argv: list[str] | None = None):
@@ -295,21 +297,6 @@ def parse_args(argv: list[str] | None = None):
     return ap.parse_args(argv)
 
 
-def _say(text: str = "", **kw) -> None:
-    """print() that cannot crash on the console's encoding. Under an ASCII locale with Python's UTF-8 mode off
-    (LC_ALL=C, PYTHONUTF8=0) stdout is ASCII, and a non-ASCII character raised UnicodeEncodeError out of print(),
-    so the tool died with a traceback instead of returning its exit code. A line the stream can hold prints
-    unchanged; one it cannot is written with backslash escapes for what it cannot hold."""
-    stream = kw.get("file") or sys.stdout
-    encoding = getattr(stream, "encoding", None)
-    if encoding:
-        try:
-            text.encode(encoding, getattr(stream, "errors", None) or "strict")
-        except UnicodeEncodeError:
-            text = text.encode(encoding, "backslashreplace").decode(encoding)
-    print(text, **kw)
-
-
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.db_dir is not None:
@@ -327,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     def emit(line: str) -> None:
         # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log
         # line, the digest's record and the --on-new notifier, and the exception ended the watch
+        line = cads.user_checkout.one_line(line)
         _say(line, flush=True)
         if log is not None:
             log.write(line + "\n")
@@ -345,12 +333,12 @@ def main(argv: list[str] | None = None) -> int:
         # a malformed baseline is fatal, not "clean"; an expired row is named with a store to read or none, as the check does
         warn(cads.expired_warnings(cads.load_baseline(args.baseline)))
     except cads.FailClosed as e:
-        print(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
+        _say(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
     try:
         app_dir = cads.resolve_app_dir()
     except cads.FailClosed as e:
-        print(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
+        _say(f"watch_app_db_secrets: FAIL-CLOSED — {e}", file=sys.stderr)
         return 2
     if app_dir is None:
         emit(f"watch_app_db_secrets: nothing to watch — no Freebuff app dir on this machine "
@@ -433,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                 one_pass(stores, unlisted, reason)
                 scans += 1
                 last_scan = time.monotonic()
-                first_sig = store_signature(*list_stores(app_dir))
+                first_sig = sig     # as it was before the pass: what changed during it was not all read, and is due
                 quiet_since = None
                 if args.max_scans and scans >= args.max_scans:
                     break

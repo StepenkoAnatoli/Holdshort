@@ -1466,6 +1466,23 @@ class SpawnWorker(unittest.TestCase):
         sw.cleanup(self.repo, ours, "a3f9c1d2", confirm_removed=True, env=self.env)
         self.assertEqual(json.loads(ours.read_text())["workers"], {})
 
+    def test_s50_a_brief_put_there_by_hand_is_named_with_the_way_out(self):
+        real = sw._git
+
+        def interrupted(cwd, *args, env=None):
+            if args[:2] == ("rev-parse", "--absolute-git-dir"):
+                raise KeyboardInterrupt
+            return real(cwd, *args, env=env)
+        with mock.patch.object(sw, "_git", interrupted), self.assertRaises(KeyboardInterrupt):
+            self._spawn(task_id="a3f9c1d2")
+        brief = self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME
+        brief.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(sw.FailClosed, f"by hand — then remove {sw.BRIEF_FILENAME} and run cleanup again"):
+            sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        brief.unlink()      # as it says
+        sw.cleanup(self.repo, self.reg, "a3f9c1d2", env=self.env)
+        self._nothing_spawned("a3f9c1d2")
+
     def test_s50_an_older_entry_interrupted_after_its_brief_is_cleaned_up_as_before(self):
         # Codex on 8f6fb3bd: 6f24b654 wrote the Brief first and the git directory at the end, so such an entry has none,
         # and the Brief is its own; the refusal was for good, and named a registry that is not there.
