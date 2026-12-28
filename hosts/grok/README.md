@@ -1219,13 +1219,19 @@ opt-in real mode described below.
   decision. Nothing sends it, and `dispatch.py` does not read it. If the inputs
   cannot be kept, or something else (a link, other content) stands where they
   belong, no decision is written (exit 1) and what is there is left as it is.
-  That also refuses two decision files that could be written before the inputs
-  were kept: one whose name has about 249 bytes or more, since `.inputs` makes
-  it too long, and one you may write in a folder you may not. A decision that
-  goes to a descriptor or a device (`/dev/stdout`, `/dev/fd/3`, a pipe, also
-  through a link, and also when it is redirected to a file) is written, and its
-  inputs are not kept, which the output says. Nothing is ever made in `/dev` or
-  `/proc`. For a file, use a descriptor of its own (`--decision-out /dev/fd/3
+  That also refuses decision files that could be written before the inputs
+  were kept: one whose name has 249 bytes or more, since `.inputs` makes it too
+  long; one whose whole path is less than about 80 bytes below the system's
+  limit; and one you may write in a folder you may not. If the inputs are kept and the decision then
+  cannot be written, that is an error too (exit 1), and what this run kept is
+  taken away again: the inputs, and the folder and its `.gitignore` if nothing
+  else is in them. What was there before stays, and a decision file that was
+  written in part is left. A decision that goes to a place under `/dev` or
+  `/proc` (`/dev/stdout`, `/dev/fd/3`, `/dev/shm/d.json`, also through a link,
+  and also when it is redirected to a file) or to a pipe is written, and its
+  inputs are not kept, which the output says: they are never put under `/dev`
+  or `/proc`. The same holds for a relative path from a current folder that was
+  deleted. For a file, use a descriptor of its own (`--decision-out /dev/fd/3
   3> d.json`): with `/dev/stdout > d.json` the printed output goes to the same
   file and overwrites the decision. A delegate decision carries
   the spec-v2 §10.1 Brief (objective, acceptance checks, sources,

@@ -135,9 +135,9 @@ class KeptInputs(unittest.TestCase):
         dec = br.decide(brief, policy)
         for fails in ("fsync", "replace"):
             with self.subTest(fails), mock.patch.object(route.os, fails, side_effect=OSError(errno.ENOSPC, "No space left on device")):
-                self.assertIn("No space left on device", route.keep_inputs(br, brief, policy, dec, self.out))
-                self.assertEqual(os.listdir(self.inputs), [])
-        self.assertIsNone(route.keep_inputs(br, brief, policy, dec, self.out))
+                self.assertIn("No space left on device", route.keep_inputs(br, brief, policy, dec, self.out, []))
+                self.assertEqual([n for n in os.listdir(self.inputs) if n != ".gitignore"], [])
+        self.assertIsNone(route.keep_inputs(br, brief, policy, dec, self.out, []))
 
     def test_runs_at_the_same_time_keep_one_whole_file(self):
         for n in range(3):
@@ -181,7 +181,7 @@ class KeptInputs(unittest.TestCase):
                     said = (p.stdout if pipe else written.read_bytes()).decode("utf-8", "replace")
                     self.assertEqual(p.returncode, 0, said + str(p.stderr))
                     self.assertIn('"decision-sha256"', said)
-                    self.assertIn("Inputs not kept: the decision goes to a descriptor or a device", said)
+                    self.assertIn("Inputs not kept: the decision goes to a place under /dev or /proc", said)
                     self.assertEqual([n for n in os.listdir(self.dir) if n.endswith(".inputs")], [])
         # another descriptor than stdout: the decision whole, in a file of the caller's
         with open(written, "wb") as f:
@@ -198,14 +198,15 @@ class KeptInputs(unittest.TestCase):
         for name, to in (("to-file", "file"), ("to-nothing", "none"), ("to-pipe", "pipe"), ("to-stdout", "/dev/stdout"),
                          ("to-shm", "/dev/shm/x"), ("loop", "loop"), ("dev", "/dev"), ("proc", "/proc/self/fd")):
             (self.dir / name).symlink_to(to)
-        for name, has in (("file", True), ("none", True), ("to-file", True), ("to-nothing", True), ("folder", False),
-                          ("pipe", False), ("to-pipe", False), ("to-stdout", False), ("to-shm", False), ("loop", False),
-                          ("dev/stdout", False), ("dev/none", False), ("proc/1", False), ("folder/../file", True)):
+        no_file, system = "the decision does not go to an ordinary file", "the decision goes to a place under /dev or /proc"
+        for name, why in (("file", None), ("none", None), ("to-file", None), ("to-nothing", None), ("folder", no_file),
+                          ("pipe", no_file), ("to-pipe", no_file), ("to-stdout", system), ("to-shm", system), ("loop", no_file),
+                          ("dev/stdout", system), ("dev/none", system), ("proc/1", system), ("folder/../file", None)):
             with self.subTest(name):
-                self.assertIs(route.has_a_place_beside(self.dir / name), has)
+                self.assertEqual(route.why_nothing_beside(self.dir / name), why)
         for path in ("/dev/stdout", "/dev/fd/1", "/dev/null", "/proc/self/fd/1", f"/proc/{os.getpid()}/fd/1"):
             with self.subTest(path):
-                self.assertIs(route.has_a_place_beside(Path(path)), False)
+                self.assertEqual(route.why_nothing_beside(Path(path)), system)
 
     def longest(self, name: str, end: str, step=lambda before: before) -> int:
         """Makes the links name1 -> end, name2 -> step(name1), ... and says how many of them the system still follows
@@ -267,7 +268,7 @@ class KeptInputs(unittest.TestCase):
                 p = self.route(self.dir / f"{name}{last}")
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn('"decision-sha256"', p.stdout)
-                self.assertIn("Inputs not kept: the decision goes to a descriptor or a device", p.stdout)
+                self.assertIn("Inputs not kept: the decision goes to a place under /dev or /proc", p.stdout)
                 p = self.route(self.dir / f"{name}{last + 1}")
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertIn("the decision cannot be written", p.stdout)
@@ -279,6 +280,104 @@ class KeptInputs(unittest.TestCase):
         self.out.symlink_to("real/decision.json")
         self.kept()
         self.assertEqual(os.listdir(self.dir / "real"), ["decision.json"])
+
+    @posix
+    def test_a_folder_reached_by_way_of_a_link_is_the_one_the_decision_goes_to(self):
+        # second break test of #364: <link>/.. was read as text for the part file, and as the system does for the decision
+        (self.dir / "work" / "proj").mkdir(parents=True)
+        (self.dir / "home").mkdir()
+        (self.dir / "home" / "proj").symlink_to("../work/proj")
+        p = self.route(self.dir / "home" / "proj" / ".." / "d.json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(sorted(os.listdir(self.dir / "work")), ["d.json", "d.json.inputs", "proj"])
+        self.assertEqual(len(os.listdir(self.dir / "work" / "d.json.inputs")), 2)
+        # and nothing is made, not even for a moment, where the text leads
+        textual = self.dir / "home" / "e.json.inputs"
+        textual.mkdir()
+        os.utime(textual, (1, 1))
+        p = self.route(self.dir / "home" / "proj" / ".." / "e.json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(textual.stat().st_mtime, 1)
+
+    def tree(self) -> dict:
+        return {str(p.relative_to(self.dir)): p.read_bytes() if p.is_file() else None for p in self.dir.rglob("*")}
+
+    def not_written(self, why: str, *command) -> None:
+        """The decision cannot be written: a clear reason, and what this run kept is gone; the rest is as it was."""
+        before = self.tree()
+        p = subprocess.run(command or self.command(self.out), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("  error: the decision cannot be written (" + why, p.stdout)
+        self.assertNotIn("Decision written", p.stdout)
+        self.assertNotIn("Inputs kept", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(self.tree(), before)
+
+    @posix
+    def test_when_the_decision_cannot_be_written_what_this_run_kept_is_taken_away(self):
+        self.out.symlink_to("missing/d.json")
+        self.not_written("FileNotFoundError")
+        self.inputs.mkdir()                                 # there before, empty: it stays
+        self.not_written("FileNotFoundError")
+        (self.inputs / ".gitignore").write_bytes(b"*\n")    # and so does what is in it
+        self.not_written("FileNotFoundError")
+        (self.inputs / "other").write_text("x")
+        self.not_written("FileNotFoundError")
+        (self.inputs / ".gitignore").unlink()               # one made beside another's file goes on hiding it from git
+        self.route()
+        self.assertEqual(sorted(os.listdir(self.inputs)), [".gitignore", "other"])
+
+    @posix
+    def test_inputs_that_were_there_before_stay_when_the_decision_cannot_be_written(self):
+        self.kept()
+        self.out.unlink()
+        self.out.symlink_to("missing/d.json")
+        self.not_written("FileNotFoundError")
+        self.assertEqual(len(os.listdir(self.inputs)), 2)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may write a read-only file")
+    def test_a_read_only_decision_file(self):
+        self.out.write_text("old")
+        self.out.chmod(0o444)
+        self.not_written("PermissionError")
+
+    def test_a_write_of_the_decision_that_fails_half_way(self):
+        code = ("import errno, runpy, sys, pathlib\n"
+                "def full(self, data):\n    raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                "pathlib.Path.write_bytes = full\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+        self.not_written("OSError: No space left on device)", sys.executable, "-c", code, *self.command(self.out)[1:])
+
+    def test_what_another_run_has_put_there_since_is_not_taken_away(self):
+        policy, brief = (json.loads((FIXTURES / n).read_text(encoding="utf-8")) for n in ("policy-FAKE-full.json", "brief-general.json"))
+        br = route._brief_module()
+        dec = br.decide(brief, policy)
+        made: list = []
+        self.assertIsNone(route.keep_inputs(br, brief, policy, dec, self.out, made))
+        inputs = self.inputs / f"{dec['decision-sha256']}.json"
+        again = self.dir / "again"
+        again.write_bytes(inputs.read_bytes())
+        os.replace(again, inputs)
+        route.take_back(made)
+        self.assertEqual(sorted(os.listdir(self.inputs)), [".gitignore", inputs.name])
+
+    @posix
+    def test_from_a_folder_that_was_deleted(self):
+        # the system still finds ../t from there; the folder's name, by which /dev and /proc are known, is gone
+        (self.dir / "t").mkdir()
+        for out, rc in ((Path("../t/d.json"), 0), (Path("d.json"), 1), (self.dir / "t" / "e.json", 0)):
+            with self.subTest(str(out)):
+                here = self.dir / "here"
+                here.mkdir()
+                code = "import os, sys\nos.chdir(sys.argv[1])\nos.rmdir(sys.argv[1])\nos.execv(sys.argv[2], sys.argv[2:])"
+                p = subprocess.run([sys.executable, "-c", code, str(here), *self.command(out)], capture_output=True, text=True, timeout=60)
+                if sys.platform != "linux" and p.returncode:    # not every system finds .. from there
+                    continue
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertIn("the decision cannot be written" if rc else "Inputs kept: " if out.is_absolute() else
+                              "Inputs not kept: the decision's folder cannot be worked out (FileNotFoundError", p.stdout)
+        if sys.platform == "linux":
+            self.assertEqual(sorted(os.listdir(self.dir / "t")), ["d.json", "e.json", "e.json.inputs"])
 
     def test_no_local_path_and_no_environment_is_kept(self):
         kept = self.kept()["inputs"].read_text(encoding="utf-8")

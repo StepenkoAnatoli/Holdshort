@@ -21,6 +21,7 @@ import importlib.util
 import json
 import math
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -491,32 +492,49 @@ def _brief_module():
     return module
 
 
-def _keep(path: Path, data: bytes) -> str | None:
+def _keep(path: Path, data: bytes, made: list) -> str | None:
     """`data` in `path`, whole or not at all, for this user alone. What stands there already is never written over or
     through: it is that regular file, or the reason returned says that it is not. An OSError is the caller's."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        fd, part = tempfile.mkstemp(prefix=".", suffix=".part", dir=path.parent)    # 0600
+        # not tempfile's: it makes the path absolute as text, where <link>/.. is another folder than the system's
+        part = path.with_name(f".{secrets.token_hex(8)}.part")
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         try:
             with open(fd, "wb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+            mine = os.lstat(part)
             os.replace(part, path)      # another run at the same time puts the same content there
         except BaseException:
-            Path(part).unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             raise
+        made.append((path, mine))
         return None
     if stat.S_ISREG(st.st_mode) and st.st_size == len(data) and path.read_bytes() == data:
         return None
     return f"{path} is not the file that belongs there; it is left as it is: move it away, then decide again"
 
 
-def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path) -> str | None:
+def take_back(made: list) -> None:
+    """Take away what this run made for a decision that could not be written, last first: a file unless another run has
+    put its own there since, .gitignore and the folder only where nothing else is in them."""
+    for path, mine in reversed(made):
+        with contextlib.suppress(OSError):
+            if not os.path.samestat(os.lstat(path), mine):
+                continue
+            if stat.S_ISDIR(mine.st_mode):
+                path.rmdir()
+            elif path.name != ".gitignore" or os.listdir(path.parent) == [path.name]:
+                path.unlink()
+
+
+def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path, made: list) -> str | None:
     """Keep what the decision was made from beside it, in <decision file>.inputs/<decision-sha256>.json: the decision
     holds only the hashes of its brief and policy, and brief_route.decide() on the two gives the same decision again.
-    Returns why that failed, or None.
+    Returns why that failed, or None. What it makes is added to `made`, for take_back().
 
     A brief can describe private work, so what is written is held closer than the decision file: the folder and the files
     are for this user alone (POSIX), and the folder's own .gitignore, which is there first, ignores all of it, itself
@@ -526,33 +544,40 @@ def keep_inputs(br, brief: dict, policy: dict, dec: dict, decision_out: Path) ->
     try:
         with contextlib.suppress(FileExistsError):
             folder.mkdir(mode=0o700)
+            made.append((folder, os.lstat(folder)))
         mode = os.lstat(folder).st_mode
         if not stat.S_ISDIR(mode):
             return f"{folder} is a link or a file, not a folder; it is left as it is: move it away, then decide again"
         if os.name != "nt" and mode & 0o077:
             with contextlib.suppress(OSError):      # a file system without such rights; the files are 0600 all the same
                 os.chmod(folder, 0o700)
-        return _keep(folder / ".gitignore", b"*\n") or _keep(folder / f"{dec['decision-sha256']}.json", data)
+        return (_keep(folder / ".gitignore", b"*\n", made)
+                or _keep(folder / f"{dec['decision-sha256']}.json", data, made))
     except OSError as exc:
         return f"{type(exc).__name__}: {exc.strerror or exc}"
 
 
-def has_a_place_beside(path: Path) -> bool:
-    """Whether `path` is a file, or a file to be made, with a folder that something can be kept in. A descriptor
-    (/dev/stdout, /dev/fd/3, /proc/self/fd/1) or a device is not, also where it is redirected to a file, or where a link
-    of one's own leads to it: every link on the way is looked at, not only what the last one ends at. How many links may
-    be followed is the system's to say (run_brief asks it first), so none are counted here."""
+def why_nothing_beside(path: Path) -> str | None:
+    """None where `path` is a file, or a file to be made, with a folder that something can be kept in; else why not. A
+    descriptor (/dev/stdout, /dev/fd/3, /proc/self/fd/1) or a device is no such file, also where it is redirected to a
+    file, or where a link of one's own leads to it: every link on the way is looked at, not only what the last one ends
+    at. How many links may be followed is the system's to say (run_brief asks it first), so none are counted here."""
     seen = set()
-    while path not in seen:             # else a circle
-        seen.add(path)
-        folder = os.path.realpath(path.parent)
-        if folder.split(os.sep)[:2] in (["", "dev"], ["", "proc"]):
-            return False
-        path = Path(folder, path.name)
-        if not path.is_symlink():
-            return path.is_file() or not os.path.lexists(path)
-        path = Path(folder, os.readlink(path))
-    return False
+    try:
+        while path not in seen:         # else a circle
+            seen.add(path)
+            folder = os.path.realpath(path.parent)
+            if folder.split(os.sep)[:2] in (["", "dev"], ["", "proc"]):
+                return "the decision goes to a place under /dev or /proc"
+            path = Path(folder, path.name)
+            if not path.is_symlink():
+                if path.is_file() or not os.path.lexists(path):
+                    return None
+                break
+            path = Path(folder, os.readlink(path))
+    except OSError as exc:              # the current folder was deleted, or one on the way may not be searched
+        return f"the decision's folder cannot be worked out ({type(exc).__name__}: {exc.strerror or exc})"
+    return "the decision does not go to an ordinary file"
 
 
 def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
@@ -585,15 +610,25 @@ def run_brief(policy: dict, brief_path: Path, decision_out: Path | None) -> int:
             if exc.errno == errno.ELOOP:    # a circle, or more links than the system follows: before anything is kept
                 print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror}): {decision_out}"))
                 return 1
-        if not has_a_place_beside(decision_out):
-            kept = "Inputs not kept: the decision goes to a descriptor or a device, not to a file with a folder of its own"
+        made: list = []
+        why = why_nothing_beside(decision_out)
+        if why:
+            kept = f"Inputs not kept: {why}"
         else:
-            why = keep_inputs(br, brief, policy, dec, decision_out)
+            why = keep_inputs(br, brief, policy, dec, decision_out, made)
             if why:
+                take_back(made)
                 print(br.shown(f"  error: the decision's inputs cannot be kept ({why}); the decision is not written"))
                 return 1
             kept = f"Inputs kept: {decision_out}.inputs/{dec['decision-sha256']}.json (the brief and the policy)"
-        decision_out.write_bytes(data)
+        try:
+            decision_out.write_bytes(data)
+        except BaseException as exc:
+            take_back(made)
+            if not isinstance(exc, OSError):
+                raise
+            print(br.shown(f"  error: the decision cannot be written ({type(exc).__name__}: {exc.strerror or exc}): {decision_out}"))
+            return 1
         print(f"Decision written: {decision_out}")
         print(br.shown(kept))
     return 0

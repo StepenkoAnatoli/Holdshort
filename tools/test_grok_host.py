@@ -680,7 +680,7 @@ class Routing(Base):
     def test_r1e_a_decision_written_to_no_regular_file_says_that_its_inputs_are_not_kept(self):
         p = self.route(FIX / "brief-general.json", decision_out=Path("/dev/stdout"))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("Inputs not kept: the decision goes to a descriptor or a device", p.stdout)
+        self.assertIn("Inputs not kept: the decision goes to a place under /dev or /proc", p.stdout)
         self.assertFalse(Path("/dev/stdout.inputs").exists())
 
     def test_r2_risky_wipe_is_gate1_even_without_the_secrets_class(self):

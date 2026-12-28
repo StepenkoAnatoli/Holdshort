@@ -367,10 +367,10 @@ decision seq <n>`) even when the route and the Brief stay the same: a decision i
 was made under. Any edit counts, a comment too, since the digest is of the file's bytes. Decide again, then dispatch the
 new decision. An edit changes nothing for a unit already dispatched: `outcome` records it as before, and its re-route is
 a new decision under the new policy. The other members of a speculative set that were not yet dispatched need a new
-decision, and so they can no longer run beside the first: a dispatch under a new decision is refused until the member
-already dispatched has an outcome. A decision recorded before `decision-sha256` existed is held to the older checks
-alone; it has a digest neither in its file nor in its ledger record. Taken out of one of the two, the decision is
-refused (exit 4).
+decision, and so they can no longer run beside the first: only a decision made after the outcome of the member already
+dispatched is dispatched. One made before that outcome is refused until then, and after it too (`decide again with
+previousResult first`). A decision recorded before `decision-sha256` existed is held to the older checks alone; it has a
+digest neither in its file nor in its ledger record. Taken out of one of the two, the decision is refused (exit 4).
 
 ## Enforced vs advisory in this host
 
