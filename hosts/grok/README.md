@@ -633,8 +633,11 @@ opt-in real mode described below.
       (`json.encoder.c_make_encoder`), which can also end as a
       `security-failure` (a mock of `time.monotonic`, `os.read` or
       `json.JSONDecoder` is fine); a signal handler of the test's that raises
-      while the candidate works; a value in `os.environ` that is no string
-      (the candidate does not see it); `from
+      while the candidate works (raised while its answer is being decoded, the
+      error is taken for a forged message, and the run is a
+      `security-failure`); a value in `os.environ` that JSON does not hold, such
+      as an object, bytes or `nan` (the candidate does not see that entry; a
+      number arrives as its text); `from
       solution import *`; a `pathlib.Path`, an `ExceptionGroup` or a dict view
       as a value; `__notes__`; `assertLogs`; a warning class of the
       candidate's; `types.GeneratorType`; `inspect.signature` or

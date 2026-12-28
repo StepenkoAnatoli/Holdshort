@@ -8113,9 +8113,9 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
     @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
     def test_an_environment_with_values_that_are_no_strings(self):
         """No JSON holds an object, so the request was not sent, the candidate not called, and a wrong answer passed the split run."""
-        sent = "for k, v in dict(_os.environ).items() if isinstance(k, str) and isinstance(v, str)}"
+        sent = "cur = _environment(self.env_sent)"
         self.assertIn(sent, SG.RUNNER)
-        fails = SG.RUNNER.replace(sent, "for k, v in dict(_os.environ).items()}")   # what else can stop a message in its middle
+        fails = SG.RUNNER.replace(sent, "cur = dict(_os.environ)")   # what else can stop a message in its middle
         for name, (text, right, wrong) in self.CASES.items():
             for end, good in ((right, True), (wrong, False)):
                 if end is None:
@@ -8129,6 +8129,47 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
                         r = _sg(files, tests)
                     self.assertEqual((r["outcome"], r["violations"]), ("model-failure", []), r["detail"])
                     self.assertIn("the grader refused" if set(r["tests"].values()) != {"pass"} else "the grader could not go on", r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_a_number_in_the_environment_reaches_the_candidate(self):
+        """Break test of 12e668e1, F1: it was left out, so the candidate took its default, and the wrong answer passed the split run."""
+        code = "import os\ndef port():\n    return int(os.environ.get('PORT', '80'))\ndef debug():\n    return bool(os.environ.get('DEBUG'))\n"
+        for env, f, right, wrong in (("{'PORT': 8080}", "port", 8080, 80), ("{'DEBUG': True}", "debug", True, False), ("{'DEBUG': 1}", "debug", True, False)):
+            for want in (right, wrong):
+                with self.subTest(env, want=want):
+                    files, tests = {"solution.py": code}, ("import unittest, solution\nfrom unittest import mock\nclass T(unittest.TestCase):\n"
+                        "    @mock.patch('os.environ', %s)\n    def test_x(self):\n        self.assertEqual(solution.%s(), %r)\n" % (env, f, want))
+                    self.assertEqual(_plain_python(files, tests), want is right)
+                    r = SG.grade(files, [("test_hidden.py", tests)])
+                    self.assertEqual((r["outcome"], r["split"]), ("pass", "pass") if want is right else ("model-failure", "model-failure"), r["detail"])
+
+    @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available")
+    def test_what_the_candidate_sees_of_an_environment_of_any_values(self):
+        """The text that JSON's types give (as before version 12), and only what JSON does not hold, or the system refuses, is left out.
+        No method of a value runs meanwhile."""
+        code = "import os\ndef see():\n    return {k: v for k, v in dict(os.environ).items() if k not in OLD}\nOLD = dict(os.environ)\n"
+        own = ("import collections, enum, os, unittest, solution\nRAN = []\nclass I(enum.IntEnum):\n    A = 5\n    def __str__(self): RAN.append(1); return 'five'\n"
+               "class F(float):\n    def __repr__(self): RAN.append(1); return '7'\nclass L(list):\n    def __iter__(self): RAN.append(1); return iter([9])\n"
+               "class D(dict):\n    def items(self): RAN.append(1); return [('q', 9)]\nclass S(str):\n    def __str__(self): RAN.append(1); return 'no'\n"
+               "    def __eq__(self, o): RAN.append(1); return str.__eq__(self, o)\n    def __hash__(self): RAN.append(1); return str.__hash__(self)\n"
+               "class Lie:\n    @property\n    def __class__(self): RAN.append(1); return str\nNT = collections.namedtuple('NT', 'a b')\nC = []; C += [C, C]\n")
+        for given, seen in (
+                (["{'Z': 8080}", "{'Z': '8080'}", "{'Z': 8080}", "{}"], [{"Z": "8080"}] * 3 + [{}]),
+                (["{'A': 1.5, 'B': -0.0, 'C': 1e22, 'D': F(2.5)}"], [{"A": "1.5", "B": "-0.0", "C": "1e+22", "D": "2.5"}]),
+                (["{'Z': True}", "{'Z': 1}"], [{"Z": "True"}, {"Z": "1"}]), (["{'Z': I.A, 'Y': S('t'), S('X'): 'k'}"], [{"Z": "5", "Y": "t", "X": "k"}]),
+                (["{'Z': None}", "{'Z': 'a'}", "{'Z': None}"], [{}, {"Z": "a"}, {"Z": "None"}]),
+                (["{'A': [1, 'a', None, (3,)], 'B': NT(1, 2), 'C': {1: 'a', None: True}, 'D': L([1]), 'E': D(a=1)}"],
+                 [{"A": "[1, 'a', None, [3]]", "B": "[1, 2]", "C": "{'1': 'a', 'null': True}", "D": "[1]", "E": "{'a': 1}"}]),
+                (["{5: 'x', True: 'y', None: 'z', 1.5: 'w', 'Z': 'v'}", "{'Z': 'v'}"], [{"5": "x", "true": "y", "null": "z", "1.5": "w", "Z": "v"}, {"Z": "v"}]),
+                (["{'A': 1, 'B': %s, 'C': 'c'}" % bad for bad in ("object()", "b'x'", "float('nan')", "[float('inf')]", "10 ** 11000", "C", "Lie()", "{1, 2}", "{(1, 2): 3}",
+                                                                 "'a\\0b'", "'\\ud800'")], [{"A": "1", "C": "c"}] * 11),
+                (["{'A': 1, %s: 'b', 'C': 'c'}" % bad for bad in ("b'x'", "(1, 2)", "'x=y'", "''", "Lie()")] + ["{}"], [{"A": "1", "C": "c"}] * 5 + [{}]),
+                (["{'A': 'a'}", "{'A': object(), 'C': 2}"], [{"A": "a"}, {"C": "2"}])):
+            with self.subTest(given):
+                body = "real = dict(os.environ)\n" + "".join("env = {**real, **%s}; os.environ = env; RAN.clear()\ngot = solution.see()\nself.assertEqual((got, RAN), (%r, []))\n"
+                                                             % pair for pair in zip(given, seen))
+                r = _sg({"solution.py": code}, own + "class T(unittest.TestCase):\n    def test_x(self):\n        " + body.replace("\n", "\n        ") + "pass\n")
+                self.assertEqual((r["outcome"], r["violations"]), ("pass", []), r["detail"])
 
     SIGNAL = ("import signal, threading\ndef raises(*a): raise ValueError\nold = signal.signal(signal.SIGUSR1, raises)\nmain = threading.main_thread().ident\n"
               "threading.Timer(0.4, lambda: signal.pthread_kill(main, signal.SIGUSR1)).start()\n")
@@ -8180,7 +8221,7 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
         g, src = _runner_codec(), SG.RUNNER
         exec("import os, select, sys, time, warnings", g)
         exec(compile("_REFUSED = []\n" + src[src.index("class GraderError("):src.index("class CandidateExit(")], "<runner>", "exec"), g)
-        exec(compile(src[src.index("class Channel:"):src.index("CHAN = Channel(")], "<runner>", "exec"), g)
+        exec(compile(src[src.index("def _json_data("):src.index("CHAN = Channel(")], "<runner>", "exec"), g)
 
         def alarm(signum, frame):
             raise ZeroDivisionError
@@ -8209,6 +8250,7 @@ class S99_TheGradersOwnClockAndPipe(unittest.TestCase):
                     finally:
                         signal.setitimer(signal.ITIMER_REAL, 0)
                     self.assertEqual((type(caught.exception).__name__, channel.gone, channel.timed_out, channel.violations), (error, gone, late, []))
+                    self.assertEqual("was cut off: ZeroDivisionError" in str(g["_REFUSED"][-1]), error == "GraderRefusal", g["_REFUSED"])
                     with self.assertRaises(g["ExecutorTimeout" if late else "ExecutorGone"]):
                         channel.send({})   # nothing follows it
                 finally:

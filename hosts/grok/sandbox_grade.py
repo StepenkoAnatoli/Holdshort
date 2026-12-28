@@ -2452,13 +2452,14 @@ class Chan:
             os._exit(EXIT_VALUE)
         env = m.get("env")   # the variables the test changed since its last message: {"set": {...}, "del": [...]}
         if isinstance(env, dict):
-            try:
-                for k, v in (env.get("set") or {}).items():
-                    _os.environ[str(k)] = str(v)
-                for k in env.get("del") or ():
-                    _os.environ.pop(str(k), None)
-            except BaseException:   # the candidate put something else in place of os.environ: its own view is gone
-                pass
+            for k, v in [*(env.get("set") or {}).items(), *((k, None) for k in env.get("del") or ())]:
+                try:
+                    if v is None:
+                        _os.environ.pop(str(k), None)
+                    else:
+                        _os.environ[str(k)] = str(v)
+                except BaseException:   # no name or text for the system (a NUL), or the candidate put something else in
+                    pass                # place of os.environ: its own view is gone
         return m
 
     def cb(self, op, h, args=list):
@@ -3481,6 +3482,46 @@ def _deep(n):
     return n if n <= 0 else _deep(n - 1)
 
 
+def _json_data(v, within=()):
+    """v in the types that JSON writes, read as the builtin type it is or derives from: no method of the test's runs.
+    within: the containers it is in."""
+    t = type(v)
+    if v is None or t is bool:
+        return v
+    if issubclass(t, str):
+        return _cut(v, None)
+    if issubclass(t, int):
+        return int.__index__(v)
+    if issubclass(t, float):
+        return float.__pos__(v)
+    if len(within) < MAX_DEPTH and not any(v is x for x in within):
+        within += (v,)
+        for base in (list, tuple):
+            if issubclass(t, base):
+                return [_json_data(i, within) for i in base.__iter__(v)]
+        if issubclass(t, dict):
+            return {_json_data(k, within): _json_data(i, within) for k, i in dict.items(v)}
+    raise TypeError("no JSON")
+
+
+def _environment(was):
+    """os.environ as the candidate is to see it. A test can put any mapping in its place, and a number in it ({'PORT': 8080})
+    arrives as its text in JSON's types ('8080', 'True', "[1, 'a']"). What JSON does not hold (an object, bytes, nan) is left
+    out, that entry alone; so is a None under a name that was not there: get() answers None for it. was: what was sent last."""
+    out = {}
+    for k, v in dict(_os.environ).items():
+        if type(k) is not str or type(v) is not str:
+            try:
+                (k, v), = _DECODER.decode(_ENCODER.encode({_json_data(k): _json_data(v)})).items()
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if v is None and k not in was:
+                continue
+            v = str(v)
+        out[k] = v
+    return out
+
+
 class Channel:
     def __init__(self, wfd, rfd, deadline_s):
         self.w, self.r = wfd, rfd
@@ -3520,9 +3561,10 @@ class Channel:
             raise ExecutorGone("the candidate process has ended")
 
     def whole(self, fn, *a):
-        """fn(*a), an exchange with the candidate's process: from a request until its answer is read. An error in the middle of
-        it (no memory, a signal handler of the test's that raises) ends the channel, and is noted: the candidate was not asked
-        or not heard, so what the test sees from then on is not what plain Python would show it. A wrong answer passed the split
+        """fn(*a), an exchange with the candidate's process: from a request until its answer is read. An error that comes out of
+        the middle of it (no memory, a signal handler of the test's that raises) ends the channel, and is noted: the candidate was
+        not asked or not heard, so what the test sees from then on is not what plain Python would show it. Not every such error
+        comes out: a ValueError that a handler raises while the answer is decoded is taken for a malformed message, a violation. A wrong answer passed the split
         run that way, and an answer that was left unread made an honest candidate a security-failure (review of 7fdce13b)."""
         try:
             return fn(*a)
@@ -3547,8 +3589,7 @@ class Channel:
             obj["d"] = drops
         if CODEC.hashed:
             obj["hc"], CODEC.hashed = sorted(CODEC.hashed), set()
-        # a test can put any mapping in its place, with values that are no strings: the candidate does not see those
-        cur = {k: v for k, v in dict(_os.environ).items() if isinstance(k, str) and isinstance(v, str)}
+        cur = _environment(self.env_sent)
         if cur != self.env_sent:
             obj["env"] = {"set": {k: v for k, v in cur.items() if self.env_sent.get(k) != v},
                           "del": sorted(k for k in self.env_sent if k not in cur)}
