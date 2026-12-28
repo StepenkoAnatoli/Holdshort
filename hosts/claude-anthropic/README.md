@@ -240,6 +240,7 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
 - **The run stops at the first invalid call** (an HTTP error, another model, cache usage, a malformed reply, an unsettled
   call, a grader crash). The label is `invalid-run` by then, and each such call books its worst case, so a rejected key costs one
   headroom probe's worst case in the ledger, not 79. `stopped` in `results.json` names the call and the reason.
+- **A run takes one model**, and `run` refuses more. Until `results.json` says `complete: true`, its label is `not-qualified` or `invalid-run`.
 - **No run is resumed.** `--out` must be a new or empty folder; run the model again from the start.
 
 `results.json` is written after every paid reply, before it is graded, and says `complete: true` only at the end. The

@@ -533,6 +533,55 @@ class Runner(Started):
         doc = json.loads((self.dir / "o" / "run.json").read_text(encoding="utf-8"))
         self.assertEqual((doc["stop-at-usd"], doc["budget-usd"]), (4.5, 100))
 
+    def test_r29_a_run_takes_exactly_one_model(self):
+        """Codex on 435f2a6c: in a run of two, the first kept its qualifying label when the second stopped the run."""
+        for i, (model, extra) in enumerate((([HAIKU, SONNET], ()), ([HAIKU, HAIKU], ()), ([HAIKU], ("--models", SONNET)))):
+            with self.subTest(model=model, extra=extra):
+                self.refused(self.run_it(self.good() + self.good(SONNET), model=model, out=f"m{i}", extra=extra), "takes one model")
+                self.assertFalse((self.dir / f"m{i}").exists())
+        self.assertFalse((self.dir / "state-root").exists())
+        self.assertFalse((self.dir / "requests.jsonl").exists())
+
+    def test_r30_no_saved_label_qualifies_before_the_run_is_complete(self):
+        """Codex on 435f2a6c, the same class in a run of one: its last saves before the final one had the final label."""
+        review = lambda t, text: {"outcome": "needs-review" if t["id"] == self.tasks[1]["id"] else "pass", "detail": "split"}
+        real, result = os.replace, lambda doc: (doc["complete"], *(doc["models"][HAIKU][k] for k in ("label", "status", "complete")))
+        for label, grade in (("smoke-qualified", "fake"), ("needs-review", review)):
+            for end in ("whole", "the last save fails", "killed at the last save"):
+                with self.subTest(label, end=end):
+                    saved, out = [], f"{label}-{end}".replace(" ", "-")
+
+                    def replace(src, dst):
+                        if Path(dst).name == "results.json":
+                            doc = json.loads(Path(src).read_bytes())
+                            if doc["complete"] and end != "whole":
+                                if end.startswith("killed"):
+                                    os.kill(os.getpid(), signal.SIGKILL)
+                                raise OSError(5, "Input/output error")
+                            saved.extend([result(doc)] if doc["models"] else [])
+                        return real(src, dst)
+                    with mock.patch.object(os, "replace", replace):
+                        if end.startswith("killed"):
+                            pid = os.fork()
+                            if pid == 0:
+                                try:
+                                    self.run_it(self.good(), grade=grade, out=out)
+                                finally:
+                                    os._exit(0)
+                            self.assertEqual(os.WTERMSIG(os.waitpid(pid, 0)[1]), signal.SIGKILL)
+                            self.read_results(out)
+                        else:
+                            rc = self.run_it(self.good(), grade=grade, out=out)
+                    final = (True, label, label, True)
+                    if end == "whole":
+                        self.assertEqual((rc, saved.pop()), (0, final))
+                        self.assertIn(f"=> {label} ", self.out)
+                    elif end == "the last save fails":
+                        self.assertIsInstance(rc, OSError)
+                        self.assertNotIn(f"=> {label}", self.out)
+                    self.assertEqual(set(saved) - {(False, "not-qualified", "not-qualified", False)}, set(), "saved while the run was not complete")
+                    self.assertEqual(result(self.results), final if end == "whole" else (False, "not-qualified", "not-qualified", False))
+
     def test_r8_no_run_is_resumed_or_written_over(self):
         script = self.good()
         script[2] = {"status": 500, "body": {}}
@@ -554,7 +603,7 @@ class Runner(Started):
 
     def test_r9_everything_is_checked_before_the_first_call(self):
         me = str(self.dir)
-        cases = {"--budget-usd": dict(budget="nan"), "finite number": dict(budget="0"), "more than once": dict(model=[HAIKU, HAIKU]),
+        cases = {"--budget-usd": dict(budget="nan"), "finite number": dict(budget="0"),
                  "one spend ledger per user": dict(extra=("--ledger", me + "/other.jsonl")),
                  "--out is inside the repository": dict(out=str(HOST / "o")),
                  "--request-log is inside the repository": dict(extra=("--request-log", str(ROOT / "r.jsonl"))),
@@ -732,11 +781,9 @@ class Runner(Started):
                 m = self.results["models"][HAIKU]
                 self.assertEqual((m["label"], [x["outcome"] for x in m["attempts"] + m["repeats"]]), ("not-qualified", ["pass"] * (call - 1)))
 
-    def test_r21_the_last_call_may_use_the_room_but_no_next_model_starts(self):
+    def test_r21_the_last_call_may_use_the_room(self):
         self.assertEqual(self.spoil_disk_at(5, self.good()), 0, self.out)
         self.assertEqual((self.results["complete"], self.results["models"][HAIKU]["label"]), (True, "smoke-qualified"))
-        self.assertEqual(self.spoil_disk_at(5, self.good() + self.good(SONNET), model=[HAIKU, SONNET], out="two"), 2)
-        self.assertEqual((len(self.mock.requests), self.results["stopped"]["model"], self.results["stopped"]["call"]), (5, SONNET, "headroom"))
 
     def test_r22_no_call_is_paid_for_when_the_folder_is_gone(self):
         def gone(n):
@@ -796,10 +843,6 @@ class Runner(Started):
                 self.kept_whole(f"i{call}", HAIKU, call - 1)
                 self.assertIsInstance(rc, OSError)
                 self.assertIs(self.results["complete"], False)
-        with self.subTest("the first task of a later model"):
-            self.no_new_files_from(7, self.good() + self.good(SONNET), model=[HAIKU, SONNET], out="two")
-            self.assertEqual(len(self.mock.requests), 7)
-            self.kept_whole("two", SONNET, 1)
 
     def test_r25_a_folder_that_cannot_take_what_a_run_needs_is_refused_before_any_call(self):
         """Whatever the run makes in --out before its first call, with no space for it nothing is sent."""

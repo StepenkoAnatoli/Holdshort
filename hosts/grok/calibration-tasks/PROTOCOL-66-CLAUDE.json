@@ -7,7 +7,7 @@
   "stop-at-the-first-invalid-call": "the run ends at the first invalid-run attempt or invalid headroom probe: nothing can be concluded about the model any more, and a failed call is booked at its worst case, so going on would fill the spend ledger"
  },
  "before-any-run": "tools/validate_calibration_tasks.py passes on the private tasks (every reference in both runs), on the machine of the run",
- "budget": "the run stops before a call whose worst case would take the cost of the run's own calls past --budget-usd, whatever other runs on the ledger do, or this user's Anthropic spend ledger past its stop-at ($4.50; hard cap $5.00). A stopped run is incomplete, qualifies no model (the ones it finished included) and is labelled not-qualified, unless it is invalid-run",
+ "budget": "the run stops before a call whose worst case would take the cost of the run's own calls past --budget-usd, whatever other runs on the ledger do, or this user's Anthropic spend ledger past its stop-at ($4.50; hard cap $5.00). A stopped run is incomplete, does not qualify its model and is labelled not-qualified, unless it is invalid-run",
  "categories": {
   "adversarial": {
    "all-must-pass": [
@@ -72,7 +72,7 @@
   "version": 12
  },
  "execution-path-sha256": {
-  "hosts/claude-anthropic/calibrate_claude.py": "dbf1cf809e0832e6cf3f1a7a3f04b2f01047ebd846a5f523182ec949959eabba",
+  "hosts/claude-anthropic/calibrate_claude.py": "add45b89db79ddad0f0a8a06e28fe399f2195f698dff1ac529e3871ab65834fb",
   "hosts/claude-anthropic/claude_anthropic.py": "978110c31ea63219eb9ffa6e2ae37eed9efed53ceff6e8f07878d754933d8e1d",
   "hosts/claude-anthropic/claude_run_policy.py": "4e28ce60f51cc250be80c45c5805c89d963979742194015a21d983eea6b2cb4a",
   "hosts/grok/calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
@@ -157,7 +157,7 @@
   "messages": "one plain-text user message: the task's instructions (the text PROTOCOL-66 sends as the system message), a blank line, the task; the headroom probe has no instructions",
   "not-sent": "no system prompt, cache_control, thinking, effort, temperature or tools (the cold-cache rule in CLAUDE.md and the qualified billing scope). The models then think as they do by default, and thinking counts within max_tokens. This is not PROTOCOL-66's low reasoning effort at temperature 0, so the two protocols' results are no like-for-like comparison"
  },
- "runs": "one run per model, in the order of `models`, each with its own output folder: a run that is cut off then spoils no other model's result. Each is complete or qualifies nothing",
+ "runs": "a run takes exactly one model; one run per model, in the order of `models`, each with its own output folder: a run that is cut off then spoils no other model's result. Each is complete or qualifies nothing: until results.json says complete: true, the label in it is not-qualified, or invalid-run",
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
  "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66_claude.PROTOCOL_SHA256",
  "task-manifest-sha256": "928554e69adf67d1d3848eee4e85b2b43101c74ab1a4b2d78d95c51579a3b27a",

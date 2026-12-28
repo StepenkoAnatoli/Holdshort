@@ -254,7 +254,7 @@ def plan(args, launch: dict) -> int:
         f = forecast(every, room)
         _show(f"ALL {len(args.models)} MODELS, one after the other on the one ledger", f)
         certain = certain and f["certain"]
-        print("  One run per model, each with its own --out, keeps the result of a model that finished when a later one is cut off.")
+        print("  A run takes one model. Each has its own --out, so a model that is cut off spoils no other model's result.")
     print("\nThe owner decides on the models and on max_tokens: " + (
         "everything above finishes for certain." if certain else "NOT everything above is certain to finish under the stop-at."))
     return 0
@@ -375,10 +375,13 @@ class Run:
         return rec
 
 
-def classify(attempts, repeats, probe, protocol) -> dict:
-    """PROTOCOL-66's rule as the Grok runner applies it (a missing call makes the run incomplete)."""
-    c = C.classify66(attempts, repeats, probe, protocol)
-    c["reasons"] = [r.replace("the requested model / provider xAI", "the requested model") for r in c["reasons"]]
+def classify(attempts, repeats, probe, protocol, finished: bool = True) -> dict:
+    """PROTOCOL-66's rule as the Grok runner applies it (a missing call makes the run incomplete). A run that is not finished
+    is judged as one that was cut off: its label is never smoke-qualified or needs-review, whatever it holds."""
+    c = C.classify66(attempts, repeats, probe, protocol, budget_exhausted=not finished)
+    c["complete"] = c["complete"] and finished
+    c["reasons"] = [r.replace("the requested model / provider xAI", "the requested model").replace("incomplete run (budget exhausted)", "incomplete run")
+                    for r in c["reasons"]]
     return c
 
 
@@ -412,15 +415,12 @@ def prepare(args, launch: dict) -> tuple[Run, dict]:
         _refuse(f"the grading sandbox is unavailable ({why})")
     if not CA.has_key():
         _refuse(f"{CA.KEY_ENV} is not set")
-    prices, bodies = {}, []
-    for model in args.models:
-        mine = run_bodies(model, tasks, protocol)
-        prices[model] = CA.pinned_rates(model, max(CA.prompt_tokens_estimate(b) for b in mine))
-        for b in mine:
-            why = CA.preflight_problem(b, args.qualification, prices[model])
-            if why:
-                _refuse(f"{model}: {why}")
-        bodies += mine
+    (model,), bodies = args.models, run_bodies(args.models[0], tasks, protocol)
+    prices = {model: CA.pinned_rates(model, max(CA.prompt_tokens_estimate(b) for b in bodies))}
+    for b in bodies:
+        why = CA.preflight_problem(b, args.qualification, prices[model])
+        if why:
+            _refuse(f"{model}: {why}")
     args.ledger, why = CA.spend_ledger_problem(args.ledger)
     why = why or CA.ledger_account_problem(args.ledger)
     if why:
@@ -458,8 +458,8 @@ def paid_run(args, launch: dict) -> int:
         args.out.mkdir(parents=True, exist_ok=True)
         _write_new(args.out / "run.json", run_bytes)   # of two runs started on one folder, the second ends here
         _write_new(args.out / "protocol.json", launch["protocol-bytes"])   # read by claude_run_policy.py
-        for model in args.models:   # here, not at the first reply: a full disk would have no inode for them then
-            (args.out / "replies" / model).mkdir(parents=True)
+        # here, not at the first reply: a full disk would have no inode for the folders then
+        (args.out / "replies" / args.models[0]).mkdir(parents=True)
         _write_new(args.out / "reply.room", b"")
     except OSError as exc:
         _refuse(f"--out {args.out}: {exc}")
@@ -470,7 +470,7 @@ def paid_run(args, launch: dict) -> int:
     results = {"protocol-sha256": launch["protocol-sha256"], "execution-path-sha256": protocol["execution-path-sha256"],
                "run-sha256": hashlib.sha256(run_bytes).hexdigest(), "models": {}}
     try:
-        kept = C._Results(args.out, args.ledger, results, len(args.models) << 20)
+        kept = C._Results(args.out, args.ledger, results, 1 << 20)
     except OSError as exc:
         _refuse(f"--out {args.out}: {exc}")
 
@@ -481,10 +481,7 @@ def paid_run(args, launch: dict) -> int:
     except ValueError:   # not the main thread
         before = None
     try:
-        for model in args.models:
-            if not one_model(run, model, results, kept):
-                break
-        raw = kept.finish(complete="stopped" not in results)
+        raw = the_calls(run, args.models[0], results, kept)
         (args.out / "reply.room").unlink(missing_ok=True)
     finally:
         if before is not None:
@@ -495,21 +492,25 @@ def paid_run(args, launch: dict) -> int:
     return 0 if results["complete"] else 2
 
 
-def one_model(run: Run, model: str, results: dict, kept) -> bool:
-    """Run one model to its end; False when the whole run stops here. results.json is saved after every paid reply."""
+def the_calls(run: Run, model: str, results: dict, kept) -> bytes:
+    """Every call of the run, to its end or to where it stops. results.json is saved after every paid reply; only the last
+    save, the one that says complete: true, holds the label that the run ends with. Returns that file's bytes."""
     attempts, repeats, state = [], [], {"probe": None, "call": "headroom"}
 
-    def note() -> dict:
+    def judge(finished: bool) -> dict:
         probe = state["probe"]
-        c = classify(attempts, repeats, probe, run.protocol)
+        c = classify(attempts, repeats, probe, run.protocol, finished)
         recs = attempts + repeats + ([probe] if probe else [])
         results["models"][model] = {
             **c, "status": c["label"], "cut-replies": cut_replies(attempts, repeats, probe), "headroom": probe, "reported-models": sorted({str(x["model-reported"]) for x in recs}),
             "cost-usd": round(sum(x["cost-usd"] for x in recs), 8),
             "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in recs),
             "attempts": attempts, "repeats": repeats}
-        kept.save()
         return c
+
+    def note() -> None:
+        judge(False)
+        kept.save()
 
     def one(tid: str, name: str, into: list) -> None:
         state["call"] = name
@@ -535,13 +536,16 @@ def one_model(run: Run, model: str, results: dict, kept) -> bool:
         paid = len(attempts) + len(repeats) + (state["probe"] is not None)
         when = "after" if isinstance(exc, Stopped) else "before"
         results["stopped"] = {"model": model, "call": state["call"], "when": when, "calls-made": paid, "why": str(exc)}
-        C._say(f"STOP {when} {model} {state['call']} ({paid} calls of this model made): {exc}")
-    finally:   # whatever ends the run, what this model has so far is kept; cut short, it is "incomplete run"
-        c = note()
+        C._say(f"STOP {when} {model} {state['call']} ({paid} calls made): {exc}")
+    finally:   # whatever ends the run, what it has so far is kept
+        note()
+    finished = "stopped" not in results
+    c = judge(finished)
+    raw = kept.finish(complete=finished)   # before the label is said
     cut = results["models"][model]["cut-replies"]
     C._say(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']} => "
            f"{c['label']} {c['reasons']}; {cut['total']} replies cut at max_tokens {cut['by-category']}")
-    return "stopped" not in results
+    return raw
 
 
 def main(argv, launch: dict | None = None) -> int:
@@ -555,7 +559,8 @@ def main(argv, launch: dict | None = None) -> int:
     p.add_argument("--max-tokens", type=int, help="what if every request had this max_tokens; no run takes it")
     p.add_argument("--after", type=Path, nargs="+", default=[], help="the --out folders of finished runs: shows what they measured")
     r = sub.add_parser("run", help="PAID calls: only on the owner's explicit \"run\" for this run")
-    r.add_argument("--models", nargs="+", choices=models, required=True)
+    r.add_argument("--models", nargs="+", action="extend", choices=models, required=True, metavar="MODEL",
+                   help=f"exactly one of {', '.join(models)}")
     r.add_argument("--budget-usd", type=float, required=True, help="the most this run's own calls may cost; no call starts "
                    "unless its worst case still fits. The stop-at on the whole ledger holds as well")
     r.add_argument("--qualification", type=Path, required=True, help="the host-reviewed billing qualification record")
@@ -564,6 +569,8 @@ def main(argv, launch: dict | None = None) -> int:
     r.add_argument("--ledger", type=Path, help="this user's Anthropic spend ledger (the default; no other is taken)")
     r.add_argument("--private-dir", type=Path, help=f"the private tasks (default {C.CS.PRIVATE_DEFAULT})")
     args = ap.parse_args(argv)
+    if args.cmd == "run" and len(args.models) != 1:
+        raise SystemExit("refusing: a run takes one model. Start one run for each, one after the other, each with its own --out")
     if len(set(args.models)) != len(args.models):
         raise SystemExit("refusing: --models names a model more than once")
     use_pinned_manifest(launch["protocol"])
