@@ -537,6 +537,29 @@ class KeptInputs(unittest.TestCase):
                 self.inputs.chmod(mode)
                 self.kept()
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root may read any file")
+    def test_an_interrupt_where_the_decision_file_may_not_be_read(self):
+        # Codex's eighth review of #364: a whole decision that this umask shuts was taken for none, and lost its inputs
+        write = Path.write_bytes
+        for umask in (0o777, 0o477):
+            for what, size, left in (("whole", None, 1), ("half way", -9, 0), ("before", 0, 0)):
+                with self.subTest(oct(umask), what=what):
+                    self.out = self.dir / f"{umask}-{what}.json"
+                    self.inputs = self.out.with_name(self.out.name + ".inputs")
+
+                    def interrupted(path, data, what=what, size=size):
+                        if what != "before":
+                            write(path, data[:size])
+                            self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o400, 0)
+                        raise KeyboardInterrupt
+                    before = os.umask(umask)
+                    try:
+                        with mock.patch.object(Path, "write_bytes", interrupted), self.assertRaises(KeyboardInterrupt):
+                            self.run_here()
+                    finally:
+                        os.umask(before)
+                    self.assertEqual(len(self.private()), left)
+
     def test_an_interrupt_leaves_no_part_file_where_the_decision_was_there_before(self):
         path = self.kept()["inputs"]
         path.unlink()

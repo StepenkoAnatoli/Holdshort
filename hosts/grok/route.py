@@ -590,10 +590,14 @@ def why_nothing_beside(path: Path) -> str | None:
 
 def _is_whole(path: Path, data: bytes) -> bool:
     """Whether `path` holds `data`. It is asked after an interrupt, before the inputs are taken away, so it reads no more
-    than it needs of what may be another, big file, and whatever goes wrong here means no: nothing may skip the rest."""
+    than it needs of what may be another, big file, and whatever goes wrong here means no: nothing may skip the rest. A
+    file that may not be read, as one just written under a umask of 0777, is judged by its size."""
     try:
-        with open(path, "rb") as f:
-            return f.read(len(data) + 1) == data
+        try:
+            with open(path, "rb") as f:
+                return f.read(len(data) + 1) == data
+        except PermissionError:
+            return os.stat(path).st_size == len(data)
     except BaseException:
         return False
 
