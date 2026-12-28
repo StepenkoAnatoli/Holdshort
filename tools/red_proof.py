@@ -24,6 +24,8 @@ failed, or an assertion in a callback or a __del__, as far as Python tells of it
 On the older commit: another assertion failed, or one in the code under test. Also a usage error.
 Exit 1, "NOT PROVEN", otherwise: the test passes on the older commit, or fails at an assertion on the fix.
 130 or 128+n: stopped by a signal; nothing is proven.
+Where output is lost (its reader is gone, the disk is full), the exit code is 2, also if it is only stderr's and the
+report on stdout is whole. A stderr closed from the start loses nothing that was asked for: the verdict stays.
 
 --test   <file>::<test>. Python (.py): Class.test_method, or test_method where one class has it. Node (.js, .mjs,
          .cjs): the title of a test() or it(), exactly. A subtest, made with t.test(), cannot be named: name its outer test.
@@ -755,16 +757,33 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(s, handler)
 
 
+def _command() -> int:
+    """main(), and exit code 2 where output was lost: its reader is gone, or a disk is full. Python's own code would be 1,
+    which is a verdict here, or 120."""
+    lost = sys.stdout is None           # closed by the caller. Without a stderr, print() would write its text to stdout
+    sys.stdout, sys.stderr = (stream or open(os.devnull, "w", encoding="utf-8") for stream in (sys.stdout, sys.stderr))
+    try:
+        code = main()
+        if lost:
+            raise OSError("stdout is closed")
+        sys.stdout.flush()
+    except SystemExit as e:             # argparse
+        code = e.code
+    except Exception as e:
+        code = INCONCLUSIVE
+        with contextlib.suppress(OSError):
+            print(f"red_proof: the report is not complete: {type(e).__name__}: {e}", file=sys.stderr)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except OSError:
+            lost = True
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())      # Python flushes it once more
+    return INCONCLUSIVE if lost else code
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--run-python-test"]:      # started with -I
         raise SystemExit(main())
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    try:
-        code = main()
-        sys.stdout.flush()
-    except Exception as e:      # a full stdout, say, or one whose reader is gone: Python's own exit code 1 is a verdict here
-        code = INCONCLUSIVE
-        print(f"red_proof: the report is not complete: {type(e).__name__}: {e}", file=sys.stderr)
-        if sys.stdout is not None:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())      # Python flushes it once more
-    raise SystemExit(code)
+    raise SystemExit(_command())

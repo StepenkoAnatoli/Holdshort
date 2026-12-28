@@ -81,7 +81,8 @@ class Repo(unittest.TestCase):
         return [sys.executable, str(TOOL), "--test", test, "--assert", text, "--fix", fix, *args]
 
     def env(self) -> dict:
-        return {**os.environ, "TMPDIR": str(self.tmp), "TEMP": str(self.tmp), "TMP": str(self.tmp),
+        # a caller's PYTHONUNBUFFERED would hide what happens to buffered output
+        return {**{k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}, "TMPDIR": str(self.tmp), "TEMP": str(self.tmp), "TMP": str(self.tmp),
                 "ANTHROPIC_API_KEY": CANARY, "LC_CANARY": CANARY, "LC_TIME": "C", "PYTHONPATH": str(self.repo)}
 
     def prove(self, *args: str, **kwargs) -> subprocess.CompletedProcess:
@@ -428,20 +429,38 @@ class Python(Repo):
         self.assertIn("\n  many/09\n  and 20 more\n", p.stderr)
 
     @unittest.skipIf(os.name == "nt", "another kind of pipe there")
-    def test_a_report_that_cannot_be_written_is_no_verdict(self):
-        # break test of 936f5957: a traceback and exit code 1, which means not proven
+    def test_lost_output_is_no_verdict(self):
+        # break test of 936f5957, and its check on 04c5198f: exit code 1, which means not proven, or Python's own 120
         self.two(suite(WANT))
-        read, write = os.pipe()
-        os.close(read)
-        full = [os.open("/dev/full", os.O_WRONLY)] if os.path.exists("/dev/full") else []
-        for fd in (write, *full):
-            with self.subTest(fd):
-                p = subprocess.run(self.command(), cwd=self.repo, env=self.env(), stdout=fd, stderr=subprocess.PIPE, text=True)
+        usage = [sys.executable, str(TOOL), "--no-such-option"]
+        refused = self.command(fix="no-such-commit")
+        cases = [("plain", None, None, 0), ("stdout gone", "gone", None, 2), ("both gone", "gone", "gone", 2),
+                 ("stderr gone", None, "gone", 2), ("stdout shut", "shut", None, 2), ("stderr shut", None, "shut", 0)]
+        if os.path.exists("/dev/full"):
+            cases += [("stdout full", "full", None, 2), ("stderr full", None, "full", 2), ("both full", "full", "full", 2)]
+
+        def end(how, fd):       # in the child, before Python starts
+            if how == "shut":
                 os.close(fd)
-                self.assertEqual(p.returncode, 2, p.stderr)
-                # the last thing said, so that Python adds no traceback of its own
-                self.assertRegex(p.stderr.splitlines()[-1], "^red_proof: the report is not complete: ")
-                self.assertEqual(os.listdir(self.tmp), [])
+            elif how == "full":
+                os.dup2(os.open("/dev/full", os.O_WRONLY), fd)
+            elif how == "gone":
+                read, write = os.pipe()
+                os.close(read)
+                os.dup2(write, fd)
+        for unbuffered in ({}, {"PYTHONUNBUFFERED": "1"}):
+            for what, out, err, code in cases:
+                for command, want in ((self.command(), code), (usage, 2), (refused, 2)):
+                    with self.subTest(what, command=command[2], unbuffered=unbuffered, want=want):
+                        p = subprocess.run(command, cwd=self.repo, env={**self.env(), **unbuffered}, text=True, timeout=300,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           preexec_fn=lambda: (end(out, 1), end(err, 2)))
+                        self.assertEqual(p.returncode, want, p.stdout + p.stderr)
+                        self.assertNotIn("Exception ignored", p.stderr)
+                        self.assertNotIn("may hold local paths", p.stdout)
+                        self.assertEqual(os.listdir(self.tmp), [])
+                        if out and not err and command == self.command():
+                            self.assertRegex(p.stderr.splitlines()[-1], "^red_proof: the report is not complete")
 
     def test_a_test_reads_an_empty_stdin(self):
         self.two(suite(f"self.assertEqual(sys.stdin.read(), '')\n{WANT}"))
