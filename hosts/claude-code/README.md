@@ -348,10 +348,14 @@ also where the route and the Brief stay the same (`brief-fingerprint` then stays
 
 `replay(taskId, seq, { traceDir })`, exported by `route.mjs`, makes a stored decision again from its request, its kept
 policy, the ledger before it and the usage readings with a time up to its own. It returns the file as stored and as made
-again, and writes nothing. It cannot give the same digest for:
+again, and writes nothing. **A difference between the two means that the adapter or the inputs changed since, not that
+the old decision was wrong**; compare them, nothing else reports it. A policy is read as `decide` read it: the decision
+file says so (`policy-read-from`) where that was under `trace/policies/`, by whose place an archived revision keeps its
+old rules. The policy's typed references are not resolved again; they were when it was decided. It cannot give the same
+digest for:
 
-- a decision whose words the adapter has changed since: check out the adapter of its day (the commit that added the
-  decision, or the one before);
+- a decision whose words or figures the adapter has changed since: check out the adapter of its day (the commit that
+  added the decision, or the one before);
 - a request that was stored redacted;
 - a decision before which a usage reading was pasted later with an earlier time.
 
@@ -1434,7 +1438,9 @@ revision was frozen with keeps the archived text rule, a case-insensitive match 
 expect, so the hand-walked goldens and every archived revision's tests stand unchanged. The content is the identity, not
 the folder or the label: the sha256 of the policy's canonical JSON must be its frozen copy's, or that copy's with the
 `usage-windows` block removed (the feature-off form the tests read); `route.mjs` holds the 18 digests as
-`ARCHIVED_CONTENT_SHA256` and a test pins them to `trace/policies/host-policy-<n>.json`. So a relabelled or edited copy
+`ARCHIVED_CONTENT_SHA256`, and two more: revisions 2 and 3 each decided once with other content, before their frozen
+copy was made, and that content was recovered later (`trace/policies/99c3f798....json` and `ed888a35....json`). A test
+pins all 20 to the files in `trace/policies/`. So a relabelled or edited copy
 is read structurally, wherever it is placed, as is every other policy: the live policy, a copy outside
 `trace/policies/`, any revision from 10, and any policy with contracts. The content is checked at each decision, so a
 loaded copy that a caller edits in memory is read structurally too. The folder is matched as spelled, `trace/policies`

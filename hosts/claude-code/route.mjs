@@ -597,13 +597,18 @@ export function policyRoot(path) {
 // recorded under it are reproduced as they were made. The content is its identity, not the folder or the label (GPT
 // review of #193: a policy placed there with an archived label would otherwise switch structural Gate 3 off): the
 // sha256 of its canonical JSON must be its frozen copy's, or that copy's with the usage-windows block removed (the
-// feature-off form the tests read). Every other policy is read structurally (gate3). A test pins these digests to
-// trace/policies/host-policy-<n>.json
+// feature-off form the tests read). Two revisions decided before their frozen copy was made, with other content: that
+// content is the third digest of revisions 2 and 3. Its bytes were recovered from this repository's history (the
+// hosts/claude-code/host-policy.json of fc718b7b and of ed782631) and stand in trace/policies/ under the sha256 the
+// decisions name (docs/evidence/README.md, 'Policies of the first decisions'). Every other policy is read structurally
+// (gate3). A test pins these digests to the files of trace/policies/
 export const ARCHIVED_REVISION = /^host-policy-[1-9]$/;
 export const ARCHIVED_CONTENT_SHA256 = Object.freeze({
   'host-policy-1': ['851c04f96cd2c78a95306e2a2bf5fe500ab54189f6e5f4b79b61adc3e177993e', '2396b9171fbeba832691a982bac9862ae5306e2aba56aa7e61f0c46468613362'],
-  'host-policy-2': ['49ba688f29cc3c236b73bfae0a3528a723089f3416f6f20dfcfd5baed3557057', 'd521a4dd6dd689a725fc829c186ecf10344df33b8f6474b5994cdc1825bd7b34'],
-  'host-policy-3': ['ac98e2efeb9231e19a01b0f754ad54d0ea5a20abea18a63b640287677352af48', 'b86e18ae3d505d18c14aadc999bccca87e9d162f43952496860d541fcada3e48'],
+  'host-policy-2': ['49ba688f29cc3c236b73bfae0a3528a723089f3416f6f20dfcfd5baed3557057', 'd521a4dd6dd689a725fc829c186ecf10344df33b8f6474b5994cdc1825bd7b34',
+    'c7997cd6f5734738869bccffaeeb3c8ec250b6ff837485ebe8e709c505a3b3b4'],
+  'host-policy-3': ['ac98e2efeb9231e19a01b0f754ad54d0ea5a20abea18a63b640287677352af48', 'b86e18ae3d505d18c14aadc999bccca87e9d162f43952496860d541fcada3e48',
+    '1a571e16f422d5b5e36b5cc379248b4b2cf8464bfa94f005405ffcfa20d57ca3'],
   'host-policy-4': ['43b07e6dbec99d52135c93e314b1051fab5436c1733fc1791b1269a6532f7d69', '1ca92be011395796174dfb55643effafa4a5b4255cec763436bbfb7939a2c312'],
   'host-policy-5': ['254d6768c9ef6c5bcff809a03d3fcffd9dd2387a2708c1532a27b346096445e5', 'df8f2ab99381f415e38c31f92716ea28b9fa0a2048ae90fdfce72052bde23503'],
   'host-policy-6': ['c3f8d567e3117ff275ecc236dc635fb92dfae4d88db49385aed37d863a2fcc52', 'da28f91d22a971bc1b547d96e9624be276c2f69c4d38677290f265a952de7829'],
@@ -628,11 +633,12 @@ const POLICY_BYTES = new WeakMap();
 const POLICY_FROZEN = new WeakSet();
 export function loadPolicy(path = DEFAULT_POLICY) {
   // typed production references resolve against the policy file's directory, never against --trace (E1)
-  return loadPolicyAt(path, policyRoot(path));
+  const root = policyRoot(path);
+  return loadPolicyAs(path, root, root !== dirname(resolve(path)));
 }
-function loadPolicyAt(path, root) {
+// `root` null: its references are not resolved. `frozen`: read as a copy under <root>/trace/policies/ is
+function loadPolicyAs(path, root, frozen) {
   const { json: p, bytes } = readJsonBytes(path, 'policy', true);
-  const frozen = root !== dirname(resolve(path));
   checkPolicyObject(p, root, frozen);
   if (frozen && archivedContent(p)) ARCHIVED_TEXT_RULE.add(p);
   if (frozen) POLICY_FROZEN.add(p);
@@ -4009,7 +4015,11 @@ function decision(req, policy, records, catMap, { probe = null, readings = [] } 
 function policyBindings(policy) {
   return {
     'policy-revision': policy['policy-revision'] ?? null, 'policy-sha256': POLICY_SHA256.get(policy),
-    holdshort: policy.holdshort ?? null, harness: `${policy.harness.id}@${policy.harness.version ?? 'unknown'}`
+    holdshort: policy.holdshort ?? null, harness: `${policy.harness.id}@${policy.harness.version ?? 'unknown'}`,
+    // where it was read, when that was <root>/trace/policies/: its bytes do not tell, and there an archived revision is
+    // read by its old rules (loadPolicyAs). The copy decide keeps always stands there, so replay goes by this and not
+    // by the copy's place (Codex's first review of #364)
+    ...(POLICY_FROZEN.has(policy) ? { 'policy-read-from': 'trace/policies' } : {})
   };
 }
 
@@ -4110,10 +4120,9 @@ function decideLocked(req, { policyPath = DEFAULT_POLICY, traceDir = DEFAULT_TRA
 
 // a stored decision made again from what the trace keeps: its request, its policy (trace/policies/, by its sha256), the
 // ledger before it and the usage readings taken by its time. Returns the file as stored and as this adapter makes it now;
-// nothing is written. A typed reference of the policy is read under the folder that holds the trace, unless policyDir says
-// another. The words of a Brief are the adapter's own, so an older decision may need the adapter of its day (README
+// nothing is written. The words of a Brief are the adapter's own, so an older decision may need the adapter of its day (README
 // 'Replaying a decision'); a request stored redacted cannot give the same decision again
-export function replay(taskId, seq, { traceDir = DEFAULT_TRACE, policyDir = dirname(resolve(traceDir)) } = {}) {
+export function replay(taskId, seq, { traceDir = DEFAULT_TRACE } = {}) {
   checkTaskId(taskId);
   const records = readLedger(traceDir);
   const at = records.findIndex((r) => r.kind === 'decision' && r['task-id'] === taskId && r.seq === seq);
@@ -4124,7 +4133,10 @@ export function replay(taskId, seq, { traceDir = DEFAULT_TRACE, policyDir = dirn
   const holds = (f) => { try { return sha256(readRegular(join(dir, f)).bytes) === sum; } catch { return false; } };
   const kept = !isStr(sum) || !existsSync(dir) ? undefined : [`${sum}.json`, ...folderNames(dir, 'policies folder of the trace').sort()].find(holds);
   if (!kept) throw refused(`the policy decision seq ${seq} of ${taskId} was made under (sha256 ${sum}) is not in the trace\'s policies folder: it cannot be made again`);
-  const policy = loadPolicyAt(join(dir, kept), policyDir);
+  // read as decide read it, whatever the copy's place. A decision from before decisions had a digest does not say how: an
+  // archived revision was then read by the old rules, the only ones there were. Its typed references are not resolved
+  // again: they were when it was decided, they only let a policy load or not, and where they lie is not recorded
+  const policy = loadPolicyAs(join(dir, kept), null, !Object.hasOwn(stored, 'decision-sha256') || stored.bindings['policy-read-from'] === 'trace/policies');
   const before = records.slice(0, at);
   const readings = policy['usage-windows'] ? readUsage(traceDir).filter((u) => isoMs(u.ts) <= isoMs(stored.request.now)) : [];
   return { stored, again: decisionFile(stored.request, policy, before, categoryMap(traceDir, before), readings).file };

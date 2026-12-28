@@ -98,7 +98,16 @@ sha256. Since 2026-12-28 `decide` keeps that policy in `trace/policies/`. For th
 | `sr-host-fix1-1`, `sr-host-fix2-1`, `sr-host-rereview1-1`, `sr-host-rereview2-1` | `0ae2145a...` | **lost**, the same |
 | `hand-gsi-u5-rereview4`, `hand-sr-host-build`, `hand-sr-host-review` | none named | walked by hand before the adapter existed: there is no stored request to decide again |
 
-"Can be made again" was tried for all 19: route and profile are the same, and so is the Brief's fingerprint in the 15
-that have a Brief (the other four are blocked). Most need the adapter of their day, because the rename to Holdshort
-changed a sentence of the Brief. The lost policies are not reconstructed: a file that does not hash to the recorded
-sha256 would be a guess.
+What "can be made again" means was run on 2026-12-28 for all 19, with `replay()` of this repository's adapter; a test
+repeats it (`hosts/claude-code/route.test.mjs`, 'the committed decisions'):
+
+- **The same for all 19:** the route, the profile, and every other field of the decision but its usage figures.
+- **The usage figures** differ in all 19: the adapter now adds `reading-age-ms`, and in some of them the last digit of a
+  `headroom-mtok` is rounded down (0.9166 for 0.9167).
+- **The Brief** (15 of the 19 have one; the other four are blocked) is the same, fingerprint included, for `sr-kit-cases`
+  and `sr-pack-4a`. In the other 13 one stop trigger says "fresh Holdshort decision" where it said "fresh SmartRouter
+  decision", so their fingerprint differs. The adapter of their day gives the same fingerprint (tried on 2026-12-27).
+- None of the 19 has a `decision-sha256`: they were recorded before it existed.
+
+The lost policies are not reconstructed: a file that does not hash to the recorded sha256 would be a
+guess.

@@ -4812,6 +4812,40 @@ test('Gate 3: the text rule is kept only for the content of an archived revision
   assert.ok(!route.archivedTextRule(loadPolicy(COMMITTED_POLICY_PATH)));
 });
 
+test('Gate 3: the digests of the archived text rule are those of the policies kept in trace/policies/, no more and no fewer: nine frozen copies, each with its feature-off form, and the two recovered ones', () => {
+  const dir = join(HERE, 'trace', 'policies');
+  const of = (p) => createHash('sha256').update(route.canonicalJson(p)).digest('hex');
+  const read = (name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+  const recovered = { 2: '99c3f798754ded41b99303f7c26568a35fb04415e581196d3e155af1d3aea4ed', 3: 'ed888a35b73260272af80943e37b8e61171f62732fa131c43344e8def16e924d' };
+  const want = {};
+  for (let n = 1; n <= 9; n += 1) {
+    const p = read(`host-policy-${n}.json`);
+    const { 'usage-windows': _, ...off } = p;
+    want[`host-policy-${n}`] = [of(p), of(off), ...(recovered[n] ? [of(read(`${recovered[n]}.json`))] : [])];
+  }
+  assert.deepEqual(route.ARCHIVED_CONTENT_SHA256, want);
+  // the recovered ones too keep the rule only there, and only as they are
+  for (const [n, sum] of Object.entries(recovered)) {
+    const p = read(`${sum}.json`);
+    assert.equal(p['policy-revision'], `host-policy-${n}`);
+    assert.ok(route.archivedTextRule(loadPolicy(join(dir, `${sum}.json`))));
+    const elsewhere = join(tmp(), 'host-policy.json');
+    writeFileSync(elsewhere, readFileSync(join(dir, `${sum}.json`)));
+    assert.ok(!route.archivedTextRule(loadPolicy(elsewhere)), 'outside trace/policies/');
+    // decide too reads it by structure from there, though it then keeps a copy in its own trace
+    const trace = tmp();
+    const d = decide(req({ taskId: 'ar-1', category: 'build-core' }), { traceDir: trace, policyPath: elsewhere }).decision;
+    assert.equal(d.route, 'blocked');
+    assert.match(d.candidates['cc-opus-high'].reason, /no verification contract in the policy/);
+    const at = join(tmp(), 'trace', 'policies');
+    mkdirSync(at, { recursive: true });
+    for (const edit of [{ _comment: 'x' }, { 'policy-revision': 'host-policy-4' }, { 'usage-windows': undefined }]) {
+      writeFileSync(join(at, 'p.json'), JSON.stringify({ ...p, ...edit }));
+      assert.ok(!route.archivedTextRule(loadPolicy(join(at, 'p.json'))), JSON.stringify(edit));
+    }
+  }
+});
+
 test('Gate 3: verification-contracts is validated at load - an object of names the categories use, each a command contract (any-of: argv prefix, expect) or a review contract, nothing else (exit 2)', () => {
   assert.equal(loadPolicy(contractPolicyPath())['verification-contracts'].lint.kind, 'command');
   const bad = (mutate, re) => exit2(() => loadPolicy(contractPolicyPath(mutate)), re);
@@ -15785,7 +15819,7 @@ test('replay makes a stored decision again from what the trace keeps, with the s
   const trace = tmp();
   const a = policyFile();
   const b = policyFile((p) => { p._comment += ' and a word'; });
-  const at = { traceDir: trace, policyDir: dirname(a) };
+  const at = { traceDir: trace };
   decide(req({ taskId: 'rp-1' }), { traceDir: trace, policyPath: a });
   dispatch('rp-1', 'cc-opus-high', { projectStop: CLEAR, traceDir: trace, policyPath: a, now: NOW });
   decide(req({ taskId: 'rp-2' }), { traceDir: trace, policyPath: a });
@@ -15808,7 +15842,39 @@ test('replay makes a stored decision again from what the trace keeps, with the s
   assert.throws(() => route.replay('rp-1', 1, at), { code: 3, message: /is not in .*: it cannot be made again$/ });
 });
 
-test('the committed decisions: each names a policy the trace keeps, but the six docs/evidence/README.md calls lost and the three walked by hand; those today\'s adapter words alike are made again', () => {
+test('replay reads a kept policy as decide read it, not by the place of the copy: archived content given from outside trace/policies/, the same content read there, and a policy whose typed references lie elsewhere', () => {
+  // Codex's first review of #364: decided outside, "blocked"; replayed from the copy, "delegate" and another digest
+  const read = (name) => JSON.parse(readFileSync(join(HERE, 'trace', 'policies', name), 'utf8'));
+  const { 'usage-windows': _, ...off } = read('host-policy-1.json');
+  for (const [what, p] of [['feature-off revision 1', off], ['revision 1', read('host-policy-1.json')],
+    ['a recovered one', read('ed888a35b73260272af80943e37b8e61171f62732fa131c43344e8def16e924d.json')]]) {
+    const outside = join(tmp(), 'host-policy.json');
+    const there = join(tmp(), 'trace', 'policies', 'host-policy.json');
+    mkdirSync(dirname(there), { recursive: true });
+    const seen = [outside, there].map((policyPath) => {
+      writeFileSync(policyPath, JSON.stringify(p));
+      const trace = tmp();
+      decide(req({ taskId: 'ra-1', category: 'build-core' }), { traceDir: trace, policyPath });
+      const { stored, again } = route.replay('ra-1', 1, { traceDir: trace });
+      assert.deepEqual(again, stored, what);
+      return stored;
+    });
+    assert.equal(seen[0].bindings['policy-sha256'], seen[1].bindings['policy-sha256'], 'the same policy');
+    assert.deepEqual(seen.map((x) => x.bindings['policy-read-from']), [undefined, 'trace/policies']);
+    const byStructure = seen.map((x) => /no verification contract in the policy/.test(JSON.stringify(x.decision.candidates)));
+    assert.deepEqual(byStructure, [true, false], what);
+    assert.notEqual(seen[0]['decision-sha256'], seen[1]['decision-sha256']);
+    assert.ok(!JSON.stringify(seen).includes(JSON.stringify(dirname(outside)).slice(1, -1)), 'no local path is recorded');
+  }
+  // the committed policy names outcomes of its own folder's trace, which another trace's folder does not hold
+  assert.match(readFileSync(COMMITTED_POLICY_PATH, 'utf8'), /outcomes\/[a-z0-9-]+-\d+\.json/);
+  const trace = tmp();
+  decide(req({ taskId: 'ra-2' }), { traceDir: trace, policyPath: COMMITTED_POLICY_PATH });
+  const { stored, again } = route.replay('ra-2', 1, { traceDir: trace });
+  assert.deepEqual(again, stored);
+});
+
+test('the committed decisions: each names a policy the trace keeps, but the six docs/evidence/README.md calls lost and the three walked by hand; all the others come back with the same route, profile and candidates', () => {
   const dir = join(HERE, 'trace');
   const kept = new Set(readdirSync(join(dir, 'policies')).map((f) => digest(readFileSync(join(dir, 'policies', f)))));
   for (const f of readdirSync(join(dir, 'policies'))) if (/^[0-9a-f]{64}\.json$/.test(f)) assert.equal(`${digest(readFileSync(join(dir, 'policies', f)))}.json`, f);
@@ -15817,10 +15883,24 @@ test('the committed decisions: each names a policy the trace keeps, but the six 
   assert.deepEqual(without, ['hand-gsi-u5-rereview4', 'hand-sr-host-build', 'hand-sr-host-review', 'sr-evidence-1', 'sr-host-fix1-1', 'sr-host-fix2-1', 'sr-host-rereview1-1', 'sr-host-rereview2-1', 'sr-pack-1']);
   const evidence = readFileSync(join(HERE, '..', '..', 'docs', 'evidence', 'README.md'), 'utf8');
   for (const id of without) assert.ok(evidence.includes(`\`${id}\``), id);
-  for (const [id, seq] of [['sr-kit-cases', 1], ['sr-pack-4a', 1]]) {
-    const { stored, again } = route.replay(id, seq);
-    assert.equal(again['brief-fingerprint'], stored['brief-fingerprint'], id);
+  // every decision whose policy is kept, by the ledger: the same route, profile and candidates
+  const ledger = readFileSync(join(dir, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'decision');
+  const made = ledger.filter((r) => { const x = all.find(([id]) => id === `${r['task-id']}-${r.seq}`); return x && !without.includes(x[0]); });
+  assert.equal(made.length, all.length - without.length);
+  const same = [];
+  for (const r of made) {
+    const id = `${r['task-id']}-${r.seq}`;
+    const { stored, again } = route.replay(r['task-id'], r.seq);
     assert.deepEqual([again.decision.route, again.decision.profile], [stored.decision.route, stored.decision.profile], id);
-    assert.ok(!Object.hasOwn(stored, 'decision-sha256'), 'recorded before decisions had one');
+    if (Object.hasOwn(stored, 'decision-sha256')) continue;
+    // a decision recorded before decisions had a digest differs in what README 'Replaying a decision' says, and no more:
+    // the figures of its usage (a field added, a rounding), and one word of its Brief
+    const rest = ({ usage: _, ...d }) => d;
+    assert.deepEqual(rest(again.decision), rest(stored.decision), id);
+    if (stored.brief) {
+      assert.deepEqual(again.brief, { ...stored.brief, 'stop-triggers': stored.brief['stop-triggers'].map((t) => t.replace('fresh SmartRouter decision', 'fresh Holdshort decision')) }, id);
+      if (again['brief-fingerprint'] === stored['brief-fingerprint']) same.push(id);
+    }
   }
+  assert.deepEqual(same.sort(), ['sr-kit-cases-1', 'sr-pack-4a-1']);
 });
