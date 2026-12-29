@@ -8,14 +8,14 @@ task to a Claude model directly at `https://api.anthropic.com`. It follows the o
 (`hosts/grok/dispatch.py` real mode: deadline and recheck, outcome classes, settlement, evidence and record bundle)
 and tested offline only, against a loopback mock of the Messages API. The paid calls so far did not go through
 `dispatch.py`: three one-word `smoke` calls (Haiku, Sonnet and Opus 5.5, 2026-12-06, $0.000275 together), made with this
-transport as it was at `ceb5d2e`, before the port; and the smoke calibration of 2026-12-29 (237 calls, $1.776699
-together), made with today's transport. The owner gave an explicit go for each.
+transport as it was at `ceb5d2e`, before the port; and the smoke calibrations of 2026-12-29 (nine runs, 711 calls,
+$9.050454 together). The owner gave an explicit go for each.
 
 A real Claude send is refused today, for two reasons:
 
 - The tracked `tools/live_billing_qualification.json` is unqualified. The owner must supply a host-reviewed record
   (below).
-- No tracked policy for `dispatch.py` has a Claude profile. The evidence for one exists since 2026-12-29 (all three models are
+- No tracked policy for `dispatch.py` has a Claude profile. The evidence for one exists since 2026-12-29 (all six models are
   `smoke-qualified`, `docs/evidence/claude-anthropic/`); `calibrate66_claude.py policy` makes a
   policy from the folders of runs under the current protocol version.
 
@@ -197,8 +197,9 @@ and Fable 5.2.
 
 - **Version 1 of the protocol: three runs.** Haiku 5.5, Sonnet 5.5 and Opus 5.5 each have one complete run, of 2026-12-29: 65, 66
   and 66 of 66 passed, all three `smoke-qualified` (`docs/evidence/claude-anthropic/`).
-- **Version 2, now: no run yet.** It adds the three later models; tasks, grader, thresholds, request and `max_tokens` are the same. All
-  six are to be run under it, so that their results have one protocol. `plan --after` and `policy` take only version 2 runs.
+- **Version 2, now: six runs, of the same day.** It adds the three later models; tasks, grader, thresholds, request and `max_tokens` are
+  the same. All six have one complete run under it, so that their results have one protocol: Sonnet 5.6 passed 65 of 66, the other
+  five 66, all `smoke-qualified`, $7.273755 together. `plan --after` and `policy` take only version 2 runs.
 
 A run gives a model the label `smoke-qualified`, `needs-review`, `not-qualified` or `invalid-run`, never a full
 qualification: the tasks have been public in git history.
@@ -254,10 +255,12 @@ run: near the stop-at, another run's or dispatch's open reservation can stop it.
 | Fable 5.2 | $26.75 | $2.27 to $8.65 | yes, always |
 | all six, one ledger | $67.20 | $5.70 to $21.73 | not guaranteed; the realistic range fits |
 
-- The six together finish for certain while each model's replies average 4,576 output tokens or less, with the $1.78 of the first
-  three runs in the ledger. So `plan` before each run says whether that one is certain.
+- Before the six runs, with the $1.78 of the first three in the ledger, `plan` said that the six together finish for certain while each
+  model's replies average 4,576 output tokens or less. The ledger holds $9.05 now. So `plan` before each run says whether that one is
+  certain.
 - **"Realistic" is an assumption, made before the runs**: 600 to 2,500 output tokens per call, thinking included. The runs of
-  2026-12-29 used 707, 522 and 626 on average and cost $0.03, $0.53 and $1.22.
+  2026-12-29 under version 2 used 758 (Haiku 5.5), 525 (Sonnet 5.5), 619 (Opus 5.5), 417 (Sonnet 5.6), 445 (Opus 5.6) and 1,167
+  (Fable 5.2) on average, over the 66 tasks and 12 repeats, and cost $0.04, $0.53, $1.21, $0.45, $0.93 and $4.13.
 - The stop-at and the $50.00 hard cap count everything in this user's Anthropic ledger, dispatches included: `plan` says what is left.
 - The budgets in the commands above are a little more than what each model reserves in all, so none of them cuts a run off.
 - `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.

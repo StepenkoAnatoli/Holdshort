@@ -7,8 +7,9 @@
   - Its `publish` command makes the copy of a run's `results.json` that can be committed: a fixed list of checked fields, no free text.
   - It says whether the tasks separate the models and what the runs cost. It proposes at most one model, qualifies none and changes no policy.
 
-- **The Claude smoke calibration can run Sonnet 5.6, Opus 5.6 and Fable 5.2 too; built and tested offline, not run yet** (`hosts/claude-anthropic/`).
-  - *Protocol version 2.* `PROTOCOL-66-CLAUDE.json` has six models. Tasks, grader, thresholds, request and `max_tokens` are version 1's. The three runs under version 1 stay as evidence, but `plan --after` and `policy` take only version 2 runs, so all six models are to be run again.
+- **The Claude smoke calibration can run Sonnet 5.6, Opus 5.6 and Fable 5.2 too, and all six models have run** (`hosts/claude-anthropic/`; results in `docs/evidence/claude-anthropic/`).
+  - *Results, 2026-12-29.* Sonnet 5.6 passed 65 of the 66 tasks, Haiku 5.5, Sonnet 5.5, Opus 5.5, Opus 5.6 and Fable 5.2 all 66. The six runs cost $7.273755. The tasks are too easy to say which model is better.
+  - *Protocol version 2.* `PROTOCOL-66-CLAUDE.json` has six models. Tasks, grader, thresholds, request and `max_tokens` are version 1's. The three runs under version 1 stay as evidence, but `plan --after` and `policy` take only version 2 runs, so all six models were run under it.
   - *Prices.* New `tools/prices-3.json`: `prices-2.json` and three rows more, read by this host only. `tools/profiles/anthropic.json` has three new profile ids; `cloud-F` is still Fable 5.1. **To do before any Claude call of this host, dispatches included:** a billing record for `prices-3`; one for `prices-2` is refused.
   - *Refusals.* A refused reply was a counted failure already. Now `results.json` also counts refusals beside the label and keeps the API's reason.
 
