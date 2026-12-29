@@ -83,8 +83,9 @@ def run_bodies(model: str, tasks: dict, protocol: dict) -> list[dict]:
 
 # ---- the cost plan --------------------------------------------------------------------------------
 
-# What the realistic range assumes, for every model alike. None of it is measured on Claude: the only runs on record are
-# Grok's (docs/evidence/grok-openrouter: 26 small tasks, means of about 275 to 1,800 output tokens, 4,137 at most).
+# What the realistic range assumes, for every model alike. It was set before any Claude run, from Grok's (docs/evidence/
+# grok-openrouter: 26 small tasks, means of about 275 to 1,800 output tokens, 4,137 at most). The three Claude runs of
+# 2026-12-29 (docs/evidence/claude-anthropic) had means of 707, 522 and 626.
 ASSUMED = {"low": {"output-tokens": 600, "bytes-per-input-token": 3.0},
            "high": {"output-tokens": 2500, "bytes-per-input-token": 1.5}}
 
@@ -188,7 +189,7 @@ def _recorded_micro() -> int | None:
 
 
 def finished_runs(folders: list[Path], launch: dict) -> tuple[list[str], int]:
-    """What the replies of complete runs under this protocol came to, the one measurement of Claude there is, and their cost
+    """What the replies of complete runs under this protocol came to, and their cost
     in microdollars."""
     out, cost, seen = [], 0, set()
     for folder in folders:
@@ -240,7 +241,7 @@ def plan(args, launch: dict) -> int:
     print(f"Spend ledger: {'none on this machine, taken as $0 spent' if spent is None else _usd(spent) + ' recorded'}; "
           f"stop-at {_usd(stop)}, so {_usd(room)} is left. A run never passes the stop-at, so the hard cap ${CA.HARD_CAP_USD:.2f} holds.")
     lo, hi = ASSUMED["low"], ASSUMED["high"]
-    print(f"Realistic means ASSUMED, not measured on Claude: {lo['output-tokens']} to {hi['output-tokens']} output tokens per call, "
+    print(f"Realistic means ASSUMED, before any Claude run was made: {lo['output-tokens']} to {hi['output-tokens']} output tokens per call, "
           f"thinking included, and {lo['bytes-per-input-token']:g} to {hi['bytes-per-input-token']:g} bytes per input token.")
     print("A call is sent only while its whole worst case still fits; it then settles at its real tokens. A run that is cut "
           "off qualifies no model, and its money is spent.")

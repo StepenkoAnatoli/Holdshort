@@ -214,7 +214,7 @@ protocols. What is read from the repository after that check is data only:
 - for `policy`, the text `OUTPUT_CONTRACT` of `hosts/grok/dispatch.py`, which is not pinned: it is parsed, never run, and only
   enters the profile's `config-revision`.
 
-### One run per model, the cheapest first
+### One run per model, in the protocol's order
 
 A run that is cut off spoils only its own model that way. Each `run` line is **paid** and needs the owner's explicit "run",
 each time. Before the first: the reviewed billing record and the key (section above), and
@@ -227,8 +227,8 @@ RUN="--qualification /path/to/record.json --request-log $D/requests.jsonl"
 $C plan                                                      # offline, no key: read it before each run
 $C run --models claude-haiku-5-5  --out "$D/haiku55"  --budget-usd 0.40  $RUN
 $C run --models claude-sonnet-5-5 --out "$D/sonnet55" --budget-usd 7.00  $RUN
-$C run --models claude-sonnet-5-6 --out "$D/sonnet56" --budget-usd 7.00  $RUN
 $C run --models claude-opus-5-5   --out "$D/opus55"   --budget-usd 14.00 $RUN
+$C run --models claude-sonnet-5-6 --out "$D/sonnet56" --budget-usd 7.00  $RUN
 $C run --models claude-opus-5-6   --out "$D/opus56"   --budget-usd 14.00 $RUN
 $C plan --models claude-fable-5-2 --after "$D"/*55 "$D"/*56   # what is left, and what the others measured
 $C run --models claude-fable-5-2  --out "$D/fable52"  --budget-usd 27.00 $RUN
@@ -275,7 +275,9 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
   category (`cut-replies`), so a model that was cut can be told from one that was wrong.
 - **A refusal** (HTTP 200 with `stop_reason: refusal`, often without any content) is a model failure too: never graded, never a pass,
   and still one of the 66. It is counted in `refused-replies`, and the attempt's `detail` has the reason the API gives. It is booked at the
-  tokens it reports, although Anthropic does not bill every refusal, so the ledger can only be too high.
+  tokens it reports, although Anthropic does not bill every refusal, so the ledger can only be too high. A known limit: a refusal whose
+  usage has `null` in `inference_geo`, `service_tier` or a cache token count, or a field that the adapter does not know, is an invalid call to
+  the adapter and stops the run; the model must then be run again.
 - **The later three models always think**: it cannot be turned off, and it counts within `max_tokens`. Opus 5.6 and Fable 5.2 need an
   account with 30-day data retention; without it their first call is an HTTP 400, and the run stops there as `invalid-run`.
 - **The run stops at the first invalid call** (an HTTP error, another model, cache usage, a malformed reply, an unsettled

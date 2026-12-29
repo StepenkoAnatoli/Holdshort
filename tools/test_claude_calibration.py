@@ -133,6 +133,10 @@ class Protocol(Base):
         for name, pin in grok.items():   # the graders of the two hosts are one
             self.assertEqual(PROTOCOL["execution-path-sha256"]["hosts/grok/" + name], pin)
 
+    def test_p5_the_readme_runs_the_models_in_the_protocols_order(self):
+        text = (HOST / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\$C run --models (\S+)", text, re.M), PROTOCOL["models"])
+
     def test_p4_the_pinned_files_check_out_with_lf_everywhere(self):
         files = [*L.EXECUTION_PATH, L.PROTOCOL, "hosts/claude-anthropic/calibrate66_claude.py"]
         try:
