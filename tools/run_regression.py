@@ -262,6 +262,7 @@ CHECKS = [
     ("test_package_cli", [sys.executable, "tools/test_package_cli.py"]),
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
     ("test_red_proof", [sys.executable, "tools/test_red_proof.py"]),
+    ("test_routing_report", [sys.executable, "tools/test_routing_report.py"]),
     ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
 
