@@ -2,8 +2,10 @@
 """Tests of tools/routing_report.py, on runs made up here in the shape calibrate_claude.py's results have."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -14,6 +16,7 @@ from pathlib import Path
 TOOL = Path(__file__).resolve().parent / "routing_report.py"
 sys.path.insert(0, str(TOOL.parent))
 import routing_report as rr  # noqa: E402
+import test_claude_calibration as TC  # noqa: E402 - its runner, mock and ledger
 
 MODELS = ["claude-haiku-9-1", "claude-sonnet-9-1", "claude-opus-9-1"]
 CATEGORIES = {"basic": 40, "edge-cases": 4}
@@ -29,18 +32,26 @@ def protocol(**change) -> dict:
 
 def record(task: str, category: str, outcome: str = "pass", finish: str = "end_turn", cost: float = 0.001) -> dict:
     return {"task": task, "category": category, "outcome": outcome, "passed": outcome == "pass", "finish-reason": finish,
-            "settled": True, "http-status": 200, "prompt-tokens": 10, "completion-tokens": 5, "reasoning-tokens": None, "cost-usd": cost}
+            **call(cost), "decided-by": "final-record", "cost-source": rr.COST_SOURCE, "reply-sha256": "b" * 64}
+
+
+def call(cost: float) -> dict:
+    return {"settled": True, "http-status": 200, "identity-ok": True, "prompt-tokens": 10, "completion-tokens": 5, "reasoning-tokens": None,
+            "cost-usd": cost}
 
 
 def run(n: int, digest: str, not_passed: dict | None = None, cost: float = 0.001, repeats: dict | None = None) -> dict:
     """The n-th model's whole run. not_passed / repeats: {task: (outcome, finish-reason)}."""
     attempts = [record(t, c, *(not_passed or {}).get(t, ("pass", "end_turn")), cost=cost) for t, c in TASKS]
     reps = [record(t, dict(TASKS)[t], *(repeats or {}).get(t, ("pass", "end_turn")), cost=cost) for t in PANEL]
-    for x in attempts + reps:
+    probe = {"passed": True, "finish-reason": "end_turn", **call(cost)}
+    for x in [*attempts, *reps, probe]:
         x["completion-tokens"] += n
+        x["model-reported"] = MODELS[n]
     doc = {"complete": True, "protocol-sha256": digest, "execution-path-sha256": PATHS, "source-results-sha256": f"{n + 1:064x}",
-           "spent-total-usd": 1.0, "models": {MODELS[n]: {"label": "smoke-qualified", "complete": True, "attempts": attempts,
-                                                          "repeats": reps, "headroom": {"passed": True, "cost-usd": cost}}}}
+           "spent-total-usd": 1.0, "saved-at": "2026-12-29T01:02:03Z", "finished-at": "2026-12-29T01:02:03Z", "run-sha256": "c" * 64,
+           "models": {MODELS[n]: {"label": "smoke-qualified", "status": "smoke-qualified", "reasons": [], "complete": True, "identity-ok": True,
+                                  "reported-models": [MODELS[n]], "attempts": attempts, "repeats": reps, "headroom": probe}}}
     return summed(doc)
 
 
@@ -51,12 +62,20 @@ def summed(doc: dict) -> dict:
     first = {x["task"]: x["passed"] for x in a}
     by = {c: [sum(x["passed"] for x in a if x["category"] == c), n] for c, n in CATEGORIES.items()}
     named = lambda o: sorted({x["task"] for x in a + r if x["outcome"] == o})  # noqa: E731
-    cut = [x for x in a + r if x["finish-reason"] == "max_tokens"]
+    calls = [*a, *r, m["headroom"]]
+
+    def stopped(stop):
+        by = {}
+        for x in a + r:
+            if x["finish-reason"] == stop:
+                by[x["category"]] = by.get(x["category"], 0) + 1
+        head = m["headroom"]["finish-reason"] == stop
+        return {"total": sum(by.values()) + head, "by-category": by, "headroom-probe": head}
     m.update({"passed": sum(first.values()), "total": len(TASKS), "by-category": by, "repeat-total": len(PANEL),
               "repeat-matching": sum(x["passed"] == first.get(x["task"]) for x in r), "invalid-attempts": [],
               "needs-review": named("needs-review"), "security-failures": named("security-failure"),
-              "cut-replies": {"total": len(cut), "by-category": {}, "headroom-probe": False},
-              "cost-usd": round(sum(x["cost-usd"] for x in [*a, *r, m["headroom"]]), 8)})
+              "cut-replies": stopped("max_tokens"), "refused-replies": stopped("refusal"),
+              "tokens": sum(x["prompt-tokens"] + x["completion-tokens"] for x in calls), "cost-usd": round(sum(x["cost-usd"] for x in calls), 8)})
     return doc
 
 
@@ -191,6 +210,9 @@ class Refusals(Case):
         renamed = run(1, self.digest)       # equal attempts, another model and another source: a copy with a new label
         renamed["source-results-sha256"] = "f" * 64
         renamed["models"][MODELS[1]]["attempts"] = copy.deepcopy(a["models"][MODELS[0]]["attempts"])
+        for x in renamed["models"][MODELS[1]]["attempts"]:
+            x["model-reported"] = MODELS[1]
+        summed(renamed)
         self.assertEqual(self.of(a, run(1, self.digest, cost=0.002)).returncode, 0)
         self.refused("are the same run given twice", a, renamed)
         again = run(0, self.digest, cost=0.002)
@@ -213,9 +235,11 @@ class Refusals(Case):
             self.spoiled(lambda d, m: m["attempts"][3].update(change), "attempts: basic_3: " + why)
         one("its category is not", category="edge-cases")
         one("passed and outcome differ", passed=False)
+        one("passed does not go with refusal", **{"finish-reason": "refusal"})
         one("passed is not of its type", passed=1)
-        one("'max_tokens' does not go with pass", **{"finish-reason": "max_tokens"})
-        one("'tool_use' does not go with pass", **{"finish-reason": "tool_use"})
+        one("passed does not go with max_tokens", **{"finish-reason": "max_tokens"})
+        one("max_tokens does not go with needs-review", outcome="needs-review", passed=False, **{"finish-reason": "max_tokens"})
+        one("finish-reason 'tool_use' is no end", **{"finish-reason": "tool_use"})
         one("the call failed or was not settled", settled=False)
         one("the call failed or was not settled", **{"http-status": 500})
         one("http-status is not of its type", **{"http-status": True})
@@ -225,15 +249,38 @@ class Refusals(Case):
         self.spoiled(lambda d, m: m["attempts"][3].pop("cost-usd"), "attempts: basic_3: no cost-usd")
         self.spoiled(lambda d, m: m["attempts"].__setitem__(3, "x"), "attempts[3]: no task")
 
+    def test_a_call_that_is_no_result_of_the_model_whatever_its_record_states(self):
+        changes = {"identity-ok is false": {"identity-ok": False}, "identity-ok is not of its type": {"identity-ok": 1},
+                   "another model answered": {"model-reported": MODELS[0]}, "the call failed or was not settled": {"http-status": 500},
+                   "the call failed or": {"settled": False}, "the record holds a error": {"error": "SECRET"},
+                   "the record holds a contract-violation": {"contract-violation": "SECRET"},
+                   "passed does not go with refusal": {"finish-reason": "refusal"},
+                   "finish-reason 'pause_turn' is no end": {"finish-reason": "pause_turn"}}
+        for why, change in changes.items():
+            self.spoiled(lambda d, m: m["attempts"][3].update(change), "attempts: basic_3: " + why)
+            self.spoiled(lambda d, m: m["repeats"][1].update(change), "repeats: basic_1: " + why)
+            self.spoiled(lambda d, m: m["headroom"].update(change), "the headroom probe: " + why)
+        for change in ({"response-missing": True}, {"response-error": "x"}, {"response-malformed": "x"}, {"content-not-text": True},
+                       {"passed": 1}, {"got": "a", "want": "b"}, {"passed": False, "got": "a", "want": "a"}):
+            self.spoiled(lambda d, m: m["headroom"].update(change), "the headroom probe: ")
+        doc = run(1, self.digest)      # a probe that the model itself failed is a result
+        doc["models"][MODELS[1]]["headroom"].update({"passed": False, "finish-reason": "refusal"})
+        self.assertIn("the headroom probe failed", self.report(run(0, self.digest), summed(doc)))
+
     def test_a_summary_that_its_attempts_do_not_give(self):
         self.spoiled(lambda d, m: m.update(passed=43), "the summary's passed is 43, the attempts give 44")
         self.spoiled(lambda d, m: m.update(total=43), "the summary's total is 43")
         self.spoiled(lambda d, m: m.update({"repeat-matching": 2}), "the summary's repeat-matching is 2")
         self.spoiled(lambda d, m: m["by-category"].update(basic=[39, 40]), "the summary's by-category")
-        self.spoiled(lambda d, m: m.update({"invalid-attempts": ["basic_1"]}), "the run has invalid attempts")
+        self.spoiled(lambda d, m: m.update({"invalid-attempts": ["basic_1"]}), "the summary's invalid-attempts")
         self.spoiled(lambda d, m: m.update({"needs-review": ["basic_1"]}), "the summary's needs-review")
         self.spoiled(lambda d, m: m.update({"security-failures": ["basic_1"]}), "the summary's security-failures")
         self.spoiled(lambda d, m: m["cut-replies"].update(total=1), "the summary's cut-replies")
+        self.spoiled(lambda d, m: m["cut-replies"].update(note="x"), "the summary's cut-replies")
+        self.spoiled(lambda d, m: m["refused-replies"].update({"headroom-probe": True}), "the summary's refused-replies")
+        self.spoiled(lambda d, m: m.update({"identity-ok": False}), "the summary's identity-ok")
+        self.spoiled(lambda d, m: m.update({"reported-models": MODELS[:2]}), "the summary's reported-models")
+        self.spoiled(lambda d, m: m.update(label="invalid-run"), "the model's label is none of a complete run")
         self.spoiled(lambda d, m: m.update({"cost-usd": 0.01}), "the summary's cost-usd")
 
     def test_a_run_that_is_not_of_the_protocol(self):
@@ -254,6 +301,140 @@ class Refusals(Case):
                 self.refused(why, run(0, self.digest), text)
         p = self.tool("0.json", "gone.json")
         self.assertEqual((p.returncode, p.stderr), (1, "routing_report: refused: gone.json: cannot be read (No such file or directory)\n"))
+
+
+class TheCopy(Case):
+    """publish: from the runner's own results.json to the file that is committed."""
+    def raw(self, n: int = 0, **kw) -> dict:
+        doc = run(n, self.digest, **kw)
+        del doc["source-results-sha256"]
+        (m,) = doc["models"].values()
+        for x in [*m["attempts"], *m["repeats"]]:
+            x.update({"detail": "SECRET", "error": None, "contract-violation": None, "left-on-host": ["SECRET"], "provider-reported": "SECRET"})
+        m["headroom"].update({"got": "SECRET", "want": "SECRET", "detail": None, "response-error": None, "response-missing": False,
+                              "cost-source": "SECRET"})
+        return doc
+
+    def test_the_copy_holds_the_known_fields_and_nothing_else(self):
+        doc = self.raw(not_passed={"basic_3": ("model-failure", "refusal")})
+        want = {**run(0, self.digest, {"basic_3": ("model-failure", "refusal")}), "source-results-sha256": None}
+        doc["note"] = doc["models"][MODELS[0]]["more"] = "SECRET"
+        digest = self.write("results.json", doc)
+        p = self.tool("publish", "results.json", "copy.json")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        want["source-results-sha256"] = digest
+        text = (self.dir / "copy.json").read_bytes().decode()
+        self.assertEqual(text, json.dumps(want, indent=1, sort_keys=True) + "\n")
+        self.assertNotIn("SECRET", text + p.stdout)
+        for name in ("top: note", "model: more", "attempts: detail", "repeats: left-on-host", "headroom: got", "headroom: want"):
+            self.assertIn(name, p.stdout)
+
+    def test_the_raw_file_and_its_copy_are_the_same_run_and_give_the_same_report(self):
+        self.write("a.json", self.raw(0))
+        self.write("b.json", self.raw(1, cost=0.002))
+        for name in "ab":
+            self.assertEqual(self.tool("publish", f"{name}.json", f"{name}2.json").returncode, 0)
+        p = self.tool("a.json", "a2.json")
+        self.assertEqual((p.returncode, p.stderr), (1, "routing_report: refused: a.json and a2.json are the same run given twice\n"))
+        raw, copies = self.tool("a.json", "b.json"), self.tool("a2.json", "b2.json")
+        self.assertEqual((raw.returncode, copies.returncode), (0, 0), raw.stderr)
+        self.assertEqual(raw.stdout.split("## Inputs")[0], copies.stdout.split("## Inputs")[0])
+
+    def test_what_publish_refuses_leaves_no_file(self):
+        def one(why, change, key=None):
+            doc = self.raw()
+            change(doc, doc["models"][MODELS[0]])
+            self.write("results.json", doc)
+            with self.subTest(why):
+                p = self.tool("publish", "results.json", "copy.json")
+                self.assertEqual((p.returncode, p.stdout, (self.dir / "copy.json").exists()), (1, "", False), p.stderr)
+                self.assertIn("refused: results.json: ", p.stderr)
+                self.assertIn(why, p.stderr)
+                self.assertNotIn("SECRET", p.stderr)
+        one("the run is not complete", lambda d, m: d.update(complete=False))
+        one("the record holds a error", lambda d, m: m["attempts"][3].update(error="SECRET"))
+        one("the record holds a contract-violation", lambda d, m: m["repeats"][0].update({"contract-violation": "SECRET"}))
+        one("it is a published copy already", lambda d, m: d.update({"source-results-sha256": "a" * 64}))
+        for key in ("saved-at", "finished-at"):
+            one(f"{key} is no UTC time", lambda d, m: d.update({key: "SECRET"}))
+        one("run-sha256 is no sha256", lambda d, m: d.update({"run-sha256": "SECRET"}))
+        one("spent-total-usd is not of its type", lambda d, m: d.update({"spent-total-usd": "SECRET"}))
+        one("status is not its label", lambda d, m: m.update(status="SECRET"))
+        one("the summary's tokens", lambda d, m: m.update(tokens=1))
+        for key in ("prompt-tokens", "completion-tokens", "reasoning-tokens"):
+            one(f"{key} is not of its type", lambda d, m: m["attempts"][3].update({key: "SECRET"}))
+            one(f"{key} is negative", lambda d, m: m["headroom"].update({key: -1}))
+        one("basic_3: decided-by is not a known value", lambda d, m: m["attempts"][3].update({"decided-by": "SECRET"}))
+        one("basic_1: cost-source is not the known text", lambda d, m: m["repeats"][1].update({"cost-source": "SECRET"}))
+        one("basic_3: reply-sha256 is no sha256", lambda d, m: m["attempts"][3].update({"reply-sha256": "SECRET"}))
+        one("reasons[0] is not of a known form", lambda d, m: m.update(reasons=["total 1/44 < 40 SECRET"], label="not-qualified", status="not-qualified"))
+        one("its label and its reasons", lambda d, m: m.update(reasons=["headroom probe failed"]))
+        one("headroom: no reasoning-tokens", lambda d, m: m["headroom"].pop("reasoning-tokens"))
+
+    def test_the_reasons_the_runner_gives_are_known(self):
+        rules = {"basic": {"min-pass": 39, "all-must-pass": [{"tasks": ["basic_3"], "why": "a (hard) one"}],
+                           "subset-min-pass": [{"name": "old (x)", "tasks": ["basic_3", "basic_4"], "min-pass": 2}]}, "edge-cases": {"min-pass": 0}}
+        self.digest = self.write("protocol.json", protocol(categories=rules))
+        doc = self.raw(not_passed={"basic_3": ("security-failure", "end_turn"), "basic_4": ("needs-review", "end_turn")})
+        reasons = ["qualified only if a person finds these tasks right: ['basic_4']", "security failure in ['basic_3']", "basic: 38/40 < 39",
+                   "basic: basic_3 must pass (a (hard) one)", "basic: old (x) 0/2 < 2", "total 42/44 < 43", "repeat panel 2/3 matching < 3",
+                   "headroom probe failed"]
+        doc["models"][MODELS[0]].update(label="not-qualified", status="not-qualified", reasons=reasons)
+        self.write("results.json", doc)
+        p = self.tool("publish", "results.json", "copy.json")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(json.loads((self.dir / "copy.json").read_text())["models"][MODELS[0]]["reasons"], reasons)
+
+    def test_a_file_that_is_there_is_never_written_over(self):
+        self.write("results.json", self.raw())
+        self.write("copy.json", "kept")
+        for out, why in (("copy.json", "copy.json is there already"), ("results.json", "results.json is there already"), ("gone/copy.json", "No such file")):
+            p = self.tool("publish", "results.json", out)
+            self.assertEqual((p.returncode, p.stdout), (1, ""))
+            self.assertIn(why, p.stderr)
+        self.assertEqual((self.dir / "copy.json").read_text(), "kept")
+
+
+class TheRunner(TC.Started):
+    """The real runner against the mock: what it writes is what this tool reads."""
+    def test_its_results_are_published_and_reported(self):
+        paths = []
+        for n, model in enumerate((TC.HAIKU, TC.SONNET)):
+            script = self.good(model)
+            script[2] = self.reply(model, "", stop_reason="refusal") if n else self.reply(model, "wrong")
+            script[3] = self.reply(model, "half", stop_reason="max_tokens") if n else script[3]
+            self.assertEqual(self.run_it(script, model=model, out=f"o{n}"), 0, self.out)
+            paths.append(self.dir / f"o{n}" / "results.json")
+        raw = rr.report(*rr.collect([paths[0], paths[1]]))
+        self.assertIn("| Sonnet 5.5 | 3 | 3 | 1 | 1 | 1 | 2 | 0 | 1/3 |", raw)
+        copies = [p.with_name(f"copy{n}.json") for n, p in enumerate(paths)]
+        for p, c in zip(paths, copies):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rr.main(["publish", str(p), str(c)]), 0)
+        self.assertEqual(rr.report(*rr.collect(copies)).split("## Inputs")[0], raw.split("## Inputs")[0])
+        with self.assertRaisesRegex(rr.Refused, "the same run given twice"):
+            rr.collect([paths[0], copies[0]])
+
+    def test_a_call_is_valid_here_when_the_runner_reads_it_as_an_answer_or_a_failure(self):
+        def result(stop="end_turn", **change):
+            return {"response": {"role": "assistant", "type": "message", "content": [{"type": "text", "text": "x"}], "stop_reason": stop},
+                    "status": 200, "error": None, "identity-ok": True, "contract-ok": True, "contract-violation": None, "settled": True,
+                    "stop-reason": stop, "model-reported": TC.HAIKU, "provider-reported": None, "prompt-tokens": 1, "completion-tokens": 1,
+                    "reasoning-tokens": None, "cost-usd": 0.1, "cost-source": rr.COST_SOURCE, **change}
+        seen = set()
+        for r in (result(), result("max_tokens"), result("refusal"), result("pause_turn"), result("tool_use"), result(status=500),
+                  result(error="x"), result(settled=False), result(**{"identity-ok": False}),
+                  result(**{"contract-ok": False, "contract-violation": "x"})):
+            kind = self.R.reading(r)[0]
+            seen.add(kind)
+            with self.subTest(kind=kind, stop=r["stop-reason"]):
+                record = self.R._record(r, {"passed": kind == "answer"})
+                if kind == "invalid":
+                    self.assertRaises(rr.Refused, rr.valid, record, TC.HAIKU, "x")
+                else:
+                    self.assertEqual(rr.valid(record, TC.HAIKU, "x"), (r["stop-reason"], kind == "answer"))
+        self.assertEqual(seen, {"answer", "failure", "invalid"})
+        self.assertEqual(rr.DECIDED_BY, self.R.C.SG.DECIDED_BY)
 
 
 class TheFile(Case):

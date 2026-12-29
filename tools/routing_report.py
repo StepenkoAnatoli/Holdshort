@@ -2,8 +2,10 @@
 """What complete calibration runs of several models on the SAME tasks support, for a person who decides about routing.
 
     python3 tools/routing_report.py RUN.json RUN.json... [--out FILE | --check FILE]
+    python3 tools/routing_report.py publish results.json COPY.json
 
-Reads the committed results of hosts/claude-anthropic/calibrate_claude.py, one file per model. It calls no model, reads no
+Reads results of hosts/claude-anthropic/calibrate_claude.py, one file per model: the runner's own results.json, or the copy
+of it that publish makes to be committed, which holds no free text (that can name hidden tests). It calls no model, reads no
 key and changes no policy. Every number is counted again from the single attempts, every count stands beside its
 denominator, and that denominator is the task list of the protocol the runs name by sha256 (PROTOCOL-*.json, or a copy named
 protocol*.json beside a run), never the number of attempts found. Input that is damaged, incomplete or not comparable is
@@ -14,8 +16,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
+from collections import Counter
 from fractions import Fraction
 from itertools import combinations
 from pathlib import Path
@@ -27,7 +31,21 @@ Z, ALPHA = 1.959964, 0.05
 MAX_BYTES = 16 << 20
 GRADES = ("pass", "model-failure", "needs-review", "security-failure")
 CUT = ("max_tokens", "refusal")         # no whole answer: the model's own failure, never graded
+LABELS = ("smoke-qualified", "needs-review", "not-qualified")    # of a complete run
+STOPS = {"cut-replies": "max_tokens", "refused-replies": "refusal"}
 NAME = re.compile(r"claude-([a-z]+)-(\d+)-(\d+)")
+
+
+# What publish keeps, and nothing else. Every string among it is held to known values or a strict shape (Run and _known).
+CALL = ("passed", "finish-reason", "http-status", "identity-ok", "model-reported", "settled", "prompt-tokens", "completion-tokens",
+        "reasoning-tokens", "cost-usd")
+ATTEMPT = CALL + ("category", "task", "outcome", "decided-by", "cost-source", "reply-sha256")
+MODEL = ("label", "status", "complete", "passed", "total", "by-category", "repeat-matching", "repeat-total", "reasons", "cut-replies",
+         "refused-replies", "cost-usd", "tokens", "identity-ok", "reported-models", "invalid-attempts", "needs-review", "security-failures",
+         "headroom", "attempts", "repeats")
+TOP = ("complete", "saved-at", "finished-at", "protocol-sha256", "run-sha256", "spent-total-usd", "execution-path-sha256", "models")
+DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")
+COST_SOURCE = "tokens x pinned price (Anthropic reports no cost; thinking is inside output_tokens)"
 
 
 class Refused(Exception):
@@ -96,6 +114,11 @@ def usable(p: dict) -> dict:
     return p
 
 
+def same(a, b) -> bool:
+    """Equal as JSON: true is not 1, and 1 is not 1.0."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 def find_protocol(digest: str, beside: list[Path]) -> dict:
     places = [p for folder in dict.fromkeys(beside) for p in sorted(folder.glob("protocol*.json"))]
     for path in places + sorted(PROTOCOLS.glob("PROTOCOL-*.json")):
@@ -107,7 +130,24 @@ def find_protocol(digest: str, beside: list[Path]) -> dict:
     raise Refused(f"no protocol file with the runs' protocol-sha256 {digest}: put a copy beside the runs as protocol.json")
 
 
-def records(m: dict, key: str, tasks: dict, wanted: list[str]) -> list[dict]:
+def valid(r: dict, model: str, what: str) -> tuple[str, bool]:
+    """(finish-reason, passed) of a call that says something about the model, as reading() in calibrate_claude.py decides it. A
+    complete run holds no other call, so anything else refuses the run, whatever outcome the record states."""
+    need(_get(r, "settled", bool, what) and _get(r, "http-status", int, what) == 200, f"{what}: the call failed or was not settled")
+    need(_get(r, "identity-ok", bool, what), f"{what}: identity-ok is false")
+    need(_get(r, "model-reported", str, what) == model, f"{what}: another model answered")
+    for key in ("error", "contract-violation", "response-error", "response-malformed"):     # not in a published copy
+        need(r.get(key) in (None, ""), f"{what}: the record holds a {key}")
+    for key in ("response-missing", "content-not-text"):
+        need(r.get(key) in (None, False), f"{what}: the record says {key}")
+    finish, passed = _get(r, "finish-reason", str, what), _get(r, "passed", bool, what)
+    need(finish == "end_turn" or finish in CUT, f"{what}: finish-reason {ascii(finish)} is no end of a model's reply")
+    need(finish == "end_turn" or not passed, f"{what}: passed does not go with {finish}")
+    money(r, "cost-usd", what)
+    return finish, passed
+
+
+def records(m: dict, key: str, tasks: dict, wanted: list[str], model: str) -> list[dict]:
     """The attempts or the repeats: one graded reply for each wanted task, no more and no fewer."""
     out = _get(m, key, list, "the model")
     ids = [_get(r, "task", str, f"{key}[{i}]") for i, r in enumerate(out)]
@@ -117,36 +157,40 @@ def records(m: dict, key: str, tasks: dict, wanted: list[str]) -> list[dict]:
     for r in out:
         what = f"{key}: {r['task']}"
         need(_get(r, "category", str, what) == tasks[r["task"]], f"{what}: its category is not the protocol's")
-        outcome, finish = _get(r, "outcome", str, what), _get(r, "finish-reason", str, what)
+        finish, passed = valid(r, model, what)
+        outcome = _get(r, "outcome", str, what)
         need(outcome in GRADES, f"{what}: outcome {ascii(outcome)} is no result of the model, so the run is not complete")
-        need(finish == "end_turn" or finish in CUT and outcome == "model-failure", f"{what}: {ascii(finish)} does not go with {outcome}")
-        need(_get(r, "passed", bool, what) == (outcome == "pass"), f"{what}: passed and outcome differ")
-        need(_get(r, "settled", bool, what) and _get(r, "http-status", int, what) == 200, f"{what}: the call failed or was not settled")
-        money(r, "cost-usd", what)
+        need(finish == "end_turn" or finish in CUT and outcome == "model-failure", f"{what}: {finish} does not go with {outcome}")
+        need(passed == (outcome == "pass"), f"{what}: passed and outcome differ")
     return out
 
 
 class Run:
     def __init__(self, path: Path, doc: dict, digest: str, protocol: dict):
         self.file, self.sha256 = path.name, digest
-        self.source = sha(doc, "source-results-sha256", "the run")
+        self.source = sha(doc, "source-results-sha256", "the run") if "source-results-sha256" in doc else digest   # the runner's own file
         need(_get(doc, "complete", bool, "the run"), "the run is not complete")
-        need(doc.get("execution-path-sha256") == protocol["execution-path-sha256"], "its execution path is not the protocol's")
+        need(same(doc.get("execution-path-sha256"), protocol["execution-path-sha256"]), "its execution path is not the protocol's")
         models = _get(doc, "models", dict, "the run")
         need(len(models) == 1, f"{len(models)} models in one run")
         (self.model, m), = models.items()
         need(self.model in protocol["models"], "its model is not one of the protocol's")
         need(_get(m, "complete", bool, "the model"), "the model's run is not complete")
         self.tasks = {t["id"]: t["category"] for t in protocol["task-order"]}
-        self.attempts = {r["task"]: r for r in records(m, "attempts", self.tasks, list(self.tasks))}
-        self.repeats = {r["task"]: r for r in records(m, "repeats", self.tasks, protocol["repeat-panel"]["tasks"])}
+        self.attempts = {r["task"]: r for r in sorted(records(m, "attempts", self.tasks, list(self.tasks), self.model),
+                                                      key=lambda r: list(self.tasks).index(r["task"]))}
+        self.repeats = {r["task"]: r for r in records(m, "repeats", self.tasks, protocol["repeat-panel"]["tasks"], self.model)}
         probe = _get(m, "headroom", dict, "the model")
-        self.probe = _get(probe, "passed", bool, "the headroom probe")
+        finish, self.probe = valid(probe, self.model, "the headroom probe")
+        need("got" not in probe or self.probe == (finish == "end_turn" and probe["got"] == probe.get("want")),
+             "the headroom probe: passed is not what its answer gives")
+        self.calls = [probe, *self.attempts.values(), *self.repeats.values()]
         self.cost = sum(money(r, "cost-usd", t) for t, r in self.attempts.items())
         self.whole_cost = (self.cost + sum(money(r, "cost-usd", t) for t, r in self.repeats.items())
                            + money(probe, "cost-usd", "the headroom probe"))
         self.matching = sum(r["passed"] == self.attempts[t]["passed"] for t, r in self.repeats.items())
         self.security = sorted({r["task"] for r in [*self.attempts.values(), *self.repeats.values()] if r["outcome"] == "security-failure"})
+        self.review = sorted({r["task"] for r in self.calls[1:] if r["outcome"] == "needs-review"})
         self._as_stated(m)
 
     def _as_stated(self, m: dict) -> None:
@@ -155,17 +199,18 @@ class Run:
         for key, mine in (("passed", self.n("pass")), ("total", len(self.tasks)),
                           ("repeat-matching", self.matching), ("repeat-total", len(self.repeats))):
             need(_get(m, key, int, "the model") == mine, f"the summary's {key} is {m[key]}, the attempts give {mine}")
-        by = _get(m, "by-category", dict, "the model")
-        mine = {c: [self.n("pass", c), self.planned(c)] for c in self.tasks.values()}
-        need(by == mine and all(type(n) is int for v in by.values() for n in v), "the summary's by-category is not what the attempts give")
-        need(_get(m, "invalid-attempts", list, "the model") == [], "the run has invalid attempts")
-        need(_get(m, "security-failures", list, "the model") == self.security, "the summary's security-failures are not the attempts'")
-        need(_get(m, "needs-review", list, "the model") == sorted({r["task"] for r in both if r["outcome"] == "needs-review"}),
-             "the summary's needs-review is not what the attempts give")
-        cut = _get(m, "cut-replies", dict, "the model")
-        head = _get(cut, "headroom-probe", bool, "cut-replies")
-        need(_get(cut, "total", int, "cut-replies") == sum(r["finish-reason"] == "max_tokens" for r in both) + head,
-             "the summary's cut-replies are not what the attempts give")
+        for key, mine in (("by-category", {c: [self.n("pass", c), self.planned(c)] for c in self.tasks.values()}),
+                          ("security-failures", self.security), ("needs-review", self.review), ("invalid-attempts", []),
+                          ("identity-ok", True), ("reported-models", [self.model])):
+            need(same(m.get(key), mine), f"the summary's {key} is not what the attempts give")
+        for key, stop in STOPS.items():
+            if key == "refused-replies" and key not in m:   # the first version of the runner did not count them
+                continue
+            by = dict(Counter(r["category"] for r in both if r["finish-reason"] == stop))
+            head = self.calls[0]["finish-reason"] == stop
+            need(same(_get(m, key, dict, "the model"), {"total": sum(by.values()) + head, "by-category": by, "headroom-probe": head}),
+                 f"the summary's {key} are not what the attempts give")
+        need(_get(m, "label", str, "the model") in LABELS, "the model's label is none of a complete run")
         need(abs(money(m, "cost-usd", "the model") - self.whole_cost) <= Fraction(1, 10**7), "the summary's cost-usd is not the sum of its calls")
 
     @property
@@ -175,6 +220,10 @@ class Run:
 
     def _of(self, category=None) -> list[dict]:
         return [r for r in self.attempts.values() if category in (None, r["category"])]
+
+    def evidence(self) -> list[dict]:
+        """The attempts without the model's name: two models never use the same tokens on every task, a copy under another name does."""
+        return [{k: r.get(k) for k in ATTEMPT if k != "model-reported"} for r in self.attempts.values()]
 
     def planned(self, category=None) -> int:
         return sum(category in (None, c) for c in self.tasks.values())
@@ -206,6 +255,85 @@ class Run:
         if not self.probe:
             why.append("the headroom probe failed")
         return why
+
+
+# ---- the copy to commit -----------------------------------------------------------------------------
+
+def _known(doc: dict, m: dict, run: Run, protocol: dict) -> None:
+    """Refuse any kept value that Run has not already held to a known one: no string of the runner goes out unread."""
+    for key in ("saved-at", "finished-at"):
+        need(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", _get(doc, key, str, "the run"), re.ASCII), f"the run: {key} is no UTC time")
+    sha(doc, "run-sha256", "the run")
+    money(doc, "spent-total-usd", "the run")
+    need(_get(m, "status", str, "the model") == m["label"], "the model: status is not its label")
+    tokens = 0
+    for i, r in enumerate(run.calls):
+        what = f"attempts and repeats: {r['task']}" if i else "the headroom probe"
+        for key in ("prompt-tokens", "completion-tokens"):
+            need(_get(r, key, int, what) >= 0, f"{what}: {key} is negative")
+            tokens += r[key]
+        need(r.get("reasoning-tokens") is None or _get(r, "reasoning-tokens", int, what) >= 0, f"{what}: reasoning-tokens is negative")
+        if i:
+            need(_get(r, "decided-by", str, what) in DECIDED_BY, f"{what}: decided-by is not a known value")
+            need(_get(r, "cost-source", str, what) == COST_SOURCE, f"{what}: cost-source is not the known text")
+            sha(r, "reply-sha256", what)
+    need(_get(m, "tokens", int, "the model") == tokens, "the summary's tokens is not the sum of its calls")
+    rules, a, n = protocol.get("categories", {}), re.escape, r"\d{1,4}"
+    shapes = [f"total {n}/{n} < {n}", f"repeat panel {n}/{n} matching < {n}", "headroom probe failed", a(f"security failure in {run.security}"),
+              a(f"qualified only if a person finds these tasks right: {run.review}")]
+    for c, rule in rules.items():
+        shapes += [f"{a(c)}: {n}/{n} < {n}",
+                   *(a(f"{c}: {t} must pass ({x['why']})") for x in rule.get("all-must-pass", []) for t in x["tasks"]),
+                   *(f"{a(c)}: {a(x['name'])} {n}/{n} < {n}" for x in rule.get("subset-min-pass", []))]
+    reasons = _get(m, "reasons", list, "the model")
+    for i, x in enumerate(reasons):
+        need(isinstance(x, str) and any(re.fullmatch(p, x, re.ASCII) for p in shapes), f"the model: reasons[{i}] is not of a known form")
+    need((reasons == []) == (m["label"] == "smoke-qualified"), "the model: its label and its reasons do not go together")
+
+
+def published(path: Path) -> tuple[str, list[str]]:
+    """(the copy to commit, the names of the fields it leaves out) of the runner's own results.json of one complete run."""
+    doc, digest = load(path)
+    need("source-results-sha256" not in doc, "it is a published copy already")
+    protocol = find_protocol(sha(doc, "protocol-sha256", "the run"), [path.parent])
+    run = Run(path, doc, digest, protocol)
+    m, left = doc["models"][run.model], set()
+    _known(doc, m, run, protocol)
+
+    def keep(d: dict, keys: tuple, where: str) -> dict:
+        missing = [k for k in keys if k not in d and k != "refused-replies"]
+        need(not missing, f"{where}: no {', '.join(missing)}")
+        left.update(f"{where}: {ascii(k)[1:-1]}" for k in d if k not in keys)
+        return {k: d[k] for k in keys if k in d}
+    kept = keep(m, MODEL, "model")
+    kept["headroom"] = keep(m["headroom"], CALL, "headroom")
+    for key in ("attempts", "repeats"):
+        kept[key] = [keep(r, ATTEMPT, key) for r in m[key]]
+    out = {**keep(doc, TOP, "top"), "models": {run.model: kept}, "source-results-sha256": digest}
+    return json.dumps(out, indent=1, sort_keys=True) + "\n", sorted(left)
+
+
+def publish(argv: list[str]) -> None:
+    ap = argparse.ArgumentParser(prog="routing_report.py publish", description="Make the copy of a complete run's results.json that can be "
+                                 "committed: known fields only, no free text.")
+    ap.add_argument("results", type=Path)
+    ap.add_argument("copy", type=Path)
+    a = ap.parse_args(argv)
+    try:
+        text, left = published(a.results)
+    except Refused as exc:
+        raise Refused(f"{a.results.name}: {exc}")
+    try:
+        with open(a.copy, "xb") as f:     # never over a file that is there
+            try:
+                f.write(text.encode("ascii"))
+                f.flush()
+            except BaseException:
+                os.unlink(a.copy)
+                raise
+    except FileExistsError:
+        raise Refused(f"{a.copy.name} is there already")
+    print(f"routing_report: written {a.copy.name}; left out, by name: {', '.join(left) or 'nothing'}")
 
 
 # ---- arithmetic -------------------------------------------------------------------------------------
@@ -254,7 +382,7 @@ def collect(paths: list[Path]) -> tuple[dict, str, list[Run]]:
         except Refused as exc:
             raise Refused(f"{path.name}: {exc}")
     for a, b in combinations(runs, 2):
-        need(a.source != b.source and a.attempts != b.attempts, f"{a.file} and {b.file} are the same run given twice")
+        need(a.source != b.source and a.evidence() != b.evidence(), f"{a.file} and {b.file} are the same run given twice")
         need(a.model != b.model, f"{a.file} and {b.file} are two runs of one model: choosing between them is no comparison of models")
     runs.sort(key=lambda r: protocol["models"].index(r.model))
     return protocol, digests[0], runs
@@ -359,30 +487,37 @@ def report(protocol: dict, digest: str, runs: list[Run]) -> str:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        if argv[:1] == ["publish"]:
+            publish(argv[1:])
+            return 0
+        return write_report(argv)
+    except Refused as exc:
+        print(f"routing_report: refused: {exc}", file=sys.stderr)
+    except OSError as exc:
+        print(f"routing_report: refused: {exc.filename}: {exc.strerror}", file=sys.stderr)
+    return 1
+
+
+def write_report(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Report what complete runs of several models on the same tasks support.")
     ap.add_argument("runs", nargs="+", type=Path, metavar="RUN.json")
     where = ap.add_mutually_exclusive_group()
     where.add_argument("--out", type=Path, help="write the report here, in place of stdout")
     where.add_argument("--check", type=Path, help="exit 1 when this file is not the report these runs give")
     a = ap.parse_args(argv)
-    try:
-        text = report(*collect(a.runs))
-        if a.check:
-            need(a.check.read_bytes().replace(b"\r\n", b"\n") == text.encode("utf-8"),
-                 f"{a.check.name} is not the report these runs give: generate it again with --out")
-            print(f"routing_report: {a.check.name} is the report these {len(a.runs)} runs give")
-        elif a.out:
-            need(a.out.suffix == ".md", "--out must end in .md, so that it is never one of the runs")
-            a.out.write_bytes(text.encode("utf-8"))
-            print(f"routing_report: written {a.out.name}")
-        else:
-            print(text, end="")
-    except Refused as exc:
-        print(f"routing_report: refused: {exc}", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"routing_report: refused: {exc.filename}: {exc.strerror}", file=sys.stderr)
-        return 1
+    text = report(*collect(a.runs))
+    if a.check:
+        need(a.check.read_bytes().replace(b"\r\n", b"\n") == text.encode("utf-8"),
+             f"{a.check.name} is not the report these runs give: generate it again with --out")
+        print(f"routing_report: {a.check.name} is the report these {len(a.runs)} runs give")
+    elif a.out:
+        need(a.out.suffix == ".md", "--out must end in .md, so that it is never one of the runs")
+        a.out.write_bytes(text.encode("utf-8"))
+        print(f"routing_report: written {a.out.name}")
+    else:
+        print(text, end="")
     return 0
 
 

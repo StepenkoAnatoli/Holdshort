@@ -86,15 +86,26 @@ does not support, as its header states:
 ## Routing report
 
 `tools/routing_report.py` compares complete calibration runs of several models on the same tasks, for a person who
-decides about routing. It reads the committed results only, calls no model, and changes no policy.
+decides about routing. It reads results only, calls no model, and changes no policy.
 
 ```bash
 python3 tools/routing_report.py haiku.json sonnet.json opus.json --out routing-report.md
 ```
 
+The input is the runner's own `results.json` of `hosts/claude-anthropic/`, or the copy of it that is committed. That file
+itself is not committed: its free text can name hidden tests. `publish` makes the copy:
+
+```bash
+python3 tools/routing_report.py publish results.json haiku.json
+```
+
+It keeps a fixed list of fields and checks every text among them, prints the names of the fields it leaves out, and adds the
+sha256 of the original (`source-results-sha256`). It refuses an incomplete run and never writes over a file.
+
 - **What is compared.** The runs must name the same protocol by sha256, and each must hold every task of it. An incomplete,
-  damaged or repeated run is refused with a reason; no task is left out to make the input fit. The tool looks for the
-  protocol beside the runs (`protocol*.json`) and then in `hosts/grok/calibration-tasks/`.
+  damaged or repeated run is refused with a reason, and so is one that holds a failed, unsettled or misidentified call; no
+  task is left out to make the input fit. The tool looks for the protocol beside the runs (`protocol*.json`) and then in
+  `hosts/grok/calibration-tasks/`.
 - **What it says.** Attempted, completed, graded, passed and failed counts beside the number of tasks; whether the tasks
   separate the models at all; and what the runs cost. Repeats are shown apart and never added. A category with fewer than
   20 tasks reads "too few to say".

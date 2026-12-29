@@ -4,6 +4,7 @@
 
 - **A report on what complete runs of several models on the same tasks support for routing** (`tools/routing_report.py`; `docs/evidence/README.md`, Routing report).
   - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.
+  - Its `publish` command makes the copy of a run's `results.json` that can be committed: a fixed list of checked fields, no free text.
   - It says whether the tasks separate the models and what the runs cost. It proposes at most one model, qualifies none and changes no policy.
 
 - **The private calibration tasks are back after their folder was lost, with new hidden tests for 14 of the 66** (`hosts/grok/calibration-tasks/`; `PROTOCOL-66.json` version 13; no run has used version 12 or 13).
