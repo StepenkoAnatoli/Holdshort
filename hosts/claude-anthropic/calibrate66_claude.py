@@ -33,13 +33,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROTOCOL = "hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json"
-PROTOCOL_SHA256 = "68f75db648cbb011f2d6605404c8daeda094a41af38862cd72f5b07b5debe692"
+PROTOCOL_SHA256 = "74f4c83fde462d212a979c023f8e897acea9d234d36c8b28f2d1758b89b24483"
 RUNNER, POLICY = "hosts/claude-anthropic/calibrate_claude.py", "hosts/claude-anthropic/claude_run_policy.py"
 EXECUTION_PATH = (RUNNER, POLICY, "hosts/claude-anthropic/claude_anthropic.py",
                   "hosts/grok/openrouter.py", "hosts/grok/openrouter_calibrate.py", "hosts/grok/openrouter_run_policy.py",
                   "hosts/grok/sandbox_grade.py", "hosts/grok/calibration_store.py",
                   "tools/dispatch_adapter.py", "tools/dispatch_core.py", "tools/billing_qualification.py", "tools/pricing.py",
-                  "tools/adapter_config.py", "tools/profiles/anthropic.json", "tools/prices-2.json")
+                  "tools/adapter_config.py", "tools/profiles/anthropic.json", "tools/prices-3.json")
 COMMANDS = {"plan": RUNNER, "run": RUNNER, "policy": POLICY}
 
 

@@ -18,7 +18,7 @@ the user's real ~/.local/state/holdshort was not created.
   A5. stop_reason refusal is not a success; HTTP errors and prompt tokens above the bound
   A6. refusals before any reservation or request: key, unqualified record, request fields, unmapped model, output
       above the qualified ceiling, policy price below the pinned rate, a foreign ledger, the stop-at
-  A7. pinned prices: tools/prices-2.json by sha256, the owner's figures, Haiku's long-context tier
+  A7. pinned prices: tools/prices-3.json by sha256, the owner's figures, Haiku's long-context tier
   A14. a connection that breaks after the request went out: sent once, never again, booked at the worst case
   A15. the cap with eight processes at once    A16. usage fields that are no count (missing, null, negative, text ...)
   A17. a redirect or a proxy never gets the key    A18. two calls at once in one process
@@ -66,9 +66,11 @@ SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-5-5"
 SPRICE = {"input-per-mtok": 2.0, "output-per-mtok": 10.0}
 ANTHROPIC_BASE = "https://api.anthropic.com"
 MODELS = {"cloud-S": "claude-sonnet-5-5", "cloud-C": "claude-haiku-5-5", "cloud-O": "claude-opus-5-5",
-          "cloud-F": "claude-fable-5-1"}
+          "cloud-F": "claude-fable-5-1", "cloud-S56": "claude-sonnet-5-6", "cloud-O56": "claude-opus-5-6",
+          "cloud-F52": "claude-fable-5-2"}
 PRICE_MODELS = {"cloud-S": "Claude Sonnet 5.5", "cloud-C": "Claude Haiku 5.5", "cloud-O": "Claude Opus 5.5",
-                "cloud-F": "Claude Fable 5.1"}
+                "cloud-F": "Claude Fable 5.1", "cloud-S56": "Claude Sonnet 5.6", "cloud-O56": "Claude Opus 5.6",
+                "cloud-F52": "Claude Fable 5.2"}
 
 
 # The network guard (the coordinator on the port: a red run must never reach out). Installed in-process for every test
@@ -202,7 +204,7 @@ def synthetic_qualification(directory: Path, endpoint: str, max_output=16000, ce
     finally:
         sys.path.remove(str(ROOT / "tools"))
     directory.mkdir(parents=True, exist_ok=True)
-    price_bytes = (ROOT / "tools" / "prices-2.json").read_bytes()
+    price_bytes = (ROOT / "tools" / "prices-3.json").read_bytes()
     refs = []
     for kind in sorted(bq.EVIDENCE_KINDS):
         body = ("Unit-test fixture: no provider qualification or real ceiling established. " + kind).encode()
@@ -999,19 +1001,19 @@ class ClaudeTransport(Base):
                 self.assertIn(want, self.CA.read_ledger(self.ledger)[-1]["error"])
 
     def test_a11_a_missing_or_unusable_price_file_refuses_before_anything_is_booked(self):
-        # the coordinator on the port: tools/prices-2.json missing, unreadable, garbage or without the model raised a
+        # the coordinator on the port: tools/prices-3.json missing, unreadable, garbage or without the model raised a
         # bare OSError (or KeyError) out of chat(); it must refuse with nothing reserved, logged or sent
-        good = (ROOT / "tools" / "prices-2.json").read_bytes()
+        good = (ROOT / "tools" / "prices-3.json").read_bytes()
         doc = json.loads(good)
         no_model = dict(doc, profiles={k: v for k, v in doc["profiles"].items() if k != "cloud-S"})
         no_rate = dict(doc, profiles=dict(doc["profiles"], **{"cloud-S": {"model": "Claude Sonnet 5.5"}}))
         (self.dir / "a-directory").mkdir()
-        cases = (("missing", self.dir / "nowhere.json", None, "tools/prices-2.json unreadable"),
-                 ("unreadable", self.dir / "a-directory", None, "tools/prices-2.json unreadable"),
-                 ("garbage", b"\x00not json{", True, "tools/prices-2.json is not a JSON price document"),
-                 ("not an object", b"[1, 2]", True, "tools/prices-2.json is not a JSON price document"),
-                 ("without the model", json.dumps(no_model).encode(), True, "is not priced in tools/prices-2.json"),
-                 ("without its rates", json.dumps(no_rate).encode(), True, "is not priced in tools/prices-2.json"),
+        cases = (("missing", self.dir / "nowhere.json", None, "tools/prices-3.json unreadable"),
+                 ("unreadable", self.dir / "a-directory", None, "tools/prices-3.json unreadable"),
+                 ("garbage", b"\x00not json{", True, "tools/prices-3.json is not a JSON price document"),
+                 ("not an object", b"[1, 2]", True, "tools/prices-3.json is not a JSON price document"),
+                 ("without the model", json.dumps(no_model).encode(), True, "is not priced in tools/prices-3.json"),
+                 ("without its rates", json.dumps(no_rate).encode(), True, "is not priced in tools/prices-3.json"),
                  ("other bytes", b"{}", False, "not the pinned revision"))
         for name, src, pin, want in cases:
             with self.subTest(name):
@@ -1694,10 +1696,40 @@ with mock.patch.object(CA.DA, "APPROVED_ENDPOINT", sys.argv[5]):
             self.CA.reserve(self.ledger, 5000, 4.5, {"kind": "dispatch", "label": "t"}, policy={"allowances": {
                 **policy["allowances"], "calls-limit": 9, "cash-cap-per-task-usd": 0.004}})
 
+    def test_a7b_the_later_models_are_added_and_nothing_older_changed(self):
+        two, three = (json.loads((ROOT / "tools" / f"prices-{n}.json").read_text(encoding="utf-8")) for n in (2, 3))
+        later = {"cloud-S56", "cloud-O56", "cloud-F52"}
+        self.assertEqual((two["revision"], three["revision"]), ("prices-2", "prices-3"))
+        self.assertEqual({k: v for k, v in three["profiles"].items() if k not in later}, two["profiles"])
+        self.assertEqual(set(three["profiles"]) - set(two["profiles"]), later)
+        self.assertEqual(self.CA.DA.MODEL_FOR_PROFILE, MODELS)   # cloud-F is Fable 5.1 as before
+        self.assertEqual(self.CA.DA.PRICE_MODEL_FOR_PROFILE, PRICE_MODELS)
+        self.assertEqual({p: three["profiles"][p]["model"] for p in MODELS}, PRICE_MODELS)
+        qb = _load_path("qualify_billing_models", ROOT / "tools" / "qualify_billing.py")
+        self.assertEqual((qb.MODELS, qb.PRICE_MODELS), (MODELS, PRICE_MODELS))
+        # by its default the adapter reads prices-2.json: there a record of this host qualifies nothing
+        q = synthetic_qualification(self.dir / "q3", self.CA.DA.APPROVED_ENDPOINT)
+        with self.assertRaisesRegex(self.CA.DA.DispatchRefused, "does not match the current price configuration"):
+            self.CA.DA.build_dispatch_fn(api_key="k", qualification_path=q)
+        self.CA.DA.build_dispatch_fn(api_key="k", qualification_path=q, prices_path=self.CA.PRICES_PATH)
+
+    def test_a7c_a_record_of_the_older_price_sheet_is_refused_before_anything(self):
+        q = synthetic_qualification(self.dir / "old", "x")
+        doc, raw = json.loads(q.read_text()), (ROOT / "tools" / "prices-2.json").read_bytes()
+        with M.MockAnthropic([]) as mk:
+            doc.update({"endpoint": mk.endpoint, "price_revision": "prices-2", "price_sha256": hashlib.sha256(raw).hexdigest()})
+            for p in ("cloud-S56", "cloud-O56", "cloud-F52"):
+                del doc["profiles"][p]
+            q.write_text(json.dumps(doc))
+            with mock.patch.object(self.CA.DA, "APPROVED_ENDPOINT", mk.endpoint):
+                self.assertIn("does not match the current price configuration", self.CA.preflight_problem(self.body(), q))
+                self.assertIsNone(self.CA.max_tokens_cap(SONNET, q))
+
     def test_a7_prices_are_pinned_and_match_the_owners_figures(self):
-        raw = (ROOT / "tools" / "prices-2.json").read_bytes()
+        raw = (ROOT / "tools" / "prices-3.json").read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), self.CA.PRICES_SHA256)
-        owner = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-haiku-5-5": (0.1, 0.5)}
+        owner = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-haiku-5-5": (0.1, 0.5),
+                 "claude-sonnet-5-6": (2.0, 10.0), "claude-opus-5-6": (4.0, 20.0), "claude-fable-5-2": (8.0, 40.0)}
         for model, (i, o) in owner.items():
             with self.subTest(model=model):
                 self.assertEqual(self.CA.pinned_rates(model, 1000), {"input-per-mtok": i, "output-per-mtok": o})

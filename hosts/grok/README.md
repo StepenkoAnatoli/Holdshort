@@ -251,7 +251,7 @@ opt-in real mode described below.
     with `RecheckRefused` at the same points as `openrouter.py` (above) and sends through `openrouter.py`'s
     deadline-tracked connections: nothing is sent after a failed recheck or a passed deadline.
   - **Settlement.** As `openrouter.py`: never below what the reply proves. A kept reply settles at its tokens x the
-    pinned rate (`tools/prices-2.json`), truncated or refused alike; a reply the adapter refuses (another model,
+    pinned rate (`tools/prices-3.json`), truncated or refused alike; a reply the adapter refuses (another model,
     cache usage) or an error settles at the larger of the worst case and what its readable usage proves (counts
     above 10^12 prove nothing).
   - **Outcomes.** `classify_real()` and `report_real()` read a record by the decision's provider. For Claude,

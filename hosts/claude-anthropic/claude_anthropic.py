@@ -25,7 +25,7 @@ What this module adds:
     tag every entry "account": "anthropic-api". The Anthropic account is not the OpenRouter account, so a ledger that
     holds any other entry is refused (and hosts/grok/dispatch.py binds each decision to its own account's ledger).
   * chat(deadline_at=, recheck=) as openrouter.py's chat() (#188): RecheckRefused, nothing sent, at the same points.
-  * Pinned prices: tools/prices-2.json, sha256-pinned below (the billing qualification binds the same bytes). The
+  * Pinned prices: tools/prices-3.json, sha256-pinned below (the billing qualification binds the same bytes). The
     policy price used for routing and for the reservation must not be below the pinned rate; Haiku's long-context
     tier (whole request above 100,000 input tokens) applies when the prompt upper bound passes the threshold.
   * Spend: the worst case (prompt upper bound x input + max_tokens x output, x PRICE_MARGIN, at the policy price) is
@@ -134,8 +134,8 @@ ACCOUNT = "anthropic-api"
 KEY_ENVS = ("ANTHROPIC_API_KEY", "Antropic_API")
 KEY_ENV = "ANTHROPIC_API_KEY (or Antropic_API)"
 BODY_KEYS = frozenset({"model", "messages", "max_tokens"})
-PRICES_PATH = DA.PRICES_PATH
-PRICES_SHA256 = "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4"  # tools/prices-2.json (revision prices-2); the billing qualification binds the same bytes
+PRICES_PATH = ROOT / "tools" / "prices-3.json"   # prices-2 (the adapter's default) and the later models
+PRICES_SHA256 = "b0984787b1cb65d7970c54b6801ea91ad784866824e74da94958226d5173b6f9"  # tools/prices-3.json (revision prices-3); the billing qualification binds the same bytes
 MODEL_TO_PROFILE = {m: p for p, m in DA.MODEL_FOR_PROFILE.items()}
 _NO_KEY = "preflight-" + "placeholder"  # stands in for the key when nothing is sent
 
@@ -168,23 +168,23 @@ def key_problem():
 # ---- prices -------------------------------------------------------------------------------------
 
 def pinned_prices() -> dict:
-    """tools/prices-2.json, refused (BudgetError, never an OSError or a decoding error) unless it can be read, its bytes
+    """tools/prices-3.json, refused (BudgetError, never an OSError or a decoding error) unless it can be read, its bytes
     are the pinned ones and it is a JSON object with a "profiles" object. chat() reads it once, before anything is
     reserved, logged or sent."""
     try:
         raw = Path(PRICES_PATH).read_bytes()
     except OSError as exc:
-        raise BudgetError(f"tools/prices-2.json unreadable ({exc.strerror or type(exc).__name__}: {PRICES_PATH}); "
+        raise BudgetError(f"tools/prices-3.json unreadable ({exc.strerror or type(exc).__name__}: {PRICES_PATH}); "
                           "nothing reserved or sent") from None
     if hashlib.sha256(raw).hexdigest() != PRICES_SHA256:
-        raise BudgetError("tools/prices-2.json is not the pinned revision (a price change needs a new pin and a new "
+        raise BudgetError("tools/prices-3.json is not the pinned revision (a price change needs a new pin and a new "
                           "billing qualification)")
     try:
         doc = json.loads(raw)
     except (ValueError, RecursionError):
         doc = None
     if not isinstance(doc, dict) or not isinstance(doc.get("profiles"), dict):
-        raise BudgetError("tools/prices-2.json is not a JSON price document with a profiles object; nothing reserved "
+        raise BudgetError("tools/prices-3.json is not a JSON price document with a profiles object; nothing reserved "
                           "or sent")
     return doc
 
@@ -195,7 +195,7 @@ def _rate_pair(row, model: str, pid: str) -> dict:
         for k in pair:
             OR._rate(pair, k)
     except (KeyError, TypeError, BudgetError):
-        raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-2.json (no usable input and output rates)") \
+        raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-3.json (no usable input and output rates)") \
             from None
     return pair
 
@@ -208,12 +208,12 @@ def pinned_rates(model: str, input_tokens: int, prices: dict | None = None) -> d
     table = (prices or pinned_prices()).get("profiles")
     row = table.get(pid) if isinstance(table, dict) else None
     if not isinstance(row, dict):
-        raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-2.json")
+        raise BudgetError(f"{model} ({pid}) is not priced in tools/prices-3.json")
     tier = row.get("long_context")
     if tier is not None:
         threshold = tier.get("threshold_input_tokens") if isinstance(tier, dict) else None
         if type(threshold) is not int or threshold < 0:
-            raise BudgetError(f"{model} ({pid}) has an unusable long-context tier in tools/prices-2.json")
+            raise BudgetError(f"{model} ({pid}) has an unusable long-context tier in tools/prices-3.json")
         if input_tokens > threshold:
             return _rate_pair(tier, model, pid)
     return _rate_pair(row, model, pid)
@@ -223,7 +223,7 @@ def _price_below(price: dict, pinned: dict):
     for k in ("input-per-mtok", "output-per-mtok"):
         try:
             if OR._rate(price, k) < OR._rate(pinned, k):
-                return f"policy {k} {price.get(k)} is below the pinned Anthropic rate {pinned[k]} (tools/prices-2.json)"
+                return f"policy {k} {price.get(k)} is below the pinned Anthropic rate {pinned[k]} (tools/prices-3.json)"
         except BudgetError as exc:
             return f"price unusable: {exc}"
     return None
@@ -280,7 +280,7 @@ def ledger_account_problem(ledger: Path):
 def max_tokens_cap(model: str, qualification_path=None):
     """The qualified max_output_tokens for this model, or None when the qualification refuses (preflight reports why)."""
     try:
-        snap = DA.bq.load_qualification(Path(qualification_path or DA.QUALIFICATION_PATH), DA.PRICES_PATH,
+        snap = DA.bq.load_qualification(Path(qualification_path or DA.QUALIFICATION_PATH), PRICES_PATH,
                                         endpoint=DA.APPROVED_ENDPOINT, models=DA.MODEL_FOR_PROFILE,
                                         price_models=DA.PRICE_MODEL_FOR_PROFILE)
         return snap["profiles"][MODEL_TO_PROFILE[model]]["max_output_tokens"]
@@ -301,12 +301,12 @@ def preflight_problem(body: dict, qualification_path=None, price: dict | None = 
             if prob:
                 return prob
         pinned_prices()
-        fn = DA.build_dispatch_fn(api_key=_NO_KEY, endpoint=DA.APPROVED_ENDPOINT,
+        fn = DA.build_dispatch_fn(api_key=_NO_KEY, endpoint=DA.APPROVED_ENDPOINT, prices_path=PRICES_PATH,
                                   max_tokens=body["max_tokens"],
                                   qualification_path=Path(qualification_path or DA.QUALIFICATION_PATH))
         fn.input_token_ceiling(MODEL_TO_PROFILE[body["model"]])
         if fn.price_sha256 != PRICES_SHA256:
-            return "the billing qualification is bound to another price file than the pinned tools/prices-2.json"
+            return "the billing qualification is bound to another price file than the pinned tools/prices-3.json"
     except DA.DispatchRefused as exc:
         return f"Anthropic dispatch adapter refused: {exc}"
     except (OSError, ValueError, BudgetError) as exc:
@@ -1023,12 +1023,13 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
         raise BudgetError(prob)
     try:
         fn = DA.build_dispatch_fn(api_key=key, endpoint=DA.APPROVED_ENDPOINT, max_tokens=mt, timeout_s=timeout,
+                                  prices_path=PRICES_PATH,
                                   qualification_path=Path(qualification_path or DA.QUALIFICATION_PATH))
         ceiling = fn.input_token_ceiling(pid)  # refuses an unqualified profile or a max_tokens above its ceiling
     except DA.DispatchRefused as exc:
         raise BudgetError(f"Anthropic dispatch adapter refused before sending: {exc}") from None
     if fn.price_sha256 != PRICES_SHA256:
-        raise BudgetError("the billing qualification is bound to another price file than the pinned tools/prices-2.json")
+        raise BudgetError("the billing qualification is bound to another price file than the pinned tools/prices-3.json")
     worst = worst_case_micro(est, mt, price)
     if time.monotonic() >= deadline_at:
         raise RecheckRefused("the call's deadline had passed before preparing; nothing reserved or sent")

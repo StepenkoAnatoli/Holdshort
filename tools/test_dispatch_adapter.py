@@ -2,6 +2,7 @@
 """Tests for tools/dispatch_adapter.py — mocked transport, zero network calls."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -379,9 +380,21 @@ class Adapter(unittest.TestCase):
     def test_every_mapped_profile_is_priced(self):
         # Gate-4 fail-closed: a profile the adapter can dispatch but prices-2 cannot
         # price would be rejected by the dispatcher; keep the two files in step.
+        # The three later models are for hosts/claude-anthropic/ only, which prices with prices-3.json: no other may be
+        # missing here, and whoever prices with prices-2 refuses these three.
+        import live_dispatcher as ld
         prices = json.loads(da.PRICES_PATH.read_text(encoding="utf-8"))
+        later = json.loads((da.PRICES_PATH.parent / "prices-3.json").read_text(encoding="utf-8"))["profiles"]
+        self.assertEqual(set(da.MODEL_FOR_PROFILE) - set(prices["profiles"]), {"cloud-S56", "cloud-O56", "cloud-F52"})
         for pid in da.MODEL_FOR_PROFILE:
-            self.assertIn(pid, prices["profiles"], f"{pid} mapped but absent from prices-2.json")
+            self.assertEqual(later[pid]["model"], da.PRICE_MODEL_FOR_PROFILE[pid])
+            if pid not in prices["profiles"]:
+                sent = []
+                with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+                    d = ld.LiveDispatcher(ld.load_prices(da.PRICES_PATH), str(Path(folder) / "ledger.jsonl"),
+                                          dispatch_fn=lambda *a: sent.append(a) or (1, 1), confirm_egress=True)
+                    entry = d.attempt("t", pid, "x", work_bound=0.1, review_bound=0.1, expected_in=1, expected_out=1)
+                self.assertEqual((entry.decision, sent), ("unknown-profile", []))
 
     def test_unpriced_profile_refused(self):
         t = mock_transport_factory()

@@ -45,4 +45,5 @@ is here is the run's. `source-results-sha256` is added: the sha256 of the privat
 | Opus | `dad520b07107dbeb576e3b1548ceeb2281769ebdc448b9ef29c5faaefd0fd419` |
 
 Not here, on purpose: the originals, the replies, the hidden tests, the billing record and the spend ledger. The owner keeps them. A copy
-is evidence to read, not meant as an input: give `calibrate66_claude.py policy` the original run folder.
+is evidence to read, not meant as an input: `calibrate66_claude.py policy` takes original run folders,
+and since version 2 of the protocol only those of version 2 runs, so not these.
