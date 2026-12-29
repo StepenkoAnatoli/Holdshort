@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A report on what complete runs of several models on the same tasks support for routing** (`tools/routing_report.py`; `docs/evidence/README.md`, Routing report).
+  - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.
+  - It says whether the tasks separate the models and what the runs cost. It proposes at most one model, qualifies none and changes no policy.
+
 - **The private calibration tasks are back after their folder was lost, with new hidden tests for 14 of the 66** (`hosts/grok/calibration-tasks/`; `PROTOCOL-66.json` version 13; no run has used version 12 or 13).
   - *Same as before.* 124 of the 176 private files have the sha256 they had: 120 found in public git history, four references rebuilt from their older public versions. Prompts, starting files, thresholds, order and the grader did not change.
   - *New.* An AI assistant wrote 52 files on 2026-12-28, from the public prompts and older public versions: the hidden tests of the six original tasks, `debug_slugify_unicode`, the six v2 adversarial tasks and `mf_shop_discounts`, and the 38 overlays. Results under version 12 and version 13 are not comparable for those 14 tasks.

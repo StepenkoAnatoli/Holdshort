@@ -83,6 +83,24 @@ does not support, as its header states:
 - No claim about tiers it did not run: runs 1-3 record no tier.
 - No qualification: the host's rules qualify a profile for a category; the table grants nothing.
 
+## Routing report
+
+`tools/routing_report.py` compares complete calibration runs of several models on the same tasks, for a person who
+decides about routing. It reads the committed results only, calls no model, and changes no policy.
+
+```bash
+python3 tools/routing_report.py haiku.json sonnet.json opus.json --out routing-report.md
+```
+
+- **What is compared.** The runs must name the same protocol by sha256, and each must hold every task of it. An incomplete,
+  damaged or repeated run is refused with a reason; no task is left out to make the input fit. The tool looks for the
+  protocol beside the runs (`protocol*.json`) and then in `hosts/grok/calibration-tasks/`.
+- **What it says.** Attempted, completed, graded, passed and failed counts beside the number of tasks; whether the tasks
+  separate the models at all; and what the runs cost. Repeats are shown apart and never added. A category with fewer than
+  20 tasks reads "too few to say".
+- **What it proposes.** The cheapest model with at least 20 tasks whose 95 % interval starts at 80 % or more, and which no
+  other model is shown to beat. It never says that a model qualifies. A person decides, in an ordinary policy pull request.
+
 ## Policies of the first decisions
 
 The Claude Code host's decisions (`hosts/claude-code/trace/decisions/`) name the policy they were made under by its
