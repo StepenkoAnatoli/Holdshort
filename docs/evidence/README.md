@@ -4,7 +4,9 @@ Each dated folder here (`docs/evidence/<date>/<name>/`) is the committed record 
 protocol, its observations and its scores. A folder is evidence: never edit a file in it, except for the run's own
 amendments appended to its protocol. The tools below read the folders and never change them.
 
-Two files sit beside the dated folders: this README, and `qualification-table.md`, which a tool generates.
+Two files sit beside the dated folders: this README, and `qualification-table.md`, which a tool generates. The folders
+`grok-openrouter/` and `claude-anthropic/` hold the runs of those two hosts and explain themselves; the calibration check
+and the table below do not read them.
 
 ## Calibration evidence check
 

@@ -6,15 +6,17 @@ task to a Claude model directly at `https://api.anthropic.com`. It follows the o
 
 **Status (honest):** real mode for Claude is unproven live. It is ported onto #188's dispatcher
 (`hosts/grok/dispatch.py` real mode: deadline and recheck, outcome classes, settlement, evidence and record bundle)
-and tested offline only, against a loopback mock of the Messages API. The only paid calls so far are three one-word
-`smoke` calls (Haiku, Sonnet and Opus 5.5, 2026-12-06, $0.000275 together, the owner's explicit go). They used this
-transport as it was at `ceb5d2e`, before the port, and did not go through `dispatch.py`.
+and tested offline only, against a loopback mock of the Messages API. The paid calls so far did not go through
+`dispatch.py`: three one-word `smoke` calls (Haiku, Sonnet and Opus 5.5, 2026-12-06, $0.000275 together), made with this
+transport as it was at `ceb5d2e`, before the port; and the smoke calibration of 2026-12-29 (237 calls, $1.776699
+together), made with today's transport. The owner gave an explicit go for each.
 
 A real Claude send is refused today, for two reasons:
 
 - The tracked `tools/live_billing_qualification.json` is unqualified. The owner must supply a host-reviewed record
   (below).
-- No Claude profile has calibration evidence for Gate 2.
+- No tracked policy has a Claude profile. The evidence for one exists since 2026-12-29 (all three models are
+  `smoke-qualified`, `docs/evidence/claude-anthropic/`); `calibrate66_claude.py policy` makes a policy from the run folders.
 
 Every paid run needs the owner's explicit go, each time.
 
@@ -171,14 +173,15 @@ Every paid run needs the owner's explicit go, each time.
    4. Run `python tools/qualify_billing.py validate <record>`.
    5. Keep the record outside the repo and pass it with `--anthropic-qualification`.
 2. **A Claude profile with evidence.** Gate 2 needs a fingerprint. This means a Claude smoke calibration (next
-   section), or a profile the owner qualifies by other evidence.
+   section; done on 2026-12-29), or a profile the owner qualifies by other evidence.
 3. **An explicit go** for each paid run, with its model, `max_tokens`, worst case and ledger path.
 
 ## Claude smoke calibration
 
-The 66 public-smoke tasks that the Grok host has, for Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5. **No run has been made:
-everything here is tested offline, against the loopback mock.** A run gives a model the label `smoke-qualified`,
-`needs-review`, `not-qualified` or `invalid-run`, never a full qualification: the tasks have been public in git history.
+The 66 public-smoke tasks that the Grok host has, for Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5. **Each has one
+complete run, of 2026-12-29: 65, 66 and 66 of 66 passed, all three `smoke-qualified`** (`docs/evidence/claude-anthropic/`).
+A run gives a model the label `smoke-qualified`, `needs-review`, `not-qualified` or `invalid-run`, never a full
+qualification: the tasks have been public in git history.
 
 `calibrate66_claude.py` is the only way to start any part of it. It checks
 `hosts/grok/calibration-tasks/PROTOCOL-66-CLAUDE.json` and the 15 files the protocol pins by sha256 (the Grok runner, grader and
@@ -225,7 +228,8 @@ run: near the stop-at, another run's or dispatch's open reservation can stop it.
 | Opus 5.5 | $13.37 | $1.13 to $4.32 | yes, always |
 | all three, one ledger | $20.39 | $1.73 to $6.59 | yes, always |
 
-- **"Realistic" is an assumption, not a measurement of Claude**: 600 to 2,500 output tokens per call, thinking included.
+- **"Realistic" is an assumption, made before the runs**: 600 to 2,500 output tokens per call, thinking included. The runs of
+  2026-12-29 used 707, 522 and 626 on average and cost $0.03, $0.53 and $1.22.
 - The stop-at and the $50.00 hard cap count everything in this user's Anthropic ledger, dispatches included: `plan` says what is left.
 - The budgets in the commands above are a little more than what each model reserves in all, so none of them cuts a run off.
 - `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.
