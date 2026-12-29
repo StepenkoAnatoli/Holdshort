@@ -615,5 +615,19 @@ class TheFile(Case):
         self.assertEqual((self.dir / "a.json").read_bytes(), before)
 
 
+class TheCommittedReport(unittest.TestCase):
+    def test_the_protocol_copy_beside_it_is_whole_also_while_the_pinned_one_would_do(self):
+        """While the pinned protocol is still the runs' own, --check finds that one and passes over a damaged or missing copy: the
+        damage would show only when the protocol is pinned again."""
+        reports = sorted((TOOL.parents[1] / "docs" / "evidence" / "claude-anthropic").glob("*/routing-report.md"))
+        self.assertTrue(reports)
+        for report in reports:
+            with self.subTest(report.parent.name):
+                copies = [hashlib.sha256(p.read_bytes()).hexdigest() for p in report.parent.glob("protocol*.json")]
+                named = {json.loads(p.read_bytes())["protocol-sha256"] for p in report.parent.glob("*.json") if not p.name.startswith("protocol")}
+                self.assertEqual(len(named), 1)
+                self.assertIn(*named, copies)
+
+
 if __name__ == "__main__":
     unittest.main()
