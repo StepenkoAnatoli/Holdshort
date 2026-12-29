@@ -25,10 +25,10 @@ The six cost **$7.273755**, and the ledger grew by exactly that. As below, the o
 and 12 repeats, and a cost is tokens x the pinned price, compared with no invoice.
 
 **The one failure.** Sonnet 5.6 failed `reg_render_table_align_truncate` (regression, 5 / 6), and failed it again each of the three times
-that the saved reply was graded anew. An independent check of the reply found that it does what the prompt says: the hidden test wants
-one special case refused that the prompt does not mention. The other five models refuse it on their own. The result stays as the protocol
+that the saved reply was graded anew. An independent check of the reply found that it does what the prompt says: the hidden test
+checks a case that the prompt does not mention. The other five models handled it as the test wants. The result stays as the protocol
 gives it, 65 of 66, but it says nothing against Sonnet 5.6. The 14 tasks with new hidden tests had been checked
-for such gaps before the runs; the other 51 were not.
+for such gaps before the runs; the other 52, this one among them, had not.
 
 ## Version 1: three models
 
