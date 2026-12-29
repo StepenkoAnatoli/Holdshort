@@ -102,7 +102,8 @@ python3 tools/routing_report.py publish results.json haiku.json
 ```
 
 It keeps a fixed list of fields and checks every text among them, prints the names of the fields it leaves out, and adds the
-sha256 of the original (`source-results-sha256`). It refuses an incomplete run and never writes over a file.
+sha256 of the original (`source-results-sha256`). It refuses an incomplete run and never writes over a file; outside Windows this
+needs a file system with hard links.
 
 - **What is compared.** The runs must name the same protocol by sha256, and each must hold every task of it. An incomplete,
   damaged or repeated run is refused with a reason, and so is one that holds a failed, unsettled or misidentified call; no

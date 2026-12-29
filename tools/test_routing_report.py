@@ -2,16 +2,20 @@
 """Tests of tools/routing_report.py, on runs made up here in the shape calibrate_claude.py's results have."""
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import hashlib
 import io
 import json
+import os
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOL = Path(__file__).resolve().parent / "routing_report.py"
 sys.path.insert(0, str(TOOL.parent))
@@ -26,13 +30,14 @@ PATHS = {"some/file.py": "0" * 64}
 
 
 def protocol(**change) -> dict:
-    return {"name": "made-up-tasks", "models": MODELS, "execution-path-sha256": PATHS, "repeat-panel": {"tasks": PANEL},
+    return {"name": "made-up-tasks", "models": MODELS, "execution-path-sha256": PATHS, "repeat-panel": {"tasks": PANEL, "min-matching": 2},
+            "categories": {"basic": {"min-pass": 30}, "edge-cases": {"min-pass": 0}}, "total-min-pass": 35,
             "task-order": [{"id": t, "category": c} for t, c in TASKS], **change}
 
 
 def record(task: str, category: str, outcome: str = "pass", finish: str = "end_turn", cost: float = 0.001) -> dict:
     return {"task": task, "category": category, "outcome": outcome, "passed": outcome == "pass", "finish-reason": finish,
-            **call(cost), "decided-by": "final-record", "cost-source": rr.COST_SOURCE, "reply-sha256": "b" * 64}
+            **call(cost), "decided-by": "final-record" if finish == "end_turn" else "none", "cost-source": rr.COST_SOURCE, "reply-sha256": "b" * 64}
 
 
 def call(cost: float) -> dict:
@@ -49,13 +54,13 @@ def run(n: int, digest: str, not_passed: dict | None = None, cost: float = 0.001
         x["completion-tokens"] += n
         x["model-reported"] = MODELS[n]
     doc = {"complete": True, "protocol-sha256": digest, "execution-path-sha256": PATHS, "source-results-sha256": f"{n + 1:064x}",
-           "spent-total-usd": 1.0, "saved-at": "2026-12-29T01:02:03Z", "finished-at": "2026-12-29T01:02:03Z", "run-sha256": "c" * 64,
+           "spent-total-usd": 100.0, "saved-at": "2026-12-29T01:02:03Z", "finished-at": "2026-12-29T01:02:03Z", "run-sha256": "c" * 64,
            "models": {MODELS[n]: {"label": "smoke-qualified", "status": "smoke-qualified", "reasons": [], "complete": True, "identity-ok": True,
                                   "reported-models": [MODELS[n]], "attempts": attempts, "repeats": reps, "headroom": probe}}}
     return summed(doc)
 
 
-def summed(doc: dict) -> dict:
+def summed(doc: dict, rules: dict | None = None) -> dict:
     """The run with the summary its attempts give, as the calibration writes it."""
     (m,) = doc["models"].values()
     a, r = m["attempts"], m["repeats"]
@@ -63,6 +68,8 @@ def summed(doc: dict) -> dict:
     by = {c: [sum(x["passed"] for x in a if x["category"] == c), n] for c, n in CATEGORIES.items()}
     named = lambda o: sorted({x["task"] for x in a + r if x["outcome"] == o})  # noqa: E731
     calls = [*a, *r, m["headroom"]]
+    label, reasons = rr.verdict({x["task"]: x["outcome"] for x in a}, {x["task"]: x["outcome"] for x in r}, m["headroom"]["passed"],
+                                rules or protocol())     # compared with the runner's own rule in TheRunner
 
     def stopped(stop):
         by = {}
@@ -75,7 +82,7 @@ def summed(doc: dict) -> dict:
               "repeat-matching": sum(x["passed"] == first.get(x["task"]) for x in r), "invalid-attempts": [],
               "needs-review": named("needs-review"), "security-failures": named("security-failure"),
               "cut-replies": stopped("max_tokens"), "refused-replies": stopped("refusal"),
-              "tokens": sum(x["prompt-tokens"] + x["completion-tokens"] for x in calls), "cost-usd": round(sum(x["cost-usd"] for x in calls), 8)})
+              "tokens": sum(x["prompt-tokens"] + x["completion-tokens"] for x in calls), "cost-usd": round(sum(x["cost-usd"] for x in calls), 8), "label": label, "status": label, "reasons": reasons})
     return doc
 
 
@@ -170,7 +177,7 @@ class TheReport(Case):
         self.assertIn("try Sonnet 9.1 first", text)
         doc = run(0, self.digest)
         doc["models"][MODELS[0]]["headroom"]["passed"] = False
-        self.assertIn("not proposed (the headroom probe failed)", self.report(doc, run(1, self.digest, cost=0.1)))
+        self.assertIn("not proposed (the headroom probe failed)", self.report(summed(doc), run(1, self.digest, cost=0.1)))
 
     def test_the_arithmetic(self):
         low, high = rr.wilson(65, 66)
@@ -190,11 +197,13 @@ class Refusals(Case):
 
     def test_a_protocol_that_is_no_denominator(self):
         order = protocol()["task-order"]
-        for change in ({"task-order": order + order[:1]}, {"task-order": []}, {"repeat-panel": {"tasks": ["another"]}},
-                       {"repeat-panel": {"tasks": PANEL + PANEL[:1]}}, {"models": None}, {"execution-path-sha256": None}):
+        for change in ({"task-order": order + order[:1]}, {"task-order": []}, {"repeat-panel": {"tasks": ["another"], "min-matching": 1}},
+                       {"repeat-panel": {"tasks": PANEL + PANEL[:1], "min-matching": 1}}, {"models": None}, {"execution-path-sha256": None}, {"categories": {}, "total-min-pass": "x"},
+                       {"categories": {"basic": {}}}, {"categories": []},
+                       {"categories": {"basic": {"min-pass": 1, "all-must-pass": [{"tasks": ["basic_1"]}]}}}):
             with self.subTest(change=str(change)[-60:]):
                 digest = self.write("protocol.json", protocol(**change))
-                self.refused("the protocol has no usable list of tasks and models", run(0, digest), run(1, digest))
+                self.refused("the protocol has no usable tasks, models and rules", run(0, digest), run(1, digest))
 
     def test_a_file_name_that_would_spoil_the_table(self):
         self.write("0.json", run(0, self.digest))
@@ -246,6 +255,15 @@ class Refusals(Case):
         one("cost-usd is not of its type", **{"cost-usd": True})
         one("cost-usd is not of its type", **{"cost-usd": None})
         one("cost-usd is no amount of money", **{"cost-usd": -0.1})
+        for key in ("prompt-tokens", "completion-tokens"):
+            one(f"{key} is not of its type", **{key: None})
+            one(f"{key} is negative", **{key: -1})
+        for by in ("none", "plain-run", "progress-records", "another"):
+            one(f"decided-by '{by}' cannot go with pass and end_turn", **{"decided-by": by})
+        one("decided-by is not of its type", **{"decided-by": None})
+        failed = {"outcome": "model-failure", "passed": False}
+        one("decided-by 'final-record' cannot go with model-failure and refusal", **failed, **{"finish-reason": "refusal"})
+        self.spoiled(lambda d, m: m["repeats"][1].update({"decided-by": "none"}), "repeats: basic_1: decided-by 'none' cannot go with pass")
         self.spoiled(lambda d, m: m["attempts"][3].pop("cost-usd"), "attempts: basic_3: no cost-usd")
         self.spoiled(lambda d, m: m["attempts"].__setitem__(3, "x"), "attempts[3]: no task")
 
@@ -280,7 +298,10 @@ class Refusals(Case):
         self.spoiled(lambda d, m: m["refused-replies"].update({"headroom-probe": True}), "the summary's refused-replies")
         self.spoiled(lambda d, m: m.update({"identity-ok": False}), "the summary's identity-ok")
         self.spoiled(lambda d, m: m.update({"reported-models": MODELS[:2]}), "the summary's reported-models")
-        self.spoiled(lambda d, m: m.update(label="invalid-run"), "the model's label is none of a complete run")
+        for key, value in (("label", "invalid-run"), ("label", "not-qualified"), ("status", "not-qualified"), ("reasons", ["headroom probe failed"]),
+                           ("tokens", 1), ("tokens", None)):
+            self.spoiled(lambda d, m: m.update({key: value}), f"the summary's {key} is not")
+        self.spoiled(lambda d, m: d.update({"spent-total-usd": 0.01}), "the run: spent-total-usd is less than its calls cost")
         self.spoiled(lambda d, m: m.update({"cost-usd": 0.01}), "the summary's cost-usd")
 
     def test_a_run_that_is_not_of_the_protocol(self):
@@ -359,31 +380,45 @@ class TheCopy(Case):
             one(f"{key} is no UTC time", lambda d, m: d.update({key: "SECRET"}))
         one("run-sha256 is no sha256", lambda d, m: d.update({"run-sha256": "SECRET"}))
         one("spent-total-usd is not of its type", lambda d, m: d.update({"spent-total-usd": "SECRET"}))
-        one("status is not its label", lambda d, m: m.update(status="SECRET"))
+        one("the summary's status", lambda d, m: m.update(status="SECRET"))
         one("the summary's tokens", lambda d, m: m.update(tokens=1))
-        for key in ("prompt-tokens", "completion-tokens", "reasoning-tokens"):
-            one(f"{key} is not of its type", lambda d, m: m["attempts"][3].update({key: "SECRET"}))
-            one(f"{key} is negative", lambda d, m: m["headroom"].update({key: -1}))
-        one("basic_3: decided-by is not a known value", lambda d, m: m["attempts"][3].update({"decided-by": "SECRET"}))
+        one("reasoning-tokens is not of its type", lambda d, m: m["attempts"][3].update({"reasoning-tokens": "SECRET"}))
+        one("reasoning-tokens is negative", lambda d, m: m["headroom"].update({"reasoning-tokens": -1}))
         one("basic_1: cost-source is not the known text", lambda d, m: m["repeats"][1].update({"cost-source": "SECRET"}))
         one("basic_3: reply-sha256 is no sha256", lambda d, m: m["attempts"][3].update({"reply-sha256": "SECRET"}))
-        one("reasons[0] is not of a known form", lambda d, m: m.update(reasons=["total 1/44 < 40 SECRET"], label="not-qualified", status="not-qualified"))
-        one("its label and its reasons", lambda d, m: m.update(reasons=["headroom probe failed"]))
+        one("the summary's reasons", lambda d, m: m.update(reasons=["SECRET"]))
         one("headroom: no reasoning-tokens", lambda d, m: m["headroom"].pop("reasoning-tokens"))
 
-    def test_the_reasons_the_runner_gives_are_known(self):
-        rules = {"basic": {"min-pass": 39, "all-must-pass": [{"tasks": ["basic_3"], "why": "a (hard) one"}],
-                           "subset-min-pass": [{"name": "old (x)", "tasks": ["basic_3", "basic_4"], "min-pass": 2}]}, "edge-cases": {"min-pass": 0}}
-        self.digest = self.write("protocol.json", protocol(categories=rules))
-        doc = self.raw(not_passed={"basic_3": ("security-failure", "end_turn"), "basic_4": ("needs-review", "end_turn")})
-        reasons = ["qualified only if a person finds these tasks right: ['basic_4']", "security failure in ['basic_3']", "basic: 38/40 < 39",
-                   "basic: basic_3 must pass (a (hard) one)", "basic: old (x) 0/2 < 2", "total 42/44 < 43", "repeat panel 2/3 matching < 3",
-                   "headroom probe failed"]
-        doc["models"][MODELS[0]].update(label="not-qualified", status="not-qualified", reasons=reasons)
-        self.write("results.json", doc)
-        p = self.tool("publish", "results.json", "copy.json")
-        self.assertEqual((p.returncode, p.stderr), (0, ""))
-        self.assertEqual(json.loads((self.dir / "copy.json").read_text())["models"][MODELS[0]]["reasons"], reasons)
+    def dies(self, how: str, *args) -> subprocess.CompletedProcess:
+        """The tool, with `how` run in place of the fsync before the file is put in its place."""
+        code = (f"import os, sys\nsys.path.insert(0, {str(TOOL.parent)!r})\nimport routing_report as rr\n"
+                f"def fsync(fd):\n    {how}\nos.fsync = fsync\nsys.exit(rr.main(sys.argv[1:]))\n")
+        return subprocess.run([sys.executable, "-c", code, *args], cwd=self.dir, capture_output=True, text=True, timeout=60)
+
+    def test_a_run_that_is_killed_leaves_no_half_file_and_does_not_block_the_next(self):
+        self.write("results.json", self.raw())
+        self.assertEqual(self.dies("os._exit(9)", "publish", "results.json", "copy.json").returncode, 9)
+        self.assertFalse((self.dir / "copy.json").exists())
+        self.assertEqual(self.tool("publish", "results.json", "copy.json").returncode, 0)
+        self.write("b.json", run(1, self.digest))
+        self.write("r.md", "kept")
+        self.assertEqual(self.dies("os._exit(9)", "copy.json", "b.json", "--out", "r.md").returncode, 9)
+        self.assertEqual((self.dir / "r.md").read_text(), "kept")
+        for part in self.dir.glob(".*.part"):
+            part.unlink()
+        self.assertEqual(self.tool("copy.json", "b.json", "--out", "r.md").returncode, 0)
+        self.assertEqual(self.tool("copy.json", "b.json", "--check", "r.md").returncode, 0)
+        self.assertEqual(list(self.dir.glob(".*")), [])
+
+    def test_a_file_that_comes_meanwhile_is_kept_and_no_hard_links_is_a_refusal(self):
+        self.write("results.json", self.raw())
+        p = self.dies("open('copy.json', 'w').write('kept')", "publish", "results.json", "copy.json")
+        self.assertEqual((p.returncode, p.stderr), (1, "routing_report: refused: copy.json is there already\n"))
+        self.assertEqual((self.dir / "copy.json").read_text(), "kept")
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(os, "link", side_effect=OSError(1, "Operation not permitted")), \
+                self.assertRaisesRegex(rr.Refused, "nothing written. It needs a file system with hard links"):
+            rr.write(self.dir / "other.json", "x", over=False)
+        self.assertEqual(sorted(x.name for x in self.dir.iterdir()), ["copy.json", "protocol.json", "results.json"])
 
     def test_a_file_that_is_there_is_never_written_over(self):
         self.write("results.json", self.raw())
@@ -434,7 +469,47 @@ class TheRunner(TC.Started):
                 else:
                     self.assertEqual(rr.valid(record, TC.HAIKU, "x"), (r["stop-reason"], kind == "answer"))
         self.assertEqual(seen, {"answer", "failure", "invalid"})
-        self.assertEqual(rr.DECIDED_BY, self.R.C.SG.DECIDED_BY)
+
+    def test_the_table_of_outcomes_is_what_the_graders_code_gives(self):
+        """Every dict with an "outcome" that the split run's functions build, through the real _verdict with every plain run."""
+        SG = self.R.C.SG
+        funcs = {n.name: n for src in ("sandbox_grade.py", "openrouter_calibrate.py")
+                 for n in ast.parse((TOOL.parents[1] / "hosts" / "grok" / src).read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef)}
+
+        def built(name: str) -> set:
+            final = [n.lineno for n in ast.walk(funcs[name]) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "base['decided_by']"]
+            out = set()
+            for d in (n for n in ast.walk(funcs[name]) if isinstance(n, ast.Dict)):
+                has = {k.value: v.value for k, v in zip(d.keys, d.values) if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)}
+                if "outcome" in has:      # {**base, ...}: what base says at that line
+                    out.add((has["outcome"], has.get("decided_by", "final-record" if final and d.lineno > final[0] else "none")))
+            return out
+        split = built("_classify") | built("_unfinished") | built("_split_run")
+        self.assertIn(("security-failure", "progress-records"), split)
+        given = built("grade_reply")      # refused before the grading
+        self.assertEqual(given, {("model-failure", "none")})
+        for outcome, by in split:
+            plains = [{"outcome": o, "detail": ""} for o in ("pass", "model-failure", "invalid-run")] if outcome in ("pass", "model-failure") else [None]
+            for plain in plains:
+                v = SG._verdict({"outcome": outcome, "decided_by": by, "detail": ""}, plain)
+                given.add((v["outcome"], v["decided_by"]))
+        self.assertEqual({x for x in given if x[0] != "invalid-run"}, {(o, by) for o, bys in rr.GRADED.items() for by in bys})
+        self.assertEqual({o for o, _ in given}, set(SG.OUTCOMES))
+
+    def test_the_label_and_its_reasons_are_the_runners(self):
+        C, real = self.R.C, json.loads((rr.PROTOCOLS / "PROTOCOL-66-CLAUDE.json").read_text(encoding="utf-8"))
+        rnd, labels = random.Random(1), {}
+        ids, panel = [t["id"] for t in real["task-order"]], real["repeat-panel"]["tasks"]
+        for _ in range(600):
+            bad = [o for o in ("model-failure", "needs-review", "security-failure") if rnd.random() < 0.5] or ["pass"]
+            rate = rnd.choice((0, 0.02, 0.1, 0.4))
+            first, again = ({t: rnd.choice(bad) if rnd.random() < rate else "pass" for t in x} for x in (ids, panel))
+            probe = {"passed": rnd.random() < 0.8, "http-status": 200, "response-missing": False, "identity-ok": True}
+            a, r = ([{"task": t, "outcome": o, "identity-ok": True} for t, o in x.items()] for x in (first, again))
+            c = self.R.classify(a, r, probe, real)
+            self.assertEqual((c["label"], c["reasons"]), rr.verdict(first, again, probe["passed"], real))
+            labels[c["label"]] = labels.get(c["label"], 0) + 1
+        self.assertGreater(min(labels.get(x, 0) for x in ("smoke-qualified", "needs-review", "not-qualified")), 20, labels)
 
 
 class TheFile(Case):

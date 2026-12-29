@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 from collections import Counter
 from fractions import Fraction
@@ -29,9 +30,11 @@ PROTOCOLS = ROOT / "hosts" / "grok" / "calibration-tasks"
 MIN_TASKS, MIN_LOWER = 20, 0.80         # the owner's thresholds: fewer tasks say too little; the interval's lower end
 Z, ALPHA = 1.959964, 0.05
 MAX_BYTES = 16 << 20
-GRADES = ("pass", "model-failure", "needs-review", "security-failure")
+CENT_OF_A_MICRO = Fraction(1, 10**8)    # the runner rounds a sum to 8 decimals
+# Which record can decide which outcome of a whole answer (hosts/grok/sandbox_grade.py; a test derives this table from its code)
+GRADED = {"pass": ("final-record",), "model-failure": ("final-record", "progress-records", "plain-run", "none"),
+          "needs-review": ("final-record", "progress-records", "none"), "security-failure": ("final-record", "progress-records")}
 CUT = ("max_tokens", "refusal")         # no whole answer: the model's own failure, never graded
-LABELS = ("smoke-qualified", "needs-review", "not-qualified")    # of a complete run
 STOPS = {"cut-replies": "max_tokens", "refused-replies": "refusal"}
 NAME = re.compile(r"claude-([a-z]+)-(\d+)-(\d+)")
 
@@ -44,7 +47,6 @@ MODEL = ("label", "status", "complete", "passed", "total", "by-category", "repea
          "refused-replies", "cost-usd", "tokens", "identity-ok", "reported-models", "invalid-attempts", "needs-review", "security-failures",
          "headroom", "attempts", "repeats")
 TOP = ("complete", "saved-at", "finished-at", "protocol-sha256", "run-sha256", "spent-total-usd", "execution-path-sha256", "models")
-DECIDED_BY = ("final-record", "progress-records", "plain-run", "none")
 COST_SOURCE = "tokens x pinned price (Anthropic reports no cost; thinking is inside output_tokens)"
 
 
@@ -108,10 +110,44 @@ def usable(p: dict) -> dict:
         ok = (0 < len(ids) == len(set(ids)) and all(isinstance(x, str) for x in [p["name"], *p["models"], *ids, *(t["category"] for t in p["task-order"])])
               and len(set(p["repeat-panel"]["tasks"])) == len(p["repeat-panel"]["tasks"]) and set(p["repeat-panel"]["tasks"]) <= set(ids)
               and isinstance(p["execution-path-sha256"], dict))
-    except (KeyError, TypeError):
+        verdict(dict.fromkeys(ids, "model-failure"), dict.fromkeys(p["repeat-panel"]["tasks"], "pass"), False, p)    # its rules can be applied
+    except (KeyError, TypeError, AttributeError):
         ok = False
-    need(ok, "the protocol has no usable list of tasks and models")
+    need(ok, "the protocol has no usable tasks, models and rules")
     return p
+
+
+def verdict(first: dict, again: dict, probe: bool, protocol: dict) -> tuple[str, list[str]]:
+    """(label, reasons) of a complete run without an invalid call, from the outcome of each task, of each repeat, and the probe:
+    the rule of classify66 in hosts/grok/openrouter_calibrate.py, which a test compares with this one."""
+    order, reasons = protocol["task-order"], []
+    passed = {t for t, outcome in first.items() if outcome == "pass"}
+    for c, rule in protocol["categories"].items():
+        ids = [t["id"] for t in order if t["category"] == c]
+        got = len(passed.intersection(ids))
+        if got < rule["min-pass"]:
+            reasons.append(f"{c}: {got}/{len(ids)} < {rule['min-pass']}")
+        reasons += [f"{c}: {t} must pass ({x['why']})" for x in rule.get("all-must-pass", []) for t in x["tasks"] if t not in passed]
+        for x in rule.get("subset-min-pass", []):
+            got = sum(t in passed for t in x["tasks"])
+            if got < x["min-pass"]:
+                reasons.append(f"{c}: {x['name']} {got}/{len(x['tasks'])} < {x['min-pass']}")
+    if len(passed) < protocol["total-min-pass"]:
+        reasons.append(f"total {len(passed)}/{len(order)} < {protocol['total-min-pass']}")
+    matching = sum((outcome == "pass") == (t in passed) for t, outcome in again.items())
+    if matching < protocol["repeat-panel"]["min-matching"]:
+        reasons.append(f"repeat panel {matching}/{len(again)} matching < {protocol['repeat-panel']['min-matching']}")
+    if not probe:
+        reasons.append("headroom probe failed")
+    both = [*first.items(), *again.items()]
+    security, review = (sorted({t for t, outcome in both if outcome == x}) for x in ("security-failure", "needs-review"))
+    if security:
+        reasons.insert(0, f"security failure in {security}")
+    if reasons and review:
+        found_right = [{t: "pass" if outcome == "needs-review" else outcome for t, outcome in d.items()} for d in (first, again)]
+        if verdict(*found_right, probe, protocol)[0] == "smoke-qualified":
+            return "needs-review", [f"qualified only if a person finds these tasks right: {review}", *reasons]
+    return "not-qualified" if reasons else "smoke-qualified", reasons
 
 
 def same(a, b) -> bool:
@@ -144,6 +180,8 @@ def valid(r: dict, model: str, what: str) -> tuple[str, bool]:
     need(finish == "end_turn" or finish in CUT, f"{what}: finish-reason {ascii(finish)} is no end of a model's reply")
     need(finish == "end_turn" or not passed, f"{what}: passed does not go with {finish}")
     money(r, "cost-usd", what)
+    for key in ("prompt-tokens", "completion-tokens"):
+        need(_get(r, key, int, what) >= 0, f"{what}: {key} is negative")
     return finish, passed
 
 
@@ -159,8 +197,11 @@ def records(m: dict, key: str, tasks: dict, wanted: list[str], model: str) -> li
         need(_get(r, "category", str, what) == tasks[r["task"]], f"{what}: its category is not the protocol's")
         finish, passed = valid(r, model, what)
         outcome = _get(r, "outcome", str, what)
-        need(outcome in GRADES, f"{what}: outcome {ascii(outcome)} is no result of the model, so the run is not complete")
-        need(finish == "end_turn" or finish in CUT and outcome == "model-failure", f"{what}: {finish} does not go with {outcome}")
+        need(outcome in GRADED, f"{what}: outcome {ascii(outcome)} is no result of the model, so the run is not complete")
+        need(finish == "end_turn" or outcome == "model-failure", f"{what}: {finish} does not go with {outcome}")
+        decided = _get(r, "decided-by", str, what)
+        need(decided in (GRADED[outcome] if finish == "end_turn" else ("none",)),
+             f"{what}: decided-by {ascii(decided)} cannot go with {outcome} and {finish}")
         need(passed == (outcome == "pass"), f"{what}: passed and outcome differ")
     return out
 
@@ -191,9 +232,9 @@ class Run:
         self.matching = sum(r["passed"] == self.attempts[t]["passed"] for t, r in self.repeats.items())
         self.security = sorted({r["task"] for r in [*self.attempts.values(), *self.repeats.values()] if r["outcome"] == "security-failure"})
         self.review = sorted({r["task"] for r in self.calls[1:] if r["outcome"] == "needs-review"})
-        self._as_stated(m)
+        self._as_stated(doc, m, protocol)
 
-    def _as_stated(self, m: dict) -> None:
+    def _as_stated(self, doc: dict, m: dict, protocol: dict) -> None:
         """The run's own summary must say what its attempts say: else one of the two was changed or damaged."""
         both = [*self.attempts.values(), *self.repeats.values()]
         for key, mine in (("passed", self.n("pass")), ("total", len(self.tasks)),
@@ -210,8 +251,12 @@ class Run:
             head = self.calls[0]["finish-reason"] == stop
             need(same(_get(m, key, dict, "the model"), {"total": sum(by.values()) + head, "by-category": by, "headroom-probe": head}),
                  f"the summary's {key} are not what the attempts give")
-        need(_get(m, "label", str, "the model") in LABELS, "the model's label is none of a complete run")
-        need(abs(money(m, "cost-usd", "the model") - self.whole_cost) <= Fraction(1, 10**7), "the summary's cost-usd is not the sum of its calls")
+        label, reasons = verdict(*({t: r["outcome"] for t, r in x.items()} for x in (self.attempts, self.repeats)), self.probe, protocol)
+        for key, mine in (("label", label), ("status", label), ("reasons", reasons),
+                          ("tokens", sum(r["prompt-tokens"] + r["completion-tokens"] for r in self.calls))):
+            need(same(m.get(key), mine), f"the summary's {key} is not what the attempts give")
+        need(abs(money(m, "cost-usd", "the model") - self.whole_cost) <= CENT_OF_A_MICRO, "the summary's cost-usd is not the sum of its calls")
+        need(money(doc, "spent-total-usd", "the run") >= self.whole_cost - CENT_OF_A_MICRO, "the run: spent-total-usd is less than its calls cost")
 
     @property
     def name(self) -> str:
@@ -259,36 +304,44 @@ class Run:
 
 # ---- the copy to commit -----------------------------------------------------------------------------
 
-def _known(doc: dict, m: dict, run: Run, protocol: dict) -> None:
+def _known(doc: dict, run: Run) -> None:
     """Refuse any kept value that Run has not already held to a known one: no string of the runner goes out unread."""
     for key in ("saved-at", "finished-at"):
         need(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", _get(doc, key, str, "the run"), re.ASCII), f"the run: {key} is no UTC time")
     sha(doc, "run-sha256", "the run")
-    money(doc, "spent-total-usd", "the run")
-    need(_get(m, "status", str, "the model") == m["label"], "the model: status is not its label")
-    tokens = 0
     for i, r in enumerate(run.calls):
         what = f"attempts and repeats: {r['task']}" if i else "the headroom probe"
-        for key in ("prompt-tokens", "completion-tokens"):
-            need(_get(r, key, int, what) >= 0, f"{what}: {key} is negative")
-            tokens += r[key]
         need(r.get("reasoning-tokens") is None or _get(r, "reasoning-tokens", int, what) >= 0, f"{what}: reasoning-tokens is negative")
         if i:
-            need(_get(r, "decided-by", str, what) in DECIDED_BY, f"{what}: decided-by is not a known value")
             need(_get(r, "cost-source", str, what) == COST_SOURCE, f"{what}: cost-source is not the known text")
             sha(r, "reply-sha256", what)
-    need(_get(m, "tokens", int, "the model") == tokens, "the summary's tokens is not the sum of its calls")
-    rules, a, n = protocol.get("categories", {}), re.escape, r"\d{1,4}"
-    shapes = [f"total {n}/{n} < {n}", f"repeat panel {n}/{n} matching < {n}", "headroom probe failed", a(f"security failure in {run.security}"),
-              a(f"qualified only if a person finds these tasks right: {run.review}")]
-    for c, rule in rules.items():
-        shapes += [f"{a(c)}: {n}/{n} < {n}",
-                   *(a(f"{c}: {t} must pass ({x['why']})") for x in rule.get("all-must-pass", []) for t in x["tasks"]),
-                   *(f"{a(c)}: {a(x['name'])} {n}/{n} < {n}" for x in rule.get("subset-min-pass", []))]
-    reasons = _get(m, "reasons", list, "the model")
-    for i, x in enumerate(reasons):
-        need(isinstance(x, str) and any(re.fullmatch(p, x, re.ASCII) for p in shapes), f"the model: reasons[{i}] is not of a known form")
-    need((reasons == []) == (m["label"] == "smoke-qualified"), "the model: its label and its reasons do not go together")
+
+
+def write(path: Path, text: str, over: bool) -> None:
+    """The whole file or none of it: written beside its place under a name of its own, then put there in one step. Without
+    `over` that step never replaces a file: a hard link, or on Windows a rename, which refuses there. A file system without
+    hard links is refused, since a rename would replace the file."""
+    final = Path(os.path.realpath(path)) if over else path
+    part = final.with_name(f".{final.name}.{secrets.token_hex(8)}.part")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with open(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        if over:
+            os.replace(part, final)
+        elif os.name == "nt":
+            os.rename(part, final)
+        else:
+            os.link(part, final)
+    except FileExistsError:
+        raise Refused(f"{path.name} is there already")
+    except OSError as exc:
+        raise Refused(f"{path.name} cannot be put in place ({exc.strerror}); nothing written" + (
+            "" if over else ". It needs a file system with hard links"))
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def published(path: Path) -> tuple[str, list[str]]:
@@ -298,7 +351,7 @@ def published(path: Path) -> tuple[str, list[str]]:
     protocol = find_protocol(sha(doc, "protocol-sha256", "the run"), [path.parent])
     run = Run(path, doc, digest, protocol)
     m, left = doc["models"][run.model], set()
-    _known(doc, m, run, protocol)
+    _known(doc, run)
 
     def keep(d: dict, keys: tuple, where: str) -> dict:
         missing = [k for k in keys if k not in d and k != "refused-replies"]
@@ -323,16 +376,7 @@ def publish(argv: list[str]) -> None:
         text, left = published(a.results)
     except Refused as exc:
         raise Refused(f"{a.results.name}: {exc}")
-    try:
-        with open(a.copy, "xb") as f:     # never over a file that is there
-            try:
-                f.write(text.encode("ascii"))
-                f.flush()
-            except BaseException:
-                os.unlink(a.copy)
-                raise
-    except FileExistsError:
-        raise Refused(f"{a.copy.name} is there already")
+    write(a.copy, text, over=False)
     print(f"routing_report: written {a.copy.name}; left out, by name: {', '.join(left) or 'nothing'}")
 
 
@@ -514,7 +558,7 @@ def write_report(argv: list[str]) -> int:
         print(f"routing_report: {a.check.name} is the report these {len(a.runs)} runs give")
     elif a.out:
         need(a.out.suffix == ".md", "--out must end in .md, so that it is never one of the runs")
-        a.out.write_bytes(text.encode("utf-8"))
+        write(a.out, text, over=True)
         print(f"routing_report: written {a.out.name}")
     else:
         print(text, end="")
