@@ -471,7 +471,7 @@ def proposal(runs: list[Run], compared: list[tuple]) -> list[str]:
         out.append("- Pairs that are not named here are not shown to differ.")
     else:
         out.append("- **Quality:** these tasks do not separate the models. The differences below are no larger than chance gives. That is not "
-                   "proof that the models are equal: the tasks may be too easy to show a difference.")
+                   "proof that the models are equal: the tasks may be too easy or too hard to show a difference.")
     passes = [sum(r.attempts[t]["passed"] for r in runs) for t in runs[0].tasks]
     everyone, none = passes.count(len(runs)), passes.count(0)
     some = len(passes) - everyone - none

@@ -263,6 +263,10 @@ CHECKS = [
     ("test_pr_overlap", [sys.executable, "tools/test_pr_overlap.py"]),
     ("test_red_proof", [sys.executable, "tools/test_red_proof.py"]),
     ("test_routing_report", [sys.executable, "tools/test_routing_report.py"]),
+    ("routing_report", [sys.executable, "tools/routing_report.py",
+                        *(f"docs/evidence/claude-anthropic/2026-12-29-v2/{m}.json"
+                          for m in ("haiku55", "sonnet55", "opus55", "sonnet56", "opus56", "fable52")),
+                        "--check", "docs/evidence/claude-anthropic/2026-12-29-v2/routing-report.md"]),
     ("test_optimized_python", [sys.executable, "tools/test_optimized_python.py"]),
 ]
 

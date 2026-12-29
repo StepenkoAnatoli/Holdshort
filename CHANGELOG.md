@@ -6,6 +6,7 @@
   - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.
   - Its `publish` command makes the copy of a run's `results.json` that can be committed: a fixed list of checked fields, no free text.
   - It says whether the tasks separate the models and what the runs cost. It proposes at most one model, qualifies none and changes no policy.
+  - The first report is on the six Claude runs of 2026-12-29 (`docs/evidence/claude-anthropic/2026-12-29-v2/routing-report.md`): the tasks do not separate the six models, only cost differs. The regression gate checks it against the runs.
 
 - **The Claude smoke calibration can run Sonnet 5.6, Opus 5.6 and Fable 5.2 too, and all six models have run** (`hosts/claude-anthropic/`; results in `docs/evidence/claude-anthropic/`).
   - *Results, 2026-12-29.* Sonnet 5.6 passed 65 of the 66 tasks, Haiku 5.5, Sonnet 5.5, Opus 5.5, Opus 5.6 and Fable 5.2 all 66. The six runs cost $7.273755. The tasks are too easy to say which model is better.

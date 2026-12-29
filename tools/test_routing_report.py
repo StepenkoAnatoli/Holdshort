@@ -131,6 +131,7 @@ class TheReport(Case):
         text = self.report(run(2, self.digest, cost=0.03), run(0, self.digest, {"basic_3": ("model-failure", "end_turn")}, cost=0.01),
                            run(1, self.digest, cost=0.02))
         self.assertIn("these tasks do not separate the models", text)
+        self.assertIn("the tasks may be too easy or too hard to show a difference", text)
         self.assertIn("Every model passed the same 43 of 44 tasks; only the other 1 can tell them apart.", text)
         self.assertIn("try Haiku 9.1 first. Haiku 9.1 passed 43 of 44 tasks (attempted 44, completed 44, graded 44, failed 1), at the lowest cost "
                       "of the 3 models that can be proposed.", text)
