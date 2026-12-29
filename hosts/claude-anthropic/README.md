@@ -15,7 +15,7 @@ A real Claude send is refused today, for two reasons:
 
 - The tracked `tools/live_billing_qualification.json` is unqualified. The owner must supply a host-reviewed record
   (below).
-- No tracked policy has a Claude profile. The evidence for one exists since 2026-12-29 (all three models are
+- No tracked policy for `dispatch.py` has a Claude profile. The evidence for one exists since 2026-12-29 (all three models are
   `smoke-qualified`, `docs/evidence/claude-anthropic/`); `calibrate66_claude.py policy` makes a policy from the run folders.
 
 Every paid run needs the owner's explicit go, each time.

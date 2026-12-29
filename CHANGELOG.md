@@ -5,14 +5,14 @@
 - **The private calibration tasks are back after their folder was lost, with new hidden tests for 14 of the 66** (`hosts/grok/calibration-tasks/`; `PROTOCOL-66.json` version 13; no run has used version 12 or 13).
   - *Same as before.* 124 of the 176 private files have the sha256 they had: 120 found in public git history, four references rebuilt from their older public versions. Prompts, starting files, thresholds, order and the grader did not change.
   - *New.* An AI assistant wrote 52 files on 2026-12-28, from the public prompts and older public versions: the hidden tests of the six original tasks, `debug_slugify_unicode`, the six v2 adversarial tasks and `mf_shop_discounts`, and the 38 overlays. Results under version 12 and version 13 are not comparable for those 14 tasks.
-  - `PROTOCOL-66-CLAUDE.json` is re-pinned to it and stays version 1; no run has used it. **To do before a run:** put the restored folder where `--private-dir` looks. The old one no longer matches the manifest.
+  - `PROTOCOL-66-CLAUDE.json` is re-pinned to it and stays version 1; no run had used it by then. **To do before a run:** put the restored folder where `--private-dir` looks. The old one no longer matches the manifest.
 
 - **Claude calls on Anthropic's API have their own spending limits: a $45.00 stop-at under a $50.00 hard cap** (`hosts/claude-anthropic/claude_anthropic.py`; the owner's decision, 2026-12-28). They were OpenRouter's $4.50 and $5.00, which stay as they are for OpenRouter.
   - They hold for everything on the Anthropic ledger, dispatches as well as the calibration. No argument, policy or environment variable raises them.
   - `dispatch.py` holds a policy's stop-at to the limit of the provider that the decision is bound to. **To use the new limit in a dispatch,** make a new policy; one that says $4.50 still stops there.
   - `calibrate66_claude.py plan` adds up a repeated `--models`, and `plan` and `policy` warn when the runs given to them cost more than the ledger holds.
 
-- **A smoke calibration of Claude models on the 66 public tasks, built and tested offline; no run has been made** (`hosts/claude-anthropic/calibrate66_claude.py`).
+- **A smoke calibration of Claude models on the 66 public tasks, built and tested offline** (`hosts/claude-anthropic/calibrate66_claude.py`). Its first three runs were made on 2026-12-29 (`docs/evidence/claude-anthropic/`).
   - *Protocol.* `PROTOCOL-66-CLAUDE.json` has PROTOCOL-66's tasks, grader, pass rule and labels, for Haiku, Sonnet and Opus 5.5 on Anthropic's API. The launcher runs only bytes with the pinned sha256.
   - *Cost.* `plan` needs no key and says whether each model can finish under the stop-at, after what the spend ledger already holds. On an empty ledger all three always do.
   - *Runs.* One per model. A run stops at its first invalid call and is never resumed; replies cut at `max_tokens` are counted beside the label. `policy` makes one run policy from the complete runs; only `smoke-qualified` qualifies.

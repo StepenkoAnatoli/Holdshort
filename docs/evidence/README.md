@@ -5,8 +5,8 @@ protocol, its observations and its scores. A folder is evidence: never edit a fi
 amendments appended to its protocol. The tools below read the folders and never change them.
 
 Two files sit beside the dated folders: this README, and `qualification-table.md`, which a tool generates. The folders
-`grok-openrouter/` and `claude-anthropic/` hold the runs of those two hosts and explain themselves; the calibration check
-and the table below do not read them.
+`grok-openrouter/`, `claude-anthropic/` and `model-comparison/` hold other runs; the calibration check and the table
+below do not read them.
 
 ## Calibration evidence check
 
