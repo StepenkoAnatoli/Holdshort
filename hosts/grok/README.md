@@ -219,8 +219,8 @@ opt-in real mode described below.
   normalised, and so is any other value (null, `openai`), which #188 sent through OpenRouter.
   - **Status (honest): real mode for Claude is unproven live.** It is tested offline only, against a loopback mock
     of the Messages API (`tools/test_claude_anthropic.py`); no paid Claude call has been made through it. A real
-    Claude send is refused today: the tracked `tools/live_billing_qualification.json` is unqualified, and no Claude
-    profile has calibration evidence for Gate 2 (see `hosts/claude-anthropic/README.md`).
+    Claude send is refused today: the tracked `tools/live_billing_qualification.json` is unqualified, and no tracked
+    policy has a Claude profile (see `hosts/claude-anthropic/README.md`).
   - **Checks.** `--real` is an alias of `--real-openrouter`. The first check takes the base URL of the provider the
     `--decision` file claims (read up to `brief_route.DECISION_MAX_BYTES`, plain `json.loads`; OpenRouter's for any
     claimed provider but `anthropic`; with no readable string claim, either base URL), and a given `--spend-ledger`
