@@ -15635,6 +15635,19 @@ test('follow-up (H3): a pass from before the qualification still stands between 
   assert.deepEqual(proposedBy(trace, policyWith((p) => { p.profiles.find((q) => q.id === 'cc-opus-high')['qualified-at'] = isoAt(NOW_MS + 20 * MIN); })), []);
 });
 
+test('follow-up of #351 (W1): only passes since the profile\'s qualified-at propose a qualification, as the README says', () => {
+  const trace = tmp();
+  ['x', 'y', 'z'].forEach((id, i) => unitOf(trace, id, 10 * i, 'accepted'));
+  const from = (minutes) => policyWith((p) => {
+    const x = p.profiles.find((q) => q.id === 'cc-opus-high');
+    x['qualified-at'] = isoAt(NOW_MS + minutes * MIN);
+    x['qualified-for'] = x['qualified-for'].filter((c) => c !== 'fix');
+  });
+  assert.deepEqual(proposedBy(trace, from(-10)).map((p) => p.split(':')[0]), ['qualify cc-opus-high fix']);
+  assert.deepEqual(proposedBy(trace, from(5)), []);
+  assert.match(readmeText().replace(/\s+/g, ' '), /after three `accepted` outcomes in a category the profile is not qualified for, counted since its `qualified-at`/);
+});
+
 test('follow-up (H3, second form): failures at a lower tier cut the passes before them at a higher one, and not the reverse', () => {
   const pol = loadPolicy(TIERED_PATH);
   const x = pol.profiles.find((p) => p.id === 'cc-opus-high');

@@ -25,6 +25,8 @@ import importlib.util
 import io
 import json
 import os
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -496,7 +498,7 @@ class RealDispatch(Base):
     def test_p5_budget_and_reservation_refuse_before_sending(self):
         bp, pp, dp, _ = self.decided(self.brief(), self.real_policy())
         OR = load("grok_openrouter_p5", "openrouter.py")
-        self.spend.parent.mkdir(parents=True, mode=0o700)
+        private_folders(self.spend.parent)
         x = OR.reserve(self.spend, 4450000, 4.5, {})
         OR.settle(self.spend, x, 4450000, {})
         p = self.run_dispatch(bp, pp, dp)
@@ -569,8 +571,7 @@ class RealDispatch(Base):
         D = load("grok_dispatch_t9", "dispatch.py")
         OR = D._load("grok_openrouter", "openrouter.py")
         OR.TEST_STATE_ROOT = self.state_root
-        self.ledger.parent.mkdir(parents=True)
-        os.chmod(self.ledger.parent, 0o700)  # this user's private state directory, as the parent's verify() makes it
+        private_folders(self.ledger.parent)  # this user's private state directory, as the parent's verify() makes it
         rec = Recorder(payload=ok_payload(model="mock-grok-FAKE"))
         OR.OPENER_FACTORY = rec.factory
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -626,6 +627,39 @@ class RealDispatch(Base):
         self.assertNotIn("\x1b", p.stdout + p.stderr)
         self.assertFalse(any(x.startswith("written:") for x in re.split(breaks, p.stdout)), p.stdout)
 
+    @unittest.skipIf(os.name == "nt", "SIGINT to a process group is POSIX's")
+    def test_p9b_ctrl_c_says_that_no_result_is_reported(self):
+        # mock mode, whose message is real mode's too. Not in test_grok_host.py: its inventory takes no Popen with a session of its own
+        bp, pp, dp, dec = self.decided(self.brief(), self.real_policy(FAKE=True))
+        self.assertEqual(dec["route"], "delegate")
+        with socket.create_server(("127.0.0.1", 0)) as silent:   # it takes the request and never answers
+            silent.settimeout(60)
+            p = subprocess.Popen([sys.executable, str(GROK / "dispatch.py"), "--brief", str(bp), "--policy", str(pp), "--decision", str(dp),
+                                  "--base-url", f"http://127.0.0.1:{silent.getsockname()[1]}", "--ledger", str(self.dir / "mock-ledger.txt"),
+                                  "--state-dir", str(self.dir / "mock-state")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=True)
+            try:
+                asked, _ = silent.accept()
+                with asked:
+                    os.killpg(p.pid, signal.SIGINT)   # what a terminal sends
+                    out, err = p.communicate(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.communicate()
+        self.assertEqual(p.returncode, 130, out + err)
+        self.assertIn("interrupted: no result is reported.", err)
+        self.assertNotIn("dispatch.py\", line", err)   # no traceback of its own; the supervisor's is host_watchdog.py's
+
+    def test_p10b_apply_files_says_that_a_reply_has_no_file_block(self):
+        brief = self.write("b10b.json", {"workspace": str(self.ws), "permittedEffects": ["txncli/"]})
+        reply = self.dir / "reply10b.txt"
+        reply.write_text("Here is what I would change.\n", encoding="utf-8")
+        bound, dec = bind(reply, self.dir, brief)
+        p = subprocess.run([sys.executable, str(GROK / "apply_files.py"), "--brief", str(brief), *apply_argv(bound, dec)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, "", "nothing applied: the reply has no FILE block\n"))
+
     def test_p11_apply_files_is_console_safe_and_doubles_backslashes(self):
         # as #184 (81d4016): cp1252 consoles get escapes, never UnicodeEncodeError; a backslash is doubled
         A = load("grok_apply_t11", "apply_files.py")
@@ -639,6 +673,14 @@ class RealDispatch(Base):
                            capture_output=True, text=True, timeout=60, env=env, encoding="cp1252", errors="replace")
         self.assertNotIn("UnicodeEncodeError", p.stdout + p.stderr)
         self.assertIn("discarded: ../\\u4e2d\\\\evil", p.stdout)
+
+
+def private_folders(path: Path) -> None:
+    """path and its missing parents, each 0700: mkdir(parents=True) gives the parents the umask's mode, and under 002 (the
+    default of some distributions) the state directory above the ledger is then writable by the group, which is refused."""
+    if not path.exists():
+        private_folders(path.parent)
+        path.mkdir(mode=0o700)
 
 
 def bind(reply: Path, where: Path, brief: Path):
@@ -681,7 +723,7 @@ QDRIVER = ("import importlib.util, sys\n"
 class Helpers(Base):
     def quarantine_root(self) -> Path:
         root = Path(os.path.realpath(self.dir)) / "quarantine-root"  # resolved: the walk refuses a symlinked temp base
-        root.mkdir(exist_ok=True)
+        root.mkdir(mode=0o700, exist_ok=True)   # also under a umask of 002: one that others may write is refused
         return root
 
     def test_q1_run_policy_refuses_the_repo_and_qualifies_only_measured_passes(self):

@@ -72,6 +72,17 @@ class KeptInputs(unittest.TestCase):
         if self.inputs.is_dir():
             self.assertEqual([n for n in os.listdir(self.inputs) if n.endswith(".part")], [])
 
+    @posix
+    def test_as_root_another_users_folder_is_shut_too_and_stays_theirs(self):
+        if os.geteuid() != 0:
+            self.skipTest("only root can make another user's folder")
+        self.inputs.mkdir()
+        os.chown(self.inputs, 65534, 65534)
+        os.chmod(self.inputs, 0o755)
+        self.kept()
+        st = self.inputs.stat()
+        self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (65534, 0o700))
+
     def test_git_add_stages_the_decision_and_none_of_its_inputs(self):
         def git(*args):
             return subprocess.run(["git", *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout

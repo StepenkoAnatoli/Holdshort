@@ -2063,7 +2063,7 @@ writes the policy.
   its result since then. One from before it is neither of the two failures; if it is itself a `verification-failed` or a
   `cost-overrun` it does not stand between them, and any other result does.
 - It proposes **qualification** after three `accepted` outcomes in a category the profile is not qualified for, counted
-  after its last outcomes that demote (two consecutive `verification-failed`, or a `cost-overrun`, at that tier or a lower one), so an applied demotion
+  since its `qualified-at`, if it has one, as above, and after its last outcomes that demote (two consecutive `verification-failed`, or a `cost-overrun`, at that tier or a lower one), so an applied demotion
   is not followed by a proposal to undo it from the runs before it.
   `dispatch` refuses such runs, so these outcomes can only come from runs the lead recorded by hand (see 'How to
   add evidence'), and never for a category the policy does not define. The `PROPOSAL` line ends with the typed references the lead would paste, one per accepted outcome

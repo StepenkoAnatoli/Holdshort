@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +28,7 @@ CATEGORIES = {"basic": 40, "edge-cases": 4}
 TASKS = [(f"{c}_{i}", c) for c, n in CATEGORIES.items() for i in range(n)]
 PANEL = ["basic_0", "basic_1", "edge-cases_0"]
 PATHS = {"some/file.py": "0" * 64}
+UNPRICED = "routing_report: the costs were not checked against tokens and price: the protocol pins no price sheet\n"    # PATHS
 
 
 def protocol(**change) -> dict:
@@ -100,7 +102,9 @@ class Case(unittest.TestCase):
         return hashlib.sha256(raw).hexdigest()
 
     def tool(self, *args) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(TOOL), *map(str, args)], cwd=self.dir, capture_output=True, text=True, timeout=60)
+        p = subprocess.run([sys.executable, str(TOOL), *map(str, args)], cwd=self.dir, capture_output=True, text=True, timeout=60)
+        p.stderr = p.stderr.replace(UNPRICED, "", 1)
+        return p
 
     def of(self, *docs) -> subprocess.CompletedProcess:
         for i, doc in enumerate(docs):
@@ -527,6 +531,19 @@ class TheRunner(TC.Started):
         with self.assertRaisesRegex(rr.Refused, "the same run given twice"):
             rr.collect([paths[0], copies[0]])
 
+    def test_a_calls_price_is_what_the_runner_books(self):
+        """Its own rate and rounding, each model, on both sides of the long prompt's threshold; and what comes of a changed cost."""
+        CA, real = self.R.CA, json.loads((rr.PROTOCOLS / "PROTOCOL-66-CLAUDE.json").read_text(encoding="utf-8"))
+        rnd = random.Random(1)
+        for model in real["models"]:
+            price = rr.rates(real, rr.NAME.sub(lambda m: f"{m[1].capitalize()} {m[2]}.{m[3]}", model))
+            self.assertTrue(callable(price), price)
+            for prompt in (1, 99_999, 100_000, 100_001, *(rnd.randrange(200_000) for _ in range(50))):
+                out, rate = rnd.randrange(6001), CA.pinned_rates(model, prompt)
+                booked = CA.OR._ceil(Decimal(prompt) * CA.OR._rate(rate, "input-per-mtok") + Decimal(out) * CA.OR._rate(rate, "output-per-mtok"))
+                self.assertEqual(price(prompt, out) * 10**6, booked, (model, prompt, out))
+        self.assertNotEqual(rr.rates(real, "Haiku 5.5")(100_001, 0), rr.rates(real, "Haiku 5.5")(100_000, 0))
+
     def test_a_call_is_valid_here_when_the_runner_reads_it_as_an_answer_or_a_failure(self):
         def result(stop="end_turn", **change):
             return {"response": {"role": "assistant", "type": "message", "content": [{"type": "text", "text": "x"}], "stop_reason": stop},
@@ -613,6 +630,43 @@ class TheFile(Case):
         before = (self.dir / "a.json").read_bytes()
         self.assertEqual(self.tool("a.json", "b.json", "--out", "a.json").returncode, 1)
         self.assertEqual((self.dir / "a.json").read_bytes(), before)
+
+
+class ThePrice(unittest.TestCase):
+    RUNS = TOOL.parents[1] / "docs" / "evidence" / "claude-anthropic" / "2026-12-29-v2"
+
+    def read(self, change=lambda m: None, name="haiku55.json"):
+        doc, digest = rr.load(self.RUNS / name)
+        (m,) = doc["models"].values()
+        change(m)
+        m["cost-usd"] = round(sum(r["cost-usd"] for r in [m["headroom"], *m["attempts"], *m["repeats"]]), 8)
+        return rr.Run(self.RUNS / name, doc, digest, rr.find_protocol(doc["protocol-sha256"], [self.RUNS]))
+
+    def test_a_cost_that_is_not_its_tokens_at_the_pinned_price_is_refused_also_with_its_total(self):
+        for what, of in (("the headroom probe", lambda m: m["headroom"]), ("attempts: ", lambda m: m["attempts"][3]), ("repeats: ", lambda m: m["repeats"][0])):
+            for by in (1e-6, -1e-6):
+                def change(m):
+                    of(m)["cost-usd"] = round(of(m)["cost-usd"] + by, 6)
+                with self.subTest(what, by=by), self.assertRaisesRegex(rr.Refused, f"^{what}.*its tokens at the pinned price cost"):
+                    self.read(change)
+        self.assertIsNone(self.read().unpriced)
+
+    def test_without_the_very_sheet_the_run_is_read_and_the_report_says_so(self):
+        def half(m):
+            for r in [m["headroom"], *m["attempts"], *m["repeats"]]:
+                r["cost-usd"] = round(r["cost-usd"] / 2, 8)
+        with tempfile.TemporaryDirectory() as empty:
+            with mock.patch.object(rr, "ROOT", Path(empty)):
+                self.assertIn("tools/prices-3.json cannot be read", self.read(half).unpriced)
+                (Path(empty) / "tools").mkdir()
+                (Path(empty) / "tools" / "prices-3.json").write_text("{}")
+                self.assertEqual(self.read(half).unpriced, "tools/prices-3.json is not the one the protocol pins")
+                paths = [str(self.RUNS / f"{n}.json") for n in ("haiku55", "opus55")]
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(rr.main(paths), 0)
+        self.assertEqual(err.getvalue(), "routing_report: the costs were not checked against tokens and price: "
+                                         "tools/prices-3.json is not the one the protocol pins\n")
 
 
 class TheCommittedReport(unittest.TestCase):

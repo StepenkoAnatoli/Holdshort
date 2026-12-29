@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Small fixes to the hosts and the routing report**, each reproduced first.
+  - *Routing report.* It refuses a run in which a call's cost is not its tokens at the price sheet that the protocol pins. A changed cost was accepted if the total was changed with it, and the cost decides the proposal. If that very sheet is not there, the report says on stderr that the costs were not checked. The committed report is unchanged.
+  - *Grok calibration launcher.* A file such as `json.py` beside `calibrate66.py` ran before any pin was checked. The launcher now takes the repository's folders off the import path first, as the Claude launcher does.
+  - *Grok messages.* `dispatch.py` answers Ctrl-C with one message and exit 130, not a traceback of its own. `apply_files.py` says when a reply has no FILE block. `run_checks.py --help` names the time that a check really gets.
+  - *Tests.* Two test files pass under umask 002. The test of a log that is written all the time no longer depends on how busy the machine is.
+  - *READMEs.* `--private-dir`, a repeated `--after` or `--calibration`, what the averages of `plan --after` count, qualification since `qualified-at`, and another user's inputs folder when `route.py` runs as root.
+
 - **A report on what complete runs of several models on the same tasks support for routing** (`tools/routing_report.py`; `docs/evidence/README.md`, Routing report).
   - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.
   - Its `publish` command makes the copy of a run's `results.json` that can be committed: a fixed list of checked fields, no free text.

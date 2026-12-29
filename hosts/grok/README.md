@@ -770,7 +770,9 @@ opt-in real mode described below.
     watchdog, each inside the grader's bubblewrap sandbox (a copy of the
     workspace is the only path of the host it can write; `/tmp` is in memory, up to 1 GB; no
     network, no `/proc`, cleared environment).
-    Without a working sandbox no check runs.
+    Without a working sandbox no check runs. `--timeout` (default 120) is the
+    supervisor's limit for each check: the check itself gets 10 s less, at
+    least 1 s and never more than 110 s, so a higher value gives it no more.
     This is the post-run check (gates.md Gate 3 after execution; fixture
     S10). A worker's "tests passed" is never evidence. Each check's verdict
     is read only from a header the host writes for this run: the exit code,
@@ -1217,7 +1219,8 @@ opt-in real mode described below.
   the decision file.
   If a folder of that name is there already, it is used: your own is set to
   0700 and gets that `.gitignore`; another user's keeps its rights, and only
-  the files in it, which are 0600, are for you alone.
+  the files in it, which are 0600, are for you alone. As root every folder counts
+  as your own: another user's is set to 0700 too and stays theirs.
   Keep the folder as long as the decision matters, and delete it with the
   decision. Nothing sends it, and `dispatch.py` does not read it. If the inputs
   cannot be kept, or something else (a link, other content) stands where they
@@ -1499,7 +1502,9 @@ opt-in real mode described below.
     (repair-eligible) is this dispatcher's design choice, open to review.
   - Recovering an unresolved dispatch: this dispatcher never reconciles one
     by itself and never sends again for it. Its refusal names the task, the
-    decision and the nonce. The child's evidence, if it got that far, is in
+    decision and the nonce. After Ctrl-C `dispatch.py` says that no result is
+    reported and exits 130 (the supervisor it stops still prints a traceback).
+    The child's evidence, if it got that far, is in
     `<state-dir>/dispatch-<nonce>/` (`response.json`, `response-meta.json`,
     `child-refusal.json`); the endpoint's own records may show whether the
     request arrived. Do not edit or truncate either ledger file to release

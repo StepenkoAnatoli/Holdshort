@@ -551,6 +551,7 @@ class ClaudeTransport(Base):
         # an OpenRouter-account reservation (no "account") inside this user's Anthropic ledger: written with the
         # ledger's own primitives, since both transports' reserve() refuse to put it there
         OR = self.CA.OR
+        self.CA.ensure_state_dir()   # else the lock makes the folders above the ledger with this process's umask
         with OR.locked(self.ledger):
             OR._append(self.ledger, OR._verify(self.ledger), {"entry": "reserve", "call-id": "or-1",
                                                               "worst-case-micro": 1000})
