@@ -33,9 +33,10 @@ these sums with the invoice.
 
 ## Files
 
-`2026-12-29/haiku.json`, `sonnet.json` and `opus.json` are copies of each run's `results.json` that leave out every free text (the
-grader's `detail`, errors, the probe's text), because it names hidden tests. Nothing else is changed: numbers, outcomes and hashes are the
-run's. `source-results-sha256` is the sha256 of the private original:
+`2026-12-29/haiku.json`, `sonnet.json` and `opus.json` are copies of each run's `results.json` that leave out the free text (the
+grader's `detail`, errors, the probe's text), because it can name hidden tests, and five fields that are empty, false or a constant in
+these runs (`response-missing`, `left-on-host`, `provider-reported`, `contract-violation`, the probe's `cost-source`). Every value that
+is here is the run's. `source-results-sha256` is added: the sha256 of the private original:
 
 | run | `results.json` |
 |---|---|
@@ -44,4 +45,5 @@ run's. `source-results-sha256` is the sha256 of the private original:
 | Opus | `dad520b07107dbeb576e3b1548ceeb2281769ebdc448b9ef29c5faaefd0fd419` |
 
 Not here, on purpose: the originals, the replies, the hidden tests, the billing record and the spend ledger. The owner keeps them. A copy
-is evidence to read, not an input: `calibrate66_claude.py policy` takes the original run folder.
+is evidence to read, not meant as an input: `calibrate66_claude.py policy` takes original run folders,
+and since version 2 of the protocol only those of version 2 runs, so not these.
