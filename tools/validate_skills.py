@@ -62,6 +62,8 @@ class Unsupported(Malformed):
 
 FLOW = ("YAML's flow form ({...} or [...]) is not supported here: write a mapping in block form, one indented"
         " 'key: value' per line, or quote the value if it is text")
+LIST = ("YAML's list form ('- item' lines) is not supported here: write the value on one line, as in"
+        " 'allowed-tools: Read Bash'")
 ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))", re.DOTALL)
 ESCAPED = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
            "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": "\u2028",
@@ -118,6 +120,8 @@ def _mapping(lines: list, nested: bool = False) -> dict:
             continue
         if line.lstrip()[0] in "{[":
             raise Unsupported(FLOW)
+        if re.match(r"\s*-(?:\s|$)", line):
+            raise Unsupported(LIST)
         m = KEY_LINE.match(line.rstrip(" "))
         if not m:
             raise Malformed(f"malformed frontmatter line (expected 'key: value'): {line!r}")

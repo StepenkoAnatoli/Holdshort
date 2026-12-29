@@ -153,6 +153,13 @@ class ValidateSkills(unittest.TestCase):
                 vs.check_skill_dir(self.skill, errors)
             self.assertEqual(errors, ["holdshort: known"])  # a caller that takes no notes is told
 
+    def test_a_list_is_said_to_be_unsupported_not_malformed(self):
+        for lines in ("allowed-tools:\n  - Read\n  - Bash", "allowed-tools:\n- Read", "metadata:\n  - a"):
+            with self.subTest(lines):
+                rc, out = self.check(f"---\nname: {self.skill.name}\ndescription: A skill.\n{lines}\n---\nText.\n")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("unsupported frontmatter: YAML's list form", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
