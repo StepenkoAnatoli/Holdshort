@@ -614,6 +614,10 @@ def main(argv=None) -> int:
         try:
             what = f"sheet {sheet_p}"
             sheet = json.loads(sheet_p.read_text(encoding="utf-8"))
+            what = "price sheet tools/prices-2.json"
+            if check_integrity(sheet):      # before the other inputs: what is wrong with the evidence is said first
+                print("live_fill_tally: existing sheet is invalid; preserved for reconciliation", file=__import__("sys").stderr)
+                return 1
             what = f"ledger {args.import_ledger}"
             entries = load_ledger(Path(args.import_ledger))
             what = f"assignments map {args.assignments}"
@@ -621,10 +625,6 @@ def main(argv=None) -> int:
         except (OSError, ValueError) as e:
             print(f"live_fill_tally: {what} cannot be read ({e}); nothing imported", file=__import__("sys").stderr)
             return 2
-        violations = check_integrity(sheet)
-        if violations:
-            print("live_fill_tally: existing sheet is invalid; preserved for reconciliation", file=__import__("sys").stderr)
-            return 1
         findings = import_from_ledger(sheet, entries, amap)
         import_findings = findings
         # replace_atomically: written beside the sheet and moved over it only once complete, so a failed write leaves

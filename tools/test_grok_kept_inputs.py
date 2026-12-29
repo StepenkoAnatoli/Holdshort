@@ -247,11 +247,12 @@ class KeptInputs(unittest.TestCase):
 
     def route_where_followed(self, out: Path) -> subprocess.CompletedProcess:
         """route() again where it met ELOOP on a path that the system is then seen to follow. One that stays is returned."""
-        for _ in range(5):
-            p = self.route(out)
+        p = self.route(out)
+        for _ in range(4):
             if os.strerror(errno.ELOOP) not in p.stdout or not self.follows(out):
                 break
             KeptInputs.again += 1
+            p = self.route(out)
         return p
 
     @posix
@@ -259,7 +260,7 @@ class KeptInputs(unittest.TestCase):
         def answer(text):
             return subprocess.CompletedProcess([], 1, text, "")
         refusal = answer(os.strerror(errno.ELOOP))
-        for answers, count in (([answer("")], 0), ([refusal, answer("")], 1), ([refusal] * 5, 5)):
+        for answers, count in (([answer("")], 0), ([refusal, answer("")], 1), ([refusal] * 5, 4)):
             with self.subTest(count), mock.patch.object(KeptInputs, "again", 0), \
                     mock.patch.object(self, "route", side_effect=answers), contextlib.redirect_stderr(io.StringIO()) as said:
                 self.route_where_followed(self.dir)

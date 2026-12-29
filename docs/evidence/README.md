@@ -106,7 +106,7 @@ sha256 of the original (`source-results-sha256`). It refuses an incomplete run a
 needs a file system with hard links.
 
 Both commands check every call's cost against its tokens and the price sheet that the protocol pins. If this checkout no longer has
-that very sheet, the report says on stderr that the costs were not checked. If the tool is killed while it writes, a hidden
+that very sheet, both say on stderr that the costs were not checked. If the tool is killed while it writes, a hidden
 `.<name>.<hex>.part` file can stay beside the file it was to write: delete it.
 
 The report on the six Claude runs of 2026-12-29 is `claude-anthropic/2026-12-29-v2/routing-report.md`. The gate checks that it is

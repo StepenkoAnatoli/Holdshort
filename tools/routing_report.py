@@ -396,8 +396,8 @@ def write(path: Path, text: str, over: bool) -> None:
         part.unlink(missing_ok=True)
 
 
-def published(path: Path) -> tuple[str, list[str]]:
-    """(the copy to commit, the names of the fields it leaves out) of the runner's own results.json of one complete run."""
+def published(path: Path) -> tuple[str, list[str], Run]:
+    """(the copy to commit, the names of the fields it leaves out, the run) of the runner's own results.json of one complete run."""
     doc, digest = load(path)
     need("source-results-sha256" not in doc, "it is a published copy already")
     protocol = find_protocol(sha(doc, "protocol-sha256", "the run"), [path.parent])
@@ -415,7 +415,7 @@ def published(path: Path) -> tuple[str, list[str]]:
     for key in ("attempts", "repeats"):
         kept[key] = [keep(r, ATTEMPT, key) for r in m[key]]
     out = {**keep(doc, TOP, "top"), "models": {run.model: kept}, "source-results-sha256": digest}
-    return json.dumps(out, indent=1, sort_keys=True) + "\n", sorted(left)
+    return json.dumps(out, indent=1, sort_keys=True) + "\n", sorted(left), run
 
 
 def publish(argv: list[str]) -> None:
@@ -425,11 +425,12 @@ def publish(argv: list[str]) -> None:
     ap.add_argument("copy", type=Path)
     a = ap.parse_args(argv)
     try:
-        text, left = published(a.results)
+        text, left, run = published(a.results)
     except Refused as exc:
         raise Refused(f"{a.results.name}: {exc}")
     write(a.copy, text, over=False)
     print(f"routing_report: written {a.copy.name}; left out, by name: {', '.join(left) or 'nothing'}")
+    say_unpriced([run])
 
 
 # ---- arithmetic -------------------------------------------------------------------------------------

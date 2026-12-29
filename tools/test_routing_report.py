@@ -668,6 +668,16 @@ class ThePrice(unittest.TestCase):
         self.assertEqual(err.getvalue(), "routing_report: the costs were not checked against tokens and price: "
                                          "tools/prices-3.json is not the one the protocol pins\n")
 
+    def test_publish_says_too_that_the_costs_were_not_checked(self):
+        run = self.read()
+        for unpriced, said in ((None, ""), ("why", "routing_report: the costs were not checked against tokens and price: why\n")):
+            run.unpriced = unpriced
+            with self.subTest(unpriced), tempfile.TemporaryDirectory() as d, mock.patch.object(rr, "published", return_value=("{}", [], run)):
+                err, copy = io.StringIO(), Path(d) / "copy.json"
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(rr.main(["publish", "results.json", str(copy)]), 0)
+                self.assertEqual((err.getvalue(), copy.read_text()), (said, "{}"))
+
 
 class TheCommittedReport(unittest.TestCase):
     def test_the_protocol_copy_beside_it_is_whole_also_while_the_pinned_one_would_do(self):

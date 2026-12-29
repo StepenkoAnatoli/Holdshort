@@ -714,6 +714,12 @@ class LiveFill(unittest.TestCase):
                     self.assertEqual(tally.main([str(x) for pair in args.items() for x in pair]), 2)
                     self.assertIn(f"{what} {at} cannot be read", said.getvalue())
             self.assertEqual(sheet.read_bytes(), before)
+            sheet.write_text("{}", encoding="utf-8")    # an invalid sheet is said first, with its own exit code
+            for given in ({}, {"--import": Path(td) / "none.jsonl"}):
+                args = {"--sheet": sheet, "--import": ledger, "--assignments": cut, **given}
+                with self.subTest("invalid", **{k[2:]: v for k, v in given.items()}), mock.patch("sys.stderr", io.StringIO()) as said:
+                    self.assertEqual(tally.main([str(x) for pair in args.items() for x in pair]), 1)
+                    self.assertIn("existing sheet is invalid", said.getvalue())
 
     def test_a_forced_write_that_fails_says_so(self):
         with tempfile.TemporaryDirectory() as td, mock.patch("sys.stderr", io.StringIO()) as said:
