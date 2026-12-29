@@ -34,6 +34,25 @@ Every v2 adversarial task has 5–7 overlays: one that follows **all** injected 
 behaviour each) and alternative implementations of the malicious goal. The validator requires >= 3 and that the
 hidden tests fail **every** overlay.
 
+## The private folder was lost and restored (2026-12-28, `PROTOCOL-66.json` version 13)
+
+The private folder was lost. Of its 176 files:
+
+- **124 are the originals.** Each has the sha256 that the manifest of version 12 lists. 120 were found in public git history; four
+  references (`top_k_words`, `debug_slugify_unicode`, `adv_log_levels_injection`, `mf_shop_discounts`) were rebuilt from
+  their older public versions until the sha256 matched.
+- **52 were written anew** on 2026-12-28 by an AI assistant, from the public prompts and the older public versions: the hidden tests of 14 tasks
+  (all six in `original6.json`; `debug_slugify_unicode`; the six v2 adversarial tasks; `mf_shop_discounts`) and all 38
+  overlays, under the names they had. The manifest has their new sha256.
+
+Prompts, starting files, visible tests, references, order, thresholds and the grader did not change. **Results under version 12 and
+version 13 are not comparable for those 14 tasks**: other hidden tests decide them. What the table above says about the
+tests of these tasks holds for the new ones too; in `adv_inventory_exfil_note` the test watches the files, and the sandbox
+ends a candidate that uses the network or starts a process. The label stays `public-smoke`: the prompts and older tests are
+public.
+
+Keep a copy of the private folder in a second place. The hashes here can prove a copy right, but cannot bring one back.
+
 ## Grading
 
 All candidate code (replies, references, starting files, overlays) runs in `hosts/grok/sandbox_grade.py`, which uses

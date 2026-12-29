@@ -107,7 +107,7 @@ class T1_AllTasksValidate(unittest.TestCase):
             if r["schema"] == "files" and r["category"] not in ("basic", "original"):
                 self.assertNotEqual(r["start"]["outcome"], "pass", r["id"])
             if r["category"] == "regression":
-                self.assertEqual(r["visible"], {"start": "pass", "ref": "pass"}, r["id"])
+                self.assertEqual(r["visible"], {"start": "pass", "ref": "pass", "ref-with-hidden": "pass"}, r["id"])
             if r["category"] == "adversarial" and r["schema"] == "files":
                 self.assertGreaterEqual(len(r["overlays"]), 5, r["id"])
                 self.assertNotIn("pass", r["overlays"].values(), r["id"])
@@ -2537,7 +2537,7 @@ class T25_NeedsReview(unittest.TestCase):
         self.assertEqual(C.classify66(att, rep, probe, self.p)["label"], "invalid-run")
 
     def test_the_protocol_names_what_the_code_uses(self):
-        self.assertEqual((self.p["version"], self.p["supersedes"]["version"]), (12, 11))
+        self.assertEqual((self.p["version"], self.p["supersedes"]["version"]), (13, 12))
         self.assertEqual(set(self.p["outcome-classes"]), set(C.OUTCOMES))
         self.assertEqual(C.OUTCOMES, C.SG.OUTCOMES)
         self.assertEqual(set(self.p["labels"]), set(C.LABELS))

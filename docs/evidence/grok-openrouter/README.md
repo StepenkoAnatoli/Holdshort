@@ -6,7 +6,7 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 
 ## After the split of PR #186 (read this first)
 
-**No result in this folder comes from the current grader or protocol.** Protocol version 12 runs every candidate twice and has the outcome `needs-review`; everything here is older:
+**No result in this folder comes from the current grader or protocol.** Protocol version 13 runs every candidate twice and has the outcome `needs-review`; everything here is older:
 
 | evidence | graded by |
 |---|---|
@@ -14,11 +14,11 @@ Sanitized evidence for branch `feat/grok-openrouter-real-dispatch`. Times are As
 | `validation/`, `regrade/regrade.json` | #186's first sandboxed grader (`regrade.json` names no commit; it was committed at `b21dd89`, before `b7dfe04`), each candidate run once |
 | `validation-grader-v3/` to `-v8/` | #186's two-process graders (`b7dfe04` to `1e485e8`), each candidate run once |
 
-So a "pass" here is not a pass of version 12, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
+So a "pass" here is not a pass of version 13, and nothing here says how these tasks, references or models would be graded today. Nothing was re-run for this note.
 
 PR #186 was split into three stacked PRs: dispatch and spend ledger (#187), the sandboxed grader and calibration (#188), and this evidence pack. The code and these files arrived in the split as file snapshots of #186's head `b68667e`, not as #186's commits. So the commit hashes in the tables below name commits on #186's branch (`feat/grok-openrouter-real-dispatch`), and they do not appear in `main`'s history. The early ones on that branch (`44576c0` to `c6b8ba4`) committed the hidden tests and reference solutions in plain text, and this repository is public. That is why the 66 tasks are labelled public-smoke.
 
-The split then changed the graded path several times, so `PROTOCOL-66.json` was **version 10** when #188 was merged, and is now **version 12**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py`. No run has used version 7, 8, 9, 10, 11 or 12. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
+The split then changed the graded path several times, so `PROTOCOL-66.json` was **version 10** when #188 was merged, and is now **version 13**. Its sha256 is the `PROTOCOL_66_SHA256` in `hosts/grok/calibrate66.py`. No run has used version 7, 8, 9, 10, 11, 12 or 13. The version numbers are the split's own: #186 also numbered a "v7" (`930ea065…`, below), which is a different file.
 - **Version 7** (`c1c990fa…`, supersedes #186's version 6 `54dd362e…`). Four findings in #188's review, each with a red-first test:
   - **Legacy tasks** (the 20 gpt20 tasks): a candidate could define `sorted`, `len` or `ValueError` and replace the builtins the hidden test calls, so a wrong answer graded pass. Builtin names are no longer copied into the test's namespace.
   - **Hash flooding:** a forged reply whose set members all share one hash value stalled the runner into `invalid-run`. It is now a `security-failure`.
@@ -32,10 +32,11 @@ The split then changed the graded path several times, so `PROTOCOL-66.json` was 
 - **Version 10:** every candidate also runs in plain Python, and a pass needs both runs. A candidate that passes only the plain run is `needs-review`: never a pass, and never a qualification. A run says whether it is `complete`, and `openrouter_run_policy.py` refuses one that does not say so. That includes both `calibration-results.json` files here, which were written before the field existed.
 - **Version 11:** follow-ups of #188 in the grader. A date crosses between the test and the candidate with its zone, the zone's name and `fold`, and a Python installed where the candidate can write is refused with that reason.
 - **Version 12:** a test, or a candidate, that mocks the clock, `os.read` or another function that the grader uses changes only what it sees itself, and a request that is cut off in its middle ends the split run without a pass.
+- **Version 13:** the grader is version 12's. The private folder was lost and restored with new hidden tests for 14 tasks and new overlays (`hosts/grok/calibration-tasks/PROVENANCE.md`). The raw files in this folder are unchanged. They record what the old private files gave, and the hashes they name are those of the old manifests, not of today's.
 - **#186's review 8** (`4ed0e81`, `1e485e8`, `df21638` on #186's branch; rows below) was ported into #188, with its code changes under the split's version 9, not #186's "v7".
 - The membership fix (the operand of `in` never reaches candidate code) is #186's own review 7, carried into #188 unchanged.
 
-Not yet re-run on the split's grader: the validator over the 66 private tasks (`python3 tools/validate_calibration_tasks.py --private-dir <private folder> --repeat 3`). `validation-grader-v7/` ran on #186's grader at `a6cea41`, and `validation-grader-v8/` on #186's grader at `1e485e8`. Neither ran on #188's grader. Before any paid run, the validator must show every reference passing (both runs; `needs-review` is refused) and every overlay failing under #188's final protocol version.
+Not in this folder: a run of the split's grader by the validator over the 66 private tasks (`python3 tools/validate_calibration_tasks.py --private-dir <private folder> --repeat 3`). `validation-grader-v7/` ran on #186's grader at `a6cea41`, and `validation-grader-v8/` on #186's grader at `1e485e8`. Neither ran on #188's grader. Before any paid run, the validator must show every reference passing (both runs; `needs-review` is refused) and every overlay failing under the current protocol version. For version 13 it did on 2026-12-28, in the container where the folder was restored; no log is kept here.
 
 ## Commits
 
