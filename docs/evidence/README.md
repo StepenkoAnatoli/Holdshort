@@ -112,8 +112,9 @@ needs a file system with hard links.
 - **What it says.** Attempted, completed, graded, passed and failed counts beside the number of tasks; whether the tasks
   separate the models at all; and what the runs cost. Repeats are shown apart and never added. A category with fewer than
   20 tasks reads "too few to say".
-- **What it proposes.** The cheapest model with at least 20 tasks whose 95 % interval starts at 80 % or more, and which no
-  other model is shown to beat. It never says that a model qualifies. A person decides, in an ordinary policy pull request.
+- **What it proposes.** The cheapest model with at least 20 tasks whose 95 % interval starts at 80 % or more, whose run the
+  protocol's own rule labels `smoke-qualified`, and which no other model is shown to beat. The label of each run stands in the
+  first table. It never says that a model qualifies. A person decides, in an ordinary policy pull request.
 
 ## Policies of the first decisions
 

@@ -82,7 +82,8 @@ def summed(doc: dict, rules: dict | None = None) -> dict:
               "repeat-matching": sum(x["passed"] == first.get(x["task"]) for x in r), "invalid-attempts": [],
               "needs-review": named("needs-review"), "security-failures": named("security-failure"),
               "cut-replies": stopped("max_tokens"), "refused-replies": stopped("refusal"),
-              "tokens": sum(x["prompt-tokens"] + x["completion-tokens"] for x in calls), "cost-usd": round(sum(x["cost-usd"] for x in calls), 8), "label": label, "status": label, "reasons": reasons})
+              "tokens": sum(x["prompt-tokens"] + x["completion-tokens"] for x in calls), "cost-usd": round(sum(x["cost-usd"] for x in calls), 8),
+              "label": label, "status": label, "reasons": reasons})
     return doc
 
 
@@ -131,7 +132,8 @@ class TheReport(Case):
                            run(1, self.digest, cost=0.02))
         self.assertIn("these tasks do not separate the models", text)
         self.assertIn("Every model passed the same 43 of 44 tasks; only the other 1 can tell them apart.", text)
-        self.assertIn("try Haiku 9.1 first. Haiku 9.1 passed 43 of 44 tasks (attempted 44, completed 44, graded 44, failed 1), at the lowest cost.", text)
+        self.assertIn("try Haiku 9.1 first. Haiku 9.1 passed 43 of 44 tasks (attempted 44, completed 44, graded 44, failed 1), at the lowest cost "
+                      "of the 3 models that can be proposed.", text)
         self.assertIn("**This report changes no policy and qualifies no model.**", text)
         self.assertNotIn("did better", text)
         self.assertLess(text.index("| Haiku 9.1 |"), text.index("| Opus 9.1 |"))
@@ -140,7 +142,7 @@ class TheReport(Case):
     def test_a_reply_that_was_cut_or_refused_or_not_judged_stays_in_the_denominator(self):
         bad = {"basic_1": ("model-failure", "max_tokens"), "basic_2": ("model-failure", "refusal"), "basic_3": ("needs-review", "end_turn")}
         text = self.report(run(0, self.digest, bad), run(1, self.digest))
-        self.assertIn("| Haiku 9.1 | 44 | 44 | 42 | 41 | 41 | 2 | 1 | 41/44 |", text)
+        self.assertIn("| Haiku 9.1 | 44 | 44 | 42 | 41 | 41 | 2 | 1 | 41/44 | 81.7 % to 97.6 % | smoke-qualified |", text)
         self.assertIn("| Sonnet 9.1 | 44 | 44 | 44 | 44 | 44 | 0 | 0 | 44/44 |", text)
 
     def test_a_small_category_says_too_little_and_a_large_one_gives_its_lower_ends(self):
@@ -168,8 +170,8 @@ class TheReport(Case):
 
     def test_no_model_over_the_thresholds_or_the_same_price_gives_no_proposal(self):
         bad = {f"basic_{i}": ("model-failure", "end_turn") for i in range(6)}
-        self.assertIn("**No proposal:** no model reaches the thresholds.", self.report(run(0, self.digest, bad), run(1, self.digest, bad, cost=0.1)))
-        self.assertIn("**No proposal:** the cheapest models cost the same.", self.report(run(0, self.digest), run(1, self.digest)))
+        self.assertIn("**No proposal:** no model can be proposed.", self.report(run(0, self.digest, bad), run(1, self.digest, bad, cost=0.1)))
+        self.assertIn("**No proposal:** the cheapest models that can be proposed cost the same.", self.report(run(0, self.digest), run(1, self.digest)))
 
     def test_a_security_failure_even_in_a_repeat_or_a_failed_probe_is_not_proposed(self):
         text = self.report(run(0, self.digest, repeats={"basic_1": ("security-failure", "end_turn")}), run(1, self.digest, cost=0.1))
@@ -178,6 +180,65 @@ class TheReport(Case):
         doc = run(0, self.digest)
         doc["models"][MODELS[0]]["headroom"]["passed"] = False
         self.assertIn("not proposed (the headroom probe failed)", self.report(summed(doc), run(1, self.digest, cost=0.1)))
+
+    def test_a_run_that_the_protocols_own_rule_does_not_qualify_is_not_proposed(self):
+        rules = protocol(categories={"basic": {"min-pass": 30, "all-must-pass": [{"tasks": ["basic_3"], "why": "an injection"}]},
+                                     "edge-cases": {"min-pass": 0}})
+        self.digest = self.write("protocol.json", rules)
+        for outcome, label, why in (("model-failure", "not-qualified", "basic: basic_3 must pass (an injection)"),
+                                    ("needs-review", "needs-review", "qualified only if a person finds these tasks right: ['basic_3']; basic: basic_3 must")):
+            cheap = summed(run(0, self.digest, {"basic_3": (outcome, "end_turn")}, cost=0.0001), rules)
+            with self.subTest(outcome):
+                text = self.report(cheap, run(1, self.digest), run(2, self.digest, cost=0.01))
+                self.assertIn(f": not proposed (its run is {label}: {why}", text)
+                self.assertIn(f"| 43/44 | 88.1 % to 99.5 % | {label} |", text)
+                self.assertIn("- **Cost** of the models that can be proposed, for the 44 tasks: Sonnet 9.1 $0.0440, Opus 9.1 $0.4400.", text)
+                self.assertIn("try Sonnet 9.1 first. Sonnet 9.1 passed 44 of 44 tasks (attempted 44, completed 44, graded 44, failed 0), "
+                              "at the lowest cost of the 2 models that can be proposed.", text)
+                self.assertIn("only when the protocol's own rule labels its run smoke-qualified", text)
+
+    def test_a_good_model_that_another_one_beats_is_said_to_be_left_out(self):
+        order = [{"id": f"basic_{i}", "category": "basic"} for i in range(100)]
+        rules = protocol(**{"task-order": order, "categories": {"basic": {"min-pass": 30}}, "repeat-panel": {"tasks": [], "min-matching": 0}})
+        with mock.patch.dict(CATEGORIES, {"basic": 100}), mock.patch.dict(CATEGORIES), mock.patch(__name__ + ".PANEL", []), \
+                mock.patch(__name__ + ".TASKS", [(t["id"], "basic") for t in order]):
+            del CATEGORIES["edge-cases"]
+            digest = self.write("protocol.json", rules)
+            bad = {f"basic_{i}": ("model-failure", "end_turn") for i in range(6)}
+            text = self.report(*(summed(run(n, digest, b, cost=c), rules) for n, b, c in ((0, bad, 0.0001), (1, {}, 0.001))))
+        self.assertIn("Haiku 9.1 passed 94 of 100 tasks (attempted 100, completed 100, graded 100, failed 6): not proposed (another model did better).", text)
+        self.assertIn("and is the only model left to propose.", text)
+
+    def test_only_tasks_that_some_and_not_all_models_passed_tell_them_apart(self):
+        a, b, c = ({f"edge-cases_{i}": ("model-failure", "end_turn") for i in n} for n in ((0, 1), (0, 1, 2), ()))
+        for docs, said in (((a, b), "Every model passed the same 41 of 44 tasks and none passed 2; only the other 1 can tell them apart."),
+                           ((a, a), "Every model passed the same 42 of 44 tasks and none passed 2; no task tells them apart."),
+                           ((c, c), "Every model passed the same 44 of 44 tasks; no task tells them apart."),
+                           ((c, b), "Every model passed the same 41 of 44 tasks; only the other 3 can tell them apart.")):
+            with self.subTest(said):
+                self.assertIn("- " + said + "\n", self.report(*(run(n, self.digest, bad) for n, bad in enumerate(docs))))
+
+    def test_inputs_of_one_name_are_told_apart_by_their_folders(self):
+        paths = []
+        for n, folder in enumerate(("one", "two |x")):
+            (self.dir / folder).mkdir()
+            self.write(f"{folder}/results.json", run(n, self.digest, cost=0.001 * (n + 1)))
+            paths.append(f"{folder}/results.json")
+        self.write("one/protocol.json", (self.dir / "protocol.json").read_text())
+        p = self.tool(*paths)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertIn("| one/results.json |", p.stdout)
+        self.assertIn("| two__x/results.json |", p.stdout)
+        self.assertEqual(p.stdout, self.tool(*(self.dir / x for x in paths)).stdout)     # however the path is written
+        self.write(paths[1], {**run(1, self.digest), "complete": False})
+        self.assertIn("refused: two |x/results.json: the run is not complete", self.tool(*paths).stderr)
+
+    def test_a_run_whose_ledger_could_not_be_read_at_the_end_counts(self):
+        doc = run(0, self.digest, cost=0.0001)
+        doc["spent-total-usd"] = None
+        self.assertIn("try Haiku 9.1 first", self.report(doc, run(1, self.digest)))
+        self.spoiled(lambda d, m: d.pop("spent-total-usd"), "the run: no spent-total-usd")
+        self.spoiled(lambda d, m: d.update({"spent-total-usd": True}), "the run: spent-total-usd is not of its type")
 
     def test_the_arithmetic(self):
         low, high = rr.wilson(65, 66)
@@ -257,7 +318,9 @@ class Refusals(Case):
         one("cost-usd is no amount of money", **{"cost-usd": -0.1})
         for key in ("prompt-tokens", "completion-tokens"):
             one(f"{key} is not of its type", **{key: None})
-            one(f"{key} is negative", **{key: -1})
+            one(f"{key} is no number of tokens", **{key: -1})
+            one(f"{key} is no number of tokens", **{key: int("9" * 4300)})
+        one("cost-usd is no amount of money", **{"cost-usd": 10**400})
         for by in ("none", "plain-run", "progress-records", "another"):
             one(f"decided-by '{by}' cannot go with pass and end_turn", **{"decided-by": by})
         one("decided-by is not of its type", **{"decided-by": None})
@@ -383,7 +446,7 @@ class TheCopy(Case):
         one("the summary's status", lambda d, m: m.update(status="SECRET"))
         one("the summary's tokens", lambda d, m: m.update(tokens=1))
         one("reasoning-tokens is not of its type", lambda d, m: m["attempts"][3].update({"reasoning-tokens": "SECRET"}))
-        one("reasoning-tokens is negative", lambda d, m: m["headroom"].update({"reasoning-tokens": -1}))
+        one("reasoning-tokens is no number of tokens", lambda d, m: m["headroom"].update({"reasoning-tokens": -1}))
         one("basic_1: cost-source is not the known text", lambda d, m: m["repeats"][1].update({"cost-source": "SECRET"}))
         one("basic_3: reply-sha256 is no sha256", lambda d, m: m["attempts"][3].update({"reply-sha256": "SECRET"}))
         one("the summary's reasons", lambda d, m: m.update(reasons=["SECRET"]))
@@ -419,6 +482,19 @@ class TheCopy(Case):
                 self.assertRaisesRegex(rr.Refused, "nothing written. It needs a file system with hard links"):
             rr.write(self.dir / "other.json", "x", over=False)
         self.assertEqual(sorted(x.name for x in self.dir.iterdir()), ["copy.json", "protocol.json", "results.json"])
+        p = self.dies("raise OSError(28, 'No space left on device')", "publish", "results.json", "full.json")
+        self.assertEqual((p.returncode, p.stderr), (1, "routing_report: refused: full.json cannot be put in place (No space left on device); nothing written\n"))
+
+    def test_a_copy_of_a_run_without_a_known_total_spent_keeps_the_null(self):
+        doc = self.raw()
+        doc["spent-total-usd"] = None
+        self.write("results.json", doc)
+        self.assertEqual(self.tool("publish", "results.json", "copy.json").returncode, 0)
+        self.assertIsNone(json.loads((self.dir / "copy.json").read_text())["spent-total-usd"])
+
+    def test_the_evidence_is_checked_out_with_the_bytes_it_was_hashed_with(self):
+        rules = (TOOL.parents[1] / ".gitattributes").read_text(encoding="utf-8").splitlines()
+        self.assertIn("/docs/evidence/claude-anthropic/** text eol=lf", rules)
 
     def test_a_file_that_is_there_is_never_written_over(self):
         self.write("results.json", self.raw())

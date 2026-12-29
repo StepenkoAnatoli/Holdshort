@@ -13,6 +13,7 @@ refused with a reason (exit 1); nothing is left out to make it fit."""
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -29,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ROOT / "hosts" / "grok" / "calibration-tasks"
 MIN_TASKS, MIN_LOWER = 20, 0.80         # the owner's thresholds: fewer tasks say too little; the interval's lower end
 Z, ALPHA = 1.959964, 0.05
-MAX_BYTES = 16 << 20
+MAX_BYTES, MAX_TOKENS = 16 << 20, 10**9     # one call never uses so many tokens
+NO_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)     # what link() gives where there are no hard links
 CENT_OF_A_MICRO = Fraction(1, 10**8)    # the runner rounds a sum to 8 decimals
 # Which record can decide which outcome of a whole answer (hosts/grok/sandbox_grade.py; a test derives this table from its code)
 GRADED = {"pass": ("final-record",), "model-failure": ("final-record", "progress-records", "plain-run", "none"),
@@ -93,8 +95,12 @@ def _get(d: dict, key: str, kind, what: str):
 
 def money(d: dict, key: str, what: str) -> Fraction:
     v = _get(d, key, (int, float), what)
-    need(math.isfinite(v) and 0 <= v < 1e6, f"{what}: {key} is no amount of money")
+    need(0 <= v < 1e6, f"{what}: {key} is no amount of money")
     return Fraction(str(v))
+
+
+def tokens(d: dict, key: str, what: str) -> None:
+    need(0 <= _get(d, key, int, what) < MAX_TOKENS, f"{what}: {key} is no number of tokens")
 
 
 def sha(d: dict, key: str, what: str) -> str:
@@ -181,7 +187,7 @@ def valid(r: dict, model: str, what: str) -> tuple[str, bool]:
     need(finish == "end_turn" or not passed, f"{what}: passed does not go with {finish}")
     money(r, "cost-usd", what)
     for key in ("prompt-tokens", "completion-tokens"):
-        need(_get(r, key, int, what) >= 0, f"{what}: {key} is negative")
+        tokens(r, key, what)
     return finish, passed
 
 
@@ -208,7 +214,8 @@ def records(m: dict, key: str, tasks: dict, wanted: list[str], model: str) -> li
 
 class Run:
     def __init__(self, path: Path, doc: dict, digest: str, protocol: dict):
-        self.file, self.sha256 = path.name, digest
+        folder = re.sub(r"[^\w.-]", "_", Path(os.path.abspath(path)).parent.name, flags=re.ASCII)
+        self.path, self.file, self.sha256 = path, f"{folder}/{path.name}" if folder else path.name, digest
         self.source = sha(doc, "source-results-sha256", "the run") if "source-results-sha256" in doc else digest   # the runner's own file
         need(_get(doc, "complete", bool, "the run"), "the run is not complete")
         need(same(doc.get("execution-path-sha256"), protocol["execution-path-sha256"]), "its execution path is not the protocol's")
@@ -251,12 +258,14 @@ class Run:
             head = self.calls[0]["finish-reason"] == stop
             need(same(_get(m, key, dict, "the model"), {"total": sum(by.values()) + head, "by-category": by, "headroom-probe": head}),
                  f"the summary's {key} are not what the attempts give")
-        label, reasons = verdict(*({t: r["outcome"] for t, r in x.items()} for x in (self.attempts, self.repeats)), self.probe, protocol)
-        for key, mine in (("label", label), ("status", label), ("reasons", reasons),
+        self.label, self.reasons = verdict(*({t: r["outcome"] for t, r in x.items()} for x in (self.attempts, self.repeats)), self.probe, protocol)
+        for key, mine in (("label", self.label), ("status", self.label), ("reasons", self.reasons),
                           ("tokens", sum(r["prompt-tokens"] + r["completion-tokens"] for r in self.calls))):
             need(same(m.get(key), mine), f"the summary's {key} is not what the attempts give")
         need(abs(money(m, "cost-usd", "the model") - self.whole_cost) <= CENT_OF_A_MICRO, "the summary's cost-usd is not the sum of its calls")
-        need(money(doc, "spent-total-usd", "the run") >= self.whole_cost - CENT_OF_A_MICRO, "the run: spent-total-usd is less than its calls cost")
+        if _get(doc, "spent-total-usd", (int, float, type(None)), "the run") is not None:      # null: the runner could not read its ledger
+            need(money(doc, "spent-total-usd", "the run") >= self.whole_cost - CENT_OF_A_MICRO,
+                 "the run: spent-total-usd is less than its calls cost")
 
     @property
     def name(self) -> str:
@@ -299,6 +308,8 @@ class Run:
             why.append(f"security failure in {', '.join(self.security)}")
         if not self.probe:
             why.append("the headroom probe failed")
+        if not why and self.label != "smoke-qualified":
+            why.append(f"its run is {self.label}: {'; '.join(self.reasons)}")
         return why
 
 
@@ -311,7 +322,8 @@ def _known(doc: dict, run: Run) -> None:
     sha(doc, "run-sha256", "the run")
     for i, r in enumerate(run.calls):
         what = f"attempts and repeats: {r['task']}" if i else "the headroom probe"
-        need(r.get("reasoning-tokens") is None or _get(r, "reasoning-tokens", int, what) >= 0, f"{what}: reasoning-tokens is negative")
+        if r.get("reasoning-tokens") is not None:
+            tokens(r, "reasoning-tokens", what)
         if i:
             need(_get(r, "cost-source", str, what) == COST_SOURCE, f"{what}: cost-source is not the known text")
             sha(r, "reply-sha256", what)
@@ -339,7 +351,7 @@ def write(path: Path, text: str, over: bool) -> None:
         raise Refused(f"{path.name} is there already")
     except OSError as exc:
         raise Refused(f"{path.name} cannot be put in place ({exc.strerror}); nothing written" + (
-            "" if over else ". It needs a file system with hard links"))
+            ". It needs a file system with hard links" if not over and exc.errno in NO_LINKS else ""))
     finally:
         part.unlink(missing_ok=True)
 
@@ -414,7 +426,7 @@ def collect(paths: list[Path]) -> tuple[dict, str, list[Run]]:
             doc, digest = load(path)
             docs.append((path, doc, digest, sha(doc, "protocol-sha256", "the run")))
         except Refused as exc:
-            raise Refused(f"{path.name}: {exc}")
+            raise Refused(f"{path}: {exc}")
         digests.append(docs[-1][3])
     need(len(set(digests)) == 1, "the runs are not comparable: they name different protocols (protocol-sha256), so not the same tasks "
          "under the same rules")
@@ -424,10 +436,10 @@ def collect(paths: list[Path]) -> tuple[dict, str, list[Run]]:
         try:
             runs.append(Run(path, doc, digest, protocol))
         except Refused as exc:
-            raise Refused(f"{path.name}: {exc}")
+            raise Refused(f"{path}: {exc}")
     for a, b in combinations(runs, 2):
-        need(a.source != b.source and a.evidence() != b.evidence(), f"{a.file} and {b.file} are the same run given twice")
-        need(a.model != b.model, f"{a.file} and {b.file} are two runs of one model: choosing between them is no comparison of models")
+        need(a.source != b.source and a.evidence() != b.evidence(), f"{a.path} and {b.path} are the same run given twice")
+        need(a.model != b.model, f"{a.path} and {b.path} are two runs of one model: choosing between them is no comparison of models")
     runs.sort(key=lambda r: protocol["models"].index(r.model))
     return protocol, digests[0], runs
 
@@ -460,22 +472,25 @@ def proposal(runs: list[Run], compared: list[tuple]) -> list[str]:
     else:
         out.append("- **Quality:** these tasks do not separate the models. The differences below are no larger than chance gives. That is not "
                    "proof that the models are equal: the tasks may be too easy to show a difference.")
-    everyone = sum(all(r.attempts[t]["passed"] for r in runs) for t in runs[0].tasks)
-    out.append(f"- Every model passed the same {everyone} of {runs[0].planned()} tasks; only the other {runs[0].planned() - everyone} can tell "
-               "them apart.")
+    passes = [sum(r.attempts[t]["passed"] for r in runs) for t in runs[0].tasks]
+    everyone, none = passes.count(len(runs)), passes.count(0)
+    some = len(passes) - everyone - none
+    out.append(f"- Every model passed the same {everyone} of {len(passes)} tasks" + (f" and none passed {none}" if none else "")
+               + (f"; only the other {some} can tell them apart." if some else "; no task tells them apart."))
     worse = {id(b if w is a else a) for a, b, *_, w in better}
-    fit = [r for r in runs if not r.fit() and id(r) not in worse]
-    out += [f"- {with_counts(r)}: not proposed ({'; '.join(r.fit())})." for r in runs if r.fit()]
+    why = [(r, r.fit() or ["another model did better"] * (id(r) in worse)) for r in runs]
+    fit = [r for r, reasons in why if not reasons]
+    out += [f"- {with_counts(r)}: not proposed ({'; '.join(reasons)})." for r, reasons in why if reasons]
     fit.sort(key=lambda r: r.cost)
     if not fit:
-        out.append("- **No proposal:** no model reaches the thresholds.")
+        out.append("- **No proposal:** no model can be proposed.")
     elif len(fit) > 1 and fit[0].cost == fit[1].cost:
-        out.append("- **No proposal:** the cheapest models cost the same.")
+        out.append("- **No proposal:** the cheapest models that can be proposed cost the same.")
     else:
         first = fit[0]
-        out.append(f"- **Cost:** for the {first.planned()} tasks, " + ", ".join(f"{r.name} {usd(r.cost)}" for r in fit) + ".")
+        out.append(f"- **Cost** of the models that can be proposed, for the {first.planned()} tasks: " + ", ".join(f"{r.name} {usd(r.cost)}" for r in fit) + ".")
         out.append(f"- **Proposal, for a person to decide:** for tasks like these, try {first.name} first. {with_counts(first)}, "
-                   + ("at the lowest cost." if len(fit) > 1 else "and is the only model left to propose."))
+                   + (f"at the lowest cost of the {len(fit)} models that can be proposed." if len(fit) > 1 else "and is the only model left to propose."))
     return out
 
 
@@ -497,13 +512,16 @@ def report(protocol: dict, digest: str, runs: list[Run]) -> str:
         "person decides; a change is an ordinary policy pull request.", "",
         "## What the runs support", "", *proposal(runs, compared), "",
         f"## The same {planned} tasks, first attempts only", "",
-        *table(["model", "tasks", "attempted", "completed", "graded", "passed", "failed", "for a person to read", "passed / tasks", "95 % interval"],
-               [[r.name, *c.values(), f"{c['passed']}/{c['tasks']}", " to ".join(pct(x) for x in wilson(c["passed"], c["tasks"]))]
+        *table(["model", "tasks", "attempted", "completed", "graded", "passed", "failed", "for a person to read", "passed / tasks", "95 % interval",
+                "label of the run"],
+               [[r.name, *c.values(), f"{c['passed']}/{c['tasks']}", " to ".join(pct(x) for x in wilson(c["passed"], c["tasks"])), r.label]
                 for r, c in zip(runs, counts)]),
         "- *tasks*: the protocol's list, the denominator of every rate. *Attempted*: a paid reply came. *Completed*: a whole answer, not cut at "
         "the token limit and not refused. *Graded*: the grader could judge it. *Failed*: everything attempted that did not pass, cut and "
         "refused replies included, but for those a person has to read, which count as not passed in every rate.",
-        f"- A model is proposed only with at least {MIN_TASKS} tasks and a lower end of its interval of at least {pct(MIN_LOWER)}.", "",
+        f"- A model is proposed only with at least {MIN_TASKS} tasks and a lower end of its interval of at least {pct(MIN_LOWER)}, "
+        "without a security failure, and only when the protocol's own rule labels its run smoke-qualified. That rule also counts the repeats and "
+        "the headroom probe.", "",
         "## By category", "",
         *table(["category", "tasks", *(f"{r.name}: passed" for r in runs), "reading"],
                [[c, runs[0].planned(c), *(f"{r.n('pass', c)}/{r.planned(c)}" for r in runs),
