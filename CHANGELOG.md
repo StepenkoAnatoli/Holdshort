@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The Claude smoke calibration can run Sonnet 5.6, Opus 5.6 and Fable 5.2 too; built and tested offline, not run yet** (`hosts/claude-anthropic/`).
+  - *Protocol version 2.* `PROTOCOL-66-CLAUDE.json` has six models. Tasks, grader, thresholds, request and `max_tokens` are version 1's. The three runs under version 1 stay as evidence, but `plan --after` and `policy` take only version 2 runs, so all six models are to be run again.
+  - *Prices.* New `tools/prices-3.json`: `prices-2.json` and three rows more, read by this host only. `tools/profiles/anthropic.json` has three new profile ids; `cloud-F` is still Fable 5.1. **To do before any Claude call of this host, dispatches included:** a billing record for `prices-3`; one for `prices-2` is refused.
+  - *Refusals.* A refused reply was a counted failure already. Now `results.json` also counts refusals beside the label and keeps the API's reason.
+
 - **The private calibration tasks are back after their folder was lost, with new hidden tests for 14 of the 66** (`hosts/grok/calibration-tasks/`; `PROTOCOL-66.json` version 13; no run has used version 12 or 13).
   - *Same as before.* 124 of the 176 private files have the sha256 they had: 120 found in public git history, four references rebuilt from their older public versions. Prompts, starting files, thresholds, order and the grader did not change.
   - *New.* An AI assistant wrote 52 files on 2026-12-28, from the public prompts and older public versions: the hidden tests of the six original tasks, `debug_slugify_unicode`, the six v2 adversarial tasks and `mf_shop_discounts`, and the 38 overlays. Results under version 12 and version 13 are not comparable for those 14 tasks.

@@ -65,16 +65,16 @@
  },
  "cut-replies": "results.json counts, beside the label and by category, the replies cut at max_tokens, so that a model that was cut is told from one that answered wrongly",
  "derived-from": {
-  "changed": "name, version, status, models, identity, request, budget, attempts, headroom-probe, labels and outcome-classes (invalid-run, not-qualified, model-failure) and execution-path-sha256: Anthropic's API has other request fields, stop reasons and prices, and its own spend ledger; runs, cut-replies and before-any-run are new",
+  "changed": "name, version, status, models, identity, request, budget, attempts, headroom-probe, labels and outcome-classes (invalid-run, not-qualified, model-failure) and execution-path-sha256: Anthropic's API has other request fields, stop reasons and prices, and its own spend ledger; runs, cut-replies, refused-replies, supersedes and before-any-run are new",
   "name": "grok-public-smoke-66",
   "same": "task-manifest-sha256, task-order, categories, total-min-pass, repeat-panel, mandatory, pass-rule, grader and scope are PROTOCOL-66's",
   "sha256": "713f1c5cd17121ef4d34cadd8e5525c4554e4eeedb6972979f86635f61507936",
   "version": 13
  },
  "execution-path-sha256": {
-  "hosts/claude-anthropic/calibrate_claude.py": "415eae73fcd497d59ccd74562f404b9fceaf2c2aa782a8241422135354bee82b",
-  "hosts/claude-anthropic/claude_anthropic.py": "d32d1223a1749ef7ed689670f371a64911e178a5a64791284ed2a6a6c0c0b574",
-  "hosts/claude-anthropic/claude_run_policy.py": "3bed15f610b71de3afb7166d06b0c764f6a0a250af279c25ca541ca9a43267cf",
+  "hosts/claude-anthropic/calibrate_claude.py": "2359ce74d2d2426d5c0e39c9da408d30b0cf06954fbe8d3c2bda4b0260bfc448",
+  "hosts/claude-anthropic/claude_anthropic.py": "962fdcc354bdf4558b545bc085a0a6b67a150afb6f0bd093294edaf351cfe782",
+  "hosts/claude-anthropic/claude_run_policy.py": "a83f1d28cc1762b1bdddb9f04a67fad937d2289a906a788264e9f1d918dfced3",
   "hosts/grok/calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "hosts/grok/openrouter.py": "8d68b46fe2fb60e99fcf2ac5b56be722e7ad56ff429f4888feebd2be2dd69153",
   "hosts/grok/openrouter_calibrate.py": "47da57c88951fb9579757e3bdc18428500005b9e024d2ea7fb1591d4aa5a2ebe",
@@ -84,9 +84,9 @@
   "tools/billing_qualification.py": "0c7f069fe5235ba790c3c75ff13fbee4323cb7df9e73ca478adb78da8929f9ea",
   "tools/dispatch_adapter.py": "94772771fc4543eab8c5d1e711f4ccbe02604c2213926e5daa747eb1469a3bb3",
   "tools/dispatch_core.py": "5f3aa1aea545a9ffce05b6917b3c8a9e33ce4306eb8c672c3cf4924125ae16e4",
-  "tools/prices-2.json": "8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4",
+  "tools/prices-3.json": "b0984787b1cb65d7970c54b6801ea91ad784866824e74da94958226d5173b6f9",
   "tools/pricing.py": "3fb097134bfefeafc847ab1dccf1dfcad843453dd0c0eedee66d38681246b0c9",
-  "tools/profiles/anthropic.json": "40553b26e014eaeaeeb05b744c08193302f0afb09d27f0e73ad7ced404fe180b"
+  "tools/profiles/anthropic.json": "c7833a72ee4cd7e8649a2a9360e492e89bc088ffe5f816126c4e457e06e0ecc3"
  },
  "grader": "every candidate runs twice, one run after the other with nothing shared, and a pass needs both. The split run: hosts/grok/sandbox_grade.py, two sandboxed processes: an executor that is the only process running candidate code (bubblewrap: no network, no /proc, read-only system, seccomp kills network/process/tracing syscalls, rlimits) and a separate trusted runner that holds the hidden tests (over stdin) and evaluates every assertion on observations returned over a size-limited, schema-checked JSON channel; one HMAC-authenticated final record holding the per-test outcomes; process-tree kill. The files in execution-path-sha256 are verified before any request and recorded in run.json and results.json. The plain run: candidate and hidden tests in one ordinary Python process in a sandbox of its own (same Python, hash seed, limits, seccomp filter and environment); the candidate could forge its result, so it can only take a pass away.",
  "headroom-probe": "must pass (openrouter_calibrate.headroom_probe, seed 20261205); a probe that fails for a reason the invalid-run outcome class names is invalid, never passed, and makes the run invalid-run; one cut at max_tokens or refused by the model is failed; it is the first request of each model, before the task panel",
@@ -107,7 +107,10 @@
  "models": [
   "claude-haiku-5-5",
   "claude-sonnet-5-5",
-  "claude-opus-5-5"
+  "claude-opus-5-5",
+  "claude-sonnet-5-6",
+  "claude-opus-5-6",
+  "claude-fable-5-2"
  ],
  "name": "claude-public-smoke-66",
  "outcome-classes": {
@@ -122,6 +125,7 @@
   "label": "smoke-qualified (public-smoke tasks; not a qualification)",
   "validity-days": 30
  },
+ "refused-replies": "results.json counts them beside the label and by category too. A refusal (HTTP 200 with stop_reason refusal, its content possibly empty) is a model-failure: settled at the tokens it reports, never graded, never a pass, and still one of the 66 tasks or 12 repeats. The API's reason is kept in the attempt's detail",
  "repeat-panel": {
   "fresh-conversation": true,
   "matching": "the repeat's pass/not-pass equals the first attempt's",
@@ -155,11 +159,18 @@
   "headroom-probe-max-tokens": 6000,
   "max-tokens": 6000,
   "messages": "one plain-text user message: the task's instructions (the text PROTOCOL-66 sends as the system message), a blank line, the task; the headroom probe has no instructions",
-  "not-sent": "no system prompt, cache_control, thinking, effort, temperature or tools (the cold-cache rule in CLAUDE.md and the qualified billing scope). The models then think as they do by default, and thinking counts within max_tokens. This is not PROTOCOL-66's low reasoning effort at temperature 0, so the two protocols' results are no like-for-like comparison"
+  "not-sent": "no system prompt, cache_control, thinking, effort, temperature or tools (the cold-cache rule in CLAUDE.md and the qualified billing scope). The models then think as they do by default (the later three always think: it cannot be turned off), and thinking counts within max_tokens. This is not PROTOCOL-66's low reasoning effort at temperature 0, so the two protocols' results are no like-for-like comparison"
  },
  "runs": "a run takes exactly one model; one run per model, in the order of `models`, each with its own output folder: a run that is cut off then spoils no other model's result. Each is complete or qualifies nothing: until results.json says complete: true, the label in it is not-qualified, or invalid-run",
  "scope": "public-smoke: these 66 tasks were public in git history (commit 44576c0). A pass is a smoke check for one host test run, not a qualification. Future qualification tasks must be new and private (held-out pool).",
  "status": "pre-registered before any run under this version; changing anything here (or any file in execution-path-sha256) needs a new version and a commit that re-pins calibrate66_claude.PROTOCOL_SHA256",
+ "supersedes": {
+  "in-git": "commit 811b3006",
+  "runs": "docs/evidence/claude-anthropic/2026-12-29 (Haiku 5.5, Sonnet 5.5, Opus 5.5)",
+  "sha256": "68f75db648cbb011f2d6605404c8daeda094a41af38862cd72f5b07b5debe692",
+  "version": 1,
+  "why": "three later models are added, priced by tools/prices-3.json (every row of prices-2.json unchanged), and the refused replies are counted. The tasks, the grader, the thresholds, the request and max_tokens are version 1's. The three models of version 1 are run again, so that all results compared have one protocol; a version 1 run is evidence, but the launcher takes only version 2 runs for `plan --after` and `policy`"
+ },
  "task-manifest-sha256": "bf366d442ccd5a9e98395315d40ef79541a472184239a13b6cc3e4b341cfba78",
  "task-order": [
   {
@@ -494,5 +505,5 @@
   }
  ],
  "total-min-pass": 54,
- "version": 1
+ "version": 2
 }

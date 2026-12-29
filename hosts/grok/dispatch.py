@@ -62,7 +62,7 @@ beside the spend ledger and may be any path (it carries no guarantee) but a prot
 spend ledger files, the replay or authorization ledger).
 It keeps every check above and adds the money check: max_tokens is set so the worst case
 (conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint of the decided
-provider's model; for Claude never below the pinned tools/prices-2.json rate at the prompt's tier, and never above the
+provider's model; for Claude never below the pinned tools/prices-3.json rate at the prompt's tier, and never above the
 billing qualification's max_output_tokens) stays within the decision's reservation, and the call is refused when that
 worst case plus the spend ledger would pass the policy's stop-at (never above STOP_AT_USD / HARD_CAP_USD of
 the decided provider's transport, per account). For OpenRouter the price snapshot must be fresh and a live price fetched

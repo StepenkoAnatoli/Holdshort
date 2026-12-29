@@ -52,6 +52,7 @@ A = _load_path("holdshort_test_claude_anthropic_cc", ROOT / "tools" / "test_clau
 M, T = A.M, A.T
 L = _load_path("holdshort_calibrate66_claude_t", HOST / "calibrate66_claude.py")
 HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"
+SONNET56, OPUS56, FABLE = "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"
 PROTOCOL = json.loads((TASKS / "PROTOCOL-66-CLAUDE.json").read_text(encoding="utf-8"))
 SANDBOX_OK = _load_path("sandbox_grade_cc", ROOT / "hosts" / "grok" / "sandbox_grade.py").sandbox_status()[0]
 if os.environ.get("HOLDSHORT_REQUIRE_SANDBOX") and not SANDBOX_OK:
@@ -115,7 +116,14 @@ class Protocol(Base):
                          {"invalid-run", "model-failure"})
         self.assertEqual({k for k in grok["labels"] if grok["labels"][k] != PROTOCOL["labels"][k]}, {"invalid-run", "not-qualified"})
         self.assertIs(PROTOCOL["attempts"]["silent-retries"], False)
-        self.assertEqual(PROTOCOL["models"], [HAIKU, SONNET, OPUS])
+        self.assertEqual(PROTOCOL["models"], [HAIKU, SONNET, OPUS, SONNET56, OPUS56, FABLE])
+        # version 1 has runs, whose results.json name it
+        old = PROTOCOL["supersedes"]
+        self.assertEqual((PROTOCOL["version"], old["version"], old["sha256"]),
+                         (2, 1, "68f75db648cbb011f2d6605404c8daeda094a41af38862cd72f5b07b5debe692"))
+        for run in ("haiku", "sonnet", "opus"):
+            doc = json.loads((ROOT / "docs" / "evidence" / "claude-anthropic" / "2026-12-29" / f"{run}.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["protocol-sha256"], old["sha256"])
 
     def test_p2_the_pins_are_the_files_and_the_launcher_pins_the_protocol(self):
         self.assertEqual(hashlib.sha256((TASKS / "PROTOCOL-66-CLAUDE.json").read_bytes()).hexdigest(), L.PROTOCOL_SHA256)
@@ -408,6 +416,58 @@ class Runner(Started):
         self.assertEqual(self.run_it(script, out="p"), 0)
         m = self.results["models"][HAIKU]
         self.assertEqual((m["headroom"]["passed"], m["label"], m["cut-replies"]["headroom-probe"]), (False, "not-qualified", True))
+
+    def refusal(self, model, category="cyber", text=None, **usage):
+        """As the API documents one: HTTP 200, no content (or the part before it), and why in stop_details."""
+        r = self.reply(model, text or "", **{"stop_reason": "refusal", "output_tokens": 20 if text else 0, **usage})
+        r["body"]["content"] = [{"type": "text", "text": text}] if text else []
+        r["body"]["stop_details"] = {"type": "refusal", "category": category, "explanation": category and "It was declined."}
+        return r
+
+    def test_r31_a_refusal_is_a_settled_failure_that_stays_in_the_totals(self):
+        for i, model in enumerate((FABLE, OPUS56, SONNET56)):
+            rates = self.R.CA.pinned_rates(model, 0)
+            for name, step, why, out_tokens in (
+                    ("before any output", self.refusal(model), "cyber; It was declined.", 0),
+                    ("with no category", self.refusal(model, None), "(stop_reason refusal)", 0),
+                    ("partway, after the right answer", self.refusal(model, "bio", RIGHT), "bio", 20)):
+                with self.subTest(model, refused=name):
+                    self.R.CA.ensure_state_dir()
+                    before, graded = self.R.CA.spent_micro(self.ledger), []
+
+                    def grade(t, text):
+                        graded.append(t["id"])
+                        return {"outcome": "pass", "detail": "", "decided_by": "final-record"}
+                    script = self.good(model)
+                    script[2] = script[4] = step   # a task, and the repeat of another
+                    self.assertEqual(self.run_it(script, model=model, grade=grade, out=f"{i}{name}".replace(" ", "-")), 0, self.out)
+                    m = self.results["models"][model]
+                    self.assertEqual((len(self.mock.requests), self.results["complete"], m["label"]), (5, True, "not-qualified"))
+                    self.assertEqual((m["passed"], m["total"], m["repeat-matching"], m["repeat-total"]), (2, 3, 0, 1))
+                    for x in (m["attempts"][1], m["repeats"][0]):
+                        self.assertEqual((x["outcome"], x["passed"], x["settled"], x["finish-reason"]), ("model-failure", False, True, "refusal"))
+                        self.assertIn(why, x["detail"])
+                    self.assertEqual(graded, [self.tasks[0]["id"], self.tasks[2]["id"]])
+                    self.assertEqual((m["refused-replies"]["total"], m["cut-replies"]["total"]), (2, 0))
+                    self.assertIn("2 refused", self.out)
+                    cost = lambda o: 100 * rates["input-per-mtok"] + o * rates["output-per-mtok"]
+                    self.assertAlmostEqual(self.R.CA.spent_micro(self.ledger) - before, 3 * cost(50) + 2 * cost(out_tokens))
+        script = [self.refusal(FABLE)] + self.good(FABLE)[1:]
+        self.assertEqual(self.run_it(script, model=FABLE, out="probe"), 0, self.out)
+        m = self.results["models"][FABLE]
+        self.assertEqual((m["headroom"]["passed"], m["label"], m["refused-replies"]["headroom-probe"]), (False, "not-qualified", True))
+        self.assertIn("cyber", m["headroom"]["detail"])
+
+    def test_r32_a_reply_that_thinks_first_is_graded_on_its_text(self):
+        script = self.good(FABLE)
+        for step in script:
+            step["body"]["content"].insert(0, {"type": "thinking", "thinking": "", "signature": "s"})
+            step["body"]["usage"]["output_tokens_details"] = {"thinking_tokens": 30}
+        self.assertEqual(self.run_it(script, model=FABLE), 0, self.out)
+        m = self.results["models"][FABLE]
+        self.assertEqual((m["label"], m["attempts"][0]["reasoning-tokens"], m["reported-models"]), ("smoke-qualified", 30, [FABLE]))
+        self.assertEqual([set(q["body"]) for q in self.mock.requests],
+                         [{"model", "messages", "max_tokens", "service_tier", "inference_geo", "stream"}] * 5)
 
     INVALID = {"another model": dict(model=SONNET), "a cache read": dict(cache_read_input_tokens=5), "tool_use": dict(stop_reason="tool_use"),
                "no stop reason": dict(stop_reason=None), "an unknown one": dict(stop_reason="new_reason"),
@@ -933,11 +993,12 @@ class Plan(Started):
     def test_c1_the_plan_of_the_pinned_protocol(self):
         rc, out = self.plan()
         self.assertEqual(rc, 0, out)
-        self.assertEqual(re.findall(r": (\d+) calls", out), ["79", "79", "79", "237"])
+        self.assertEqual(re.findall(r": (\d+) calls", out), ["79"] * 6 + ["474"])
         self.assertIn("max_tokens 6000 per task, 6000 for the headroom probe", out)
         verdicts = re.findall(r"can it finish\?\s+(.*)", out)
-        self.assertEqual([v.split(":")[0] for v in verdicts], ["YES"] * 4)
-        self.assertIn("everything above finishes for certain", out)
+        self.assertEqual([v.split(":")[0] for v in verdicts], ["YES"] * 6 + ["NOT GUARANTEED"])
+        self.assertIn("it finishes in the whole realistic range", verdicts[6])
+        self.assertIn("everything above finishes for certain", self.plan("--models", HAIKU, SONNET, OPUS)[1])
         self.assertIn("stop-at $45.00, so $45.00 is left", out)
         self.assertIn("hard cap $50.00", out)
         self.assertFalse((self.dir / "state-root").exists(), "the plan created the spend ledger's folder")
@@ -945,7 +1006,7 @@ class Plan(Started):
         self.R.CA.ensure_state_dir()
         cid = self.R.CA.reserve(self.ledger, 40_500_000, 45, {"kind": "calibration", "label": "earlier"})
         self.R.CA.settle(self.ledger, cid, 40_500_000, {"kind": "calibration", "label": "earlier"})
-        rc, out = self.plan()
+        rc, out = self.plan("--models", HAIKU, SONNET, OPUS)
         verdicts = re.findall(r"can it finish\?\s+(.*)", out)
         self.assertEqual([v.split(":")[0] for v in verdicts], ["YES", "NOT GUARANTEED", "NOT GUARANTEED", "NOT GUARANTEED"])
         self.assertIn("cut off at the high end", verdicts[3])
@@ -960,7 +1021,7 @@ class Plan(Started):
     def test_c2_the_worst_case_is_the_sum_of_what_the_transport_reserves(self):
         CA = self.R.CA
         tasks = {t["id"]: t for s in self.R.C.CS.load_public()[1] for t in s["tasks"]}
-        for model, usd in ((HAIKU, 0.33), (SONNET, 6.69), (OPUS, 13.37)):
+        for model, usd in ((HAIKU, 0.33), (SONNET, 6.69), (OPUS, 13.37), (SONNET56, 6.69), (OPUS56, 13.37), (FABLE, 26.75)):
             bodies = self.R.run_bodies(model, tasks, PROTOCOL)
             each = [CA.worst_case_micro(CA.prompt_tokens_estimate(b), 6000, CA.pinned_rates(model, 0)) for b in bodies]
             f = self.R.forecast(bodies, 4_500_000)
@@ -1183,7 +1244,7 @@ class Policy(Started):
             fh.write("junk\n")
         self.assertIsInstance(self.policy("o")[0], SystemExit)
 
-    DATA = {"hosts/grok/calibration-tasks/MANIFEST.json", "tools/profiles/anthropic.json", "tools/prices-2.json"}
+    DATA = {"hosts/grok/calibration-tasks/MANIFEST.json", "tools/profiles/anthropic.json", "tools/prices-3.json"}
 
     def test_g6_after_the_verification_no_code_of_the_repository_is_read(self):
         """Codex on 5cae8b71: policy ran openrouter.py from the disk, and dispatch.py, which is not pinned. The whole class: plan,
@@ -1251,6 +1312,17 @@ class Policy(Started):
                 self.assertEqual((rc, "WARNING: those runs cost" in out), (0, warned), out)
                 self.assertEqual(self.policy("o", out=f"p{warned}.json")[0], 0)
                 self.assertEqual("WARNING: the runs cost" in self.said, warned, self.said)
+
+    def test_g10_the_later_models_go_through_the_policy_too(self):
+        for model in (SONNET56, OPUS56, FABLE):
+            self.assertEqual(self.run_it(self.good(model), model=model, out=model), 0, self.out)
+        rc, doc = self.policy(SONNET56, OPUS56, FABLE)
+        self.assertEqual(rc, 0, doc)
+        prof = {p["model"]: p for p in doc["profiles"]}
+        for model, price in ((SONNET56, (2, 10)), (OPUS56, (4, 20)), (FABLE, (8, 40))):
+            self.assertEqual(prof[model]["qualified-for"], ["general-coding"])
+            self.assertEqual((doc["prices"][model]["input-per-mtok"], doc["prices"][model]["output-per-mtok"]), price)
+            self.assertEqual(prof[model]["evidence"]["replies-refused"]["total"], 0)
 
     def test_g9_a_run_named_twice_is_refused_and_two_runs_add_up(self):
         """Codex on 13c90d22: its cost counted twice, and the ledger was then called the wrong one."""

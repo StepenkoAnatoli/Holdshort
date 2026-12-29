@@ -16,7 +16,8 @@ A real Claude send is refused today, for two reasons:
 - The tracked `tools/live_billing_qualification.json` is unqualified. The owner must supply a host-reviewed record
   (below).
 - No tracked policy has a Claude profile. The evidence for one exists since 2026-12-29 (all three models are
-  `smoke-qualified`, `docs/evidence/claude-anthropic/`); `calibrate66_claude.py policy` makes a policy from the run folders.
+  `smoke-qualified`, `docs/evidence/claude-anthropic/`); `calibrate66_claude.py policy` makes a
+  policy from the folders of runs under the current protocol version.
 
 Every paid run needs the owner's explicit go, each time.
 
@@ -93,7 +94,7 @@ Every paid run needs the owner's explicit go, each time.
 - **One host.** No redirect is followed and no proxy setting is read, so the key goes to `api.anthropic.com` only (A17).
 - **Named causes.** A reply the adapter refuses says why: "model reported X, requested Y" or "cache usage reported:
   N cache-read / M cache-write tokens" (A10c, C7h, C7d). It stays unresolved.
-- **Price file.** A missing, unreadable or malformed `tools/prices-2.json`, or one without the model's rates, refuses
+- **Price file.** A missing, unreadable or malformed `tools/prices-3.json`, or one without the model's rates, refuses
   before anything is reserved, logged or sent (A11); a failure pricing a reply after the send settles at the worst
   case (A11b).
 - **Qualification lapse.** The billing qualification is re-validated after the recheck and again as the request is
@@ -146,13 +147,15 @@ Every paid run needs the owner's explicit go, each time.
   - The `stop_reason` in the ledger, the log and the record's own field is bounded to 200 characters (A13b).
   - A piece of the key shorter than 8 characters can remain. A fragment of the key in model output, short of the
     whole key, stays as written.
-- **Pinned prices.** `tools/prices-2.json` is pinned by sha256 (`PRICES_SHA256`), and the billing qualification
-  binds the same bytes. The owner's figures match it with no mismatch:
+- **Pinned prices.** `tools/prices-3.json` is pinned by sha256 (`PRICES_SHA256`), and the billing qualification
+  binds the same bytes. It is `prices-2.json` with three rows more; no older row changed, and `prices-2.json` stays what the
+  pilot's tools read. Read from Anthropic's pricing page on 2026-12-29:
 
   | Model | Input / output per MTok |
   |---|---|
-  | Opus 5.5 | $4 / $20 |
-  | Sonnet 5.5 | $2 / $10 |
+  | Fable 5.2 | $8 / $40 |
+  | Opus 5.6 and Opus 5.5 | $4 / $20 |
+  | Sonnet 5.6 and Sonnet 5.5 | $2 / $10 |
   | Haiku 5.5 | $0.10 / $0.50 up to 100K prompt tokens; $0.50 / $2.50 above that, for the whole request |
 
   (A7)
@@ -165,12 +168,23 @@ Every paid run needs the owner's explicit go, each time.
    2. Assemble a record like `tools/live_billing_qualification.json`, with:
       - `endpoint: https://api.anthropic.com`;
       - `request_mode: anthropic-messages-plaintext-standard-global-v1`;
-      - `price_revision: prices-2` and `price_sha256: 8373519c39e6075bd9d223648c058785c302e9fffa728e153e58bd10ad2e96c4`;
+      - `price_revision: prices-3` and `price_sha256: b0984787b1cb65d7970c54b6801ea91ad784866824e74da94958226d5173b6f9`;
       - a validity window;
-      - per profile (`cloud-C` Haiku, `cloud-S` Sonnet, `cloud-O` Opus): `input_token_ceiling`,
-        `max_output_tokens` and evidence refs.
+      - per profile: `model_id`, `price_model`, `input_token_ceiling`, `max_output_tokens` (6000 or more for the
+        calibration), `bound_kind: provider-enforced-token-ceiling`, and evidence refs of the kinds `provider-limit` and `rate`:
+
+        | Profile | `model_id` | `price_model` |
+        |---|---|---|
+        | `cloud-C` | `claude-haiku-5-5` | `Claude Haiku 5.5` |
+        | `cloud-S` | `claude-sonnet-5-5` | `Claude Sonnet 5.5` |
+        | `cloud-O` | `claude-opus-5-5` | `Claude Opus 5.5` |
+        | `cloud-S56` | `claude-sonnet-5-6` | `Claude Sonnet 5.6` |
+        | `cloud-O56` | `claude-opus-5-6` | `Claude Opus 5.6` |
+        | `cloud-F52` | `claude-fable-5-2` | `Claude Fable 5.2` |
+
+      **A record made for `prices-2` is refused now**, also for the three older models: make a new one.
    3. Review the evidence and only then set `qualified: true`.
-   4. Run `python tools/qualify_billing.py validate <record>`.
+   4. Run `python tools/qualify_billing.py validate <record> --prices tools/prices-3.json`.
    5. Keep the record outside the repo and pass it with `--anthropic-qualification`.
 2. **A Claude profile with evidence.** Gate 2 needs a fingerprint. This means a Claude smoke calibration (next
    section; done on 2026-12-29), or a profile the owner qualifies by other evidence.
@@ -178,8 +192,14 @@ Every paid run needs the owner's explicit go, each time.
 
 ## Claude smoke calibration
 
-The 66 public-smoke tasks that the Grok host has, for Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5. **Each has one
-complete run, of 2026-12-29: 65, 66 and 66 of 66 passed, all three `smoke-qualified`** (`docs/evidence/claude-anthropic/`).
+The 66 public-smoke tasks that the Grok host has, for six Claude models: Haiku 5.5, Sonnet 5.5, Opus 5.5, Sonnet 5.6, Opus 5.6
+and Fable 5.2.
+
+- **Version 1 of the protocol: three runs.** Haiku 5.5, Sonnet 5.5 and Opus 5.5 each have one complete run, of 2026-12-29: 65, 66
+  and 66 of 66 passed, all three `smoke-qualified` (`docs/evidence/claude-anthropic/`).
+- **Version 2, now: no run yet.** It adds the three later models; tasks, grader, thresholds, request and `max_tokens` are the same. All
+  six are to be run under it, so that their results have one protocol. `plan --after` and `policy` take only version 2 runs.
+
 A run gives a model the label `smoke-qualified`, `needs-review`, `not-qualified` or `invalid-run`, never a full
 qualification: the tasks have been public in git history.
 
@@ -190,25 +210,28 @@ bytes it checked. Any change to one of them needs a new protocol version and pin
 protocols. What is read from the repository after that check is data only:
 
 - `MANIFEST.json`, read once and checked against the protocol, and the task files, checked against it;
-- `tools/prices-2.json`, checked by sha256 at each use, and `tools/profiles/anthropic.json`, compared with the checked bytes;
+- `tools/prices-3.json`, checked by sha256 at each use, and `tools/profiles/anthropic.json`, compared with the checked bytes;
 - for `policy`, the text `OUTPUT_CONTRACT` of `hosts/grok/dispatch.py`, which is not pinned: it is parsed, never run, and only
   enters the profile's `config-revision`.
 
-### The order the owner chose (2026-12-28): one run per model, Haiku, Sonnet, Opus
+### One run per model, the cheapest first
 
 A run that is cut off spoils only its own model that way. Each `run` line is **paid** and needs the owner's explicit "run",
 each time. Before the first: the reviewed billing record and the key (section above), and
 `python3 tools/validate_calibration_tasks.py` passed on the private tasks, on the machine of the run.
 
 ```bash
-C="python3 hosts/claude-anthropic/calibrate66_claude.py"; D=~/claude-calibration; mkdir -p "$D"
+C="python3 hosts/claude-anthropic/calibrate66_claude.py"; D=~/claude-calibration-v2; mkdir -p "$D"   # not the folder of older runs
 RUN="--qualification /path/to/record.json --request-log $D/requests.jsonl"
 
 $C plan                                                      # offline, no key: read it before each run
-$C run --models claude-haiku-5-5  --out "$D/haiku"  --budget-usd 0.40  $RUN
-$C run --models claude-sonnet-5-5 --out "$D/sonnet" --budget-usd 7.00  $RUN
-$C plan --models claude-opus-5-5 --after "$D/haiku" "$D/sonnet"   # what is left, and what the first two measured
-$C run --models claude-opus-5-5   --out "$D/opus"   --budget-usd 14.00 $RUN
+$C run --models claude-haiku-5-5  --out "$D/haiku55"  --budget-usd 0.40  $RUN
+$C run --models claude-sonnet-5-5 --out "$D/sonnet55" --budget-usd 7.00  $RUN
+$C run --models claude-sonnet-5-6 --out "$D/sonnet56" --budget-usd 7.00  $RUN
+$C run --models claude-opus-5-5   --out "$D/opus55"   --budget-usd 14.00 $RUN
+$C run --models claude-opus-5-6   --out "$D/opus56"   --budget-usd 14.00 $RUN
+$C plan --models claude-fable-5-2 --after "$D"/*55 "$D"/*56   # what is left, and what the others measured
+$C run --models claude-fable-5-2  --out "$D/fable52"  --budget-usd 27.00 $RUN
 ```
 
 The block is for bash: zsh does not split `$C` and `$RUN` into words. Start nothing else that spends from this ledger during a
@@ -226,8 +249,13 @@ run: near the stop-at, another run's or dispatch's open reservation can stop it.
 | Haiku 5.5 | $0.33 | $0.03 to $0.11 | yes, always |
 | Sonnet 5.5 | $6.69 | $0.57 to $2.16 | yes, always |
 | Opus 5.5 | $13.37 | $1.13 to $4.32 | yes, always |
-| all three, one ledger | $20.39 | $1.73 to $6.59 | yes, always |
+| Sonnet 5.6 | $6.69 | $0.57 to $2.16 | yes, always |
+| Opus 5.6 | $13.37 | $1.13 to $4.32 | yes, always |
+| Fable 5.2 | $26.75 | $2.27 to $8.65 | yes, always |
+| all six, one ledger | $67.20 | $5.70 to $21.73 | not guaranteed; the realistic range fits |
 
+- The six together finish for certain while each model's replies average 4,576 output tokens or less, with the $1.78 of the first
+  three runs in the ledger. So `plan` before each run says whether that one is certain.
 - **"Realistic" is an assumption, made before the runs**: 600 to 2,500 output tokens per call, thinking included. The runs of
   2026-12-29 used 707, 522 and 626 on average and cost $0.03, $0.53 and $1.22.
 - The stop-at and the $50.00 hard cap count everything in this user's Anthropic ledger, dispatches included: `plan` says what is left.
@@ -245,6 +273,11 @@ Tasks, grader, pass rule, repeat panel and labels are the same; the protocol lis
   effort and temperature 0: the two hosts' results are no like-for-like comparison.
 - **A reply cut at `max_tokens`** is a model failure and is never graded. `results.json` counts such replies beside the label and by
   category (`cut-replies`), so a model that was cut can be told from one that was wrong.
+- **A refusal** (HTTP 200 with `stop_reason: refusal`, often without any content) is a model failure too: never graded, never a pass,
+  and still one of the 66. It is counted in `refused-replies`, and the attempt's `detail` has the reason the API gives. It is booked at the
+  tokens it reports, although Anthropic does not bill every refusal, so the ledger can only be too high.
+- **The later three models always think**: it cannot be turned off, and it counts within `max_tokens`. Opus 5.6 and Fable 5.2 need an
+  account with 30-day data retention; without it their first call is an HTTP 400, and the run stops there as `invalid-run`.
 - **The run stops at the first invalid call** (an HTTP error, another model, cache usage, a malformed reply, an unsettled
   call, a grader crash). The label is `invalid-run` by then, and each such call books its worst case, so a rejected key costs one
   headroom probe's worst case in the ledger, not 79. `stopped` in `results.json` names the call and the reason.
@@ -263,7 +296,7 @@ made the run use that room, no further call is paid for. Three gaps are left, as
 ### The run policy
 
 ```bash
-$C policy --calibration "$D/haiku" "$D/sonnet" "$D/opus" --out ~/claude-policy.json --workspace ... --tasks ... --actor ... \
+$C policy --calibration "$D"/*55 "$D"/*56 "$D/fable52" --out ~/claude-policy.json --workspace ... --tasks ... --actor ... \
   --granted ... --provenance ... --lead-model ... --lead-input-per-mtok ... --lead-output-per-mtok ... --direct-max-tokens ...
 ```
 

@@ -5,7 +5,7 @@ The counterpart of hosts/grok/openrouter_run_policy.py, whose verifiers and lead
 (loading the module would read and run openrouter.py from disk). It refuses
 a run that is not complete, or that was made under another protocol or other code than the launcher has verified now. Only the
 label "smoke-qualified" puts the category in a profile's qualified-for; needs-review, not-qualified and invalid-run never do.
-Prices are the pinned ones (tools/prices-2.json), the allowance is what this user's Anthropic spend ledger leaves of the
+Prices are the pinned ones (tools/prices-3.json), the allowance is what this user's Anthropic spend ledger leaves of the
 stop-at, and the authorization is what the operator states. The policy is written to a new file outside the repository.
 """
 from __future__ import annotations
@@ -106,7 +106,7 @@ def profile(model: str, r: dict, results: dict, results_sha: str, rule: dict, co
                          "headroom-probe": "pass" if head.get("passed") is True else "fail",
                          "reported-models": r["reported-models"], "identity-ok": r["identity-ok"], "tokens": r["tokens"],
                          "cost-usd": r["cost-usd"], "qualification-level": level, "calibration-label": r.get("status"),
-                         "replies-cut-at-max-tokens": r["cut-replies"]},
+                         "replies-cut-at-max-tokens": r["cut-replies"], "replies-refused": r["refused-replies"]},
             "tools": [], "vision": False,
             "headroom-tested": head["prompt-tokens"] + head["completion-tokens"] if smoke else 0,
             "request-params": {},   # a Claude call carries none
@@ -130,7 +130,7 @@ def build(args, launch: dict, G, CA) -> dict:
                     for m, r in results["models"].items()]
     except (KeyError, TypeError, ValueError) as exc:
         _refuse(f"results.json is malformed ({type(exc).__name__}: {exc})")
-    prices = {m: {**CA.pinned_rates(m, 0), "source": "tools/prices-2.json"} for m in models}
+    prices = {m: {**CA.pinned_rates(m, 0), "source": "tools/prices-3.json"} for m in models}
     lead = "lead-" + re.sub(r"[^A-Za-z0-9._-]+", "-", args.lead_model)
     profiles.append({"id": lead, "provider": "operator", "model": args.lead_model,
                      "notes": "lead-direct profile chosen by the operator (Gate 5 compares every delegation against direct in "
