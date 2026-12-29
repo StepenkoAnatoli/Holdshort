@@ -180,7 +180,7 @@ def build_sheet_section(entries, assignments: Optional[Dict[str, dict]],
     """
     import gen_live_fill_sheet as gf  # noqa: E402
     if sheet_path.is_file():
-        sheet = json.loads(sheet_path.read_text(encoding="utf-8"))
+        sheet = pr.read_json(sheet_path, "pilot_close", "live-fill sheet")
         action = "loaded-existing"
     else:
         sheet = gf.build_sheet()
@@ -298,7 +298,7 @@ def main(argv=None) -> int:
                     help="task_id→{arm,cell} map used when the sheet must be generated from the ledger")
     args = ap.parse_args(argv)
 
-    prices = json.loads(Path(args.prices).read_text(encoding="utf-8"))
+    prices = pr.read_json(args.prices, "pilot_close", "price sheet")
     if prices.get("revision") != "prices-2":
         print("pilot_close: unexpected prices revision — stop", file=sys.stderr)
         return 2
@@ -313,7 +313,7 @@ def main(argv=None) -> int:
     if args.with_sheet:
         assignments = None
         if Path(args.assignments).is_file():
-            assignments = json.loads(Path(args.assignments).read_text(encoding="utf-8"))
+            assignments = pr.read_json(args.assignments, "pilot_close", "assignments map")
         sheet_summary = build_sheet_section(inputs["raw_entries"], assignments, Path(args.sheet), prices)
         closure["live_fill_sheet"] = sheet_summary
         if not sheet_summary["integrity_ok"]:

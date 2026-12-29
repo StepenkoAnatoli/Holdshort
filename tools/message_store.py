@@ -119,6 +119,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 
 def open_store(path: Path) -> sqlite3.Connection:
+    if os.fspath(path) == ":memory:":      # SQLite's name for a store in memory: with its folder before it, it is a file
+        conn = sqlite3.connect(":memory:")
+        init_schema(conn)
+        return conn
     path.parent.mkdir(parents=True, exist_ok=True)
     # SQLite before 3.38 drops `..` from a path as text: behind a link, that made the store in another folder
     conn = sqlite3.connect(os.path.realpath(path))

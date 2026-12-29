@@ -13,6 +13,11 @@
   - *`tools/red_proof.py`.* `--help` to a closed stdout or a full disk exits 2, as lost output does everywhere else in it; it exited 0.
   - *Tests.* The test of the required CI check reads `path: |`, plain lists and versions, and still refuses a hidden `if:`. Two crash tests no longer hang under a `TMPDIR` with a space, the calibration evidence test runs in a read-only checkout, and `test_grok_kept_inputs.py` says how often it ran `route.py` again for an ELOOP that did not stay.
   - *This file.* Five lines that were no longer true are put right.
+- **Small leftovers in the checks and tools.** No verdict of a check changes.
+  - *One line instead of a traceback* for a file that cannot be read or written: `pilot_close.py` and `pilot_report.py` (price sheet, assignments map, live-fill sheet), `live_fill_tally.py --import`, `gen_live_fill_sheet.py --force`.
+  - *App store watcher.* It saves its state after each scan, so one that is stopped or killed does not repeat its alerts. A state that cannot be saved is said once.
+  - *Worker cleanup.* Where a Brief may be another registry's worker's, the refusal says how to tell and what a wrong guess removes.
+  - *Also.* `open_store(":memory:")` makes no file again. `validate_skills.py` calls a YAML list unsupported, not malformed. The tests of the credential check pass whatever `PYTHONIOENCODING` is, those of the model comparison in a folder with a space.
 
 - **A report on what complete runs of several models on the same tasks support for routing** (`tools/routing_report.py`; `docs/evidence/README.md`, Routing report).
   - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.

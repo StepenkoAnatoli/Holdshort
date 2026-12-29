@@ -551,6 +551,19 @@ class MessageSchema(unittest.TestCase):
             self.assertTrue((Path(td) / "actual" / "m.db").is_file())
             self.assertFalse((Path(td) / "m.db").exists())
 
+    def test_t20_a_store_in_memory_makes_no_file(self):
+        """The link fix (T19) gave SQLite a file named `:memory:` in the working directory."""
+        with tempfile.TemporaryDirectory() as td:
+            before = os.getcwd()
+            os.chdir(td)
+            try:
+                conn = ms.open_store(Path(":memory:"))
+                ms.add_message(conn, "hello")
+                conn.close()
+                self.assertEqual(os.listdir(td), [])
+            finally:
+                os.chdir(before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

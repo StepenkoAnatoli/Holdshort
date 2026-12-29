@@ -601,6 +601,22 @@ class PilotClose(unittest.TestCase):
         r = pc.close_ledger(PRICES, entries_completed_one_task())
         self.assertIn("No §7 decision", r["decision_note"])
 
+    def test_an_input_that_cannot_be_read_ends_with_one_line_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            ledger, cut, sheet = Path(td) / "l.jsonl", Path(td) / "cut.json", Path(td) / "sheet.json"
+            ledger.write_text("\n".join(json.dumps(x) for x in entries_completed_one_task()), encoding="utf-8")
+            cut.write_text('{"revision": "prices-2", "mod', encoding="utf-8")
+            for option, what in (("--prices", "price sheet"), ("--assignments", "assignments map"),
+                                 ("--sheet", "live-fill sheet")):
+                given = {"--ledger": str(ledger), "--sheet": str(sheet), "--assignments": str(Path(td) / "none"),
+                         option: str(cut)}
+                with self.subTest(option), mock.patch("sys.stderr", io.StringIO()) as said:
+                    with self.assertRaises(SystemExit) as ended:
+                        pc.main(["--with-sheet", *(x for pair in given.items() for x in pair)])
+                    self.assertEqual(ended.exception.code, 2)
+                    self.assertIn(f"pilot_close: {what} {cut} cannot be read", said.getvalue())
+            self.assertEqual({p.name for p in Path(td).iterdir()}, {"l.jsonl", "cut.json"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1459,8 +1459,11 @@ class SpawnWorker(unittest.TestCase):
             self._spawn(task_id="a3f9c1d2")
         ours, self.reg = self.reg, other
         self._spawn(task_id="a3f9c1d2")
-        with self.assertRaisesRegex(sw.FailClosed, "another registry has spawned a worker there"):
+        with self.assertRaisesRegex(sw.FailClosed, "another registry has spawned a worker there") as refused:
             sw.cleanup(self.repo, ours, "a3f9c1d2", env=self.env)
+        # how to tell the two cases: the other registry's entry names this git directory
+        gitdir = json.loads(other.read_text())["workers"]["a3f9c1d2"]["gitdir"]
+        self.assertIn(f"the one whose entry names {gitdir} has the worker", str(refused.exception))
         self.assertTrue((self.wts / "a3f9c1d2" / sw.BRIEF_FILENAME).is_file())
         sw.cleanup(self.repo, other, "a3f9c1d2", env=self.env)      # as it says
         sw.cleanup(self.repo, ours, "a3f9c1d2", confirm_removed=True, env=self.env)

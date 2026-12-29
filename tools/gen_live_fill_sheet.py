@@ -181,7 +181,12 @@ def main(argv: List[str] = None) -> int:
              out / "live_fill_sheet.csv": rendered.getvalue().encode("utf-8")}
     if args.force:
         for path, data in files.items():
-            path.write_bytes(data)
+            try:
+                path.write_bytes(data)
+            except OSError as e:
+                print(f"live_fill_sheet: FAILED - {ascii(str(path))} could not be written whole ({e}). The sheet and its "
+                      "CSV may not match now: run it again with --force", file=sys.stderr)
+                return 1
     else:
         # Both files are looked at before either is made, and one that is there is never opened for writing: an import
         # that fills it between the look and a write would lose its observations. "x" makes a file or fails.
