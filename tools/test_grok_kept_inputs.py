@@ -212,18 +212,36 @@ class KeptInputs(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(route.why_nothing_beside(Path(path)), system)
 
+    # Linux at times says ELOOP of a path that it does follow, near its limit and while its cache of names is emptied (seen
+    # from 29 links on; 17 of 150 runs of the first test below failed so). It passes at the next look; a true one stays.
+
+    def follows(self, path: Path) -> bool:
+        """Whether the system follows the links of this path, to a file or to none. ELOOP is believed only when it stays."""
+        for _ in range(100):
+            try:
+                os.stat(path)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as e:
+                self.assertEqual(e.errno, errno.ELOOP)
+        return False
+
+    def route_where_followed(self, out: Path) -> subprocess.CompletedProcess:
+        """route() again where it met ELOOP on a path that the system is then seen to follow. One that stays is returned."""
+        for _ in range(5):
+            p = self.route(out)
+            if os.strerror(errno.ELOOP) not in p.stdout or not self.follows(out):
+                break
+        return p
+
     def longest(self, name: str, end: str, step=lambda before: before) -> int:
         """Makes the links name1 -> end, name2 -> step(name1), ... and says how many of them the system still follows
         (40 on Linux, fewer where the end is a link too, or where a step goes through links); there is one more."""
         (self.dir / f"{name}1").symlink_to(end)
         for n in range(2, 100):
             (self.dir / f"{name}{n}").symlink_to(step(f"{name}{n - 1}"))
-            try:
-                os.stat(self.dir / f"{name}{n}")
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                self.assertEqual(e.errno, errno.ELOOP)
+            if not self.follows(self.dir / f"{name}{n}"):
                 return n - 1
         self.fail("the system follows any number of links")
 
@@ -236,19 +254,17 @@ class KeptInputs(unittest.TestCase):
         by_folder = self.longest("b", "way/b.json", lambda before: f"way/../{before}")   # each step goes through a folder's link
         for n in range(1, 100):         # a folder of links
             (self.dir / f"f{n}").symlink_to(f"f{n - 1}" if n > 1 else "real")
-            try:
-                os.stat(self.dir / f"f{n}" / "c.json")
-            except FileNotFoundError:
-                continue
-            except OSError:
+            if not self.follows(self.dir / f"f{n}" / "c.json"):
                 break
         self.assertGreater(last, by_folder)
         for out in (f"a{last}", f"b{by_folder}", f"f{n - 1}/c.json"):
             with self.subTest(out):
-                p = self.route(self.dir / out)
+                p = self.route_where_followed(self.dir / out)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn(f"Inputs kept: {self.dir / out}.inputs/", p.stdout)
-                self.assertEqual(json.loads((self.dir / out).read_text(encoding="utf-8"))["route"], "delegate")
+                self.assertTrue(self.follows(self.dir / out))
+                written = os.path.realpath(self.dir / out)      # step by step, so never near the limit
+                self.assertEqual(json.loads(Path(written).read_text(encoding="utf-8"))["route"], "delegate")
         before = sorted(self.dir.rglob("*"))
         (self.dir / "loop1").symlink_to("loop2")
         (self.dir / "loop2").symlink_to("loop1")
@@ -269,7 +285,7 @@ class KeptInputs(unittest.TestCase):
                 continue
             last = self.longest(name, end)
             with self.subTest(end):
-                p = self.route(self.dir / f"{name}{last}")
+                p = self.route_where_followed(self.dir / f"{name}{last}")
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn('"decision-sha256"', p.stdout)
                 self.assertIn("Inputs not kept: the decision goes to a place under /dev or /proc", p.stdout)

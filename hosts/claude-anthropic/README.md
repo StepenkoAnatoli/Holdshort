@@ -208,6 +208,9 @@ $C plan --models claude-opus-5-5 --after "$D/haiku" "$D/sonnet"   # what is left
 $C run --models claude-opus-5-5   --out "$D/opus"   --budget-usd 14.00 $RUN
 ```
 
+The block is for bash: zsh does not split `$C` and `$RUN` into words. Start nothing else that spends from this ledger during a
+run: near the stop-at, another run's or dispatch's open reservation can stop it.
+
 `--private-dir` names the private tasks when they are not in the default folder.
 
 ### What it costs

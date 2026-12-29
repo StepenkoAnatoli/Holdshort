@@ -72,7 +72,7 @@
   "version": 13
  },
  "execution-path-sha256": {
-  "hosts/claude-anthropic/calibrate_claude.py": "37c8da5b0e0a746092029539b24f145c142309bb25da1ff7fb8ef4650fdeea1a",
+  "hosts/claude-anthropic/calibrate_claude.py": "415eae73fcd497d59ccd74562f404b9fceaf2c2aa782a8241422135354bee82b",
   "hosts/claude-anthropic/claude_anthropic.py": "d32d1223a1749ef7ed689670f371a64911e178a5a64791284ed2a6a6c0c0b574",
   "hosts/claude-anthropic/claude_run_policy.py": "3bed15f610b71de3afb7166d06b0c764f6a0a250af279c25ca541ca9a43267cf",
   "hosts/grok/calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
