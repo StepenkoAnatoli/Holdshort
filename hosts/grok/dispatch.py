@@ -64,8 +64,8 @@ It keeps every check above and adds the money check: max_tokens is set so the wo
 (conservative prompt estimate x input price + max_tokens x output price, at the dearest endpoint of the decided
 provider's model; for Claude never below the pinned tools/prices-2.json rate at the prompt's tier, and never above the
 billing qualification's max_output_tokens) stays within the decision's reservation, and the call is refused when that
-worst case plus the spend ledger would pass the policy's stop-at (never above hosts/grok/openrouter.py
-STOP_AT_USD / HARD_CAP_USD, per account). For OpenRouter the price snapshot must be fresh and a live price fetched
+worst case plus the spend ledger would pass the policy's stop-at (never above STOP_AT_USD / HARD_CAP_USD of
+the decided provider's transport, per account). For OpenRouter the price snapshot must be fresh and a live price fetched
 just before dispatch must not exceed it; for Claude the policy price must not be below the pinned rate, and the pinned
 price file is re-read just before dispatch (offline, no fetch). Both transports take the
 child's deadline and recheck and send nothing after either fails, and settle every reply at no less than what it
@@ -1367,14 +1367,20 @@ def real_spend_problem(args, provider: str, T):
     return OR.own_file_problem(Path(args.request_log))
 
 
-def real_policy_problem(policy: dict):
-    OR = _load("grok_openrouter", "openrouter.py")
+def real_policy_problem(policy: dict, claimed=None):
+    """Real mode's first look at the policy. The stop-at of a decision that claims Anthropic is looked at once the decision
+    is verified, against the provider it is bound to, as every decision's is (stop_at_problem)."""
     if policy.get("FAKE") is not False:
         return 'real mode requires the policy to say "FAKE": false exactly (missing, null, true or a string is refused)'
+    return None if claimed == "anthropic" else stop_at_problem(policy, _load("grok_openrouter", "openrouter.py"))
+
+
+def stop_at_problem(policy: dict, T):
+    """Why the policy's stop-at is no limit within that of the transport T's account, or None."""
     al = policy.get("allowances") if isinstance(policy.get("allowances"), dict) else {}
     stop = al.get("stop-at-usd")
-    if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= OR.STOP_AT_USD):
-        return f"real mode needs allowances.stop-at-usd in (0, {OR.STOP_AT_USD}]"
+    if not (isinstance(stop, (int, float)) and not isinstance(stop, bool) and 0 < stop <= T.STOP_AT_USD):
+        return f"real mode needs allowances.stop-at-usd in (0, {T.STOP_AT_USD}]"
     return None
 
 
@@ -1676,7 +1682,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     if policy is None:
         return None, None, err
     if real:
-        prob = real_policy_problem(policy)
+        prob = real_policy_problem(policy, _claimed_provider(args))
         if prob:
             return None, None, prob
     try:
@@ -1708,7 +1714,7 @@ def verify(args, child: bool = False) -> tuple[dict | None, dict | None, str | N
     if live["profile"] != given["profile"]:
         return None, None, f"at the real time {stamp} the decision would pick {live['profile']}, not {given['profile']} (stale)"
     if real:  # the transport, base URL, destinations, key and spend ledger of the provider this decision is bound to
-        prob = real_provider_problem(policy, given, args)
+        prob = real_provider_problem(policy, given, args) or stop_at_problem(policy, transport_for(bound_provider(given)))
         if prob:
             return None, None, prob
     try:

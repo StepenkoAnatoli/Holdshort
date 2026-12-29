@@ -233,7 +233,8 @@ opt-in real mode described below.
     request-log checks run (after the decision is verified), still before any price fetch, reservation, file write,
     authorization or process (tested: `CheckOrder` in `tools/test_claude_anthropic.py`).
   - **Ledgers.** One spend ledger per user and account (the owner's decision: separate caps per account, no joint
-    cap): each holds $4.50 stop-at under a $5.00 hard cap, so one user can record up to $4.50 on each. A given
+    cap): OpenRouter's holds a $4.50 stop-at under a $5.00 hard cap, Anthropic's $45.00 under $50.00
+    (`claude_anthropic.py`, the owner's decision of 2026-12-28); a policy's stop-at is held to its decision's provider's. A given
     `--spend-ledger` must be the decided provider's file; the other account's ledger, or any other path, is refused.
     The Claude transport writes only to its account's ledger, as `openrouter.py` writes only to its own, and tags
     every entry `"account": "anthropic-api"`. The replay ledger (`grok/decisions-used.txt`) stays one per user for

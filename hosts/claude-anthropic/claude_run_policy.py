@@ -144,6 +144,10 @@ def build(args, launch: dict, G, CA) -> dict:
     if why:
         _refuse(why)
     spent = CA.spent_usd(ledger)
+    cost = sum(r["cost-usd"] for results, _sha in runs for r in results["models"].values())
+    if round(cost * CA.MICRO) > round(spent * CA.MICRO):
+        print(f"WARNING: the runs cost ${cost:.6f}, more than the ${spent:.6f} in this ledger. It is not the one they were paid "
+              "from, or it is not whole.")
     return {
         "host": "grok", "FAKE": False,
         "description": "Generated run policy for one REAL test run of Claude profiles on Anthropic's API (untracked). See "

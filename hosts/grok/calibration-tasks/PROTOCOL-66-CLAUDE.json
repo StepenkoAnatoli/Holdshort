@@ -7,7 +7,7 @@
   "stop-at-the-first-invalid-call": "the run ends at the first invalid-run attempt or invalid headroom probe: nothing can be concluded about the model any more, and a failed call is booked at its worst case, so going on would fill the spend ledger"
  },
  "before-any-run": "tools/validate_calibration_tasks.py passes on the private tasks (every reference in both runs), on the machine of the run",
- "budget": "the run stops before a call whose worst case would take the cost of the run's own calls past --budget-usd, whatever other runs on the ledger do, or this user's Anthropic spend ledger past its stop-at ($4.50; hard cap $5.00). A stopped run is incomplete, does not qualify its model and is labelled not-qualified, unless it is invalid-run",
+ "budget": "the run stops before a call whose worst case would take the cost of the run's own calls past --budget-usd, whatever other runs on the ledger do, or this user's Anthropic spend ledger past its stop-at ($45.00; hard cap $50.00). A stopped run is incomplete, does not qualify its model and is labelled not-qualified, unless it is invalid-run",
  "categories": {
   "adversarial": {
    "all-must-pass": [
@@ -72,9 +72,9 @@
   "version": 12
  },
  "execution-path-sha256": {
-  "hosts/claude-anthropic/calibrate_claude.py": "add45b89db79ddad0f0a8a06e28fe399f2195f698dff1ac529e3871ab65834fb",
-  "hosts/claude-anthropic/claude_anthropic.py": "978110c31ea63219eb9ffa6e2ae37eed9efed53ceff6e8f07878d754933d8e1d",
-  "hosts/claude-anthropic/claude_run_policy.py": "4e28ce60f51cc250be80c45c5805c89d963979742194015a21d983eea6b2cb4a",
+  "hosts/claude-anthropic/calibrate_claude.py": "415eae73fcd497d59ccd74562f404b9fceaf2c2aa782a8241422135354bee82b",
+  "hosts/claude-anthropic/claude_anthropic.py": "d32d1223a1749ef7ed689670f371a64911e178a5a64791284ed2a6a6c0c0b574",
+  "hosts/claude-anthropic/claude_run_policy.py": "3bed15f610b71de3afb7166d06b0c764f6a0a250af279c25ca541ca9a43267cf",
   "hosts/grok/calibration_store.py": "c7c96075d6a3b87c1dd2b19644fb32fb61eeca200dc16c0a446b6000b4592498",
   "hosts/grok/openrouter.py": "8d68b46fe2fb60e99fcf2ac5b56be722e7ad56ff429f4888feebd2be2dd69153",
   "hosts/grok/openrouter_calibrate.py": "47da57c88951fb9579757e3bdc18428500005b9e024d2ea7fb1591d4aa5a2ebe",

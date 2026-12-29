@@ -14,7 +14,7 @@ What it reuses, unchanged:
     A real send needs a fresh, host-reviewed billing qualification (tools/billing_qualification.py); the tracked
     tools/live_billing_qualification.json is unqualified, so a real send is refused until the owner supplies one.
   * hosts/grok/openrouter.py, loaded as a private module instance and never mutated: integer microdollars, the
-    prompt upper bound, PRICE_MARGIN, the hash-chained flocked ledger's primitives and STOP_AT_USD / HARD_CAP_USD, and
+    prompt upper bound, PRICE_MARGIN, the hash-chained flocked ledger's primitives, and
     #188's call machinery: the absolute deadline, the bounded pre-send log line and recheck, the deadline-tracked
     connections (this thread's call is registered in that private instance's _CALL, as its own chat() does), the
     bounded body reader and the outward refusal boundary.
@@ -57,7 +57,7 @@ import threading
 import time
 import types
 import uuid
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -111,12 +111,17 @@ DA = _load("holdshort_claude_anthropic_adapter", TOOLS / "dispatch_adapter.py")
 if _VERIFIED is not None and DA._PROFILE != json.loads(_VERIFIED["tools/profiles/anthropic.json"]):
     raise SystemExit("refusing: tools/profiles/anthropic.json changed while it was loaded")  # the adapter reads it from disk
 
-MICRO, HARD_CAP_USD, STOP_AT_USD, PRICE_MARGIN = OR.MICRO, OR.HARD_CAP_USD, OR.STOP_AT_USD, OR.PRICE_MARGIN
+MICRO, PRICE_MARGIN = OR.MICRO, OR.PRICE_MARGIN
+# This account's own limits (the owner's decision, 2026-12-28); OpenRouter's stay openrouter.py's. Ceilings that no policy
+# or argument can raise: every limit given to this module goes through stop_micro(). OR._stop_micro() and
+# OR.budget_problem() cut at OpenRouter's limits, so nothing here uses them.
+HARD_CAP_USD, STOP_AT_USD = 50.00, 45.00
+HARD_CAP_MICRO, STOP_AT_MICRO = 50_000_000, 45_000_000
 CHAT_TIMEOUT_S = OR.CHAT_TIMEOUT_S
 BudgetError, LedgerError, RecheckRefused = OR.BudgetError, OR.LedgerError, OR.RecheckRefused
 REQUEST_LOG_NAME, MAX_REPLY_BYTES, CLEANUP_MARGIN_S = OR.REQUEST_LOG_NAME, OR.MAX_REPLY_BYTES, OR.CLEANUP_MARGIN_S
 now_iso, prompt_tokens_estimate, worst_case_micro = OR.now_iso, OR.prompt_tokens_estimate, OR.worst_case_micro
-max_tokens_within, micro_to_usd, budget_problem = OR.max_tokens_within, OR.micro_to_usd, OR.budget_problem
+max_tokens_within, micro_to_usd = OR.max_tokens_within, OR.micro_to_usd
 read_ledger, spent_micro, spent_usd = OR.read_ledger, OR.spent_micro, OR.spent_usd
 policy_problem = OR.policy_problem
 ledger_files, own_file_problem, fixed_path_problem = OR.ledger_files, OR.own_file_problem, OR.fixed_path_problem
@@ -382,6 +387,21 @@ def _foreign_problem(entries: list, ledger: Path):
     return None
 
 
+def stop_micro(stop_at_usd) -> int:
+    """A limit in whole microdollars, rounded down as openrouter.py's _stop_micro() does, never above this account's."""
+    stop = int((Decimal(str(stop_at_usd)) * MICRO).to_integral_value(rounding=ROUND_FLOOR))
+    return min(stop, STOP_AT_MICRO, HARD_CAP_MICRO)
+
+
+def budget_problem(ledger: Path, worst_micro: int, stop_at_usd: float = STOP_AT_USD):
+    """A preview only; reserve() is the atomic check."""
+    stop, spent = stop_micro(stop_at_usd), spent_micro(ledger)
+    if spent + worst_micro > stop:
+        return (f"worst case ${micro_to_usd(worst_micro):.6f} + spent ${micro_to_usd(spent):.6f} > stop-at "
+                f"${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
+    return None
+
+
 def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, deadline_at: float | None = None,
             beside: Path | None = None, policy: dict | None = None) -> str:
     """openrouter.py's reserve() for this account: atomically check the budget and append a reservation tagged
@@ -395,7 +415,7 @@ def reserve(ledger: Path, worst_micro: int, stop_at_usd: float, meta: dict, dead
         prob = _foreign_problem(entries, ledger)
         if prob:
             raise BudgetError(prob)
-        stop, spent = OR._stop_micro(stop_at_usd), OR._spent(entries)
+        stop, spent = stop_micro(stop_at_usd), OR._spent(entries)
         if spent + worst_micro > stop:
             raise BudgetError(f"worst case ${micro_to_usd(worst_micro):.6f} + spent ${micro_to_usd(spent):.6f} > "
                               f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
@@ -1022,7 +1042,7 @@ def chat(body: dict, price: dict, *, ledger: Path, request_log: Path, kind: str,
     prob = _foreign_problem(entries, ledger)
     if prob:
         raise BudgetError(prob)
-    stop, spent = OR._stop_micro(stop_at), OR._spent(entries)
+    stop, spent = stop_micro(stop_at), OR._spent(entries)
     if spent + worst > stop:
         raise BudgetError(f"worst case ${micro_to_usd(worst):.6f} + spent ${micro_to_usd(spent):.6f} > "
                           f"stop-at ${micro_to_usd(stop):.2f} (hard cap ${HARD_CAP_USD:.2f})")
