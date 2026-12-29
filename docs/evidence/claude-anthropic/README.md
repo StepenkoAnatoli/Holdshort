@@ -30,6 +30,11 @@ checks a case that the prompt does not mention. The other five models handled it
 gives it, 65 of 66, but it says nothing against Sonnet 5.6. The 14 tasks with new hidden tests had been checked
 for such gaps before the runs; the other 52, this one among them, had not.
 
+**What this supports for routing.** [`2026-12-29-v2/routing-report.md`](2026-12-29-v2/routing-report.md) is made from these six files by
+`tools/routing_report.py`, and the regression gate checks that it still matches them. It says that the tasks do not separate the
+models and that only cost differs; it proposes one model to try first, qualifies none and changes no policy. It counts Sonnet 5.6's
+one failure like any other, though that failure rests on a case the prompt leaves open ("The one failure", above).
+
 ## Version 1: three models
 
 The first paid runs: one run per model, straight to Anthropic's API, at commit

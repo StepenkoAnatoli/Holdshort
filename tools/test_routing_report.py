@@ -131,6 +131,7 @@ class TheReport(Case):
         text = self.report(run(2, self.digest, cost=0.03), run(0, self.digest, {"basic_3": ("model-failure", "end_turn")}, cost=0.01),
                            run(1, self.digest, cost=0.02))
         self.assertIn("these tasks do not separate the models", text)
+        self.assertIn("the tasks may be too easy or too hard to show a difference", text)
         self.assertIn("Every model passed the same 43 of 44 tasks; only the other 1 can tell them apart.", text)
         self.assertIn("try Haiku 9.1 first. Haiku 9.1 passed 43 of 44 tasks (attempted 44, completed 44, graded 44, failed 1), at the lowest cost "
                       "of the 3 models that can be proposed.", text)
@@ -612,6 +613,20 @@ class TheFile(Case):
         before = (self.dir / "a.json").read_bytes()
         self.assertEqual(self.tool("a.json", "b.json", "--out", "a.json").returncode, 1)
         self.assertEqual((self.dir / "a.json").read_bytes(), before)
+
+
+class TheCommittedReport(unittest.TestCase):
+    def test_the_protocol_copy_beside_it_is_whole_also_while_the_pinned_one_would_do(self):
+        """While the pinned protocol is still the runs' own, --check finds that one and passes over a damaged or missing copy: the
+        damage would show only when the protocol is pinned again."""
+        reports = sorted((TOOL.parents[1] / "docs" / "evidence" / "claude-anthropic").glob("*/routing-report.md"))
+        self.assertTrue(reports)
+        for report in reports:
+            with self.subTest(report.parent.name):
+                copies = [hashlib.sha256(p.read_bytes()).hexdigest() for p in report.parent.glob("protocol*.json")]
+                named = {json.loads(p.read_bytes())["protocol-sha256"] for p in report.parent.glob("*.json") if not p.name.startswith("protocol")}
+                self.assertEqual(len(named), 1)
+                self.assertIn(*named, copies)
 
 
 if __name__ == "__main__":
