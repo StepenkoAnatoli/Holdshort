@@ -42,9 +42,9 @@ Then include `--registry PATH --require-shared-plan` in the corresponding
 an execution eligibility check; it does not introduce a human checkpoint.
 
 These declarations are host assertions. Port checks compare declarations in
-one registry; they do not bind sockets, reserve external services, validate
-environment isolation, or lock simultaneous registry updates. Hosts still own
-those controls.
+one registry; they do not bind sockets, reserve external services or validate
+environment isolation. Hosts still own those controls. (Since this was written,
+`spawn_worker.py` takes one spawn or cleanup at a time for a registry.)
 
 ## Preserved original work
 
@@ -61,7 +61,7 @@ Live dispatch still needs budget reservation before transport and a shared,
 persistent pilot-spend authority (issues #47 and #48). Recovery of invalid task
 state requires an authoritative reconciliation procedure; this integration
 stops safely rather than inventing repaired counters. Wall-clock steps and
-simultaneous state/registry writers remain host integration risks.
+simultaneous task-state writers remain host integration risks.
 
 Holdshort was applied to this integration as an advisory routing policy:
 additional automatic provider dispatch remains blocked on missing host identity,

@@ -423,6 +423,11 @@ def main(argv: list[str] | None = None) -> int:
                 last_scan = time.monotonic()
                 first_sig = sig     # as it was before the pass: what changed during it was not all read, and is due
                 quiet_since = None
+                try:        # now, not only at the end: a watcher that is killed must not repeat its alerts
+                    save_state(args.state, {**state, "alerted": alerted, "scans": scans, "alerts": alerts,
+                                            "last_scan": now_iso()})
+                except OSError as e:
+                    warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
                 if args.max_scans and scans >= args.max_scans:
                     break
             time.sleep(max(args.poll, 0.01))

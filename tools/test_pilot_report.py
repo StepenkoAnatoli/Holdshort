@@ -444,6 +444,17 @@ class PilotReport(unittest.TestCase):
                 pr.main(["--ledger", str(p)])
             self.assertIn("corrupt ledger line 1", str(cm.exception))
 
+    def test_a_price_sheet_that_cannot_be_read_ends_with_one_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            cut = Path(td) / "cut.json"
+            cut.write_text('{"revision": "prices-2", "mod', encoding="utf-8")
+            for prices in (cut, Path(td) / "none.json"):
+                with self.subTest(prices.name), redirect_stderr(io.StringIO()) as said:
+                    with self.assertRaises(SystemExit) as ended:
+                        pr.main(["--prices", str(prices)])
+                    self.assertEqual(ended.exception.code, 2)
+                    self.assertIn(f"pilot_report: price sheet {prices} cannot be read", said.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

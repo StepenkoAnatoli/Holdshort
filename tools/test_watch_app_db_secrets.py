@@ -715,6 +715,42 @@ class Watcher(unittest.TestCase):
                 self.assertNotIn("\nforged", text)
                 self.assertIn("x\\nforged\\x1b[2K", text)
 
+    # W23 ------------------------------------------------------------------
+    def test_w23_a_watcher_that_is_killed_does_not_repeat_its_alert(self):
+        """The state was saved only at the end, which SIGTERM (a service that is stopped) does not reach."""
+        with tempfile.TemporaryDirectory() as td:
+            app, state = make_app(Path(td), {"desktop-v2.db": b"pasted " + FAKE.encode()}), Path(td) / "s.json"
+            cmd = [sys.executable, str(Path(watch.__file__).resolve()), "--db-dir", str(app), "--baseline",
+                   str(self.empty_baseline), "--state", str(state), "--poll", "0.05", "--debounce", "0"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            try:
+                deadline = time.monotonic() + 60
+                while not state.exists() and time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.05)
+            finally:
+                proc.terminate()
+                first = proc.communicate(timeout=60)[0]
+            self.assertEqual(first.count(" NEW "), 1, first)
+            self.assertEqual(len(json.loads(state.read_text(encoding="utf-8"))["alerted"]), 1)
+            again = subprocess.run([*cmd, "--max-scans", "1"], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            self.assertEqual((again.returncode, again.stdout.count(" NEW ")), (1, 0), again.stdout + again.stderr)
+
+    def test_w23_a_state_that_cannot_be_saved_is_said_once_and_ends_no_watch(self):
+        with tempfile.TemporaryDirectory() as td:
+            app, tries, real = make_app(Path(td), {"desktop-v2.db": b"clean"}), [], watch.save_state
+
+            def full(path, doc):
+                tries.append(1)
+                if len(tries) < 3:
+                    raise OSError(28, "No space left on device")
+                real(path, doc)
+            with mock.patch.object(watch, "save_state", full):
+                code, said, scans = self._watch_for(td, app, 6, lambda n: n == 1 and (
+                    app / "projects" / "p1" / "desktop-v2.db").write_bytes(b"clean too"))
+            self.assertEqual((code, scans, len(tries), said.count("the state cannot be saved")), (0, 2, 3, 1), said)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

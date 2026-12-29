@@ -542,13 +542,22 @@ def build_report(prices: dict, entries: List[dict]) -> dict:
     }
 
 
+def read_json(path, tool: str, what: str):
+    """The JSON document at `path`. One that is missing, cut off or no JSON ends the tool with one line, not a traceback."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"{tool}: {what} {path} cannot be read ({e}) — stop", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Aggregate the pilot observation ledger")
     ap.add_argument("--prices", default=str(PRICES_PATH))
     ap.add_argument("--ledger", default=str(LEDGER_DEFAULT))
     args = ap.parse_args(argv)
 
-    prices = json.loads(Path(args.prices).read_text(encoding="utf-8"))
+    prices = read_json(args.prices, "pilot_report", "price sheet")
     if prices.get("revision") != "prices-2":
         print("pilot_report: unexpected prices revision — stop", file=sys.stderr)
         return 2

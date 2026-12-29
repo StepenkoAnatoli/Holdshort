@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Small leftovers in the checks and tools.** No verdict of a check changes.
+  - *One line instead of a traceback* for a file that cannot be read or written: `pilot_close.py` and `pilot_report.py` (price sheet, assignments map, live-fill sheet), `live_fill_tally.py --import`, `gen_live_fill_sheet.py --force`.
+  - *App store watcher.* It saves its state after each scan, so one that is stopped or killed does not repeat its alerts. A state that cannot be saved is said once.
+  - *Worker cleanup.* Where a Brief may be another registry's worker's, the refusal says how to tell and what a wrong guess removes.
+  - *Also.* `open_store(":memory:")` makes no file again. `validate_skills.py` calls a YAML list unsupported, not malformed. The tests of the credential check pass whatever `PYTHONIOENCODING` is, those of the model comparison in a folder with a space.
+
 - **A report on what complete runs of several models on the same tasks support for routing** (`tools/routing_report.py`; `docs/evidence/README.md`, Routing report).
   - It counts every number again from the single attempts, beside the protocol's number of tasks, and refuses incomplete, damaged, repeated or incomparable runs.
   - Its `publish` command makes the copy of a run's `results.json` that can be committed: a fixed list of checked fields, no free text.
