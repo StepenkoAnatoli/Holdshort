@@ -752,8 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--run-python-test"]:
         return _run_python_test(*argv[1:])
-    ap = argparse.ArgumentParser(description="Show that a regression test fails without its fix and passes with it. It runs "
-                                             "the code of both commits as you: only for commits of your own repository.")
+    ap = _Parser(description="Show that a regression test fails without its fix and passes with it. It runs "
+                             "the code of both commits as you: only for commits of your own repository.")
     ap.add_argument("--test", required=True, metavar="FILE::TEST", help="tools/test_x.py::Case.test_y, or x.test.mjs::title")
     ap.add_argument("--assert", dest="text", required=True, metavar="TEXT", help="text of the line the intended assertion begins on")
     ap.add_argument("--line", type=int, help="its line number, where the text is on several lines")
@@ -790,6 +790,15 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(s, handler)
 
 
+class _Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        """argparse's own drops an OSError from Python 3.11 on, so --help to a full disk ended with exit code 0."""
+        if message and file is sys.stdout:
+            _report(message.rstrip("\n"))
+        elif message:
+            _tell(message.rstrip("\n"))
+
+
 def _command() -> int:
     """main(), and exit code 2 where output was lost: its reader is gone, or a disk is full. Python's own code would be 1,
     which is a verdict here, or 120."""
@@ -800,7 +809,7 @@ def _command() -> int:
         if shut:
             raise NotWritten("stdout is closed")
     except SystemExit as e:             # argparse
-        code = e.code
+        code = e.code if e.code or not shut else INCONCLUSIVE   # --help with no stdout
     except Exception as e:
         code = INCONCLUSIVE
         _tell(f"red_proof: the report is not complete: {type(e).__name__}: {e}")

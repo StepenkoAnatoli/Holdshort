@@ -4146,7 +4146,7 @@ elif case == "nosubreaper-unreaped":  # no subreaper: the command exited, and th
     out["grand_alive"], out["pgid"] = alive(grand), proc.pid
     out["rc"] = proc.wait(timeout=10)
 elif case == "misplaced":  # the scan lists a process under the keeper's tree that is not in it, with its real row
-    sh = subprocess.Popen(["sh", "-c", "sleep 30 & echo $! > " + os.path.join(d, "unrelated.pid")])
+    sh = subprocess.Popen(["sh", "-c", 'sleep 30 & echo $! > "$1"', "sh", os.path.join(d, "unrelated.pid")])
     sh.wait()  # the sleep is orphaned before this process is a subreaper: its parent is now outside the keeper's tree
     unrelated = wait_file("unrelated.pid")
     he._become_subreaper()
@@ -4276,7 +4276,7 @@ elif case == "nopidfd":
         raise OSError(errno.ENOSYS, "pidfd_open made to fail")
     he.os.pidfd_open = refuse
     he._become_subreaper()
-    child = subprocess.Popen(["bash", "-c", "sleep 300 & echo $! > " + os.path.join(d, "deep.pid") + "; wait"])
+    child = subprocess.Popen(["bash", "-c", 'sleep 300 & echo $! > "$1"; wait', "bash", os.path.join(d, "deep.pid")])
     deep = wait_file("deep.pid")
     out["pidfds"] = he._pidfds()
     he._signal_descendants(signal.SIGKILL, child)  # one sweep: the keeper's child, by pid, and not the child's child
@@ -6798,7 +6798,7 @@ class GroupIdReuse(unittest.TestCase):
     b3_reaper_source = B3_REAPER  # and the reaper it runs that case under; another in this file's test of it
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="wd-reuse-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="wd reuse-"))  # a space, as a TMPDIR can hold: R2 and R8 hung on it
         (self.dir / "tree.py").write_text(TREE, encoding="utf-8")
         (self.dir / "reuse.py").write_text(REUSE, encoding="utf-8")
         self.pids: list[int] = []

@@ -1992,6 +1992,23 @@ class FailClosed(HookCase):
         self.assert_dirt_untouched(s, "untracked")
         self.assertEqual(len(s.worktrees()), 1)
 
+    @unittest.skipIf(os.name == "nt", "a limit on the size of a file is POSIX's")
+    def test_a_disk_without_room_for_the_checkout_refuses_and_says_what_to_do(self):
+        """git says "unable to write file" and not why. A limit on a file's size stands in for the full disk."""
+        s = self.scratch()
+        s.write("large.txt", "x" * 3_000_000)
+        s.git("add", "large.txt")
+        head = s.out("rev-parse", "HEAD")
+        done = subprocess.run(["bash", "-c", "trap '' XFSZ; ulimit -f 1024; exec git commit -m x"], cwd=s.repo, env=s.env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("unable to write file large.txt", done.stderr)
+        self.assertIn("where the disk is full, make room on it, or set TMPDIR to a directory on another) — commit refused",
+                      done.stderr)
+        self.assertFalse(s.record.exists())
+        self.assertEqual(s.out("rev-parse", "HEAD"), head)
+        self.assert_no_leftovers(s)
+
     def test_a_working_tree_root_the_hook_cannot_enter_refuses_naming_no_path(self):
         """Break test of a324284, H1: the hook refused with "cannot enter <the root>", the path
         raw, so a root whose name holds E2 80 AE (U+202E, a bidi override) or C2 9B (CSI)
@@ -2963,7 +2980,7 @@ class FailClosed(HookCase):
                           "after a refusal through refuse(), TERM to the hook": term_to_the_hook}.get(case)
                 code, output = self.run_stalled_in_cleanup(s, ["commit", "-m", "x"], "start", during)
                 if "refuse()" in case:
-                    self.assertIn("cannot check out the content being committed — commit refused", output)
+                    self.assertIn("cannot check out the content being committed (git's message", output)
                 self.assertNotIn("bash ended the hook", output)
                 self.assertNotEqual(code, 0, output)
                 self.assert_no_leftovers(s)
