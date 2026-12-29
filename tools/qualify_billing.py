@@ -7,7 +7,8 @@ establish integrity, not the truth of captured provider claims; the host must
 review evidence before marking a record qualified.
 
 Subcommands:
-  validate PATH [--prices PATH]   Validate an existing record; exit 0 on success.
+  validate PATH [--prices PATH]   Validate an existing record; exit 0 on success. A record for
+                                 hosts/claude-anthropic/ needs --prices tools/prices-3.json.
   synthetic OUTDIR                Write a conspicuously synthetic record (for
                                  CI/tests only) and validate it. It is bound to
                                  bq.SYNTHETIC_ENDPOINT, a reserved name that never
@@ -33,9 +34,11 @@ DEFAULT_PRICES = REPO_ROOT / "tools" / "prices-2.json"
 DEFAULT_QUALIFICATION = REPO_ROOT / "tools" / "live_billing_qualification.json"
 
 MODELS = {"cloud-S": "claude-sonnet-5-5", "cloud-C": "claude-haiku-5-5",
-          "cloud-O": "claude-opus-5-5", "cloud-F": "claude-fable-5-1"}
+          "cloud-O": "claude-opus-5-5", "cloud-F": "claude-fable-5-1",
+          "cloud-S56": "claude-sonnet-5-6", "cloud-O56": "claude-opus-5-6", "cloud-F52": "claude-fable-5-2"}
 PRICE_MODELS = {"cloud-S": "Claude Sonnet 5.5", "cloud-C": "Claude Haiku 5.5",
-                "cloud-O": "Claude Opus 5.5", "cloud-F": "Claude Fable 5.1"}
+                "cloud-O": "Claude Opus 5.5", "cloud-F": "Claude Fable 5.1",
+                "cloud-S56": "Claude Sonnet 5.6", "cloud-O56": "Claude Opus 5.6", "cloud-F52": "Claude Fable 5.2"}
 ENDPOINT = "https://api.anthropic.com"
 
 
@@ -78,7 +81,10 @@ def cmd_synthetic(args) -> int:
               "evidence_refs": refs,
               "note": bq.SYNTHETIC_TEXT + ", never use for live dispatch",
               "profiles": {}}
+    priced = json.loads(price_bytes)["profiles"]
     for profile, model in MODELS.items():
+        if profile not in priced:   # the later models are in prices-3.json only
+            continue
         record["profiles"][profile] = {
             "model_id": model, "price_model": PRICE_MODELS[profile],
             "input_token_ceiling": 10000, "max_output_tokens": 4096,

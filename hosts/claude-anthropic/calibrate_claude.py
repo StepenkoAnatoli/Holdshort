@@ -83,8 +83,9 @@ def run_bodies(model: str, tasks: dict, protocol: dict) -> list[dict]:
 
 # ---- the cost plan --------------------------------------------------------------------------------
 
-# What the realistic range assumes, for every model alike. None of it is measured on Claude: the only runs on record are
-# Grok's (docs/evidence/grok-openrouter: 26 small tasks, means of about 275 to 1,800 output tokens, 4,137 at most).
+# What the realistic range assumes, for every model alike. It was set before any Claude run, from Grok's (docs/evidence/
+# grok-openrouter: 26 small tasks, means of about 275 to 1,800 output tokens, 4,137 at most). The three Claude runs of
+# 2026-12-29 (docs/evidence/claude-anthropic) had means of 707, 522 and 626.
 ASSUMED = {"low": {"output-tokens": 600, "bytes-per-input-token": 3.0},
            "high": {"output-tokens": 2500, "bytes-per-input-token": 1.5}}
 
@@ -188,7 +189,7 @@ def _recorded_micro() -> int | None:
 
 
 def finished_runs(folders: list[Path], launch: dict) -> tuple[list[str], int]:
-    """What the replies of complete runs under this protocol came to, the one measurement of Claude there is, and their cost
+    """What the replies of complete runs under this protocol came to, and their cost
     in microdollars."""
     out, cost, seen = [], 0, set()
     for folder in folders:
@@ -206,7 +207,7 @@ def finished_runs(folders: list[Path], launch: dict) -> tuple[list[str], int]:
                 used = [x["completion-tokens"] for x in [m["headroom"], *m["attempts"], *m["repeats"]]]
                 cost += round(m["cost-usd"] * CA.MICRO)
                 out.append(f"  {model}: {len(used)} calls, {sum(used) / len(used):.0f} output tokens on average, {max(used)} at most; "
-                           f"${m['cost-usd']:.4f}; {m['cut-replies']['total']} cut at max_tokens; {m['label']}")
+                           f"${m['cost-usd']:.4f}; {m['cut-replies']['total']} cut at max_tokens, {m['refused-replies']['total']} refused; {m['label']}")
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError, RecursionError) as exc:
             raise SystemExit(f"refusing: --after {folder}: its results.json cannot be used ({type(exc).__name__}: {exc})")
     return out, cost
@@ -240,7 +241,7 @@ def plan(args, launch: dict) -> int:
     print(f"Spend ledger: {'none on this machine, taken as $0 spent' if spent is None else _usd(spent) + ' recorded'}; "
           f"stop-at {_usd(stop)}, so {_usd(room)} is left. A run never passes the stop-at, so the hard cap ${CA.HARD_CAP_USD:.2f} holds.")
     lo, hi = ASSUMED["low"], ASSUMED["high"]
-    print(f"Realistic means ASSUMED, not measured on Claude: {lo['output-tokens']} to {hi['output-tokens']} output tokens per call, "
+    print(f"Realistic means ASSUMED, before any Claude run was made: {lo['output-tokens']} to {hi['output-tokens']} output tokens per call, "
           f"thinking included, and {lo['bytes-per-input-token']:g} to {hi['bytes-per-input-token']:g} bytes per input token.")
     print("A call is sent only while its whole worst case still fits; it then settles at its real tokens. A run that is cut "
           "off qualifies no model, and its money is spent.")
@@ -289,7 +290,9 @@ def reading(r: dict) -> tuple[str, str | None, str]:
     if stop == "max_tokens":
         return "failure", text, "the reply was cut at max_tokens"
     if stop == "refusal":
-        return "failure", text, "the model refused (stop_reason refusal)"
+        d = reply.get("stop_details")   # what the API says of it; the content of a refused reply may be empty
+        said = [str(d[k])[:200] for k in ("category", "explanation") if d.get(k)] if isinstance(d, dict) else []
+        return "failure", text, "the model refused (stop_reason refusal" + "".join(f"; {x}" for x in said) + ")"
     return "invalid", text, f"unexpected stop_reason {str(stop)[:100]!r}"
 
 
@@ -300,13 +303,14 @@ def _record(r: dict, extra: dict) -> dict:
                                  "reasoning-tokens", "cost-usd", "cost-source")}}
 
 
-def cut_replies(attempts: list[dict], repeats: list[dict], probe: dict | None) -> dict:
-    """The replies cut at max_tokens, apart from the model's other failures: thinking counts within max_tokens."""
+def replies_that(stop: str, attempts: list[dict], repeats: list[dict], probe: dict | None) -> dict:
+    """The replies cut at max_tokens (thinking counts within it), or refused ("refusal"), apart from the model's other failures.
+    Each is a failed attempt too and stays in the totals."""
     by = {}
     for x in attempts + repeats:
-        if x["finish-reason"] == "max_tokens":
+        if x["finish-reason"] == stop:
             by[x["category"]] = by.get(x["category"], 0) + 1
-    head = bool(probe) and probe["finish-reason"] == "max_tokens"
+    head = bool(probe) and probe["finish-reason"] == stop
     return {"total": sum(by.values()) + head, "by-category": by, "headroom-probe": head}
 
 
@@ -510,7 +514,8 @@ def the_calls(run: Run, model: str, results: dict, kept) -> bytes:
         c = classify(attempts, repeats, probe, run.protocol, finished)
         recs = attempts + repeats + ([probe] if probe else [])
         results["models"][model] = {
-            **c, "status": c["label"], "cut-replies": cut_replies(attempts, repeats, probe), "headroom": probe, "reported-models": sorted({str(x["model-reported"]) for x in recs}),
+            **c, "status": c["label"], "cut-replies": replies_that("max_tokens", attempts, repeats, probe),
+            "refused-replies": replies_that("refusal", attempts, repeats, probe), "headroom": probe, "reported-models": sorted({str(x["model-reported"]) for x in recs}),
             "cost-usd": round(sum(x["cost-usd"] for x in recs), 8),
             "tokens": sum((x["prompt-tokens"] or 0) + (x["completion-tokens"] or 0) for x in recs),
             "attempts": attempts, "repeats": repeats}
@@ -550,9 +555,10 @@ def the_calls(run: Run, model: str, results: dict, kept) -> bytes:
     finished = "stopped" not in results
     c = judge(finished)
     raw = kept.finish(complete=finished)   # before the label is said
-    cut = results["models"][model]["cut-replies"]
+    cut, refused = (results["models"][model][k] for k in ("cut-replies", "refused-replies"))
     C._say(f"== {model}: {c['passed']}/{c['total']} {c['by-category']} repeat {c['repeat-matching']}/{c['repeat-total']} => "
-           f"{c['label']} {c['reasons']}; {cut['total']} replies cut at max_tokens {cut['by-category']}")
+           f"{c['label']} {c['reasons']}; {cut['total']} replies cut at max_tokens {cut['by-category']}, {refused['total']} refused "
+           f"{refused['by-category']}")
     return raw
 
 

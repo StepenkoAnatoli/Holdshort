@@ -1,0 +1,135 @@
+{
+  "_comment": "prices-2 with three rows more (cloud-S56, cloud-O56, cloud-F52); every row and value of prices-2 is unchanged. Read by hosts/claude-anthropic/ only; the pilot's dispatcher and its tools keep prices-2.json.",
+  "revision": "prices-3",
+  "pinned_plan_revision": "d7c00f96a17c35e6c47c5ba1f7e3a9160c966042",
+  "currency": "USD",
+  "verification_tracking": {
+    "author_first_read": "2026-10-10",
+    "author_second_read": "2026-10-10",
+    "urls_seen_live": [
+      {
+        "url": "https://docs.claude.com/en/docs/about-claude/pricing",
+        "http_code_observed": "302 -> 200 (redirects to https://platform.claude.com/docs/en/about-claude/pricing)"
+      },
+      {
+        "url": "https://www.anthropic.com/claude/haiku",
+        "http_code_observed": "200"
+      },
+      {
+        "url": "https://developers.openai.com/api/docs/models/gpt-5-mini",
+        "http_code_observed": "200"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "http_code_observed": "200 (2026-10-14; cloud-O and cloud-F rows read verbatim: Opus 5.5 $4 / $20, Fable 5.1 $10 / $50)"
+      },
+      {
+        "url": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+        "http_code_observed": "200 (2026-12-29; read verbatim: Fable 5.2 $8 / $40, Opus 5.6 $4 / $20, Sonnet 5.6 $2 / $10, with the full 1M context at standard pricing; Opus 5.5, Sonnet 5.5 and Haiku 5.5 as in prices-2)"
+      }
+    ]
+  },
+  "profiles": {
+    "cloud-S": {
+      "role": "arm A/B/D strong",
+      "model": "Claude Sonnet 5.5",
+      "input_rate_per_mtok": 2.00,
+      "output_rate_per_mtok": 10.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://docs.claude.com/en/docs/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-C": {
+      "role": "arm B/C economical",
+      "model": "Claude Haiku 5.5",
+      "input_rate_per_mtok": 0.10,
+      "output_rate_per_mtok": 0.50,
+      "input_rate_condition": "prompts up to 100,000 tokens",
+      "long_context": {
+        "threshold_input_tokens": 100000,
+        "input_rate_per_mtok": 0.50,
+        "output_rate_per_mtok": 2.50,
+        "condition": "prompts over 100,000 tokens; higher rates apply to the whole request, input and output"
+      },
+      "uncertainty_class": "known",
+      "bounds_source": "https://docs.claude.com/en/docs/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-O": {
+      "role": "escalation tier: long-running agentic coding",
+      "model": "Claude Opus 5.5",
+      "input_rate_per_mtok": 4.00,
+      "output_rate_per_mtok": 20.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-F": {
+      "role": "frontier escalation tier: demanding reasoning, long-horizon agentic work",
+      "model": "Claude Fable 5.1",
+      "input_rate_per_mtok": 10.00,
+      "output_rate_per_mtok": 50.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-S56": {
+      "role": "Claude smoke calibration",
+      "model": "Claude Sonnet 5.6",
+      "input_rate_per_mtok": 2.00,
+      "output_rate_per_mtok": 10.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-O56": {
+      "role": "Claude smoke calibration",
+      "model": "Claude Opus 5.6",
+      "input_rate_per_mtok": 4.00,
+      "output_rate_per_mtok": 20.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-F52": {
+      "role": "Claude smoke calibration",
+      "model": "Claude Fable 5.2",
+      "input_rate_per_mtok": 8.00,
+      "output_rate_per_mtok": 40.00,
+      "uncertainty_class": "known",
+      "bounds_source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "rows_confirmed_verbatim": true
+    },
+    "cloud-C-alt": {
+      "role": "optional economical arm B/C alt",
+      "model": "GPT-5 Mini",
+      "input_rate_per_mtok": 0.25,
+      "output_rate_per_mtok": 2.00,
+      "uncertainty_class": "known (published docs page live; rate cross-check pending at owner signing)",
+      "bounds_source": "https://developers.openai.com/api/docs/models/gpt-5-mini",
+      "rows_confirmed_verbatim": false
+    },
+    "local-L": {
+      "role": "§3.3 local-model exception; no billing",
+      "model": "local SR checkout",
+      "input_rate_per_mtok": 0.0,
+      "output_rate_per_mtok": 0.0,
+      "uncertainty_class": "known (structural, plan §8)",
+      "bounds_source": "internal (no billing)",
+      "rows_confirmed_verbatim": true
+    }
+  },
+  "egress_endpoints_approved": [
+    "api.anthropic.com"
+  ],
+  "egress_endpoints_conditional": {
+    "api.openai.com": "only if cloud-C-alt row is owner-ratified"
+  },
+  "pilot_caps": {
+    "max_attempts_per_task": 4,
+    "max_cost_per_task_usd": 1.00,
+    "max_cost_per_pilot_usd": 20.00,
+    "max_elapsed_seconds_per_task": 300,
+    "same_profile_repairs_allowed_per_task": 1
+  }
+}
