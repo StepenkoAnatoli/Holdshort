@@ -213,7 +213,8 @@ class Run:
 def wilson(passed: int, total: int) -> tuple[float, float]:
     p, zz = passed / total, Z * Z
     centre, half = p + zz / (2 * total), Z * math.sqrt(p * (1 - p) / total + zz / (4 * total * total))
-    return max(0.0, (centre - half) / (1 + zz / total)), min(1.0, (centre + half) / (1 + zz / total))
+    # none and all passed: the end is exactly 0 or 1, which the floating-point sum can miss
+    return 0.0 if not passed else (centre - half) / (1 + zz / total), 1.0 if passed == total else (centre + half) / (1 + zz / total)
 
 
 def sign_test(only_a: int, only_b: int) -> float:

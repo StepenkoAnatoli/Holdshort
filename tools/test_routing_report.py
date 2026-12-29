@@ -156,8 +156,8 @@ class TheReport(Case):
     def test_the_arithmetic(self):
         low, high = rr.wilson(65, 66)
         self.assertEqual((round(low, 4), round(high, 4)), (0.9190, 0.9973))
-        self.assertEqual(rr.wilson(20, 20)[1], 1.0)
-        self.assertEqual(rr.wilson(0, 20)[0], 0.0)
+        self.assertEqual({rr.wilson(n, n)[1] for n in range(1, 200)}, {1.0})      # exact: 99.9 % would be said of all but one
+        self.assertEqual({rr.wilson(0, n)[0] for n in range(1, 200)}, {0.0})
         self.assertEqual([rr.sign_test(0, 0), rr.sign_test(1, 0), rr.sign_test(0, 6), rr.sign_test(3, 3)], [1.0, 1.0, 0.03125, 1.0])
         self.assertEqual(rr.pct(0.79999), "79.9 %")
 
