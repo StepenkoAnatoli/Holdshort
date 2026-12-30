@@ -763,6 +763,23 @@ class Watcher(unittest.TestCase):
                                      r.stdout + r.stderr)
                     self.assertNotIn("Traceback", r.stderr)
 
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_w23_a_log_on_the_same_full_disk_ends_no_watch(self):
+        """The warning that the state cannot be saved went to a log that is as full, and that ended the watch with exit 1."""
+        loop = ("--max-scans", "2", "--poll", "0.01", "--heartbeat", "0.05")
+        for data, how in ((b"clean", ("--once",)), (b"clean", loop), (FAKE.encode(), ("--once",)), (FAKE.encode(), loop)):
+            with self.subTest(clean=data == b"clean", how=how[0]), tempfile.TemporaryDirectory() as td:
+                app, state = make_app(Path(td), {"desktop-v2.db": data}), Path(td) / "s.json"
+                state.mkdir()
+                r = self._run(app, *how, "--state", str(state), "--log", "/dev/full", "--baseline", str(self.empty_baseline))
+                self.assertEqual(r.stderr.count("the log /dev/full cannot be written"), 1, r.stdout + r.stderr)
+                if data == b"clean":
+                    self.assertEqual((r.returncode, r.stdout.count("the state cannot be saved")), (0, 1), r.stdout + r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                else:       # an alert that the log cannot take ends the watch: it is not recorded, and comes again
+                    self.assertEqual((r.returncode, r.stdout.count(" NEW ")), (1, 1), r.stdout + r.stderr)
+                    self.assertIn("No space left", r.stderr.splitlines()[-1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

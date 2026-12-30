@@ -31,6 +31,8 @@ Design, in one place:
     next cycle; an *unscannable* store (over the size cap) is reported and marks the pass
     incomplete, so "no new hits" is never read as "clean" — the check's fail-closed rule,
     kept here. Only a broken baseline or configuration is fatal (exit 2).
+    A state that cannot be saved is said once and ends no watch, and so is a log that
+    cannot be written, unless the line is an alert: then the watch ends with the error.
 
 Usage:
     python tools/watch_app_db_secrets.py                     # watch until Ctrl-C
@@ -302,23 +304,35 @@ def main(argv: list[str] | None = None) -> int:
     if args.db_dir is not None:
         os.environ[cads.APP_DIR_ENV] = str(args.db_dir)
 
-    log = None
+    def log_line(text: str) -> None:
+        with args.log.open("a", encoding="utf-8", errors="backslashreplace") as f:
+            f.write(text)       # opened for each line: what a full disk refused is not kept for a later close to fail on
+
     if args.log is not None:
         args.log.parent.mkdir(parents=True, exist_ok=True)
         # backslashreplace: the log stays valid UTF-8 with real Unicode, and a path the OS handed over as surrogate
         # escapes (an ASCII locale, or bytes that are not UTF-8) is written as \udcXX, the same escape json.dumps writes
         # in the state file. Strict UTF-8 raised on it: the startup line, a WARN or an alert ended the watch before
         # the alert was recorded or its --on-new notifier ran.
-        log = args.log.open("a", encoding="utf-8", errors="backslashreplace")
+        log_line("")        # one that cannot be opened at all is a wrong option, and fatal
+    log_failed = False
 
-    def emit(line: str) -> None:
+    def emit(line: str, alert: bool = False) -> None:
+        nonlocal log_failed
         # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log
         # line, the digest's record and the --on-new notifier, and the exception ended the watch
         line = cads.user_checkout.one_line(line)
         _say(line, flush=True)
-        if log is not None:
-            log.write(line + "\n")
-            log.flush()
+        if args.log is not None:
+            try:
+                log_line(line + "\n")
+            except OSError as e:        # a full disk, say
+                if not log_failed:
+                    log_failed = True
+                    _say(f"watch_app_db_secrets: the log {args.log} cannot be written ({e}): lines are missing from it",
+                         file=sys.stderr)
+                if alert:       # not recorded as alerted, so it comes again: no alert goes missing from the log in silence
+                    raise
 
     warned: set[str] = set()
 
@@ -375,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         new_alerts = [h for h in fresh if h[3] not in alerted]
         for store, name, offset, digest in sorted(new_alerts, key=lambda h: (str(h[0]), h[2])):
             ts = now_iso()
-            emit(alert_line(store, name, offset, digest, ts))
+            emit(alert_line(store, name, offset, digest, ts), alert=True)
             alerted[digest] = {"class": name, "store": str(store), "first_seen": ts}
             alerts += 1
             if args.on_new:
@@ -438,8 +452,6 @@ def main(argv: list[str] | None = None) -> int:
         emit(f"{now_iso()} stopped: {scans} scan(s), {alerts} alert(s)")
     finally:
         record()
-        if log is not None:
-            log.close()
     return verdict
 
 

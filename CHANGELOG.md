@@ -15,7 +15,7 @@
   - *This file.* Five lines that were no longer true are put right.
 - **Small leftovers in the checks and tools.** No verdict of a check changes.
   - *One line instead of a traceback* for a file that cannot be read: `pilot_close.py` (price sheet, assignments map, live-fill sheet), `pilot_report.py` (price sheet), `live_fill_tally.py --import`; and for one that cannot be written: `gen_live_fill_sheet.py --force`.
-  - *App store watcher.* It saves its state after each scan, so one that is stopped or killed does not repeat its alerts. A state that cannot be saved is said once.
+  - *App store watcher.* It saves its state after each scan, so one that is stopped or killed does not repeat its alerts. A state that cannot be saved is said once. So is a `--log` that cannot be written (a full disk), which ended the watch before; it still does where the line is an alert, so that the alert comes again.
   - *Worker cleanup.* Where a Brief may be another registry's worker's, the refusal says how to tell and what a wrong guess removes.
   - *Also.* `open_store(":memory:")` makes no file again. `validate_skills.py` calls a YAML list unsupported, not malformed. The tests of the credential check pass whatever `PYTHONIOENCODING` is, those of the model comparison in a folder with a space.
 
