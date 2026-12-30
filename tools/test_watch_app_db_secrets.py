@@ -780,6 +780,56 @@ class Watcher(unittest.TestCase):
                     self.assertEqual((r.returncode, r.stdout.count(" NEW ")), (1, 1), r.stdout + r.stderr)
                     self.assertIn("No space left", r.stderr.splitlines()[-1])
 
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_w23_the_warning_about_the_state_ends_no_watch_wherever_it_goes(self):
+        """Stdout, or --log and stderr, on the full disk that cannot hold the state: main's watcher went on."""
+        for full in ("stdout", "stderr"):
+            with self.subTest(full), tempfile.TemporaryDirectory() as td:
+                app, state = make_app(Path(td), {"desktop-v2.db": b"clean"}), Path(td) / "s.json"
+                marker = Path(td) / "scans"
+
+                def save(path, doc):
+                    marker.write_text(str(doc["scans"]))
+                    raise OSError(28, "No space left on device")
+                argv = ["--db-dir", str(app), "--state", str(state), "--baseline", str(self.empty_baseline), "--poll", "0.01",
+                        "--debounce", "0", "--heartbeat", "0.02", "--max-scans", "3",
+                        *(["--log", "/dev/full"] if full == "stderr" else [])]
+                out = {"stdout": io.StringIO(), "stderr": io.StringIO()}
+
+                class Late:     # takes the start line; the disk is full from the first save on
+                    encoding = "utf-8"
+
+                    def write(self, text):
+                        if marker.exists():
+                            raise OSError(28, "No space left on device")
+                        return len(text)
+
+                    def flush(self):
+                        pass
+                out[full] = Late()
+                with mock.patch.object(watch, "save_state", save), mock.patch.dict(os.environ), \
+                        mock.patch("sys.stdout", out["stdout"]), mock.patch("sys.stderr", out["stderr"]):
+                    try:
+                        watch.main(argv)
+                    except OSError:
+                        pass
+                self.assertEqual(marker.read_text(), "3")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_w23_a_log_that_is_a_fifo_reaches_its_reader_to_the_end(self):
+        """Opened for each line, the reader ended at the first close, and the next open waited for ever: no scan was made."""
+        with tempfile.TemporaryDirectory() as td:
+            app, fifo = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "log"
+            os.mkfifo(fifo)
+            reader = subprocess.Popen(["cat", str(fifo)], stdout=subprocess.PIPE, text=True, encoding="utf-8")
+            try:
+                r = subprocess.run([sys.executable, str(Path(watch.__file__).resolve()), "--db-dir", str(app), "--baseline",
+                                    str(self.empty_baseline), "--state", str(Path(td) / "s.json"), "--log", str(fifo),
+                                    "--max-scans", "1", "--poll", "0.05", "--debounce", "0"], capture_output=True, timeout=60)
+                self.assertEqual((r.returncode, reader.communicate(timeout=60)[0].count(" NEW ")), (1, 1), r.stderr)
+            finally:
+                reader.kill()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

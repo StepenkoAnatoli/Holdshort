@@ -31,8 +31,9 @@ Design, in one place:
     next cycle; an *unscannable* store (over the size cap) is reported and marks the pass
     incomplete, so "no new hits" is never read as "clean" — the check's fail-closed rule,
     kept here. Only a broken baseline or configuration is fatal (exit 2).
-    A state that cannot be saved is said once and ends no watch, and so is a log that
-    cannot be written, unless the line is an alert: then the watch ends with the error.
+    A state that cannot be saved ends no watch and is said once, where there is room to
+    say it. So is a log that cannot be written, unless the line is an alert: then the
+    watch ends with the error.
 
 Usage:
     python tools/watch_app_db_secrets.py                     # watch until Ctrl-C
@@ -304,9 +305,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.db_dir is not None:
         os.environ[cads.APP_DIR_ENV] = str(args.db_dir)
 
-    def log_line(text: str) -> None:
-        with args.log.open("a", encoding="utf-8", errors="backslashreplace") as f:
-            f.write(text)       # opened for each line: what a full disk refused is not kept for a later close to fail on
+    log = None
+
+    def log_line(line: str) -> None:
+        data = (line + os.linesep).encode("utf-8", "backslashreplace")
+        while data:             # unbuffered: what a full disk refused is not kept for a later close to fail on
+            data = data[log.write(data):]
 
     if args.log is not None:
         args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -314,7 +318,8 @@ def main(argv: list[str] | None = None) -> int:
         # escapes (an ASCII locale, or bytes that are not UTF-8) is written as \udcXX, the same escape json.dumps writes
         # in the state file. Strict UTF-8 raised on it: the startup line, a WARN or an alert ended the watch before
         # the alert was recorded or its --on-new notifier ran.
-        log_line("")        # one that cannot be opened at all is a wrong option, and fatal
+        # One that cannot be opened at all is a wrong option, and fatal. Held open: a FIFO's reader ends at a close.
+        log = args.log.open("ab", buffering=0)
     log_failed = False
 
     def emit(line: str, alert: bool = False) -> None:
@@ -323,9 +328,9 @@ def main(argv: list[str] | None = None) -> int:
         # line, the digest's record and the --on-new notifier, and the exception ended the watch
         line = cads.user_checkout.one_line(line)
         _say(line, flush=True)
-        if args.log is not None:
+        if log is not None:
             try:
-                log_line(line + "\n")
+                log_line(line)
             except OSError as e:        # a full disk, say
                 if not log_failed:
                     log_failed = True
@@ -407,7 +412,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             save_state(args.state, state)
         except OSError as e:
-            warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
+            try:
+                warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
+            except OSError:
+                pass        # stdout, or --log and stderr, are on the same full disk: that is no reason to stop watching
 
     if args.once:
         stores, unlisted = list_stores(app_dir)
@@ -452,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
         emit(f"{now_iso()} stopped: {scans} scan(s), {alerts} alert(s)")
     finally:
         record()
+        if log is not None:
+            log.close()
     return verdict
 
 
