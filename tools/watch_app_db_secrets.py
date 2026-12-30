@@ -387,6 +387,14 @@ def main(argv: list[str] | None = None) -> int:
         verdict = 1 if fresh else (2 if incomplete else 0)
         return len(fresh), incomplete
 
+    def record() -> None:
+        """Save the state after every scan and at the end. A state that cannot be saved is said, and changes no verdict."""
+        state.update({"alerted": alerted, "scans": scans, "alerts": alerts, "last_scan": now_iso()})
+        try:
+            save_state(args.state, state)
+        except OSError as e:
+            warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
+
     if args.once:
         stores, unlisted = list_stores(app_dir)
         if not stores and unlisted is None:
@@ -394,9 +402,8 @@ def main(argv: list[str] | None = None) -> int:
                  f"{cads.STORE_GLOB} stores")
             return 0
         one_pass(stores, unlisted, "once")
-        state.update({"alerted": alerted, "scans": scans + 1, "alerts": alerts,
-                      "last_scan": now_iso()})
-        save_state(args.state, state)
+        scans += 1
+        record()
         return verdict
 
     emit(f"{now_iso()} watching {app_dir} ({cads.STORE_GLOB}); poll {args.poll:g}s, "
@@ -423,20 +430,14 @@ def main(argv: list[str] | None = None) -> int:
                 last_scan = time.monotonic()
                 first_sig = sig     # as it was before the pass: what changed during it was not all read, and is due
                 quiet_since = None
-                try:        # now, not only at the end: a watcher that is killed must not repeat its alerts
-                    save_state(args.state, {**state, "alerted": alerted, "scans": scans, "alerts": alerts,
-                                            "last_scan": now_iso()})
-                except OSError as e:
-                    warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
+                record()        # now, not only at the end: a watcher that is killed must not repeat its alerts
                 if args.max_scans and scans >= args.max_scans:
                     break
             time.sleep(max(args.poll, 0.01))
     except KeyboardInterrupt:
         emit(f"{now_iso()} stopped: {scans} scan(s), {alerts} alert(s)")
     finally:
-        state.update({"alerted": alerted, "scans": scans, "alerts": alerts,
-                      "last_scan": now_iso()})
-        save_state(args.state, state)
+        record()
         if log is not None:
             log.close()
     return verdict

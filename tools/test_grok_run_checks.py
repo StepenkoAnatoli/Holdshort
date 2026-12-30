@@ -81,6 +81,7 @@ class Base(unittest.TestCase):
         # only the harness's own temp base is resolved (macOS reaches /tmp and /var through symlinks, which the
         # quarantine walk refuses); the symlinks a test builds stay as built (GPT on 7519b31)
         self.dir = Path(os.path.realpath(self._td.name))
+        self.addCleanup(os.umask, os.umask(0o022))   # under 002 every state folder made here is one that others may write
         self.ws = self.dir / "ws"
         (self.ws / "tests").mkdir(parents=True)
         self.state = self.dir / "state"
@@ -1028,7 +1029,7 @@ class SymlinkedTempDir(unittest.TestCase):
     def test_s1_the_outcome_tests_hold_under_a_symlinked_temp_dir(self):
         with tempfile.TemporaryDirectory() as td:
             real = Path(td) / "real-tmp"
-            real.mkdir()
+            real.mkdir(mode=0o700)
             alias = Path(td) / "alias-tmp"
             alias.symlink_to(real)
             env = dict(os.environ, TMPDIR=str(alias))
@@ -1326,7 +1327,7 @@ class BreakTest77f302e(Base):
         p = subprocess.run([str(home / "bin" / exe.name), "-c", code], text=True, capture_output=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         r = json.loads(p.stdout)
-        self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
+        self.assertEqual((r["rc"], r["stdout"].rsplit(maxsplit=1)), (0, [str(home), "False"]), r)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")

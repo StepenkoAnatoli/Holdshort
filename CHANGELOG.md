@@ -6,15 +6,15 @@
   - *Routing report.* It refuses a run in which a call's cost is not its tokens at the price sheet that the protocol pins. A changed cost was accepted if the total was changed with it, and the cost decides the proposal. If that very sheet is not there, the report says on stderr that the costs were not checked. The committed report is unchanged.
   - *Grok calibration launcher.* A file such as `json.py` beside `calibrate66.py` ran before any pin was checked. The launcher now takes the repository's folders off the import path first, as the Claude launcher does.
   - *Grok messages.* `dispatch.py` answers Ctrl-C with one message and exit 130, not a traceback of its own. `apply_files.py` says when a reply has no FILE block. `run_checks.py --help` names the time that a check really gets.
-  - *Tests.* Two test files pass under umask 002. The test of a log that is written all the time no longer depends on how busy the machine is.
+  - *Tests.* Five test files pass under umask 002. The test of a log that is written all the time no longer depends on how busy the machine is.
   - *READMEs.* `--private-dir`, a repeated `--after` or `--calibration`, what the averages of `plan --after` count, qualification since `qualified-at`, and another user's inputs folder when `route.py` runs as root.
 - **Leftover fixes of the gate, the commit hook and the red proof tool.**
   - *Commit hook.* Where the disk has no room for the gate's checkout, the refusal says what to do: make room, or set `TMPDIR` to a directory on another disk. git says only "unable to write file".
-  - *`tools/red_proof.py`.* `--help` to a closed stdout or a full disk exits 2, as lost output does everywhere else in it; it exited 0.
+  - *`tools/red_proof.py`.* `--help` to a closed stdout or a full disk exits 2, as lost output does everywhere else in it; it exited 0 (for a full disk only with unbuffered output).
   - *Tests.* The test of the required CI check reads `path: |`, plain lists and versions, and still refuses a hidden `if:`. Two crash tests no longer hang under a `TMPDIR` with a space, the calibration evidence test runs in a read-only checkout, and `test_grok_kept_inputs.py` says how often it ran `route.py` again for an ELOOP that did not stay.
   - *This file.* Five lines that were no longer true are put right.
 - **Small leftovers in the checks and tools.** No verdict of a check changes.
-  - *One line instead of a traceback* for a file that cannot be read or written: `pilot_close.py` and `pilot_report.py` (price sheet, assignments map, live-fill sheet), `live_fill_tally.py --import`, `gen_live_fill_sheet.py --force`.
+  - *One line instead of a traceback* for a file that cannot be read: `pilot_close.py` (price sheet, assignments map, live-fill sheet), `pilot_report.py` (price sheet), `live_fill_tally.py --import`; and for one that cannot be written: `gen_live_fill_sheet.py --force`.
   - *App store watcher.* It saves its state after each scan, so one that is stopped or killed does not repeat its alerts. A state that cannot be saved is said once.
   - *Worker cleanup.* Where a Brief may be another registry's worker's, the refusal says how to tell and what a wrong guess removes.
   - *Also.* `open_store(":memory:")` makes no file again. `validate_skills.py` calls a YAML list unsupported, not malformed. The tests of the credential check pass whatever `PYTHONIOENCODING` is, those of the model comparison in a folder with a space.

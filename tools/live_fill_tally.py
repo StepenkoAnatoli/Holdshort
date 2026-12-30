@@ -9,7 +9,7 @@ Reads tools/live_fill_sheet.json and prints:
 Exit codes: 0 = tally printed (sheet state is honest, however empty);
 1 = integrity violation (an observation marked filled but carrying
 'not_measured' fields, or a filled arm under target) — never silence a
-lie; 2 = sheet missing/corrupt.
+lie; 2 = sheet missing/corrupt, or another input of `--import` cannot be read.
 
 Slot-filling should NOT be hand-edited: `--import <ledger> --assignments <map.json>`
 records observations mechanically from the real pilot ledger lines (in file order,

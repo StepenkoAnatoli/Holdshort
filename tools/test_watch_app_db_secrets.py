@@ -751,6 +751,18 @@ class Watcher(unittest.TestCase):
                     app / "projects" / "p1" / "desktop-v2.db").write_bytes(b"clean too"))
             self.assertEqual((code, scans, len(tries), said.count("the state cannot be saved")), (0, 2, 3, 1), said)
 
+    def test_w23_a_state_that_is_never_saved_changes_no_verdict(self):
+        """The last save, at the end, was not guarded: a traceback and exit 1, which says that a secret was found."""
+        for data, verdict in ((b"clean", 0), (FAKE.encode(), 1)):
+            for how in (("--once",), ("--max-scans", "1")):
+                with self.subTest(verdict=verdict, how=how[0]), tempfile.TemporaryDirectory() as td:
+                    app, state = make_app(Path(td), {"desktop-v2.db": data}), Path(td) / "s.json"
+                    state.mkdir()       # nothing can be written over a folder
+                    r = self._run(app, *how, "--state", str(state), "--baseline", str(self.empty_baseline))
+                    self.assertEqual((r.returncode, (r.stdout + r.stderr).count("the state cannot be saved")), (verdict, 1),
+                                     r.stdout + r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
