@@ -431,6 +431,7 @@ class CredentialHygiene(unittest.TestCase):
         patched = mock.patch.dict(os.environ, {"HOME": home.name, "USERPROFILE": home.name})
         patched.start()
         self.addCleanup(patched.stop)
+        os.environ.pop("PYTHONIOENCODING", None)    # the caller's: the check's output is read in the locale's encoding
 
     # C1 -------------------------------------------------------------------
     def test_c1_non_windows_surface_is_na_and_token_presence_not_guessed(self):
@@ -5322,6 +5323,13 @@ class CredentialHygiene(unittest.TestCase):
                 baseline.unlink()
                 baseline.symlink_to(baseline.name)
                 self.assertEqual(self.judged(tmp, [], ["gh:h.example:me"], *update)[0], 2)
+
+    def test_c94_the_suite_does_not_take_the_callers_output_encoding(self):
+        """With PYTHONIOENCODING=cp1252 the check wrote its dash as a byte that is no UTF-8, and 116 tests failed."""
+        done = subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                               "CredentialHygiene.test_c9_unrecognized_hosts_yml_fails_closed"],
+                              capture_output=True, timeout=120, env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 if __name__ == "__main__":

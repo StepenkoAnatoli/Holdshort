@@ -105,6 +105,10 @@ It keeps a fixed list of fields and checks every text among them, prints the nam
 sha256 of the original (`source-results-sha256`). It refuses an incomplete run and never writes over a file; outside Windows this
 needs a file system with hard links.
 
+Both commands check every call's cost against its tokens and the price sheet that the protocol pins. If this checkout no longer has
+that very sheet, both say on stderr that the costs were not checked. If the tool is killed while it writes, a hidden
+`.<name>.<hex>.part` file can stay beside the file it was to write: delete it.
+
 The report on the six Claude runs of 2026-12-29 is `claude-anthropic/2026-12-29-v2/routing-report.md`. The gate checks that it is
 what the runs beside it give (`--check`), against the protocol copy there, so the check still holds when the pinned protocol
 changes.

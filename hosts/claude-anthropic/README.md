@@ -224,6 +224,7 @@ each time. Before the first: the reviewed billing record and the key (section ab
 ```bash
 C="python3 hosts/claude-anthropic/calibrate66_claude.py"; D=~/claude-calibration-v2; mkdir -p "$D"   # not the folder of older runs
 RUN="--qualification /path/to/record.json --request-log $D/requests.jsonl"
+# RUN="$RUN --private-dir /path/to/calibration"               # if the private tasks are not in the default folder
 
 $C plan                                                      # offline, no key: read it before each run
 $C run --models claude-haiku-5-5  --out "$D/haiku55"  --budget-usd 0.40  $RUN
@@ -238,7 +239,11 @@ $C run --models claude-fable-5-2  --out "$D/fable52"  --budget-usd 27.00 $RUN
 The block is for bash: zsh does not split `$C` and `$RUN` into words. Start nothing else that spends from this ledger during a
 run: near the stop-at, another run's or dispatch's open reservation can stop it.
 
-`--private-dir` names the private tasks when they are not in the default folder.
+`--private-dir` names the private tasks. The default is `$HOLDSHORT_PRIVATE_DIR` or, without it,
+`/workspace/holdshort-private/calibration`; `run --help` shows it. The path must have no spaces, since `$RUN` is split into words.
+
+`plan --after` and `policy --calibration` take several folders after one flag, as above. If the flag is given twice, only the
+last one's folders are read, without a warning.
 
 ### What it costs
 
@@ -260,7 +265,8 @@ run: near the stop-at, another run's or dispatch's open reservation can stop it.
   certain.
 - **"Realistic" is an assumption, made before the runs**: 600 to 2,500 output tokens per call, thinking included. The runs of
   2026-12-29 under version 2 used 758 (Haiku 5.5), 525 (Sonnet 5.5), 619 (Opus 5.5), 417 (Sonnet 5.6), 445 (Opus 5.6) and 1,167
-  (Fable 5.2) on average, over the 66 tasks and 12 repeats, and cost $0.04, $0.53, $1.21, $0.45, $0.93 and $4.13.
+  (Fable 5.2) on average, over the 66 tasks and 12 repeats (`plan --after` counts the short headroom probe too, so its averages are 3 to
+  12 lower), and cost $0.04, $0.53, $1.21, $0.45, $0.93 and $4.13.
 - The stop-at and the $50.00 hard cap count everything in this user's Anthropic ledger, dispatches included: `plan` says what is left.
 - The budgets in the commands above are a little more than what each model reserves in all, so none of them cuts a run off.
 - `--budget-usd` limits what this run's own calls may cost. Other runs on the ledger do not change it; the stop-at holds as well.

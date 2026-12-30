@@ -573,6 +573,7 @@ def live_fixtures(dst: Path) -> None:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))   # under 002 every ledger made here is one that others may write
         self._td = tempfile.TemporaryDirectory()
         self.dir = Path(self._td.name)
 

@@ -2002,10 +2002,13 @@ class PrivateTaskSetReview(Temp):
     def test_a_private_file_that_resolves_into_the_repository_refuses(self):
         outside = Path(tempfile.mkdtemp(dir=self.tmp))
         (outside / "link").symlink_to(REPO / "tests/fixtures/model-comparison")
-        for base, relative in ((REPO.parent, f"{REPO.name}/tests/fixtures/model-comparison/tasks-v1.json"),
+        # a repository of its own name: the checkout's can hold a space, which private_path may not
+        root = Path(tempfile.mkdtemp(dir=self.tmp)) / "repository"
+        shutil.copytree(REPO / "tests/fixtures/model-comparison", root / "tests/fixtures/model-comparison")
+        for base, relative in ((root.parent, f"{root.name}/tests/fixtures/model-comparison/tasks-v1.json"),
                                (outside, "link/tasks-v1.json")):
             with self.subTest(relative=relative), self.assertRaisesRegex(cm.ManifestError, "outside the repository"):
-                cm.pinned_path({"private_path": relative, "sha256": "0" * 64}, REPO,
+                cm.pinned_path({"private_path": relative, "sha256": "0" * 64}, root,
                                {cm.PRIVATE_TASKS_ENV: str(base)})
 
     def test_a_private_file_that_resolves_outside_the_private_directory_refuses(self):

@@ -257,6 +257,7 @@ def reply(model=MODEL, provider="xAI", usage="default", content="=== FILE: txncl
 
 class Base(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))   # under 002 every state folder made here is one that others may write
         self._td = tempfile.TemporaryDirectory()
         self.dir = Path(self._td.name)
         self.ws = self.dir / "ws"

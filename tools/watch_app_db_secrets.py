@@ -31,6 +31,9 @@ Design, in one place:
     next cycle; an *unscannable* store (over the size cap) is reported and marks the pass
     incomplete, so "no new hits" is never read as "clean" — the check's fail-closed rule,
     kept here. Only a broken baseline or configuration is fatal (exit 2).
+    A state that cannot be saved ends no watch and is said once, where there is room to
+    say it. So is a log that cannot be written, unless the line is an alert: then the
+    watch ends with the error.
 
 Usage:
     python tools/watch_app_db_secrets.py                     # watch until Ctrl-C
@@ -303,22 +306,38 @@ def main(argv: list[str] | None = None) -> int:
         os.environ[cads.APP_DIR_ENV] = str(args.db_dir)
 
     log = None
+
+    def log_line(line: str) -> None:
+        data = (line + os.linesep).encode("utf-8", "backslashreplace")
+        while data:             # unbuffered: what a full disk refused is not kept for a later close to fail on
+            data = data[log.write(data):]
+
     if args.log is not None:
         args.log.parent.mkdir(parents=True, exist_ok=True)
         # backslashreplace: the log stays valid UTF-8 with real Unicode, and a path the OS handed over as surrogate
         # escapes (an ASCII locale, or bytes that are not UTF-8) is written as \udcXX, the same escape json.dumps writes
         # in the state file. Strict UTF-8 raised on it: the startup line, a WARN or an alert ended the watch before
         # the alert was recorded or its --on-new notifier ran.
-        log = args.log.open("a", encoding="utf-8", errors="backslashreplace")
+        # One that cannot be opened at all is a wrong option, and fatal. Held open: a FIFO's reader ends at a close.
+        log = args.log.open("ab", buffering=0)
+    log_failed = False
 
-    def emit(line: str) -> None:
+    def emit(line: str, alert: bool = False) -> None:
+        nonlocal log_failed
         # _say, not print: on an ASCII console an alert's ellipsis and em dash raised out of print() before the log
         # line, the digest's record and the --on-new notifier, and the exception ended the watch
         line = cads.user_checkout.one_line(line)
         _say(line, flush=True)
         if log is not None:
-            log.write(line + "\n")
-            log.flush()
+            try:
+                log_line(line)
+            except OSError as e:        # a full disk, say
+                if not log_failed:
+                    log_failed = True
+                    _say(f"watch_app_db_secrets: the log {args.log} cannot be written ({e}): lines are missing from it",
+                         file=sys.stderr)
+                if alert:       # not recorded as alerted, so it comes again: no alert goes missing from the log in silence
+                    raise
 
     warned: set[str] = set()
 
@@ -375,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         new_alerts = [h for h in fresh if h[3] not in alerted]
         for store, name, offset, digest in sorted(new_alerts, key=lambda h: (str(h[0]), h[2])):
             ts = now_iso()
-            emit(alert_line(store, name, offset, digest, ts))
+            emit(alert_line(store, name, offset, digest, ts), alert=True)
             alerted[digest] = {"class": name, "store": str(store), "first_seen": ts}
             alerts += 1
             if args.on_new:
@@ -387,6 +406,17 @@ def main(argv: list[str] | None = None) -> int:
         verdict = 1 if fresh else (2 if incomplete else 0)
         return len(fresh), incomplete
 
+    def record() -> None:
+        """Save the state after every scan and at the end. A state that cannot be saved is said, and changes no verdict."""
+        state.update({"alerted": alerted, "scans": scans, "alerts": alerts, "last_scan": now_iso()})
+        try:
+            save_state(args.state, state)
+        except OSError as e:
+            try:
+                warn([f"the state cannot be saved ({e}): alerts may repeat after a restart"])
+            except OSError:
+                pass        # stdout, or --log and stderr, are on the same full disk: that is no reason to stop watching
+
     if args.once:
         stores, unlisted = list_stores(app_dir)
         if not stores and unlisted is None:
@@ -394,9 +424,8 @@ def main(argv: list[str] | None = None) -> int:
                  f"{cads.STORE_GLOB} stores")
             return 0
         one_pass(stores, unlisted, "once")
-        state.update({"alerted": alerted, "scans": scans + 1, "alerts": alerts,
-                      "last_scan": now_iso()})
-        save_state(args.state, state)
+        scans += 1
+        record()
         return verdict
 
     emit(f"{now_iso()} watching {app_dir} ({cads.STORE_GLOB}); poll {args.poll:g}s, "
@@ -423,15 +452,14 @@ def main(argv: list[str] | None = None) -> int:
                 last_scan = time.monotonic()
                 first_sig = sig     # as it was before the pass: what changed during it was not all read, and is due
                 quiet_since = None
+                record()        # now, not only at the end: a watcher that is killed must not repeat its alerts
                 if args.max_scans and scans >= args.max_scans:
                     break
             time.sleep(max(args.poll, 0.01))
     except KeyboardInterrupt:
         emit(f"{now_iso()} stopped: {scans} scan(s), {alerts} alert(s)")
     finally:
-        state.update({"alerted": alerted, "scans": scans, "alerts": alerts,
-                      "last_scan": now_iso()})
-        save_state(args.state, state)
+        record()
         if log is not None:
             log.close()
     return verdict

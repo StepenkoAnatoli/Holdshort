@@ -700,6 +700,34 @@ class LiveFill(unittest.TestCase):
                                                                               "def replace_atomically(", 1)
                 self.assertEqual(copy_, own)
 
+    def test_an_import_whose_input_cannot_be_read_ends_with_one_line(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(gen.main(["--out-dir", td]), 0)
+            sheet, ledger, cut = Path(td) / "live_fill_sheet.json", Path(td) / "l.jsonl", Path(td) / "cut.json"
+            ledger.write_text("", encoding="utf-8")
+            cut.write_text('{"L-001": ', encoding="utf-8")
+            before = sheet.read_bytes()
+            for what, at, given in (("ledger", Path(td) / "none.jsonl", {"--import": Path(td) / "none.jsonl"}),
+                                    ("assignments map", cut, {}), ("sheet", cut, {"--sheet": cut})):
+                args = {"--sheet": sheet, "--import": ledger, "--assignments": cut, **given}
+                with self.subTest(what), mock.patch("sys.stderr", io.StringIO()) as said:
+                    self.assertEqual(tally.main([str(x) for pair in args.items() for x in pair]), 2)
+                    self.assertIn(f"{what} {at} cannot be read", said.getvalue())
+            self.assertEqual(sheet.read_bytes(), before)
+            sheet.write_text("{}", encoding="utf-8")    # an invalid sheet is said first, with its own exit code
+            for given in ({}, {"--import": Path(td) / "none.jsonl"}):
+                args = {"--sheet": sheet, "--import": ledger, "--assignments": cut, **given}
+                with self.subTest("invalid", **{k[2:]: v for k, v in given.items()}), mock.patch("sys.stderr", io.StringIO()) as said:
+                    self.assertEqual(tally.main([str(x) for pair in args.items() for x in pair]), 1)
+                    self.assertIn("existing sheet is invalid", said.getvalue())
+
+    def test_a_forced_write_that_fails_says_so(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch("sys.stderr", io.StringIO()) as said:
+            (Path(td) / "live_fill_sheet.csv").mkdir()
+            self.assertEqual(gen.main(["--force", "--out-dir", td]), 1)
+            self.assertIn("live_fill_sheet: FAILED", said.getvalue())
+            self.assertIn("run it again with --force", said.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

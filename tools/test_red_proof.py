@@ -440,6 +440,7 @@ class Python(Repo):
         self.two(suite(WANT))
         usage = [sys.executable, str(TOOL), "--no-such-option"]
         refused = self.command(fix="no-such-commit")
+        asked = [sys.executable, str(TOOL), "--help"]
         cases = [("plain", None, None, 0), ("stdout gone", "gone", None, 2), ("both gone", "gone", "gone", 2),
                  ("stderr gone", None, "gone", 2), ("stdout shut", "shut", None, 2), ("stderr shut", None, "shut", 0)]
         if os.path.exists("/dev/full"):
@@ -457,7 +458,7 @@ class Python(Repo):
         whole = {}
         for unbuffered in ({}, {"PYTHONUNBUFFERED": "1"}):
             for what, out, err, code in cases:
-                for command, want in ((self.command(), code), (usage, 2), (refused, 2)):
+                for command, want in ((self.command(), code), (usage, 2), (refused, 2), (asked, 2 if out else 0)):
                     with self.subTest(what, command=command[2], unbuffered=unbuffered, want=want):
                         p = subprocess.run(command, cwd=self.repo, env={**self.env(), **unbuffered}, text=True, timeout=300,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -467,7 +468,7 @@ class Python(Repo):
                         self.assertNotIn("may hold local paths", p.stdout)
                         if not out:     # break test of ce7081d5: a second verdict, for a lost stderr
                             self.assertEqual(p.stdout, whole.setdefault(tuple(command), p.stdout))
-                            self.assertEqual(p.stdout.count("red proof: "), 0 if command == usage else 1)
+                            self.assertEqual(p.stdout.count("red proof: "), 0 if command in (usage, asked) else 1)
                         self.assertEqual(os.listdir(self.tmp), [])
                         if out and not err and command == self.command():
                             self.assertRegex(p.stderr.splitlines()[-1], "^red_proof: the report is not complete")

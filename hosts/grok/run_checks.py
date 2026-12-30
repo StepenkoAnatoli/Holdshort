@@ -821,7 +821,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--brief", type=Path, required=True)
     ap.add_argument("--state-dir", type=Path, required=True)
-    ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--timeout", type=int, default=120,
+                    help="seconds for the supervisor of each check. The check itself gets 10 s less, at least 1 s, and "
+                         f"never more than {CHECK_TIMEOUT_S} s (default: 120)")
     ap.add_argument("--outcome-out", type=Path, help="write the spec-v2 §10.3 outcome record (JSON) here")
     ap.add_argument("--decision", type=Path, help="the dispatched decision JSON, to bind the outcome record to it")
     ap.add_argument("--clear-quarantine", action="store_true",

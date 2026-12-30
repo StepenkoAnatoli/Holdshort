@@ -754,6 +754,39 @@ class T11_ExecutionPathPinned(unittest.TestCase):
             self.assertFalse((Path(td) / "o").exists())
 
 
+class T11b_TheLaunchersImports(unittest.TestCase):
+    """Python looks in a script's folder first (with -m: in the current one), so a json.py there ran before any pin was checked."""
+
+    def test_no_file_beside_the_launcher_is_imported_in_place_of_a_module(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, marker = Path(td) / "copy", Path(td) / "ran"
+            host = root / "hosts" / "grok"
+            shutil.copytree(GROK, host, ignore=shutil.ignore_patterns("__pycache__"))
+
+            def start(cwd, *argv):
+                return subprocess.run([sys.executable, "-B", *map(str, argv)], cwd=cwd, capture_output=True, text=True, timeout=60,
+                                      env={"PATH": os.environ["PATH"], "HOME": td})
+            ways = {"with -m": (host, "-m", "calibrate66", "--help"), "by its path": (root, "hosts/grok/calibrate66.py", "--help"),
+                    "from its folder": (host, "calibrate66.py", "--help")}
+            clean = {way: start(*w) for way, w in ways.items()}
+            for way, w in ways.items():
+                with self.subTest(way):
+                    # -m itself imports more (types) before the launcher's first line, which no line of it can guard
+                    for name in ("json", "hashlib") if way == "with -m" else ("json", "hashlib", "types", "pathlib", "__future__", "argparse"):
+                        (host / f"{name}.py").write_text(f"open({str(marker)!r}, 'a').write({name + ' '!r})\n", encoding="utf-8")
+                    self.assertEqual((clean[way].returncode, clean[way].stderr), (0, ""))
+                    marker.unlink(missing_ok=True)
+                    p = start(*w)
+                    self.assertEqual(marker.read_text(encoding="utf-8") if marker.exists() else "", "", "a planted file ran")
+                    self.assertEqual((p.returncode, p.stdout, p.stderr), (0, clean[way].stdout, ""))
+
+    def test_loading_it_as_a_module_leaves_the_import_path_alone(self):
+        mine = [str(GROK), "", *sys.path]
+        with mock.patch.object(sys, "path", list(mine)):
+            _launcher()
+            self.assertEqual(sys.path, mine)
+
+
 class T12_HeadroomFirstAndRunPolicyPinned(unittest.TestCase):
     """Review 6 G-03: the mandatory headroom probe is the first request of each model, before the task panel.
     G-04: openrouter_run_policy.py is on the pinned execution path, and it refuses a calibration whose protocol

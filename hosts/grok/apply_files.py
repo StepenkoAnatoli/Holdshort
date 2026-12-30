@@ -340,6 +340,8 @@ def main() -> int:
         print(shown(f"written:   {w}"))
     for rel, why in discarded:
         print(shown(f"discarded: {rel} ({why})"))
+    if not written and not discarded:
+        print("nothing applied: the reply has no FILE block", file=sys.stderr)
     return 0 if written and not discarded else 1
 
 

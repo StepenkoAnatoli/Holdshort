@@ -1191,9 +1191,11 @@ class RequiredCheck(unittest.TestCase):
                 continue
             key = re.fullmatch(r"( *(?:- +)?)([A-Za-z_][A-Za-z0-9_-]*):(?: +(.*))?", line)
             value = key[3] or "" if key else ""
-            if key and (key[2], value) == ("run", "|"):
+            if key and key[2] != "if" and value == "|":
                 script = len(key[1])
-            elif not key or re.match(r"[{&*!?|>]|\[(?![A-Za-z0-9_, -]*\]$)", value):
+            elif re.fullmatch(r" *- +[\w./-]+", line):       # an item of a plain list
+                continue
+            elif not key or re.match(r"""[{&*!?|>]|\[(?![\w./"', -]*\]$)""", value):
                 self.fail(f"the required check's jobs keep to plain `key: value` lines, which this test can read: {line!r}")
             elif key[2] == "if":
                 found.append(value)
@@ -1217,6 +1219,17 @@ class RequiredCheck(unittest.TestCase):
             self.assertIn(runs, needed)
             self.assertNotIn("continue-on-error", needed)
             self.assertEqual(self.conditions(needed), conditions, name)
+
+    def test_ordinary_steps_are_read_and_hidden_conditions_are_not_missed(self):
+        for ordinary in ("        with:\n          path: |\n            a\n            if: b\n          name: x\n",
+                         '        python: ["3.10", "3.14"]\n', "        os:\n          - ubuntu-22.04\n          - macos-15\n"):
+            with self.subTest(ordinary):
+                self.assertEqual(self.conditions(ordinary), [])
+                self.assertEqual(self.conditions(ordinary + "      - if: failure()\n        run: |\n          x\n"), ["failure()"])
+        for hidden in ("        if: |\n          false\n", '        "if": false\n', "      - {run: x, if: false}\n",
+                       "        ? if\n        : false\n", '        steps: [{"if": "false"}]\n', "        path: >\n          a\n"):
+            with self.subTest(hidden), self.assertRaisesRegex(AssertionError, "keep to plain"):
+                self.conditions(hidden)
 
     @unittest.skipIf(sys.platform == "win32", "the job runs on Linux")
     def test_it_is_green_only_when_all_succeeded(self):
@@ -3219,6 +3232,8 @@ class CalibrationPackRoots(unittest.TestCase):
         self.user.mkdir()
         self.folder = self.tmp / "evidence" / self.EVIDENCE.name
         shutil.copytree(self.EVIDENCE, self.folder)
+        for path in (self.folder, self.folder / "protocol.json"):   # a read-only checkout's copy is read-only too
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
         self.protocol = json.loads((self.folder / "protocol.json").read_text(encoding="utf-8"))
         pack = self.protocol["subject_pack"]
         self.kit_manifest = (gate.REPO_ROOT / "tools" / "calibration" / "subject-pack" / pack["kind"]

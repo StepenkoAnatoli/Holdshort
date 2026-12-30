@@ -718,7 +718,8 @@ wt_git() {
     -c core.ignoreStat=false -c core.symlinks=true -c core.autocrlf=false -c core.eol=lf "$@"
 }
 wt_git read-tree --no-recurse-submodules --no-sparse-checkout --reset -u "$TREE" \
-  || refuse "cannot check out the content being committed"
+  || refuse "cannot check out the content being committed (git's message is above; where the disk is full," \
+            "make room on it, or set TMPDIR to a directory on another)"
 CHECKED="$(wt_git write-tree)" && [ "$CHECKED" = "$TREE" ] \
   || refuse "the gate's checkout does not hold the content being committed"
 # Every entry is an ordinary checked-out file ("H"): none skipped by sparse

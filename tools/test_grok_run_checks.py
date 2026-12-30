@@ -81,6 +81,7 @@ class Base(unittest.TestCase):
         # only the harness's own temp base is resolved (macOS reaches /tmp and /var through symlinks, which the
         # quarantine walk refuses); the symlinks a test builds stay as built (GPT on 7519b31)
         self.dir = Path(os.path.realpath(self._td.name))
+        self.addCleanup(os.umask, os.umask(0o022))   # under 002 every state folder made here is one that others may write
         self.ws = self.dir / "ws"
         (self.ws / "tests").mkdir(parents=True)
         self.state = self.dir / "state"
@@ -1028,7 +1029,7 @@ class SymlinkedTempDir(unittest.TestCase):
     def test_s1_the_outcome_tests_hold_under_a_symlinked_temp_dir(self):
         with tempfile.TemporaryDirectory() as td:
             real = Path(td) / "real-tmp"
-            real.mkdir()
+            real.mkdir(mode=0o700)
             alias = Path(td) / "alias-tmp"
             alias.symlink_to(real)
             env = dict(os.environ, TMPDIR=str(alias))
@@ -1326,7 +1327,7 @@ class BreakTest77f302e(Base):
         p = subprocess.run([str(home / "bin" / exe.name), "-c", code], text=True, capture_output=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         r = json.loads(p.stdout)
-        self.assertEqual((r["rc"], r["stdout"].split()), (0, [str(home), "False"]), r)
+        self.assertEqual((r["rc"], r["stdout"].rsplit(maxsplit=1)), (0, [str(home), "False"]), r)
 
 
 @unittest.skipUnless(SANDBOX_OK, "bubblewrap sandbox not available (run_checks.py runs no check without it)")
@@ -1887,23 +1888,27 @@ class ChecksRunOnACopy(Base):
             left, work = self.copy()
         self.assertEqual((left, (work / "f").exists()), (["'f' (Input/output error)"], False))
 
-    def test_l7_a_log_that_is_written_all_the_time_is_copied_and_named(self):
-        # so large that the writer gets its turn in each copy, on a busy machine too (with 2 MB: 23 of 30 runs red)
-        (self.ws / "log").write_bytes(b"line\n" * 20_000_000)
-        (self.ws / "c.py").write_text("assert open('log').read().startswith('line\\nline\\n')\n")
-        brief, stop = self.brief("python3 c.py"), threading.Event()
+    def test_l6b_the_help_names_the_limit_a_check_really_gets(self):
+        p = subprocess.run(self.cmd("--help"), capture_output=True, text=True, timeout=60)
+        self.assertIn(f"gets 10 s less, at least 1 s, and never more than {RC.CHECK_TIMEOUT_S} s", " ".join(p.stdout.split()))
 
-        def log():
-            with open(self.ws / "log", "ab", buffering=0) as fh:
-                while not stop.is_set() and fh.tell() < 400 << 20:
-                    fh.write(b"line\n")
-        t = threading.Thread(target=log)
-        t.start()
-        try:
-            p, rec = self.run_checks(brief)
-        finally:
-            stop.set()
-            t.join()
+    def test_l7_a_log_that_is_written_all_the_time_is_copied_and_named(self):
+        # the line comes from the copying process itself, after each read of the log and before it looks whether the log has
+        # changed: a writer beside it does not get its turn in each copy on a busy machine
+        (self.ws / "log").write_bytes(b"line\n" * 20)
+        (self.ws / "c.py").write_text("assert open('log').read().startswith('line\\nline\\n')\n")
+        log = str(self.ws / "log")
+        written = ("real = rc._copy_data\n"
+                   "def copy_data(src, out, st):\n"
+                   "    size = real(src, out, st)\n"
+                   f"    if rc.os.path.samestat(st, rc.os.stat({log!r})):\n"
+                   f"        with open({log!r}, 'ab') as fh:\n            fh.write(b'line\\n')\n"
+                   "    return size\n"
+                   "rc._copy_data = copy_data\n")
+        driver = QDRIVER.replace("rc.TEST_QUARANTINE_ROOT", written + "rc.TEST_QUARANTINE_ROOT")
+        with mock.patch.object(sys.modules[__name__], "QDRIVER", driver):
+            p, rec = self.run_checks(self.brief("python3 c.py"))
+        self.assertEqual((self.ws / "log").stat().st_size, 5 * (20 + RC.COPY_TRIES), "a line in each copy")
         self.assertEqual((rec["evidence"]["checks"][0]["status"], rec["evidence"]["not-in-the-copy"], rec["evidence"]["changed-while-copied"]), ("advisory-pass", [], ["'log'"]))
         self.assertIn("  changed while it was copied, and is there as it was last read: 'log'\n", p.stdout)
 

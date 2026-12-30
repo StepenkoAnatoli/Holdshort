@@ -37,6 +37,13 @@ posix = unittest.skipIf(os.name == "nt", "links and file rights are POSIX's here
 
 
 class KeptInputs(unittest.TestCase):
+    again = 0       # how often route() was run again for an ELOOP that did not stay
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.again:       # said, as a route.py that refuses only sometimes would look the same
+            print(f"note: route.py was run again {cls.again} time(s) for an ELOOP that did not stay", file=sys.stderr)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="test-grok-kept-")
         self.addCleanup(folder.cleanup)
@@ -71,6 +78,17 @@ class KeptInputs(unittest.TestCase):
         self.assertFalse(self.out.exists())
         if self.inputs.is_dir():
             self.assertEqual([n for n in os.listdir(self.inputs) if n.endswith(".part")], [])
+
+    @posix
+    def test_as_root_another_users_folder_is_shut_too_and_stays_theirs(self):
+        if os.geteuid() != 0:
+            self.skipTest("only root can make another user's folder")
+        self.inputs.mkdir()
+        os.chown(self.inputs, 65534, 65534)
+        os.chmod(self.inputs, 0o755)
+        self.kept()
+        st = self.inputs.stat()
+        self.assertEqual((st.st_uid, stat.S_IMODE(st.st_mode)), (65534, 0o700))
 
     def test_git_add_stages_the_decision_and_none_of_its_inputs(self):
         def git(*args):
@@ -229,11 +247,26 @@ class KeptInputs(unittest.TestCase):
 
     def route_where_followed(self, out: Path) -> subprocess.CompletedProcess:
         """route() again where it met ELOOP on a path that the system is then seen to follow. One that stays is returned."""
-        for _ in range(5):
-            p = self.route(out)
+        p = self.route(out)
+        for _ in range(4):
             if os.strerror(errno.ELOOP) not in p.stdout or not self.follows(out):
                 break
+            KeptInputs.again += 1
+            p = self.route(out)
         return p
+
+    @posix
+    def test_a_run_again_is_counted_and_said(self):
+        def answer(text):
+            return subprocess.CompletedProcess([], 1, text, "")
+        refusal = answer(os.strerror(errno.ELOOP))
+        for answers, count in (([answer("")], 0), ([refusal, answer("")], 1), ([refusal] * 5, 4)):
+            with self.subTest(count), mock.patch.object(KeptInputs, "again", 0), \
+                    mock.patch.object(self, "route", side_effect=answers), contextlib.redirect_stderr(io.StringIO()) as said:
+                self.route_where_followed(self.dir)
+                KeptInputs.tearDownClass()
+                self.assertEqual(said.getvalue(), count and f"note: route.py was run again {count} time(s) "
+                                 "for an ELOOP that did not stay\n" or "")
 
     def longest(self, name: str, end: str, step=lambda before: before) -> int:
         """Makes the links name1 -> end, name2 -> step(name1), ... and says how many of them the system still follows

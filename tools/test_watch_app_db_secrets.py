@@ -715,6 +715,121 @@ class Watcher(unittest.TestCase):
                 self.assertNotIn("\nforged", text)
                 self.assertIn("x\\nforged\\x1b[2K", text)
 
+    # W23 ------------------------------------------------------------------
+    def test_w23_a_watcher_that_is_killed_does_not_repeat_its_alert(self):
+        """The state was saved only at the end, which SIGTERM (a service that is stopped) does not reach."""
+        with tempfile.TemporaryDirectory() as td:
+            app, state = make_app(Path(td), {"desktop-v2.db": b"pasted " + FAKE.encode()}), Path(td) / "s.json"
+            cmd = [sys.executable, str(Path(watch.__file__).resolve()), "--db-dir", str(app), "--baseline",
+                   str(self.empty_baseline), "--state", str(state), "--poll", "0.05", "--debounce", "0"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            try:
+                deadline = time.monotonic() + 60
+                while not state.exists() and time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.05)
+            finally:
+                proc.terminate()
+                first = proc.communicate(timeout=60)[0]
+            self.assertEqual(first.count(" NEW "), 1, first)
+            self.assertEqual(len(json.loads(state.read_text(encoding="utf-8"))["alerted"]), 1)
+            again = subprocess.run([*cmd, "--max-scans", "1"], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            self.assertEqual((again.returncode, again.stdout.count(" NEW ")), (1, 0), again.stdout + again.stderr)
+
+    def test_w23_a_state_that_cannot_be_saved_is_said_once_and_ends_no_watch(self):
+        with tempfile.TemporaryDirectory() as td:
+            app, tries, real = make_app(Path(td), {"desktop-v2.db": b"clean"}), [], watch.save_state
+
+            def full(path, doc):
+                tries.append(1)
+                if len(tries) < 3:
+                    raise OSError(28, "No space left on device")
+                real(path, doc)
+            with mock.patch.object(watch, "save_state", full):
+                code, said, scans = self._watch_for(td, app, 6, lambda n: n == 1 and (
+                    app / "projects" / "p1" / "desktop-v2.db").write_bytes(b"clean too"))
+            self.assertEqual((code, scans, len(tries), said.count("the state cannot be saved")), (0, 2, 3, 1), said)
+
+    def test_w23_a_state_that_is_never_saved_changes_no_verdict(self):
+        """The last save, at the end, was not guarded: a traceback and exit 1, which says that a secret was found."""
+        for data, verdict in ((b"clean", 0), (FAKE.encode(), 1)):
+            for how in (("--once",), ("--max-scans", "1")):
+                with self.subTest(verdict=verdict, how=how[0]), tempfile.TemporaryDirectory() as td:
+                    app, state = make_app(Path(td), {"desktop-v2.db": data}), Path(td) / "s.json"
+                    state.mkdir()       # nothing can be written over a folder
+                    r = self._run(app, *how, "--state", str(state), "--baseline", str(self.empty_baseline))
+                    self.assertEqual((r.returncode, (r.stdout + r.stderr).count("the state cannot be saved")), (verdict, 1),
+                                     r.stdout + r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_w23_a_log_on_the_same_full_disk_ends_no_watch(self):
+        """The warning that the state cannot be saved went to a log that is as full, and that ended the watch with exit 1."""
+        loop = ("--max-scans", "2", "--poll", "0.01", "--heartbeat", "0.05")
+        for data, how in ((b"clean", ("--once",)), (b"clean", loop), (FAKE.encode(), ("--once",)), (FAKE.encode(), loop)):
+            with self.subTest(clean=data == b"clean", how=how[0]), tempfile.TemporaryDirectory() as td:
+                app, state = make_app(Path(td), {"desktop-v2.db": data}), Path(td) / "s.json"
+                state.mkdir()
+                r = self._run(app, *how, "--state", str(state), "--log", "/dev/full", "--baseline", str(self.empty_baseline))
+                self.assertEqual(r.stderr.count("the log /dev/full cannot be written"), 1, r.stdout + r.stderr)
+                if data == b"clean":
+                    self.assertEqual((r.returncode, r.stdout.count("the state cannot be saved")), (0, 1), r.stdout + r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                else:       # an alert that the log cannot take ends the watch: it is not recorded, and comes again
+                    self.assertEqual((r.returncode, r.stdout.count(" NEW ")), (1, 1), r.stdout + r.stderr)
+                    self.assertIn("No space left", r.stderr.splitlines()[-1])
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_w23_the_warning_about_the_state_ends_no_watch_wherever_it_goes(self):
+        """Stdout, or --log and stderr, on the full disk that cannot hold the state: main's watcher went on."""
+        for full in ("stdout", "stderr"):
+            with self.subTest(full), tempfile.TemporaryDirectory() as td:
+                app, state = make_app(Path(td), {"desktop-v2.db": b"clean"}), Path(td) / "s.json"
+                marker = Path(td) / "scans"
+
+                def save(path, doc):
+                    marker.write_text(str(doc["scans"]))
+                    raise OSError(28, "No space left on device")
+                argv = ["--db-dir", str(app), "--state", str(state), "--baseline", str(self.empty_baseline), "--poll", "0.01",
+                        "--debounce", "0", "--heartbeat", "0.02", "--max-scans", "3",
+                        *(["--log", "/dev/full"] if full == "stderr" else [])]
+                out = {"stdout": io.StringIO(), "stderr": io.StringIO()}
+
+                class Late:     # takes the start line; the disk is full from the first save on
+                    encoding = "utf-8"
+
+                    def write(self, text):
+                        if marker.exists():
+                            raise OSError(28, "No space left on device")
+                        return len(text)
+
+                    def flush(self):
+                        pass
+                out[full] = Late()
+                with mock.patch.object(watch, "save_state", save), mock.patch.dict(os.environ), \
+                        mock.patch("sys.stdout", out["stdout"]), mock.patch("sys.stderr", out["stderr"]):
+                    try:
+                        watch.main(argv)
+                    except OSError:
+                        pass
+                self.assertEqual(marker.read_text(), "3")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_w23_a_log_that_is_a_fifo_reaches_its_reader_to_the_end(self):
+        """Opened for each line, the reader ended at the first close, and the next open waited for ever: no scan was made."""
+        with tempfile.TemporaryDirectory() as td:
+            app, fifo = make_app(Path(td), {"desktop-v2.db": FAKE.encode()}), Path(td) / "log"
+            os.mkfifo(fifo)
+            reader = subprocess.Popen(["cat", str(fifo)], stdout=subprocess.PIPE, text=True, encoding="utf-8")
+            try:
+                r = subprocess.run([sys.executable, str(Path(watch.__file__).resolve()), "--db-dir", str(app), "--baseline",
+                                    str(self.empty_baseline), "--state", str(Path(td) / "s.json"), "--log", str(fifo),
+                                    "--max-scans", "1", "--poll", "0.05", "--debounce", "0"], capture_output=True, timeout=60)
+                self.assertEqual((r.returncode, reader.communicate(timeout=60)[0].count(" NEW ")), (1, 1), r.stderr)
+            finally:
+                reader.kill()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

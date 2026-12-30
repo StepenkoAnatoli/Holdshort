@@ -16,11 +16,20 @@ can edit it can do anything a local user can, which is out of scope.
 Usage: calibrate66.py --models x-ai/... --out DIR --request-log requests.jsonl --budget-usd 5
 (the spend ledger is this user's one ledger, openrouter.spend_ledger_path(); --ledger may name only it)
 """
-from __future__ import annotations
+import sys
+
+if __name__ == "__main__":
+    # Before any other import, `from __future__` included: Python looks in this script's folder first, so a json.py there
+    # would run before any pin is checked. As in hosts/claude-anthropic/calibrate66_claude.py: sys is built in, os is the
+    # module Python itself has loaded at its start, and an entry inside the repository, "" or a relative one goes.
+    os = sys.modules.get("os")
+    if os is None:
+        raise SystemExit("refusing: start this without -S, which leaves out what the launcher needs to guard its imports")
+    _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    sys.path[:] = [p for p in sys.path if os.path.isabs(p) and not (os.path.realpath(p) + os.sep).startswith(_root + os.sep)]
 
 import hashlib
 import json
-import sys
 import types
 from pathlib import Path
 

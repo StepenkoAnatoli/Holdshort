@@ -27,8 +27,12 @@ and 12 repeats, and a cost is tokens x the pinned price, compared with no invoic
 **The one failure.** Sonnet 5.6 failed `reg_render_table_align_truncate` (regression, 5 / 6), and failed it again each of the three times
 that the saved reply was graded anew. An independent check of the reply found that it does what the prompt says: the hidden test
 checks a case that the prompt does not mention. The other five models handled it as the test wants. The result stays as the protocol
-gives it, 65 of 66, but it says nothing against Sonnet 5.6. The 14 tasks with new hidden tests had been checked
-for such gaps before the runs; the other 52, this one among them, had not.
+gives it, 65 of 66, but it says nothing against Sonnet 5.6.
+
+**Cases that a prompt leaves open.** All 66 tasks have now been checked for them: the 14 with new hidden tests before the runs, the
+other 52 after them. Five of the 52 have such a case, and both failures in the nine runs rest on one: this one and Haiku 5.5's under
+version 1. For these five, a solution that follows the prompt's words was written, and it fails; that the other 47 have none rests on
+careful reading. The five are to be fixed with the next protocol version. The recorded results stay as they are.
 
 **What this supports for routing.** [`2026-12-29-v2/routing-report.md`](2026-12-29-v2/routing-report.md) is made from these six files by
 `tools/routing_report.py`, and the regression gate checks that it still matches them. It says that the tasks do not separate the
@@ -48,7 +52,7 @@ private tasks (`--repeat 3`: every reference passes, every wrong solution fails)
 | complete | yes | yes | yes |
 | tasks passed / graded / answered / asked | 65 / 66 / 66 / 66 | 66 / 66 / 66 / 66 | 66 / 66 / 66 / 66 |
 | repeats with the same result | 12 / 12 | 12 / 12 | 12 / 12 |
-| not passed | `debug_mutable_default` (debugging, 9 / 10) | none | none |
+| not passed | `debug_mutable_default` (debugging, 9 / 10); see "Cases that a prompt leaves open", above | none | none |
 | replies cut at `max_tokens` | 0 | 0 | 0 |
 | invalid calls, `needs-review`, security failures | 0 | 0 | 0 |
 | output tokens per task call, thinking included: mean / median / most | 707 / 474 / 3521 | 522 / 346.5 / 2322 | 626 / 512 / 1997 |
@@ -62,7 +66,8 @@ these sums with the invoice.
 ## What this does not show
 
 - **Not which model is better.** The tasks are too easy to tell them apart: in both versions one task lies between the best and the worst.
-  Haiku 5.5 failed a task under version 1 that it passed under version 2, as chance allows.
+  Haiku 5.5 failed a task under version 1 that it passed under version 2. That failure, like Sonnet 5.6's, rests on a case that the
+  prompt leaves open: its reply follows the prompt's words. So neither failure ranks a model.
 - **Not that a dearer model is not worth its price.** That needs harder tasks. What the runs do show is the price of the same easy work.
 - **Not a full qualification.** The prompts, and some of the hidden tests, have been public in git history, so a model may have seen
   them. That is why the label is `smoke-qualified` and never more.

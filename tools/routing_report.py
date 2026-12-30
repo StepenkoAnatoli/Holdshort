@@ -33,6 +33,7 @@ Z, ALPHA = 1.959964, 0.05
 MAX_BYTES, MAX_TOKENS = 16 << 20, 10**9     # one call never uses so many tokens
 NO_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)     # what link() gives where there are no hard links
 CENT_OF_A_MICRO = Fraction(1, 10**8)    # the runner rounds a sum to 8 decimals
+SHEET = re.compile(r"tools/prices-\d+\.json")     # the price sheet among the files that a protocol pins
 # Which record can decide which outcome of a whole answer (hosts/grok/sandbox_grade.py; a test derives this table from its code)
 GRADED = {"pass": ("final-record",), "model-failure": ("final-record", "progress-records", "plain-run", "none"),
           "needs-review": ("final-record", "progress-records", "none"), "security-failure": ("final-record", "progress-records")}
@@ -172,6 +173,32 @@ def find_protocol(digest: str, beside: list[Path]) -> dict:
     raise Refused(f"no protocol file with the runs' protocol-sha256 {digest}: put a copy beside the runs as protocol.json")
 
 
+def rates(protocol: dict, name: str):
+    """The function (prompt tokens, completion tokens) -> dollars that the runner books a call of this model with, from the price
+    sheet the protocol pins; or, as text, why there is none here. Only the very bytes the protocol pins are used."""
+    pins = protocol["execution-path-sha256"]
+    sheets = [f for f in pins if SHEET.fullmatch(f)]
+    if len(sheets) != 1:
+        return "the protocol pins no price sheet"
+    try:
+        raw = (ROOT / sheets[0]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pins[sheets[0]]:
+            return f"{sheets[0]} is not the one the protocol pins"
+        (row,) = [x for x in json.loads(raw)["profiles"].values() if x.get("model") == f"Claude {name}"]
+        long = row.get("long_context")
+        usual, above = ([Fraction(str(x[k])) for k in ("input_rate_per_mtok", "output_rate_per_mtok")] for x in (row, long or row))
+        limit = long["threshold_input_tokens"] if long else MAX_TOKENS
+    except OSError as exc:
+        return f"{sheets[0]} cannot be read ({exc.strerror})"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return f"{sheets[0]} has no price for {name}"
+
+    def dollars(prompt: int, completion: int) -> Fraction:
+        into, out = above if prompt > limit else usual      # a long prompt's rates hold for the whole call
+        return Fraction(math.ceil(prompt * into + completion * out), 10**6)     # dollars per million tokens: microdollars per token
+    return dollars
+
+
 def valid(r: dict, model: str, what: str) -> tuple[str, bool]:
     """(finish-reason, passed) of a call that says something about the model, as reading() in calibrate_claude.py decides it. A
     complete run holds no other call, so anything else refuses the run, whatever outcome the record states."""
@@ -233,6 +260,14 @@ class Run:
         need("got" not in probe or self.probe == (finish == "end_turn" and probe["got"] == probe.get("want")),
              "the headroom probe: passed is not what its answer gives")
         self.calls = [probe, *self.attempts.values(), *self.repeats.values()]
+        price = rates(protocol, self.name)
+        self.unpriced = price if isinstance(price, str) else None
+        if self.unpriced is None:
+            for what, r in [("the headroom probe", probe), *(("attempts: " + t, r) for t, r in self.attempts.items()),
+                            *(("repeats: " + t, r) for t, r in self.repeats.items())]:
+                want = price(r["prompt-tokens"], r["completion-tokens"])
+                need(abs(money(r, "cost-usd", what) - want) <= CENT_OF_A_MICRO,
+                     f"{what}: cost-usd is {r['cost-usd']}, its tokens at the pinned price cost {float(want):.6f}")
         self.cost = sum(money(r, "cost-usd", t) for t, r in self.attempts.items())
         self.whole_cost = (self.cost + sum(money(r, "cost-usd", t) for t, r in self.repeats.items())
                            + money(probe, "cost-usd", "the headroom probe"))
@@ -329,6 +364,11 @@ def _known(doc: dict, run: Run) -> None:
             sha(r, "reply-sha256", what)
 
 
+def say_unpriced(runs: list[Run]) -> None:
+    for why in dict.fromkeys(r.unpriced for r in runs if r.unpriced):
+        print(f"routing_report: the costs were not checked against tokens and price: {why}", file=sys.stderr)
+
+
 def write(path: Path, text: str, over: bool) -> None:
     """The whole file or none of it: written beside its place under a name of its own, then put there in one step. Without
     `over` that step never replaces a file: a hard link, or on Windows a rename, which refuses there. A file system without
@@ -356,8 +396,8 @@ def write(path: Path, text: str, over: bool) -> None:
         part.unlink(missing_ok=True)
 
 
-def published(path: Path) -> tuple[str, list[str]]:
-    """(the copy to commit, the names of the fields it leaves out) of the runner's own results.json of one complete run."""
+def published(path: Path) -> tuple[str, list[str], Run]:
+    """(the copy to commit, the names of the fields it leaves out, the run) of the runner's own results.json of one complete run."""
     doc, digest = load(path)
     need("source-results-sha256" not in doc, "it is a published copy already")
     protocol = find_protocol(sha(doc, "protocol-sha256", "the run"), [path.parent])
@@ -375,7 +415,7 @@ def published(path: Path) -> tuple[str, list[str]]:
     for key in ("attempts", "repeats"):
         kept[key] = [keep(r, ATTEMPT, key) for r in m[key]]
     out = {**keep(doc, TOP, "top"), "models": {run.model: kept}, "source-results-sha256": digest}
-    return json.dumps(out, indent=1, sort_keys=True) + "\n", sorted(left)
+    return json.dumps(out, indent=1, sort_keys=True) + "\n", sorted(left), run
 
 
 def publish(argv: list[str]) -> None:
@@ -385,11 +425,12 @@ def publish(argv: list[str]) -> None:
     ap.add_argument("copy", type=Path)
     a = ap.parse_args(argv)
     try:
-        text, left = published(a.results)
+        text, left, run = published(a.results)
     except Refused as exc:
         raise Refused(f"{a.results.name}: {exc}")
     write(a.copy, text, over=False)
     print(f"routing_report: written {a.copy.name}; left out, by name: {', '.join(left) or 'nothing'}")
+    say_unpriced([run])
 
 
 # ---- arithmetic -------------------------------------------------------------------------------------
@@ -569,7 +610,9 @@ def write_report(argv: list[str]) -> int:
     where.add_argument("--out", type=Path, help="write the report here, in place of stdout")
     where.add_argument("--check", type=Path, help="exit 1 when this file is not the report these runs give")
     a = ap.parse_args(argv)
-    text = report(*collect(a.runs))
+    found = collect(a.runs)
+    say_unpriced(found[2])
+    text = report(*found)
     if a.check:
         need(a.check.read_bytes().replace(b"\r\n", b"\n") == text.encode("utf-8"),
              f"{a.check.name} is not the report these runs give: generate it again with --out")

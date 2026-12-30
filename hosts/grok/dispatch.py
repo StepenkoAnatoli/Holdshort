@@ -3484,4 +3484,13 @@ def report_real(args, rc: int, response: Path, dec: dict | None = None, outcome=
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        if sys.argv[1:2] == ["--send-child"]:   # the supervisor's: its parent says what is known
+            raise
+        with contextlib.suppress(OSError, ValueError):
+            print("interrupted: no result is reported. Once \"Dispatching decision\" is printed the request may have been sent and paid "
+                  "for, and the task id can stay blocked: see \"Recovering an unresolved dispatch\" in the README before you try again",
+                  file=sys.stderr)
+        raise SystemExit(128 + 2)   # as a shell reports a program that SIGINT ended
