@@ -129,6 +129,15 @@ class Record(unittest.TestCase):
         self.assertIsNone(record["completed_at"])
         self.assertIsNone(record["latency_ms"])
 
+    def test_pre_dispatch_marker_is_only_an_interrupted_utc_observation(self):
+        record = obs(boundary="pre-dispatch-marker", clock="utc", interrupted=True, completed_at=None)
+        self.assertEqual(ua.export([record]), [record])
+        self.assertIsNone(record["latency_ms"])
+        with self.assertRaises(ua.AttributionError):
+            obs(boundary="pre-dispatch-marker", clock="utc")
+        with self.assertRaises(ua.AttributionError):
+            obs(boundary="pre-dispatch-marker", clock="utc+monotonic", interrupted=True, completed_at=None)
+
     def test_offsets_are_normalised_before_comparison(self):
         record = obs(started_at="2026-10-21T12:00:00+02:00",
                      completed_at="2026-10-21T10:00:01Z")

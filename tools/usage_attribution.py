@@ -34,7 +34,10 @@ Clock: `started_at`/`completed_at` are UTC ISO-8601 instants (`observation()`
 accepts a trailing `Z`; records store and export the `+00:00` form); `clock` names what produced them (`utc`, meaning host wall clock, or
 `utc+monotonic`, meaning the duration came from a monotonic reading). `boundary`
 names what the interval covers (`transport`, `provider-request` or
-`harness-cell`), so two hosts cannot silently compare different spans.
+`harness-cell`), so two hosts cannot silently compare different spans. The
+`pre-dispatch-marker` boundary is not a measured interval: it records an
+interrupted run's last durable pre-dispatch UTC timestamp when transport start
+is unknown.
 """
 from __future__ import annotations
 
@@ -52,7 +55,7 @@ COUNTER_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reaso
 SUBSET_PAIRS = (("cached_input_tokens", "input_tokens"), ("reasoning_output_tokens", "output_tokens"))
 SETTING_KEYS = frozenset({"effort", "reasoning", "max_output_tokens"})
 CLOCKS = ("utc", "utc+monotonic")
-BOUNDARIES = ("transport", "provider-request", "harness-cell")
+BOUNDARIES = ("transport", "provider-request", "harness-cell", "pre-dispatch-marker")
 # Identifiers name a run, a task or a model; a prompt or an answer is not one.
 IDENTIFIER_LENGTH = 200
 # The largest integer every JSON reader keeps exact (RFC 8259, section 6). A larger
@@ -184,6 +187,8 @@ def observation(*, run_id: str, task_id: str, policy_sha256: str, requested_mode
         raise AttributionError(f"boundary must be one of {list(BOUNDARIES)}")
     if type(interrupted) is not bool:
         raise AttributionError("interrupted must be a boolean")
+    if boundary == "pre-dispatch-marker" and (not interrupted or clock != "utc"):
+        raise AttributionError("a pre-dispatch-marker requires an interrupted observation with the utc clock")
     start = _instant(started_at, "started_at")
     if interrupted:
         if completed_at is not None:

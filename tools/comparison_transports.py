@@ -1080,17 +1080,16 @@ def _gemini_received(doc) -> dict:
 
 
 def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, timeout_s: float,
-                     authorization_path: Path = ga.AUTHORIZATION_PATH, opener=None) -> Callable:
+                     authorization_path: Path = ga.AUTHORIZATION_PATH, opener=None,
+                     price_pin: Optional[dict] = None) -> Callable:
     _settings_guard("gemini", settings, {"max_output_tokens", "temperature"})
     try:
-        record = ga.load_authorization(authorization_path)
-        entry = record["profiles"].get(profile_id)
-        if entry is None or entry["model"] != model:
-            raise ga.GeminiRefused(f"the Gemini adapter record does not qualify {profile_id} as {model}")
-        if settings["max_output_tokens"] > entry["max_output_tokens"]:
-            raise ga.GeminiRefused("max_output_tokens exceeds the profile's qualified maximum")
         wire = ga.live_transport(key, authorization_path=authorization_path, timeout_s=_timeout(timeout_s),
-                                 opener=opener)
+                                 opener=opener, price_pin=price_pin, profile_id=profile_id)
+        if wire.model != model:
+            raise ga.GeminiRefused(f"the Gemini adapter record does not qualify {profile_id} as {model}")
+        if settings["max_output_tokens"] > wire.max_output_tokens:
+            raise ga.GeminiRefused("max_output_tokens exceeds the profile's qualified maximum")
     except ga.GeminiRefused as error:
         raise TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=False,
                                status="refused") from None
@@ -1104,11 +1103,15 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
         def refused(error, received):
             known = {"input_tokens": error.input_tokens, "output_tokens": error.output_tokens}
             counters = None if known["input_tokens"] is None else {**null_counters(), **known}
-            return TransportFailure(f"gemini_adapter refused: {error}", reason="adapter-refused", sent=True,
+            reason = ("input-ceiling-exceeded" if isinstance(error, ga.GeminiInputCeilingExceeded)
+                      else "adapter-refused")
+            return TransportFailure(f"gemini_adapter refused: {error}", reason=reason, sent=True,
                                     counters=counters, http_status=getattr(error, "http_status", None), **received)
         try:
             doc = wire(mapped, model)
         except ga.GeminiRefused as error:  # wire failure: no document was received
+            if error.input_tokens == error.output_tokens == 0:  # a known pre-send wire refusal
+                raise TransportFailure(str(error), reason="adapter-refused", sent=False, status="refused") from None
             raise refused(error, {}) from None
         except RecursionError as error:
             if not _from_the_parse(error, wire):  # not the body's parse: recorded as the exception it is
@@ -1117,7 +1120,8 @@ def gemini_transport(profile_id: str, model: str, settings: dict, *, key: str, t
         if nested_deeper_than(doc):  # not kept: the raw file's json.dumps could not write it back on every stack
             raise TransportFailure(TOO_DEEP, reason="malformed-response", sent=True)
         try:
-            result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"])
+            result = ga.parse_response(doc, model=model, max_output_tokens=settings["max_output_tokens"],
+                                       input_token_ceiling=wire.input_token_ceiling)
         except ga.GeminiRefused as error:  # a received, paid-for document the adapter will not accept
             raise refused(error, _gemini_received(doc)) from None
         usage = doc.get("usageMetadata") or {}

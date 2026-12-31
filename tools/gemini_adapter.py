@@ -18,7 +18,8 @@ egress. It does three things and nothing else:
 
 `MockTransport` is the offline stand-in. `live_transport()` is the only network
 path: it loads the host authorization record first and refuses unless the record
-is `qualified`, then posts only to the record's destination. The checked-in
+is `qualified` for the requested profile and matches the expected price sheet pin,
+then posts only to the record's destination. The checked-in
 record is deliberately `unqualified`, so an ordinary run refuses before any
 request could be made (issue #59: real egress is off by default and outside
 ordinary CI). `build_dispatch_fn` still needs a caller-supplied transport. The
@@ -90,6 +91,10 @@ class GeminiRefused(RuntimeError):
         self.output_tokens = output_tokens
 
 
+class GeminiInputCeilingExceeded(GeminiRefused):
+    """A received response reports more input than this profile was qualified for."""
+
+
 class GeminiResult(NamedTuple):
     text: str
     input_tokens: Optional[int]
@@ -137,8 +142,10 @@ def _sha256_name(value, what: str) -> str:
     return value
 
 
-def load_authorization(path: Path = AUTHORIZATION_PATH) -> Dict[str, object]:
-    """Load and validate the host record; the checked-in one is unqualified.
+def _load_authorization_snapshot(path: Path) -> tuple[Dict[str, object], str]:
+    """Read and validate the host record and derive its digest from those same bytes.
+
+    The checked-in record is unqualified.
 
     Every field is exact: an unmodeled key is a refusal, not something to
     ignore, because a field this adapter does not understand may be the one
@@ -196,7 +203,11 @@ def load_authorization(path: Path = AUTHORIZATION_PATH) -> Dict[str, object]:
     notes = doc["notes"]
     if not isinstance(notes, list) or any(not isinstance(note, str) for note in notes):
         raise GeminiRefused("authorization notes must be a list of strings")
-    return doc
+    return doc, hashlib.sha256(raw).hexdigest()
+
+
+def load_authorization(path: Path = AUTHORIZATION_PATH) -> Dict[str, object]:
+    return _load_authorization_snapshot(path)[0]
 
 
 def _authorization_digest(path: Path) -> str:
@@ -252,7 +263,12 @@ def to_request(model: str, request: str, *, max_output_tokens: int,
     return {"model": model, "body": body}
 
 
-def parse_response(document, *, model: str, max_output_tokens: int) -> GeminiResult:
+def _input_over_ceiling(input_tokens, ceiling) -> bool:
+    return ceiling is not None and input_tokens is not None and input_tokens > ceiling
+
+
+def parse_response(document, *, model: str, max_output_tokens: int,
+                   input_token_ceiling: Optional[int] = None) -> GeminiResult:
     """Map a Gemini response to text and billable usage; usage stays null when absent."""
     if not isinstance(model, str) or not model:
         raise GeminiRefused("model id must be a non-empty string")
@@ -274,8 +290,11 @@ def parse_response(document, *, model: str, max_output_tokens: int) -> GeminiRes
             else:
                 if _unreported_output(document):
                     counts = (counts[0], None)
-        raise GeminiRefused("provider blocked the prompt; nothing was answered",
-                            input_tokens=counts[0], output_tokens=counts[1])
+        blocked = "provider blocked the prompt; nothing was answered"
+        if _input_over_ceiling(counts[0], input_token_ceiling):
+            raise GeminiInputCeilingExceeded(blocked + "; provider input exceeds the qualified input ceiling",
+                                             input_tokens=counts[0], output_tokens=counts[1])
+        raise GeminiRefused(blocked, input_tokens=counts[0], output_tokens=counts[1])
     if not identified:
         # a different model is a different comparison, never a fallback; its counts
         # are not this profile's spend, so they are not carried either
@@ -286,13 +305,20 @@ def parse_response(document, *, model: str, max_output_tokens: int) -> GeminiRes
         # The output charge is unknown (None, never 0); the prompt count stays known,
         # and the dispatcher keeps it as a cost floor. This holds before every other
         # refusal, which would carry the reported zero.
-        raise GeminiRefused("provider reports no candidate tokens for generated text; output "
-                            "usage is unknown", input_tokens=input_tokens, output_tokens=None)
+        unreported = "provider reports no candidate tokens for generated text; output usage is unknown"
+        if _input_over_ceiling(input_tokens, input_token_ceiling):
+            raise GeminiInputCeilingExceeded(unreported + "; provider input exceeds the qualified input ceiling",
+                                             input_tokens=input_tokens, output_tokens=None)
+        raise GeminiRefused(unreported, input_tokens=input_tokens, output_tokens=None)
 
     def refuse(reason: str) -> GeminiRefused:
         # every refusal from here on follows a billed response with known counts
         return GeminiRefused(reason, input_tokens=input_tokens, output_tokens=output_tokens)
 
+    if _input_over_ceiling(input_tokens, input_token_ceiling):
+        raise GeminiInputCeilingExceeded("provider input exceeds the qualified input ceiling; usage is outside "
+                                         "the qualified configuration", input_tokens=input_tokens,
+                                         output_tokens=output_tokens)
     if output_tokens is not None and output_tokens > max_output_tokens:
         raise refuse("provider output exceeds the declared ceiling; usage is outside the "
                      "qualified configuration")
@@ -456,37 +482,70 @@ def _no_redirect_opener():
 
 
 def live_transport(api_key: str, *, authorization_path: Path = AUTHORIZATION_PATH,
-                   timeout_s: float = LIVE_TIMEOUT_S, opener=None) -> Callable:
+                   timeout_s: float = LIVE_TIMEOUT_S, opener=None, profile_id: Optional[str] = None,
+                   price_pin: Optional[dict] = None) -> Callable:
     """The live generateContent transport, or a refusal before any request.
 
     It refuses unless the authorization record is `qualified` (load_authorization),
-    the key is non-empty and the timeout finite; each call refuses again if the
-    record changed or the model is not one the record qualifies. It posts only to
+    the key is non-empty and the timeout finite, and the accounting fields match
+    the independently supplied manifest price sheet pin. The caller is responsible
+    for obtaining that pin from a validated manifest. Each call refuses again if
+    the record changed or the model is not the qualified profile's model. It posts only to
     the record's destination, sends the key in `x-goog-api-key`, never follows a
     redirect and never echoes a response body in an error. A transport failure
     carries unknown counts (None): whether the provider billed it is not known.
     """
-    record = load_authorization(authorization_path)
+    record, snapshot = _load_authorization_snapshot(authorization_path)
     if type(api_key) is not str or not api_key.strip():
         raise GeminiRefused("no Gemini API key supplied; refusing live egress")
     if (type(timeout_s) not in (int, float) or isinstance(timeout_s, bool)
             or not math.isfinite(timeout_s) or timeout_s <= 0):
         raise GeminiRefused("timeout_s must be a finite positive number")
-    snapshot = _authorization_digest(authorization_path)
-    models = {entry["model"] for entry in record["profiles"].values()}
+    if (not isinstance(price_pin, dict) or set(price_pin) != {"revision", "sha256"}
+            or not isinstance(price_pin["revision"], str) or not price_pin["revision"]):
+        raise GeminiRefused("a manifest price sheet pin with revision and sha256 is required")
+    _sha256_name(price_pin["sha256"], "manifest price sheet sha256")
+    for qualified_field, pin_field in (("price_revision", "revision"), ("price_sha256", "sha256")):
+        if record["accounting"][qualified_field] != price_pin[pin_field]:
+            raise GeminiRefused(f"accounting {qualified_field} differs from the manifest price sheet pin")
+    entry = record["profiles"].get(profile_id) if isinstance(profile_id, str) else None
+    if entry is None:
+        raise GeminiRefused("profile is not qualified by the authorization record")
     http = opener or _no_redirect_opener()
 
     def transport(mapped, model):
-        if _authorization_digest(authorization_path) != snapshot:
-            raise GeminiRefused("authorization record changed; rebuild the transport",
-                                input_tokens=0, output_tokens=0)
-        if model not in models or not _MODEL_ID.fullmatch(model) or mapped.get("model") != model:
+        if model != entry["model"] or not _MODEL_ID.fullmatch(model):
             raise GeminiRefused("model is not qualified by the authorization record",
                                 input_tokens=0, output_tokens=0)
+        # This internal wire supports the single-text request shape whose conservative
+        # input bound the comparison runner reserves. Richer offline mappings require
+        # a separately defined bound before they may be sent.
+        try:
+            body = mapped["body"]
+            prompt = body["contents"][0]["parts"][0]["text"]
+            generation = body["generationConfig"]
+            maximum = generation["maxOutputTokens"]
+            settings = {k: v for k, v in generation.items() if k != "maxOutputTokens"}
+            if set(settings) - {"temperature"} or mapped != to_request(
+                    model, prompt, max_output_tokens=maximum, settings=settings):
+                raise GeminiRefused("live request is not the qualified single-text mapping")
+            if maximum > entry["max_output_tokens"]:
+                raise GeminiRefused("output ceiling exceeds the profile's qualified maximum")
+            guard_input_bound(prompt, entry["input_token_ceiling"])
+        except (KeyError, IndexError, TypeError, AttributeError, GeminiRefused) as error:
+            reason = str(error) if isinstance(error, GeminiRefused) else "live request is not the qualified mapping"
+            raise GeminiRefused(reason, input_tokens=0, output_tokens=0) from None
         request = urllib.request.Request(
             method="POST", url=f"{record['destination']}/v1beta/models/{model}:generateContent",
             data=json.dumps(mapped["body"]).encode("utf-8"),
             headers={"x-goog-api-key": api_key, "content-type": "application/json"})
+        try:
+            unchanged = _authorization_digest(authorization_path) == snapshot
+        except GeminiRefused:
+            unchanged = False
+        if not unchanged:
+            raise GeminiRefused("authorization record changed or became unreadable; rebuild the transport",
+                                input_tokens=0, output_tokens=0)
         try:
             with http.open(request, timeout=timeout_s) as response:
                 return json.loads(response.read().decode("utf-8"))
@@ -502,7 +561,24 @@ def live_transport(api_key: str, *, authorization_path: Path = AUTHORIZATION_PAT
 
     transport.is_live = True
     transport.endpoint = record["destination"]
+    # The caller qualifies against the same snapshot that governs the wire, not a second read.
+    transport.profile_id = profile_id
+    transport.model = entry["model"]
+    transport.max_output_tokens = entry["max_output_tokens"]
+    transport.input_token_ceiling = entry["input_token_ceiling"]
+    transport.authorization_sha256 = snapshot
     return transport
+
+
+def guard_input_bound(prompt: str, ceiling: int) -> None:
+    """Use the comparison runner's conservative prompt-byte bound, not a token estimate."""
+    try:
+        bound = len(prompt.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise GeminiRefused("prompt has no valid UTF-8 byte bound", input_tokens=0, output_tokens=0) from None
+    if bound > ceiling:
+        raise GeminiRefused("prompt byte bound exceeds the qualified input ceiling",
+                            input_tokens=0, output_tokens=0)
 
 
 def _refuse_count(profile_id: str, request: str) -> int:
@@ -529,20 +605,23 @@ def build_dispatch_fn(*, authorization_path: Path = AUTHORIZATION_PATH,
         raise GeminiRefused("no transport supplied: pass a mock transport, or live_transport(), which "
                             "refuses unless the authorization record is qualified (issue #59 keeps "
                             "egress off by default)")
-    record = load_authorization(authorization_path)
-    snapshot = _authorization_digest(authorization_path)
+    record, snapshot = _load_authorization_snapshot(authorization_path)
+    if getattr(transport, "is_live", False) and transport.authorization_sha256 != snapshot:
+        raise GeminiRefused("the live transport uses a different authorization snapshot")
     profiles = record["profiles"]
 
     def prepare(profile_id: str, request: str):
         if _authorization_digest(authorization_path) != snapshot:
             raise GeminiRefused("authorization record changed; rebuild the adapter")
         profile = profiles.get(profile_id) if isinstance(profile_id, str) else None
-        if profile is None:
+        if profile is None or (getattr(transport, "is_live", False) and transport.profile_id != profile_id):
             raise GeminiRefused(f"profile {profile_id!r} is not in the authorization record; "
                                 "refusing instead of substituting a model")
         if max_output_tokens > profile["max_output_tokens"]:
             raise GeminiRefused("output ceiling exceeds the profile's qualified maximum")
-        return profile, to_request(profile["model"], request, max_output_tokens=max_output_tokens)
+        mapped = to_request(profile["model"], request, max_output_tokens=max_output_tokens)
+        guard_input_bound(request, profile["input_token_ceiling"])
+        return profile, mapped
 
     def dispatch_fn(profile_id: str, request: str):
         try:
@@ -554,7 +633,8 @@ def build_dispatch_fn(*, authorization_path: Path = AUTHORIZATION_PATH,
         # a transport refusal keeps its own counts: a real request may already be out
         document = transport(mapped, profile["model"])
         result = parse_response(document, model=profile["model"],
-                                max_output_tokens=max_output_tokens)
+                                max_output_tokens=max_output_tokens,
+                                input_token_ceiling=profile["input_token_ceiling"])
         if result.finish_reason != "STOP":
             raise GeminiRefused(f"provider stopped with finishReason {result.finish_reason!r}; "
                                 "the cell is void, not a graded answer",
