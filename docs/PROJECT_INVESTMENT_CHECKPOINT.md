@@ -48,7 +48,9 @@ Do not treat a successful smoke run, green regression gate or a proposed model
 as sufficient proof for another large product-development round.
 
 If the owner wants to reopen the investment, obtain explicit approval for a
-new bounded contract first. The smallest informative experiment is a single
+new bounded contract first. The [proposed five-pair trial plan](PROJECT_INVESTMENT_TRIAL_PLAN.md)
+defines the host readiness check, task selection, measurement, proposed cap,
+and stopping rule; it is not an active or approved live experiment. The smallest informative experiment is a single
 prospective paired workflow review: five representative unseen real coding
 tasks, normal workflow versus Holdshort, fresh comparable starts, common
 independent acceptance checks, every failed/blocked task retained, actual
