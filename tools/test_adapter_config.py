@@ -38,5 +38,31 @@ class TestAdapterConfig(unittest.TestCase):
                 adapter_config.load(p)
 
 
+    def test_malformed_values_and_duplicate_keys_refused(self):
+        valid = dict(schema_version=1, provider="demo",
+                     approved_endpoint="https://example.invalid", auth_env_var="DEMO_KEY",
+                     model_for_profile={"a": "m"}, price_model_for_profile={"a": "p"},
+                     note={"extra": 1})
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config.json"
+            def load(value):
+                p.write_text(value if isinstance(value, str) else json.dumps(value),
+                             encoding="utf-8")
+                return adapter_config.load(p)
+            self.assertEqual(load(valid), valid)
+            bad = [dict(valid, schema_version=True), dict(valid, schema_version=1.0)]
+            for key in ("provider", "approved_endpoint", "auth_env_var"):
+                for value in (" ", "", None, 1):
+                    bad.append(dict(valid, **{key: value}))
+            for key in ("model_for_profile", "price_model_for_profile"):
+                for value in ({"a": None}, {"a": True}, {"a": " "}, {"a": "m", " ": "x"}):
+                    bad.append(dict(valid, **{key: value}))
+            bad.append(json.dumps(valid).replace('"extra": 1', '"extra": 1, "extra": 2'))
+            bad.append(json.dumps(valid).replace('"provider": "demo"',
+                                                 '"provider": "other", "provider": "demo"'))
+            for value in bad:
+                with self.subTest(value=value), self.assertRaises(adapter_config.AdapterConfigError):
+                    load(value)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
