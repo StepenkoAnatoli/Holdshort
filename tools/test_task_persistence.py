@@ -125,6 +125,34 @@ class TaskPersistence(unittest.TestCase):
             self.assertNotIn("L-3", d._tasks)
             self.assertIsNone(e.attempt_no, "unknown counters must not be reported as zero")
 
+    def test_save_preserves_a_corrupt_existing_mirror(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = tp.TaskStateStore(Path(d))
+            state = dict(task_id="abc", attempts=1, spent=0.1, started=20,
+                         repairs=0, last_profile="x")
+            path = store.path_for("abc")
+            invalid = (b"{broken", b"[]", b"{}", b"\xff",
+                       json.dumps(dict(state, attempts=True)).encode(),
+                       json.dumps(dict(state, spent=-1)).encode(),
+                       json.dumps(dict(state, clock="monotonic")).encode())
+            for raw in invalid:
+                path.write_bytes(raw)
+                with self.subTest(raw=raw):
+                    with self.assertRaises(tp.CorruptState):
+                        store.save(state)
+                    self.assertEqual(path.read_bytes(), raw)
+            path.write_text(json.dumps(state))
+            store.save(dict(state, attempts=2))
+            self.assertEqual(store.load("abc")["attempts"], 2)
+            path.write_text(json.dumps(dict(state, task_id="another")))
+            raw = path.read_bytes()
+            with self.assertRaises(tp.TaskIdCollision):
+                store.save(state)
+            self.assertEqual(path.read_bytes(), raw)
+            path.unlink()
+            store.save(state)
+            self.assertEqual(store.load("abc"), state)
+
     def test_observed_clock_rollback_stays_terminal_across_restarts(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
