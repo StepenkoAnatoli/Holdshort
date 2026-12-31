@@ -18,9 +18,22 @@ class AdapterConfigError(ValueError):
     pass
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise AdapterConfigError("duplicate adapter config key")
+        result[key] = value
+    return result
+
+
+def _nonblank(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def load(path: Path) -> Dict[str, Any]:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
     except (OSError, ValueError, UnicodeError) as exc:
         raise AdapterConfigError(f"cannot read adapter config: {exc}") from None
     if not isinstance(data, dict):
@@ -28,12 +41,18 @@ def load(path: Path) -> Dict[str, Any]:
     missing = REQUIRED_TOP - set(data)
     if missing:
         raise AdapterConfigError(f"missing required fields: {sorted(missing)}")
-    if data.get("schema_version") != 1:
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise AdapterConfigError("schema_version must be 1")
     if not isinstance(data["model_for_profile"], dict) or not data["model_for_profile"]:
         raise AdapterConfigError("model_for_profile must be a nonempty object")
     if not isinstance(data["price_model_for_profile"], dict):
         raise AdapterConfigError("price_model_for_profile must be an object")
+    for key in ("provider", "approved_endpoint", "auth_env_var"):
+        if not _nonblank(data[key]):
+            raise AdapterConfigError(f"invalid {key}")
+    for key in ("model_for_profile", "price_model_for_profile"):
+        if not all(_nonblank(k) and _nonblank(v) for k, v in data[key].items()):
+            raise AdapterConfigError(f"invalid {key}")
     # every mapped profile must have a price model
     for pid in data["model_for_profile"]:
         if pid not in data["price_model_for_profile"]:
