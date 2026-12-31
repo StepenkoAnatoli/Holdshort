@@ -75,7 +75,9 @@ is called; the duration is the `time.monotonic()` difference across that call,
 and `completed_at = started_at + duration`. The interval covers request
 serialization, network transfer, provider queueing and generation and response
 parsing; it excludes prompt rendering, scoring and file writes. It is not a
-provider-side inference latency.
+provider-side inference latency. If an unfinished journal start is recovered,
+the transport start is unknown: a `utc` / `pre-dispatch-marker` interrupted
+record retains the pre-dispatch journal timestamp only, with no duration.
 """
 from __future__ import annotations
 
@@ -484,8 +486,9 @@ def _check_score_shapes(events: list) -> None:
 # answer or the clock), by row kind; "a.b" is key b of the row's object a. _check_rows compares each with the value
 # the runner computes for the row's scheduled cell (Runner._scheduled_fields), so a saved row that names another
 # provider, model, profile or cell refuses, whatever field was edited (#317 review). Every function that computes one
-# (_base, render_prompt, _settings_record, _attribution) is unchanged since the runner was introduced, so a journal
-# the runner wrote has the same values; a field a legacy row lacks is not compared, and an end's prompt_sha256 and
+# (_base, render_prompt, _settings_record, _attribution) preserves the values in historical ends, so a journal
+# the runner wrote has the same values. A recovered unfinished start has a separate clock/boundary, checked
+# against its durable start in _check_rows; a field a legacy row lacks is not compared, and an end's prompt_sha256 and
 # attribution are compared only when not null (a cell refused before it was sent has neither). Not listed, because
 # they are not copied: the cell id (the row's key, checked against the schedule), timestamps, a start's charge (the
 # ledger's) and reservation (the pricing code that computes it changed between versions, so an older row's is
@@ -1271,7 +1274,8 @@ class Runner:
             return ct.anthropic_transport(profile["adapter_profile"], settings, key=self.env[ct.KEY_ENV["anthropic"]],
                                           timeout_s=timeout, **options)
         if provider == "gemini":
-            return ct.gemini_transport(profile["profile_id"], profile["model"], settings,
+            pin = self.manifest["price_sheets"].get((profile["price"] or {}).get("sheet"))
+            return ct.gemini_transport(profile["profile_id"], profile["model"], settings, price_pin=pin,
                                        key=self.env[ct.KEY_ENV["gemini"]], timeout_s=timeout, **options)
         return ct.local_transport(profile["model"], settings, base_url=self.env[ct.KEY_ENV["local"]],
                                   key=ct.key_value(self.env, ct.LOCAL_KEY_ENV), timeout_s=timeout, **options)
@@ -1436,7 +1440,8 @@ class Runner:
         except ua.AttributionError:
             return "unobserved", "invalid"
 
-    def _attribution(self, base, profile, observed, started, completed, counters, interrupted=False):
+    def _attribution(self, base, profile, observed, started, completed, counters, interrupted=False,
+                     *, pre_dispatch_marker=False):
         identity, _ = self.observed_identity(observed)
 
         def build(counters):
@@ -1444,7 +1449,8 @@ class Runner:
                 run_id=self.run_id, task_id=base["cell_id"], policy_sha256=base["packet_sha256"],
                 requested_model=profile["model"], observed_model=identity,
                 started_at=started.isoformat(), completed_at=None if interrupted else completed.isoformat(),
-                counters=counters, clock="utc+monotonic", boundary="transport",
+                counters=counters, clock="utc" if pre_dispatch_marker else "utc+monotonic",
+                boundary="pre-dispatch-marker" if pre_dispatch_marker else "transport",
                 settings=self._settings_record(profile), interrupted=interrupted)
         try:
             return build(counters)
@@ -1453,16 +1459,21 @@ class Runner:
             # model id was already set aside above, so it cannot discard valid counters here.
             return build(None)
 
-    def _record_interrupted(self, start: dict, journal: bool = True) -> dict:
-        """The end of a cell whose start was journaled and whose end never was: journaled, or (journal=False, for
-        validate_journal) built in memory only."""
+    def _record_interrupted(self, start: dict, journal: bool = True, *, transport_started=None) -> dict:
+        """End a cell whose start was journaled but whose end never was. A caught transport interruption knows
+        the actual start; recovery only knows the earlier durable marker, not whether transport began.
+        journal=False builds the same recovery end in memory for validate_journal."""
         cell = start["cell"]
         base = self._base(cell)
         profile = self.profiles[cell["profile_id"]]
-        started = _instant_of(start["started_at"])
-        record = self._attribution(base, profile, None, started, None, None, interrupted=True)
-        return self._end(base, "interrupted", "interrupted",
-                         "the run stopped while this request was in flight; it is never re-sent", journal=journal,
+        recovered = transport_started is None
+        started = _instant_of(start["started_at"]) if recovered else transport_started
+        record = self._attribution(base, profile, None, started, None, None, interrupted=True,
+                                   pre_dispatch_marker=recovered)
+        reason = ("the run stopped after the pre-dispatch journal marker; whether the request was sent is unknown; "
+                  "it is never re-sent" if recovered else
+                  "the run stopped while this request was in flight; it is never re-sent")
+        return self._end(base, "interrupted", "interrupted", reason, journal=journal,
                          sent=True, attribution=record, prompt_sha256=start["prompt_sha256"],
                          spend={**start["reservation"], "basis": "reservation-kept-usage-unknown"},
                          provider_cost_check=self._interrupted_cost_check(profile))
@@ -1518,7 +1529,7 @@ class Runner:
         except ct.TransportFailure as error:
             failure = error
         except KeyboardInterrupt:
-            self._record_interrupted(self.journal.starts()[base["cell_id"]])
+            self._record_interrupted(self.journal.starts()[base["cell_id"]], transport_started=started)
             raise
         except Exception as error:  # noqa: BLE001 - every outcome is recorded, never swallowed
             failure = ct.TransportFailure(f"transport raised {type(error).__name__}", reason="transport-error",
@@ -1548,6 +1559,16 @@ class Runner:
         spend = ({"input_tokens": in_t, "output_tokens": out_t, "usd": usd, "basis": "observed"}
                  if in_t is not None and out_t is not None and (usd is not None or row is None)
                  else {**reservation, "basis": "reservation-kept-usage-unknown"})
+        if (failure is not None and failure.reason == "input-ceiling-exceeded" and out_t is None
+                and in_t is not None and in_t > reservation["input_tokens"]):
+            # Known input exceeded its conservative reservation; preserve the reserved output charge
+            # because its actual usage is unknown. Attribution still carries the observed input and null output.
+            revised_usd = _reservation_usd(row, in_t, reservation["output_tokens"])
+            if revised_usd is None:
+                revised_usd = reservation["usd"]
+            elif reservation["usd"] is not None:
+                revised_usd = max(reservation["usd"], revised_usd)
+            spend = {**spend, "input_tokens": in_t, "usd": revised_usd}
         cost_check = None
         if self.live and cm.is_router(profile) and sent:
             # the router's price basis is the provider's own report: a figure over the ceiling is kept as spend
@@ -1763,7 +1784,8 @@ class Runner:
                     continue
                 pid = event["profile_id"]
                 if (event.get("identity_check") == "mismatch" or self._cost_check_of(event) in ROUTER_COST_STOPS
-                        or event.get("reason_code") in ROUTER_COST_STOPS.values()):
+                        or event.get("reason_code") in ROUTER_COST_STOPS.values()
+                        or (event["provider"] == "gemini" and event.get("reason_code") == "input-ceiling-exceeded")):
                     stops[pid] = event
                 elif answered_cell(event):
                     answered.add(pid)
@@ -1775,6 +1797,8 @@ class Runner:
     def _profile_stop_reason(profile_id: str, stopped: dict) -> str:
         if stopped.get("identity_check") == "mismatch":
             why = "answered as a model, or from an endpoint, other than the requested one (identity-mismatch)"
+        elif stopped.get("reason_code") == "input-ceiling-exceeded":
+            why = "reported input usage above the qualified ceiling (input-ceiling-exceeded)"
         elif stopped.get("provider_cost_check") == "over-list" or stopped.get("reason_code") == \
                 "provider-cost-over-list":
             why = ("reported a cost above its list-rate charge, settled at the reported figure "
@@ -2122,6 +2146,7 @@ class Runner:
                                  "resume")
         scheduled = {self._cell_id(cell): cell for cell in self.schedule}
         seen = set()
+        starts = {}
         for index, event in enumerate(self.journal.events):
             if event["event"] == "run-start":
                 continue
@@ -2130,6 +2155,17 @@ class Runner:
                 if cell is None:
                     raise RunRefused("its cell id is not a cell of this run's schedule")
                 kind, expected = event["event"], self._scheduled_fields(cell)
+                if kind == "start":
+                    starts[event["cell_id"]] = event
+                elif _field(event, "attribution.boundary") == "pre-dispatch-marker":
+                    # An explicitly uncertain recovery end must name an earlier, durable journal start.
+                    # Legacy transport ends (including interrupted ones) retain their original values.
+                    start = starts.get(event["cell_id"])
+                    if (start is None or event["status"] != "interrupted" or not event["sent"]
+                            or _field(event, "attribution.started_at") != _instant_of(start["started_at"]).isoformat()):
+                        raise RunRefused("its pre-dispatch-marker attribution is not an interrupted end for "
+                                         "its prior journal start")
+                    expected.update({"attribution.boundary": "pre-dispatch-marker", "attribution.clock": "utc"})
                 for path in SCHEDULED_FIELDS[kind]:
                     value = _field(event, path)
                     if value is _ABSENT or (value is None and (kind, path.split(".")[0]) in NULLABLE_SCHEDULED):

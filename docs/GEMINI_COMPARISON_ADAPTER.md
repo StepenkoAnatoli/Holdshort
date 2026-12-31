@@ -4,8 +4,10 @@ Status: **offline-tested, egress gated** (issue #59). No Gemini destination, mod
 id, price configuration or accounting scope is authorized in this repository: the
 checked-in authorization record is `unqualified`, and every test is mock-only —
 `provider_calls: 0`. The adapter has one network path, `live_transport()`, which
-loads the record first and refuses unless it is `qualified`; it posts only to the
-record's destination, sends the key in `x-goog-api-key`, refuses redirects and
+loads the record first and refuses unless it qualifies the requested profile and
+matches an independently supplied, validated manifest price sheet pin (both
+revision and digest). The runner supplies that pin; the wire is not a
+standalone authorization to spend. It posts only to the record's destination, sends the key in `x-goog-api-key`, refuses redirects and
 never echoes a response body. The model comparison runner
 (`tools/comparison_runner.py`) reaches it only with `--live`, `GEMINI_API_KEY`
 and a qualified comparison authorization bound to the frozen manifest (see
@@ -20,10 +22,14 @@ the regression gate; the live transport's refusals are pinned in
 
 ## What it maps
 
-Requests are provider-neutral; the adapter shapes them for Gemini's
+Requests are provider-neutral; the offline adapter shapes them for Gemini's
 `generateContent` and refuses any setting it does not model rather than dropping
 it, because a dropped tool declaration or safety override silently compares a
-different configuration.
+different configuration. The live wire accepts the single-text request and
+temperature mapping the comparison runner reserves. Structured-response
+schemas and system instructions remain supported by the offline mapper, but
+are refused on the wire until an appropriate reservation bound for that extra
+input is defined.
 
 | Neutral input | Gemini body | Refusal |
 | --- | --- | --- |
@@ -48,6 +54,7 @@ Responses map back to text and billable usage:
 | `thoughtsTokenCount` | **added** to the candidate total: thinking is separate from `candidatesTokenCount` and billed as output | negative or non-integer |
 | `totalTokenCount` | must equal `prompt + candidates + thoughts` | any other total |
 | `promptTokensDetails`, `cacheTokensDetails`, `candidatesTokensDetails` | per-modality breakdowns: each must hold only `TEXT` entries that add up to its counter | another modality (priced at its own rate), a sum that disagrees, a malformed entry |
+| billed input (`promptTokenCount`) | must fit the qualified input ceiling on a dispatched request | above the ceiling; known counts retained |
 | billed output (`candidates + thoughts`) | must fit the declared `maxOutputTokens` | above the ceiling |
 | any other usage field (`toolUsePromptTokenCount`, `toolUsePromptTokensDetails`, `serviceTier`, …) | — | unmodeled usage (charge unknown) |
 
@@ -104,11 +111,19 @@ reconcile.
   candidate, a non-`STOP` finish reason;
 - **price and accounting** — the record lacks `price_revision` or the sha256 of
   the price configuration, or its scope/currency is not
-  `provider-reported-tokens` / `USD`;
+  `provider-reported-tokens` / `USD`; the live transport additionally
+  requires both price fields to match the independently supplied manifest price sheet pin;
+- **input ceiling** — the dispatcher and comparison transport refuse before a
+  send when the prompt's UTF-8 byte bound exceeds the qualified ceiling. This
+  is the comparison runner's conservative reservation bound, not a reported
+  token count. The provider's actual reported counts still determine observed
+  usage, and a response above the ceiling is void, with known charges retained; the
+  comparison runner stops the profile for the remainder of that run;
 - **transport** — none supplied (`build_dispatch_fn` never builds one itself;
   `live_transport()` is the only network path and refuses an unqualified record);
 - **change during a run** — the record's sha256 is recompared before every call,
-  so an edited qualification stops the adapter instead of being half-honored;
+  calculated from the same bytes that were parsed and qualified, so an edited
+  qualification stops the adapter instead of being half-honored;
 - **token counting** — `count_tokens` always refuses, because no counting
   transport is implemented. The dispatcher's pre-send reservation therefore
   blocks rather than pricing a prompt at zero, even if a record names a

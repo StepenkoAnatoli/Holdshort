@@ -254,7 +254,7 @@ class Fixture:
             "profiles": {"gemini-test": {"model": "gemini-test-model", "max_output_tokens": 16000,
                                          "input_token_ceiling": 200000}},
             "accounting": {"scope": "provider-reported-tokens", "currency": "USD", "price_revision": "gemini-test-1",
-                           "price_sha256": "a" * 64},
+                           "price_sha256": self.manifest["price_sheets"]["tools/comparison/prices-gemini.json"]["sha256"]},
             "count_endpoint": None, "notes": ["synthetic test record, not a host authorization"]}), encoding="utf-8")
         self.qualification, self.billing_prices, _ = synthetic_fixture(tmp)
         self.private = tmp / "private"
@@ -930,34 +930,108 @@ class Failures(Temp):
     def test_a_crash_mid_request_is_recorded_as_interrupted_and_not_re_sent(self):
         fx = self.fixture()
         calls = []
+        clock = Clock(step=30)
 
         def crashing(profile):
             def call(prompt):
-                calls.append(1)
+                calls.append(clock.now.isoformat())
                 if len(calls) == 3:
                     raise SystemExit("simulated process death")
                 return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
             return call
         with self.assertRaises(SystemExit):
-            fx.runner(transport_factory=crashing).run()
-        summary = fx.runner(transport_factory=crashing).run()
+            fx.runner(clock=clock, transport_factory=crashing).run()
+        journal = fx.private / "mc-test-run" / "journal.jsonl"
+        start = [event for event in rn.Journal(journal).events if event["event"] == "start"][-1]
+        summary = fx.runner(clock=clock, transport_factory=crashing).run()
         self.assertEqual(len(calls), 40)  # 3 before the crash, 37 after; the crashed cell is not re-sent
         self.assertEqual(summary["status_counts"]["interrupted"], 1)
         record = next(r for r in fx.records() if r["interrupted"])
         self.assertEqual((record["completed_at"], record["latency_ms"]), (None, None))
+        self.assertEqual((record["clock"], record["boundary"]), ("utc", "pre-dispatch-marker"))
+        self.assertEqual(record["started_at"], start["started_at"])
+        self.assertNotEqual(record["started_at"], calls[2])
+        cell = next(c for c in fx.cells() if c["cell_id"] == record["task_id"])
+        self.assertEqual(cell["spend"], {**start["reservation"], "basis": "reservation-kept-usage-unknown"})
+        # Reload the newly recovered end and export it again: it must not invalidate its own journal.
+        saved = (fx.evidence / "attribution.jsonl").read_bytes()
+        fx.runner(clock=clock, transport_factory=crashing).run()
+        self.assertEqual((fx.evidence / "attribution.jsonl").read_bytes(), saved)
+        self.assertEqual(len(calls), 40)
+
+    def test_recovered_marker_must_match_its_prior_start(self):
+        fx = self.fixture()
+
+        def crash(profile):
+            def call(prompt):
+                raise SystemExit("simulated process death")
+            return call
+
+        with self.assertRaises(SystemExit):
+            fx.runner(transport_factory=crash, smoke=True).run()
+        def recovery(profile):
+            return lambda prompt: ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+        fx.runner(transport_factory=recovery, smoke=True).run()
+        journal = fx.private / "mc-test-run" / "journal.jsonl"
+        events = rn.Journal(journal).events
+        recovered = next(e for e in events if e["event"] == "end" and e["status"] == "interrupted")
+        recovered["attribution"]["started_at"] = "2000-01-01T00:00:00+00:00"
+        journal.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in events))
+        before = journal.read_bytes()
+        evidence_before = (fx.evidence / "attribution.jsonl").read_bytes()
+        with self.assertRaisesRegex(rn.RunRefused, "pre-dispatch-marker attribution"):
+            fx.runner(smoke=True).run()
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual((fx.evidence / "attribution.jsonl").read_bytes(), evidence_before)
 
     def test_keyboard_interrupt_records_the_cell_and_exports(self):
         fx = self.fixture()
+        clock = Clock(step=30)
+        calls = []
 
         def interrupting(profile):
             def call(prompt):
-                raise KeyboardInterrupt
+                calls.append(clock.now.isoformat())
+                if len(calls) == 1:
+                    raise KeyboardInterrupt
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
             return call
         with self.assertRaises(KeyboardInterrupt):
-            fx.runner(transport_factory=interrupting).run()
+            fx.runner(clock=clock, transport_factory=interrupting).run()
         cells = fx.cells()
         self.assertEqual([c["status"] for c in cells], ["interrupted"])
         self.assertTrue((fx.evidence / "report.md").exists())
+        record, = fx.records()
+        self.assertEqual(record["started_at"], calls[0])
+        self.assertEqual((record["clock"], record["boundary"]), ("utc+monotonic", "transport"))
+        self.assertTrue(record["interrupted"])
+        self.assertEqual((record["completed_at"], record["latency_ms"]), (None, None))
+        fx.runner(clock=clock, transport_factory=interrupting).run()
+        self.assertEqual(len(calls), 40)
+        self.assertEqual(next(r for r in fx.records() if r["interrupted"]), record)
+
+    def test_legacy_interrupted_end_keeps_its_archived_attribution(self):
+        fx = self.fixture()
+        calls = []
+
+        def factory(profile):
+            def call(prompt):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise KeyboardInterrupt
+                return ct.CallResult(PERFECT, "x", ct.null_counters(), "completed", "stop", {})
+            return call
+        with self.assertRaises(KeyboardInterrupt):
+            fx.runner(transport_factory=factory).run()
+        journal = fx.private / "mc-test-run" / "journal.jsonl"
+        header, start, end = rn.Journal(journal).events
+        # Simulate a pre-fix end: it called the durable pre-dispatch stamp "transport".
+        end["attribution"]["started_at"] = start["started_at"]
+        journal.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in (header, start, end)))
+        old_attribution = end["attribution"].copy()
+        fx.runner(transport_factory=factory).run()
+        self.assertEqual(len(calls), 40)
+        self.assertEqual(next(r for r in fx.records() if r["interrupted"]), old_attribution)
 
     def test_a_run_limit_stops_the_plan_and_records_the_rest_as_not_run(self):
         for limits, needle in (({"max_usd": 0.001}, "limit-max_usd"),
@@ -1013,6 +1087,24 @@ class Attribution(Temp):
                                               "output_tokens": 700, "reasoning_output_tokens": 200})
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ua.main([str(fx.evidence / "attribution.jsonl")]), 0)
+
+    def test_temperature_is_bound_to_the_run_profile_not_the_attribution_whitelist(self):
+        profiles = test_profiles()[2:]
+        profiles[0]["settings"]["temperature"] = 0.4
+        fx = self.fixture(profiles=profiles)
+        run = fx.runner(smoke=True).run()
+        cell_by_id = {c["cell_id"]: c for c in fx.cells()}
+        profile_by_id = {p["profile_id"]: p for p in run["profiles"]}
+        self.assertEqual(len(fx.records()), 2)
+        observed = {}
+        for record in fx.records():
+            self.assertEqual(record["run_id"], run["run_id"])
+            profile = profile_by_id[cell_by_id[record["task_id"]]["profile_id"]]
+            self.assertNotIn("temperature", record["settings"])
+            observed[profile["provider"]] = profile["settings"]["temperature"]
+        self.assertEqual(observed, {"gemini": 0.4, "local": 0})
+        self.assertEqual(fx.http["gemini"].requests[0]["body"]["generationConfig"]["temperature"], observed["gemini"])
+        self.assertEqual(fx.http["local"].requests[0]["body"]["temperature"], observed["local"])
 
     def test_the_packet_digest_is_identical_within_an_order_condition(self):
         fx = self.fixture()
@@ -1165,19 +1257,149 @@ class Report(Temp):
 # --------------------------------------------------------------------------- Gemini live transport
 
 class GeminiLive(Temp):
+    def _price_mismatch(self, field, value):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        record = json.loads(fx.gemini_record.read_text())
+        record["accounting"][field] = value
+        fx.gemini_record.write_text(json.dumps(record))
+        runner = fx.runner(smoke=True)
+        blockers = runner.preflight()[0]["live_blockers"]
+        runner.run()
+        self.assertEqual(len(fx.http["gemini"].requests), 0)
+        self.assertTrue(any(field in b for b in blockers), blockers)
+
+    def test_mismatched_price_sha_refuses_before_send(self):
+        self._price_mismatch("price_sha256", "0" * 64)
+
+    def test_mismatched_price_revision_refuses_before_send(self):
+        self._price_mismatch("price_revision", "unrelated-revision")
+
+    def test_matching_price_pin_sends(self):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        runner = fx.runner(smoke=True)
+        self.assertEqual(runner.preflight()[0]["live_blockers"], [])
+        runner.run()
+        self.assertEqual(len(fx.http["gemini"].requests), 1)
+
+    def test_price_qualification_change_between_reads_cannot_send(self):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        runner = fx.runner(smoke=True)
+        read_bytes = Path.read_bytes
+        changed = False
+
+        def change_after_read(path):
+            nonlocal changed
+            raw = read_bytes(path)
+            if path == fx.gemini_record and not changed:
+                changed = True
+                record = json.loads(raw)
+                record["accounting"]["price_sha256"] = "0" * 64
+                path.write_text(json.dumps(record))
+            return raw
+
+        with mock.patch.object(Path, "read_bytes", change_after_read):
+            runner.run()
+        self.assertTrue(changed)
+        self.assertEqual(len(fx.http["gemini"].requests), 0)
+        cell = next(c for c in fx.cells() if c["status"] == "refused")
+        self.assertFalse(cell["sent"])
+        self.assertIn("authorization record changed", cell["reason"])
+        self.assertEqual(cell["spend"]["usd"], 0)
+
+    def test_gemini_input_bound_over_ceiling_refuses_before_send(self):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        record = json.loads(fx.gemini_record.read_text())
+        record["profiles"]["gemini-test"]["input_token_ceiling"] = 1
+        fx.gemini_record.write_text(json.dumps(record))
+        fx.runner(smoke=True).run()
+        self.assertEqual(len(fx.http["gemini"].requests), 0)
+        refused = [c for c in fx.cells() if c["status"] == "refused"]
+        self.assertEqual(len(refused), 1)
+        self.assertFalse(refused[0]["sent"])
+        self.assertIn("input ceiling", refused[0]["reason"])
+        self.assertEqual(refused[0]["spend"]["usd"], 0)
+
+    def test_reported_input_over_ceiling_voids_cell_but_retains_spend(self):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        runner = fx.runner(smoke=True)
+        cell = runner.schedule[0]
+        prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+        bound = len(prompt.encode("utf-8"))
+        record = json.loads(fx.gemini_record.read_text())
+        record["profiles"]["gemini-test"]["input_token_ceiling"] = bound
+        fx.gemini_record.write_text(json.dumps(record))
+        doc = gemini_doc()
+        doc["usageMetadata"] = {"promptTokenCount": bound + 1, "candidatesTokenCount": 7}
+        fx.http["gemini"] = FakeHTTP(lambda body: doc)
+        runner = fx.runner(smoke=True)
+        runner.run()
+        cell = next(c for c in fx.cells() if c["sent"])
+        self.assertEqual(cell["status"], "failed")
+        self.assertIn("input exceeds", cell["reason"])
+        self.assertEqual(cell["reason_code"], "input-ceiling-exceeded")
+        self.assertEqual(len(fx.http["gemini"].requests), 1)
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in fx.cells() if not c["sent"]))
+        self.assertEqual(cell["spend"]["input_tokens"], bound + 1)
+        self.assertEqual(cell["spend"]["output_tokens"], 7)
+        self.assertAlmostEqual(cell["spend"]["usd"], (bound + 1 + 7 * 5) / 1e6)
+
+    def test_over_ceiling_input_with_unknown_output_stops_and_keeps_charge_floor(self):
+        fx = self.fixture(profiles=[p for p in test_profiles() if p["provider"] == "gemini"])
+        runner = fx.runner(smoke=True)
+        cell = runner.schedule[0]
+        prompt = cp.render_prompt(runner.bodies[cell["order_condition"]], runner._cell_id(cell))
+        bound = len(prompt.encode("utf-8"))
+        ceiling = runner.profiles["gemini-test"]["settings"]["max_output_tokens"]
+        record = json.loads(fx.gemini_record.read_text())
+        record["profiles"]["gemini-test"]["input_token_ceiling"] = bound
+        fx.gemini_record.write_text(json.dumps(record))
+        doc = gemini_doc()
+        doc["usageMetadata"] = {"promptTokenCount": bound + 1, "totalTokenCount": bound + 1}
+        fx.http["gemini"] = FakeHTTP(lambda body: doc)
+        runner = fx.runner(smoke=True)
+        runner.run()
+        cell = next(c for c in fx.cells() if c["sent"])
+        self.assertEqual(cell["reason_code"], "input-ceiling-exceeded")
+        self.assertEqual(cell["status"], "failed")
+        self.assertIn("output usage is unknown", cell["reason"])
+        self.assertEqual(len(fx.http["gemini"].requests), 1)
+        self.assertTrue(all(c["reason_code"] == "profile-stopped" for c in fx.cells() if not c["sent"]))
+        self.assertEqual(fx.records()[0]["counters"]["input_tokens"], bound + 1)
+        self.assertIsNone(fx.records()[0]["counters"]["output_tokens"])
+        self.assertEqual(cell["spend"]["basis"], "reservation-kept-usage-unknown")
+        self.assertEqual(cell["spend"]["input_tokens"], bound + 1)
+        self.assertEqual(cell["spend"]["output_tokens"], ceiling)
+        self.assertAlmostEqual(cell["spend"]["usd"], (bound + 1 + ceiling * 5) / 1e6)
+
     def test_live_transport_refuses_unless_qualified_and_posts_only_to_the_destination(self):
         fx = self.fixture()
         with self.assertRaises(ga.GeminiRefused):
             ga.live_transport("dummy")  # the checked-in record is unqualified
         http = FakeHTTP(lambda body: gemini_doc())
-        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=http)
+        pin = fx.manifest["price_sheets"]["tools/comparison/prices-gemini.json"]
+        with self.assertRaises(ga.GeminiRefused):
+            ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=http)
+        self.assertEqual(http.requests, [])
+        for malformed in ({}, {"revision": "r"}, {"revision": "r", "sha256": "bad"}):
+            with self.assertRaises(ga.GeminiRefused):
+                ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=http,
+                                  profile_id="gemini-test", price_pin=malformed)
+        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=http,
+                                 profile_id="gemini-test", price_pin=pin)
         mapped = ga.to_request("gemini-test-model", "hello", max_output_tokens=100)
         self.assertEqual(wire(mapped, "gemini-test-model")["modelVersion"], "gemini-test-model")
         self.assertTrue(http.requests[0]["url"].startswith("https://generativelanguage.googleapis.com/"))
+        for extra in ({"response_schema": {"type": "object"}}, {"system_instruction": "another prompt"}):
+            with self.assertRaises(ga.GeminiRefused) as caught:
+                wire(ga.to_request("gemini-test-model", "hello", max_output_tokens=100, settings=extra),
+                     "gemini-test-model")
+            self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (0, 0))
+        self.assertEqual(len(http.requests), 1)
         with self.assertRaises(ga.GeminiRefused):
             wire(ga.to_request("other-model", "hello", max_output_tokens=100), "other-model")
         error = FakeHTTP(lambda body: urllib.error.HTTPError("u", 429, "x", None, io.BytesIO(b"body text")))
-        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=error)
+        wire = ga.live_transport("dummy", authorization_path=fx.gemini_record, opener=error,
+                                 profile_id="gemini-test", price_pin=pin)
         with self.assertRaises(ga.GeminiRefused) as caught:
             wire(mapped, "gemini-test-model")
         self.assertNotIn("body text", str(caught.exception))
@@ -3548,10 +3770,13 @@ class QuotaStop(Temp):
         self.assertTrue(all(c["status"] == "failed" and "503" in c["reason"] for c in fx.cells()))
 
     def test_the_gemini_adapter_carries_the_http_status(self):
-        wire = ga.live_transport("k", authorization_path=self.gemini_fx().gemini_record, timeout_s=1,
+        fx = self.gemini_fx()
+        wire = ga.live_transport("k", authorization_path=fx.gemini_record, timeout_s=1,
+                                 profile_id="gemini-test", price_pin=fx.manifest["price_sheets"][
+                                     "tools/comparison/prices-gemini.json"],
                                  opener=FakeHTTP(lambda b: http_error(429)))
         with self.assertRaises(ga.GeminiRefused) as caught:
-            wire({"model": "gemini-test-model", "body": {}}, "gemini-test-model")
+            wire(ga.to_request("gemini-test-model", "hello", max_output_tokens=100), "gemini-test-model")
         self.assertEqual(caught.exception.http_status, 429)
 
 
@@ -3643,12 +3868,12 @@ class GeminiResolved(Temp):
         # v1's unpriced template is unchanged, so v1 still verifies
         self.assertEqual(cm.load_manifest()[0]["manifest_sha256"], MANIFEST_V1_SHA256)
 
-    def qualified_record(self, model="gemini-3.6-flash"):
+    def qualified_record(self, model="gemini-3.6-flash", input_ceiling=20000):
         sheet = REPO / GEMINI_SHEET
         record = {"schema_version": 1, "issue": 59, "status": "qualified",
                   "destination": "https://generativelanguage.googleapis.com",
                   "profiles": {"gemini-3.6-flash": {"model": model, "max_output_tokens": 16000,
-                                                    "input_token_ceiling": 20000}},
+                                                    "input_token_ceiling": input_ceiling}},
                   "accounting": {"scope": "provider-reported-tokens", "currency": "USD",
                                  "price_revision": json.loads(sheet.read_text())["revision"],
                                  "price_sha256": hashlib.sha256(sheet.read_bytes()).hexdigest()},
@@ -3658,16 +3883,29 @@ class GeminiResolved(Temp):
         return path
 
     def test_a_qualified_record_for_the_model_is_accepted_end_to_end(self):
-        _, profile = self.v2_gemini()
+        manifest, profile = self.v2_gemini()
         runner = rn.Runner(manifest_path=V2_PATH, live=False, env={}, private_dir=self.tmp / "p",
                            evidence_dir=self.tmp / "e", run_id="mc-gemini")
         prompt = cp.render_prompt(runner.bodies["canonical"], "mc-gemini--gemini-3.6-flash--canonical--r1")
+        # Historical v2's 20,000-token qualification is below the current runner's
+        # conservative byte bound. Do not silently enlarge a real approval.
+        http = FakeHTTP(lambda body: gemini_doc())
+        call = ct.gemini_transport(profile["profile_id"], profile["model"], profile["settings"], key="k",
+                                   timeout_s=300, authorization_path=self.qualified_record(), opener=http,
+                                   price_pin=manifest["price_sheets"][GEMINI_SHEET])
+        with self.assertRaises(ct.TransportFailure) as caught:
+            call(prompt)
+        self.assertFalse(caught.exception.sent)
+        self.assertEqual(http.requests, [])
+        self.assertIn("input ceiling", str(caught.exception))
         for version, outcome in (("gemini-3.6-flash", "completed"), ("gemini-3.5-flash", "refused")):
             with self.subTest(modelVersion=version):
                 doc = {**gemini_doc(), "modelVersion": version}
                 http = FakeHTTP(lambda body, doc=doc: doc)
                 call = ct.gemini_transport(profile["profile_id"], profile["model"], profile["settings"], key="k",
-                                           timeout_s=300, authorization_path=self.qualified_record(), opener=http)
+                                           timeout_s=300, authorization_path=self.qualified_record(
+                                               input_ceiling=len(prompt.encode("utf-8"))), opener=http,
+                                           price_pin=manifest["price_sheets"][GEMINI_SHEET])
                 if outcome == "completed":
                     result = call(prompt)
                     self.assertEqual((result.status, result.observed_model), ("completed", "gemini-3.6-flash"))

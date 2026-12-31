@@ -514,6 +514,44 @@ class EgressAndAuthorization(RecordCase):
         self.assertEqual(calls[0][0]["model"], MODEL)
         self.assertEqual(calls[0][0]["body"]["contents"][0]["parts"][0]["text"], "question")
 
+    def test_input_ceiling_checks_bound_before_send(self):
+        record = qualified_record()
+        record["profiles"]["cloud-G"]["input_token_ceiling"] = 1
+        calls = []
+        adapter = self.adapter(record=record, calls=calls, document=response())
+        with self.assertRaises(ga.GeminiRefused) as caught:
+            adapter("cloud-G", "é")
+        self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (0, 0))
+        self.assertEqual(calls, [])
+
+    def test_reported_input_over_ceiling_refuses_with_observed_counts(self):
+        record = qualified_record()
+        record["profiles"]["cloud-G"]["input_token_ceiling"] = 1
+        calls = []
+        adapter = self.adapter(record=record, calls=calls, document=response(
+            usage={"promptTokenCount": 9, "candidatesTokenCount": 7}))
+        with self.assertRaises(ga.GeminiRefused) as caught:
+            adapter("cloud-G", "q")
+        self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (9, 7))
+        self.assertEqual(len(calls), 1)
+
+    def test_known_over_ceiling_input_stops_even_when_response_is_blocked_or_output_unknown(self):
+        record = qualified_record()
+        record["profiles"]["cloud-G"]["input_token_ceiling"] = 1
+        blocked = {"modelVersion": MODEL, "promptFeedback": {"blockReason": "SAFETY"},
+                   "usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9}}
+        unreported = response(usage={"promptTokenCount": 9, "totalTokenCount": 9})
+        for doc, known_output, reason in ((blocked, 0, "blocked the prompt"),
+                                          (unreported, None, "output usage is unknown")):
+            with self.subTest(reason=reason):
+                calls = []
+                adapter = self.adapter(record=record, calls=calls, document=doc)
+                with self.assertRaises(ga.GeminiInputCeilingExceeded) as caught:
+                    adapter("cloud-G", "q")
+                self.assertIn(reason, str(caught.exception))
+                self.assertEqual((caught.exception.input_tokens, caught.exception.output_tokens), (9, known_output))
+                self.assertEqual(len(calls), 1)
+
     def test_unknown_profile_refuses_before_the_transport_runs(self):
         calls = []
         adapter = self.adapter(calls=calls, document=response())
