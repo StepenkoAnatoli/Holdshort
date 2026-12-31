@@ -146,19 +146,7 @@ class TaskStateStore:
                 doc[k] = st[k]
         doc["updated_at"] = self.now_fn()
         p = self.path_for(st["task_id"])
-        if p.exists():
-            # Refuse to overwrite a file that belongs to a different task id.
-            # This closes the last window of the collision: two workers that
-            # both created a task before either mirrored it would otherwise
-            # write the same path, and the second would erase the first.
-            try:
-                existing = json.loads(p.read_text(encoding="utf-8"))
-            except (ValueError, UnicodeError, OSError):
-                existing = None  # unreadable file: leave G5 (load) to refuse it
-            owner = existing.get("task_id") if isinstance(existing, dict) else None
-            if isinstance(owner, str) and owner != st["task_id"]:
-                raise TaskIdCollision(
-                    f"refusing to overwrite {p.name}: it belongs to another task id; preserved")
+        self.load(st["task_id"])  # present corruption or owner mismatch must refuse before any write
         _atomic_write(p, doc)
 
 
