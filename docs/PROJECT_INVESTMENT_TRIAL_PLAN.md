@@ -143,3 +143,35 @@ outside tracked files. This is a deliberately small first evidentiary gate:
 five pairs can guide the next investment, not establish general model or
 routing superiority. Stop at the cap; do not commission another 50-task
 benchmark just because the result is disappointing.
+
+## Readiness result — 2026-12-31
+
+Offline check on Holdshort `ec45ca17ba6de264c10a354e35989389680ee316`:
+
+- The documented `python hosts/generic/full_loop.py` completed all four
+  steps: strict policy validation, watchdog-supervised local command,
+  simulated dispatch, and session-close report. Its authoritative accounting
+  reported one simulated dispatch, zero actual dispatches, and USD 0 actual
+  spend. The simulated USD 0.00015 is **not** a measured model bill.
+- `PYTHONPATH=tools python -m unittest test_billing_qualification
+  test_usage_attribution test_usage_snapshot` passed 51/51 offline tests.
+  Three selected Claude Code routing tests (S03, S17a/S17b, S09) also passed.
+  These prove individual safeguards, not a real routed coding session.
+- The generic host's documented loop is a template. The Claude Code reference
+  records route and dispatch decisions but relies on the lead to launch the
+  chosen worker; its committed policy uses estimate-only accounting. The
+  live pilot dispatcher takes an explicit profile and the shipped billing
+  qualification has `qualified: false`. Neither the existing simulated loop
+  nor the archived subscription-window readings supplies actual matched
+  per-task USD accounting for this experiment.
+
+**Readiness incomplete: PARK remains in force.** No live provider calls,
+no cost-bearing trials, and zero new qualifying matched pairs. Do not treat
+simulated spend or model list-price estimates as observed savings. The next
+step is to demonstrate one eligible, owner-authorized host that can execute
+both fixed and routed coding sessions with the same tools and export actual
+per-task model usage and attributable cost. First demonstrate this boundary
+with a synthetic no-egress request, then obtain fresh qualification and
+owner approval for the exact tasks, destinations, and allowance. If actual
+USD cannot be measured, decide whether to run a different prospectively
+frozen time/quality experiment; do not silently change this plan's metric.
